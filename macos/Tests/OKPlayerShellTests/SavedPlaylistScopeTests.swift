@@ -2,7 +2,99 @@ import AppKit
 import XCTest
 @testable import OKPlayerShell
 
+private final class SavedSignIn: JellyfinSessionStore {
+    func read(_ completion: @escaping (Result<JellyfinSavedSession?, Error>) -> Void) {
+        completion(.success(JellyfinSavedSession(server: "https://media.example", credential: "saved")))
+    }
+    func save(_: JellyfinSavedSession, completion: @escaping (Bool) -> Void) { completion(true) }
+    func forget(_ completion: @escaping (Bool) -> Void) { completion(true) }
+}
+
 final class SavedPlaylistScopeTests: XCTestCase {
+    /// The installed player keeps its sign-in, and puts the account aside for a private session. That is no
+    /// sign-out: what waits for the account comes back with it.
+    @MainActor
+    func testAPrivateSessionIsNoSignOut() throws {
+        let ended = Command.playlist(action: .libraryChanged(change: .signedOut))
+        let entered = Command.playlist(action: .libraryChanged(change: .privateSession))
+        for (syncsFirst, signsIn) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fixture = try Fixture()
+            defer { fixture.close() }
+            let app = fixture.app, library = app.jellyfinLibrary, rows = fixture.live
+            library.signOut()
+            library.configureSignInStore(SavedSignIn())
+            XCTAssertEqual(library.user, "Viewer")
+            app.browser.playlists.syncScope()
+            func turn(private guest: Bool) {
+                fixture.live = rows
+                fixture.commands = []
+                let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: guest))])
+                app.client?.store.apply(batch)
+                if syncsFirst { app.browser.playlists.syncScope() }
+                // As every batch of the session does.
+                library.observePlayback(SessionSnapshot(), privateSession: guest)
+                app.browser.playlists.syncScope()
+            }
+            turn(private: true)
+            XCTAssertNil(library.user)
+            XCTAssertEqual(fixture.commands, [entered], "syncs first: \(syncsFirst)")
+            if signsIn {
+                library.connect(password: "fixture")
+                XCTAssertNotNil(library.user)
+                app.browser.playlists.syncScope()
+            }
+            turn(private: false)
+            XCTAssertEqual(library.user, "Viewer", "the sign-in from before is back")
+            XCTAssertFalse(fixture.commands.contains(ended), "syncs first: \(syncsFirst), signs in: \(signsIn)")
+            fixture.live = rows
+            fixture.commands = []
+            library.signOut()
+            XCTAssertEqual(fixture.commands, [ended], "and this is one")
+        }
+    }
+
+    /// The server is away at the start, and the viewer has the player forget the sign-in. What waits for that
+    /// account goes. Giving up a sign-in that has not been made yet costs nothing.
+    @MainActor
+    func testForgettingASignInThatDidNotComeBackIsASignOut() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, rows = fixture.live
+        library.signOut()
+        fixture.restores = false
+        library.configureSignInStore(SavedSignIn())
+        XCTAssertNil(library.user)
+        XCTAssertTrue(library.canForgetSignIn)
+        fixture.live = rows
+        fixture.commands = []
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
+        fixture.live = rows
+        fixture.commands = []
+        XCTAssertFalse(library.canForgetSignIn)
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [])
+    }
+
+    /// Another sign-in, made in the private session, ends there. The films from before wait for theirs.
+    @MainActor
+    func testASignOutInAPrivateSessionIsNotToldOfTheAccountFromBefore() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = fixture.app, library = app.jellyfinLibrary, rows = fixture.live
+        library.signOut()
+        library.configureSignInStore(SavedSignIn())
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))])
+        app.client?.store.apply(batch)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        library.connect(password: "fixture")
+        app.browser.playlists.syncScope()
+        fixture.live = rows
+        fixture.commands = []
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .privateSession))])
+    }
+
     @MainActor
     func testSignOutPurgesPriorAndUpcomingEditionsWithoutRestartingLocalPlayback() throws {
         let fixture = try Fixture()
@@ -10,7 +102,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let app = fixture.app
         XCTAssertEqual(app.upNext.panel.list.rows.map(\.title), ["Concert", "Song", "Film", "Clip", "Song"])
         app.jellyfinLibrary.signOut()
-        XCTAssertEqual(fixture.commands, [.playlist(action: .remove(index: 2)), .playlist(action: .remove(index: 0))])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
         XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
         XCTAssertEqual(fixture.live.currentIndex, 0)
         XCTAssertEqual(app.client?.store.snapshot.timePos, 77)
@@ -47,7 +139,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         fixture.live = upNextPlaylist(["A.wav", "B.wav", "C.wav"], current: 1)
         fixture.app.jellyfinLibrary.signOut()
         XCTAssertEqual(fixture.app.navigation.openCount, opened)
-        XCTAssertTrue(fixture.commands.isEmpty)
+        XCTAssertEqual(fixture.live.items.count, 3)
         fixture.assertCachesFollowQueue()
     }
 
@@ -56,9 +148,81 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let fixture = try Fixture(current: 2)
         defer { fixture.close() }
         fixture.app.jellyfinLibrary.signOut()
-        XCTAssertEqual(fixture.commands, [.close])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
         XCTAssertTrue(fixture.live.items.isEmpty)
         fixture.assertCachesFollowQueue()
+    }
+
+    /// #1827: a film of Play Next waits behind a file from the disk while the rules change. The shell takes
+    /// out no row by itself: that is for the session, which knows the ones of Play Next.
+    @MainActor
+    func testPlayNextStaysInTheQueueWhenThePolicyChangesAndGoesWithTheAccount() throws {
+        for answers in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.close() }
+            let library = fixture.app.jellyfinLibrary
+            library.later = { _, _ in }
+            fixture.added = [fixture.live.items[2].source.location]
+            fixture.answers = answers
+            for enabled in [true, false] {
+                library.setShowAdult(enabled)
+                XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"], "answers: \(answers)")
+                XCTAssertEqual(fixture.live.currentIndex, 0)
+                fixture.assertCachesFollowQueue()
+            }
+            library.signOut()
+            XCTAssertEqual(fixture.commands.last, .playlist(action: .libraryChanged(change: .signedOut)))
+            XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
+            XCTAssertTrue(fixture.commands.allSatisfy { if case .playlist(.libraryChanged) = $0 { true } else { false } })
+            fixture.assertCachesFollowQueue()
+        }
+    }
+
+    /// The session holds the titles until the core has looked at them. Told again after that, it would
+    /// hold them for good.
+    @MainActor
+    func testTheSessionHearsOfAPolicyOnceAndBeforeTheCoreDoes() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, playlists = fixture.app.browser.playlists
+        let policy = Command.playlist(action: .libraryChanged(change: .policy))
+        library.later = { _, _ in }
+        fixture.added = [fixture.live.items[2].source.location]
+        fixture.beforePolicy = {
+            XCTAssertEqual(fixture.commands, [policy])
+            playlists.syncScope()
+        }
+        for (enabled, answers) in [(true, true), (false, false)] {
+            fixture.commands = []
+            fixture.answers = answers
+            library.setShowAdult(enabled)
+            playlists.syncScope()
+            XCTAssertEqual(fixture.commands, [policy])
+        }
+        // The owed one is sent again.
+        fixture.commands = []
+        fixture.answers = true
+        library.refresh()
+        playlists.syncScope()
+        XCTAssertFalse(library.policyOwed)
+        XCTAssertEqual(fixture.commands, [policy])
+    }
+
+    /// A private session has no profile. Its films go at the sign-out all the same, before the core has
+    /// heard of it.
+    @MainActor
+    func testASignOutInAPrivateSessionTakesItsFilmsAtOnce() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let rows = fixture.live
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))])
+        fixture.app.client?.store.apply(batch)
+        fixture.app.browser.playlists.syncScope()
+        fixture.live = rows
+        fixture.commands = []
+        fixture.app.jellyfinLibrary.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
+        XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
     }
 
     /// #1673: what plays goes on, whether the server answers the new policy or not.
@@ -73,7 +237,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
             fixture.answers = answers
             library.setShowAdult(true)
             XCTAssertEqual(library.policyOwed, !answers)
-            XCTAssertEqual(fixture.commands, [.playlist(action: .remove(index: 0))], "the album goes, the film stays")
+            XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .policy))], "the album goes, the film stays")
             XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"])
             XCTAssertEqual(fixture.live.currentIndex, 1)
             fixture.assertCachesFollowQueue()
@@ -103,7 +267,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
                 fixture.app.client?.store.apply(batch)
                 fixture.app.browser.playlists.syncScope()
             }
-            XCTAssertEqual(fixture.commands.last, .close, "signs out: \(signsOut)")
+            XCTAssertEqual(fixture.commands.last, .playlist(action: .libraryChanged(change: signsOut ? .signedOut : .privateSession)))
             XCTAssertTrue(fixture.live.items.isEmpty)
         }
     }
@@ -179,7 +343,8 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let fixture = try Fixture(current: 0)
         defer { fixture.close() }
         fixture.app.jellyfinLibrary.setShowAdult(true)
-        XCTAssertEqual(fixture.commands, [.close])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .policy))])
+        XCTAssertTrue(fixture.live.items.isEmpty)
     }
 
     @MainActor
@@ -299,10 +464,14 @@ private final class Fixture {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     var live: PlaylistState
     var commands: [Command] = []
+    /// The rows of Play Next.
+    var added: Set<String> = []
     var visibilityRequests = 0
     var answers = true
     var captured: [SavedPlaylistEntry] = []
     var asked: [String] = []
+    var restores = true
+    var beforePolicy: (() -> Void)?
     var beforeReply: (() -> Void)?
     static let adult = String(repeating: "ab", count: 32)
 
@@ -323,9 +492,11 @@ private final class Fixture {
         app.client = client
         app.jellyfinLibrary = JellyfinLibrary { [weak self] request, reply in
             switch request["action"] as? String {
-            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "restore" where self?.restores == false: reply(JellyfinReply(error: "Could not reach Jellyfin."))
+            case "login", "restore": reply(JellyfinReply(user: "Viewer"))
             case "visibility":
                 self?.visibilityRequests += 1
+                self?.beforePolicy?()
                 if self?.answers == false { reply(JellyfinReply(error: "Could not reach Jellyfin.")); return }
                 let profile = request["show_adult"] as? Bool == true ? Fixture.adult : "filtered"
                 reply(JellyfinReply(viewing: true, playlistProfile: profile))
@@ -353,6 +524,7 @@ private final class Fixture {
                 live.items.remove(at: index)
                 if index < current { live.currentIndex = current - 1 }
             case .close: live = PlaylistState()
+            case .playlist(.libraryChanged(let change)): libraryChanged(change)
             default: XCTFail("Unexpected playback command")
             }
             return .applied
@@ -366,6 +538,19 @@ private final class Fixture {
         app.playlist.state = live
         app.browser.chrome.playlist = live
         app.upNext.sessionChanged(playlist: live, snapshot: snapshot)
+    }
+
+    /// What the session does, whose own tests are in `library.rs`: Play Next and the film that is open
+    /// go through a policy, and nothing of the library goes through the rest.
+    private func libraryChanged(_ change: LibraryChange) {
+        let current = live.currentIndex
+        let stays = live.items.indices.filter { index in
+            let source = live.items[index].source
+            return !source.isJellyfinStream
+                || change == .policy && (added.contains(source.location) || index == current && source.outlivesPolicy)
+        }
+        guard let current, stays.contains(current) else { live = PlaylistState(); return }
+        live = PlaylistState(items: stays.map { live.items[$0] }, currentIndex: stays.firstIndex(of: current))
     }
 
     func assertCachesFollowQueue(file: StaticString = #filePath, line: UInt = #line) {

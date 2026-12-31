@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
-    Command, CommandEnvelope, DispatchReply, DispatchResult, Event, EventBatch, MediaSource,
-    PlaylistAction, PlaylistEntry, PlaylistState, Query, QueryEnvelope, QueryReply, QueryResult,
-    QueueMode, RepeatMode, SnapshotChange, SourceKind, Status,
+    Command, CommandEnvelope, DispatchReply, DispatchResult, Event, EventBatch, LibraryChange,
+    MediaSource, PlaylistAction, PlaylistEntry, PlaylistState, Query, QueryEnvelope, QueryReply,
+    QueryResult, QueueMode, RepeatMode, SnapshotChange, SourceKind, Status,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +36,7 @@ const CHECKED: &[&str] = &[
     "playlist-command-move.json",
     "playlist-command-remove.json",
     "playlist-command-clear-queue.json",
+    "playlist-command-library-changed.json",
     "playlist-command-set-repeat.json",
     "playlist-command-set-shuffle.json",
     "playlist-command-set-shuffle-unseeded.json",
@@ -143,6 +144,12 @@ fn every_playlist_command_matches_its_fixture() {
     golden(
         "playlist-command-clear-queue.json",
         playlist(PlaylistAction::ClearQueue {}),
+    );
+    golden(
+        "playlist-command-library-changed.json",
+        playlist(PlaylistAction::LibraryChanged {
+            change: LibraryChange::SignedOut,
+        }),
     );
     golden(
         "playlist-command-set-repeat.json",

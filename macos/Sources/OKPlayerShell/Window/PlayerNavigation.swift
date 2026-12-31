@@ -145,7 +145,6 @@ final class BrowserChrome {
     var playlist = PlaylistState()
     var library: JellyfinLibrary?
     @ObservationIgnored var removeQueued: (Int, PlaylistEntry) -> Void = { _, _ in }
-    @ObservationIgnored var playQueued: () -> Void = {}
     @ObservationIgnored var playWaiting: () -> Void = {}
     @ObservationIgnored var fullQueue: () -> Void = {}
     func dismissSearch() {
@@ -545,7 +544,8 @@ extension PlayerApp {
         }
         browser.chrome.removeQueued = { [weak self] index, entry in
             guard let client = self?.client, client.store.playlist.items.indices.contains(index),
-                  client.store.playlist.items[index] == entry, client.store.playlist.currentIndex != index else { return }
+                  client.store.playlist.items[index] == entry,
+                  client.store.playlist.currentIndex != index || client.store.playlist.canRemoveWaiting else { return }
             _ = client.dispatch(.playlist(action: .remove(index: index)))
         }
         browser.chrome.playWaiting = { [weak self] in
@@ -553,14 +553,6 @@ extension PlayerApp {
             self?.playWaiting()
         }
         history.welcome.onPlayWaiting = { [weak self] in self?.playWaiting() }
-        browser.chrome.playQueued = { [weak self] in
-            guard let self, let client, client.store.snapshot.source == nil else { return }
-            let generation = navigation.openCount
-            jellyfinLibrary.playQueued(ready: { [weak self] source, start in
-                guard let self, navigation.openCount == generation, client.store.snapshot.source == nil else { return }
-                play(source, resumeFrom: start)
-            }, unavailable: { [weak self] in self?.statusLayer.show(toast: "Couldn’t open the queued edition") })
-        }
         browser.chrome.fullQueue = { [weak self] in
             guard let self else { return }
             if jellyfinLibrary.musicTrack != nil {
