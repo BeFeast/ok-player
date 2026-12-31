@@ -270,7 +270,8 @@ impl World {
         {
             // The library is told in the place of its directory.
             let folders = self.folders.lock().unwrap();
-            let all = films();
+            let mut all = films();
+            all.extend(episodes());
             let row = |id: &Value| folders.iter().chain(&all).find(|row| row["Id"] == *id);
             let mut chain = Vec::new();
             let mut at = row(&json!(item)).map(|row| &row["ParentId"]);
@@ -319,7 +320,7 @@ impl World {
                 .collect()
         } else if query("sortBy").as_deref() == Some("DatePlayed") {
             let all = films().into_iter().chain(episodes().into_iter().take(1));
-            all.collect()
+            all.filter(|row| row["LocalOnly"] != true).collect()
         } else if path.starts_with("/Items?") && query("recursive").as_deref() == Some("true") {
             films()
         } else if path.starts_with("/Items?") {
@@ -1202,4 +1203,52 @@ fn phone_can_use_the_video_it_browsed_before_folder_discovery() {
         assert!(plays(&mut client, OPEN_FILM));
         assert_eq!(fake.asked("/Ancestors"), 1);
     }
+}
+
+#[test]
+fn failed_list_checks_history_next_episode_and_similar_independently() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Fails);
+    fake.mark(HIDDEN_SEASON, false);
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let history = request(&mut client, json!({"action":"history"}));
+    let offered = ids(&history["items"]);
+    assert!(
+        offered.contains(&WATCHED) && offered.contains(&HIDDEN_NEXT),
+        "{history}"
+    );
+    assert!(!offered.contains(&HIDDEN_FILM));
+    let fresh = 0x110;
+    fake.world.films.lock().unwrap().push(film(fresh, 0x40));
+    let similar = request(&mut client, json!({"action":"similar","id":hex(OPEN_FILM)}));
+    assert!(ids(&similar["items"]).contains(&fresh), "{similar}");
+    assert!(!ids(&similar["items"]).contains(&HIDDEN_FILM));
+}
+
+#[test]
+fn local_only_history_is_checked_when_folder_discovery_fails() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut row = film(OPEN_FILM, TRIPS);
+    row["LocalOnly"] = true.into();
+    row["UserData"] = json!({});
+    *fake.world.films.lock().unwrap() = vec![row];
+    let mut client = fake.client(&dir);
+    shelf(&mut client, "recent");
+    let play = request(&mut client, json!({"action":"play","id":hex(OPEN_FILM)}));
+    for (position, stopped) in [(60.0, false), (91.0, true)] {
+        let reply = request(
+            &mut client,
+            json!({"action":"observe","stream":play["stream"],
+            "position":position,"duration":7200.0,"playing":!stopped,"stopped":stopped,"finished":false}),
+        );
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    policy(&mut client, &dir, false, false);
+    fake.lists(List::Fails);
+    settled(&mut client);
+    let history = request(&mut client, json!({"action":"history"}));
+    assert!(ids(&history["items"]).contains(&OPEN_FILM), "{history}");
+    assert!(on_home(&history["home"]).contains(&OPEN_FILM));
+    assert!(fake.asked("/Ancestors") > 0);
 }

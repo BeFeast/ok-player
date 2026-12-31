@@ -1998,7 +1998,7 @@ fn similar(
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     let rows = &rows[..rows.len().min(16)];
-    visibility.prepare(server, rows)?;
+    visibility.prepare_shelf(server, rows)?;
     Ok(rows
         .iter()
         .filter(|row| row["Type"] == "Movie" && visibility.permits(row))

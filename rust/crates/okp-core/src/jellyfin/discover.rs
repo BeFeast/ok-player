@@ -484,9 +484,9 @@ impl Catalogue {
         row["id"].as_str().is_some_and(|id| self.folders.hides(id))
     }
 
-    /// A first folder check may fail after these two shelves have arrived.
+    /// The first check can fail after Home has received server and local history.
     pub(super) fn home_locations(&self) -> Vec<Value> {
-        [Shelf::Resume, Shelf::Recent]
+        [Shelf::Resume, Shelf::Recent, Shelf::History]
             .into_iter()
             .flat_map(|shelf| self.rows(shelf).iter().take(super::PAGE_SIZE))
             .filter_map(|row| self.folders.location(row["id"].as_str()?))

@@ -424,6 +424,20 @@ impl Visibility {
         Self::probe(&pending, |item| self.check(server, item))
     }
 
+    /// Preserve the normal batched path until the first full folder check fails.
+    pub(super) fn prepare_shelf<'a>(
+        &self,
+        server: &Server,
+        rows: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<(), Failure> {
+        if self.folders.needs_proof() {
+            let rows = rows.into_iter().cloned().collect::<Vec<_>>();
+            self.prove_short(server, &rows)
+        } else {
+            self.prepare_rows(server, rows)
+        }
+    }
+
     /// When the server cannot list its folders, a short shelf can still prove each place.
     pub(super) fn prove_short(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
         match self.prepare_found(server, rows) {
