@@ -1461,3 +1461,54 @@ fn picture_wait_is_bounded_across_batches_and_local_browsing() {
     });
     assert!((1..=4).contains(&server.image_peak.load(Ordering::SeqCst)));
 }
+
+#[test]
+fn picture_wait_keeps_other_covers_when_one_title_leaves_the_shelf() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = pictured(500);
+    server.titles.lock().unwrap()[1]["ImageTags"] = json!({"Primary":"second"});
+    let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+    let list = json!({"action":"recent","browse":true});
+    assert_eq!(
+        phone.ask(list.clone())["items"].as_array().unwrap().len(),
+        2
+    );
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            Jellyfin::shared_request(
+                &phone.client,
+                json!({"action":"artworks","ids":[hex(FILM),hex(OTHER_FILM)]})
+                    .to_string()
+                    .as_bytes(),
+            )
+        });
+        wait_for_images(&server, 2);
+        server.titles.lock().unwrap().remove(0);
+        assert_eq!(phone.ask(list)["items"].as_array().unwrap().len(), 1);
+        let result = batch.join().unwrap();
+        assert!(result["images"][hex(FILM)].is_null());
+        assert!(result["images"][hex(OTHER_FILM)].is_string(), "{result}");
+    });
+}
+
+#[test]
+fn picture_wait_a_refused_image_does_not_expire_the_library() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = pictured(0);
+    server.refused.lock().unwrap().push("/Images/".into());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+    let page = phone.browse("jellyfin.movies");
+    phone.answer(&json!({"choose":{"item":page["items"][0]["id"]}}));
+    let response = Jellyfin::shared_request(
+        &phone.client,
+        json!({"action":"artwork","id":hex(FILM)})
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(response["image"].is_null());
+    assert_ne!(response["expired"], true);
+    assert_eq!(
+        titles(&phone.browse("jellyfin.movies")),
+        ["Low Tide", "High Tide"]
+    );
+}

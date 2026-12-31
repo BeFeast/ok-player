@@ -8,26 +8,39 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Condvar, Mutex};
 use uuid::Uuid;
 
-static ACTIVE: Mutex<usize> = Mutex::new(0);
-static FREE: Condvar = Condvar::new();
+// A burst of covers must leave a slot for the focused title. Neither wait holds a client.
+static COVERS: Pool = Pool::new(3);
+static BACKDROPS: Pool = Pool::new(1);
 
-struct Permit;
+struct Pool {
+    available: Mutex<usize>,
+    free: Condvar,
+}
 
-impl Permit {
-    fn take() -> Self {
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = FREE
-            .wait_while(active, |n| *n >= 4)
+impl Pool {
+    const fn new(size: usize) -> Self {
+        Self {
+            available: Mutex::new(size),
+            free: Condvar::new(),
+        }
+    }
+
+    fn take(&self) -> Permit<'_> {
+        let active = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = self
+            .free
+            .wait_while(active, |n| *n == 0)
             .unwrap_or_else(|e| e.into_inner());
-        *count += 1;
-        Self
+        *count -= 1;
+        Permit(self)
     }
 }
 
-impl Drop for Permit {
+struct Permit<'a>(&'a Pool);
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        FREE.notify_one();
+        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.free.notify_one();
     }
 }
 
@@ -99,19 +112,27 @@ impl Picture {
         })
     }
 
-    pub(super) fn matches(&self, server: &Arc<Server>, catalogue: &Catalogue) -> bool {
+    pub(super) fn same_session(&self, server: &Arc<Server>) -> bool {
         !server.stopped()
             && Arc::ptr_eq(server, &self.server)
             && server
                 .visibility()
                 .is_ok_and(|p| Arc::ptr_eq(&p, &self.policy))
+    }
+
+    pub(super) fn matches(&self, server: &Arc<Server>, catalogue: &Catalogue) -> bool {
+        self.same_session(server)
             && catalogue.allows_artwork(&self.id)
             && (!self.wide || catalogue.title(&self.id).is_ok())
             && self.version == Version::of(catalogue, &self.id, self.wide)
     }
 
     pub(crate) fn fetch(&self) -> Option<Download> {
-        let _permit = Permit::take();
+        let _permit = if self.wide {
+            BACKDROPS.take()
+        } else {
+            COVERS.take()
+        };
         if self.server.stopped() || !Arc::ptr_eq(&self.server.visibility().ok()?, &self.policy) {
             return None;
         }
@@ -205,15 +226,16 @@ impl Jellyfin {
         if !matches!(session.scope, Scope::Configured)
             || session.held_queue.is_some()
             || session.policy_refused
-            || plans
-                .iter()
-                .any(|plan| !plan.matches(server, &session.catalogue))
+            || plans.iter().any(|plan| !plan.same_session(server))
         {
             return refusal(&Failure::Unavailable);
         }
         let mut images = serde_json::Map::new();
         for (plan, download) in plans.into_iter().zip(downloads) {
-            if let Some(data) = download {
+            // A refresh can replace one row while its neighbours still have valid covers.
+            if let Some(data) = download
+                && plan.matches(server, &session.catalogue)
+            {
                 let image = STANDARD.encode(data.finish());
                 if single {
                     return json!({"image":image});

@@ -32,10 +32,7 @@ fn unavailable() -> Value {
 
 /// One request, on the calling thread.
 pub(crate) fn exchange(client: &Client, request: &[u8]) -> Value {
-    match client.lock() {
-        Ok(mut client) => client.request(request),
-        Err(_) => unavailable(),
-    }
+    Jellyfin::shared_request(client, request)
 }
 
 /// The disk and network each see the requests in submission order. The disk thread
