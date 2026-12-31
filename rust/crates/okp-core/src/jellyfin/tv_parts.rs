@@ -167,6 +167,17 @@ impl Parts {
         let earlier = self.steady[..part].iter().rposition(|steady| *steady)?;
         self.address(path, earlier)
     }
+
+    /// All that the server is asked for before the part at `path`: [`Self::before`], and from there on
+    /// in steps of `far` parts. It would not go on to one that is further ahead, but begin there.
+    pub(super) fn way(&self, path: &str, far: usize) -> Vec<String> {
+        let first = self.before(path).as_deref().and_then(number);
+        let Some((first, part)) = first.zip(number(path)) else {
+            return Vec::new();
+        };
+        let steps = (first..part).step_by(far.max(1));
+        steps.filter_map(|at| self.address(path, at)).collect()
+    }
 }
 
 /// Whether the key frames of this film are to be read: a container that Jellyfin does not look
