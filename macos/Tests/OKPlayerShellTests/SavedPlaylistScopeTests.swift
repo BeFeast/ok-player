@@ -278,6 +278,79 @@ final class SavedPlaylistScopeTests: XCTestCase {
     }
 
     @MainActor
+    func testJellyfinSignInReloadsThePickerAndKeepsTheTypedLocalPlaylistName() async throws {
+        let fixture = try Fixture(current: 3)
+        defer { fixture.close() }
+        let app = fixture.app, library = app.jellyfinLibrary, controller = app.browser.playlists
+        let model = app.browser.chrome.saved, store = SavedPlaylistStore(configDirectory: fixture.root)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        app.window = window
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+            window.close()
+        }
+        library.signOut()
+        let local = SavedPlaylistEntry(label: "Local", source: .local(path: "/Videos/Local.mp4"))
+        _ = try await store.saveSnapshot(label: "Local copy", entries: [local])
+        model.reload()
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let selection = model.localSelection
+        let video = PlaylistVideoPick(id: "local", title: local.label, source: .saved(local.source))
+        selection.pick(video, through: false, in: [video])
+        model.addVideos(selection, [video], "Initial name", nil)
+        let sheet = try XCTUnwrap(controller.saveSheet)
+        let field = try XCTUnwrap(sheet.initialFirstResponder as? NSTextField)
+        field.stringValue = "Typed name"
+        library.connect(password: "fixture")
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(window.attachedSheet === sheet)
+        XCTAssertEqual(field.stringValue, "Typed name")
+        XCTAssertEqual(model.copies.map(\.label), ["Local copy"])
+        window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        for _ in 0..<500 where selection.picking { try await Task.sleep(for: .milliseconds(10)) }
+        let saved = try await store.load()
+        XCTAssertEqual(saved.first(where: { $0.label == "Typed name" })?.content, .snapshot(entries: [local]))
+    }
+
+    @MainActor
+    func testJellyfinSignOutReportsAnInterruptedAddAndClearsScopedCopies() async throws {
+        let fixture = try Fixture(current: 3)
+        defer { fixture.close() }
+        let app = fixture.app, model = app.browser.chrome.saved, library = app.jellyfinLibrary
+        library.setShowAdult(true)
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let local = SavedPlaylistEntry(label: "Local", source: .local(path: "/Videos/Local.mp4"))
+        let film = SavedPlaylistEntry(label: "Private film", source: .jellyfin(profile: Fixture.adult, item: UUID(), edition: "cut"))
+        _ = try await store.saveSnapshot(label: "Local copy", entries: [local])
+        _ = try await store.saveSnapshot(label: "Scoped copy", entries: [film])
+        model.reload()
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let copy = try XCTUnwrap(model.copies.first)
+        XCTAssertEqual(model.copies.count, 2)
+
+        let localPick = PlaylistVideoPick(id: "local", title: local.label, source: .saved(local.source))
+        model.localSelection.pick(localPick, through: false, in: [localPick])
+        let id = UUID()
+        let video = PlaylistVideoPick(id: id.uuidString, title: "Next film", source: .jellyfin)
+        let selection = model.jellyfinSelection
+        selection.pick(video, through: false, in: [video])
+        fixture.captured = [SavedPlaylistEntry(label: video.title, source: .jellyfin(profile: Fixture.adult, item: id, edition: "cut"))]
+        fixture.beforeReply = {
+            library.signOut()
+            XCTAssertFalse(model.copies.contains(where: { $0.label == "Scoped copy" }))
+        }
+        model.addVideos(selection, [video], "Jellyfin", copy)
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(app.statusLayer.toast.text?.contains("Adding videos was interrupted") == true)
+        XCTAssertEqual(model.copies.map(\.label), ["Local copy"])
+        XCTAssertTrue(model.localSelection.picking)
+        let saved = try await store.load()
+        XCTAssertEqual(saved.first?.content, .snapshot(entries: [local]))
+    }
+
+    @MainActor
     func testSharedPickerAppendsLocalLinkedAndYouTubeVideosInSurfaceOrder() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }

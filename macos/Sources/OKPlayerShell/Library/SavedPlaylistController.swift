@@ -16,8 +16,14 @@ final class SavedPlaylistController {
     /// The profile is gone only until the server answers the new content policy.
     private var awaitsPolicy = false
     private var preview: Task<Void, Never>?
+    private enum Action {
+        case load, edit, add(PlaylistVideoSelection)
+    }
+
     private var action: Task<Void, Never>?
+    private var actionKind: Action?
     weak var saveSheet: NSWindow?
+    private var pickSheet: (selection: PlaylistVideoSelection, usesJellyfin: Bool)?
     private var versionNotice: String?
 
     func connect(_ app: PlayerApp, directory: URL) {
@@ -90,19 +96,35 @@ final class SavedPlaylistController {
         awaitsPolicy = stays && active == nil && (awaitsPolicy || profile != nil)
         guard guest != model.isPrivate || active != profile else { return }
         profile = active
+        let needsList = presented || model.localSelection.picking || model.youTubeSelection.picking
         if isBack {
             // The same account, and nobody touched the player: only what is listed changes.
-            if presented { load() }
+            if needsList { load() }
             return
         }
-        action?.cancel()
+        cancelAction()
         preview?.cancel()
-        if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+        if guest || pickSheet?.usesJellyfin != false { closeSaveSheet() }
         if let versionNotice, app.statusLayer.toast.text == versionNotice { app.statusLayer.toast.dismiss() }
         versionNotice = nil
         model.clear()
         model.isPrivate = guest
-        if presented && !guest { load() }
+        if needsList && !guest { load() }
+    }
+
+    private func closeSaveSheet() {
+        if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+    }
+
+    private func cancelAction() {
+        action?.cancel()
+        action = nil
+        if case .add? = actionKind {
+            app?.statusLayer.show(toast: "Adding videos was interrupted. Check the playlist before trying again.",
+                                  dwell: Toast.sentenceDwell)
+        }
+        actionKind = nil
+        model?.busy = false
     }
 
     func present() {
@@ -146,16 +168,27 @@ final class SavedPlaylistController {
     }
 
     private func load() {
-        run { [weak self] store in try await self?.refresh(store) }
+        run(.load) { [weak self] store in try await self?.refresh(store) }
     }
 
-    private func run(_ operation: @escaping @MainActor (SavedPlaylistStore) async throws -> Void) {
-        guard let store, let model, !model.busy, !model.isPrivate,
+    private func run(_ kind: Action = .edit, _ operation: @escaping @MainActor (SavedPlaylistStore) async throws -> Void) {
+        guard let store, let model, !model.isPrivate,
               app?.client?.store.privateSession == false else { return }
+        // A name sheet kept across a Jellyfin change can finish while the
+        // menu's refreshed list is still loading.
+        if case .add = kind, case .load? = actionKind { cancelAction() }
+        guard !model.busy else { return }
         model.problem = nil
         model.busy = true
+        actionKind = kind
         action = Task { [weak self, weak model] in
-            defer { if !Task.isCancelled { model?.busy = false } }
+            defer {
+                if !Task.isCancelled {
+                    self?.action = nil
+                    self?.actionKind = nil
+                    model?.busy = false
+                }
+            }
             do {
                 try Task.checkCancellation()
                 try await operation(store)
@@ -213,9 +246,11 @@ final class SavedPlaylistController {
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = field
         saveSheet = alert.window
+        pickSheet = (selection, jellyfin)
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             saveSheet = nil
+            pickSheet = nil
             guard response == .alertFirstButtonReturn, selection.revision == revision else { return }
             let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             savePicks(selection, revision: revision, picks: picks, name: label) {
@@ -227,7 +262,7 @@ final class SavedPlaylistController {
     private func savePicks(_ selection: PlaylistVideoSelection, revision: Int,
                            picks: [PlaylistVideoPick], name: String,
                            save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
-        run { [weak self] store in
+        run(.add(selection)) { [weak self] store in
             guard let self, let app else { return }
             let videos = picks.filter(\.isJellyfin).map(\.id)
             var captures: [String: SavedPlaylistEntry] = [:]
@@ -268,6 +303,7 @@ final class SavedPlaylistController {
             }
             try await save(store, entries)
             try Task.checkCancellation()
+            actionKind = .edit
             // A choice made meanwhile is the viewer's next one.
             if selection.revision == revision { selection.stop() }
             let summary = "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
