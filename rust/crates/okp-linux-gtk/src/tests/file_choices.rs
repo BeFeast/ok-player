@@ -1043,3 +1043,106 @@ fn a_refused_stream_leaves_the_subtitles_that_the_viewer_added() {
         player.has_files(&files, Some("b.srt"), None, what);
     }
 }
+
+fn late_sub_add(song: bool, same_path: bool) {
+    use std::io::Write;
+
+    let player = Player::new();
+    player.queue(&[0, 1]);
+    let mut writer = player.delayed_subtitle();
+    // Keep the pipe open. When playback stops, libmpv interrupts the read but
+    // FFmpeg can still finish parsing the cues it already has for the old film.
+    let cues = b"1\n00:00:00,000 --> 00:00:50,000\nOld film\n\n".repeat(100_000);
+    let mut rest = cues.as_slice();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rest.is_empty() {
+        match writer.write(rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+            Err(error) => panic!("could not feed the old film's subtitles: {error}"),
+        }
+        assert!(Instant::now() < deadline, "the pipe stopped draining");
+    }
+    if song {
+        assert!(start_lane(
+            &player.state,
+            MediaLane::Music,
+            vec![player.song.clone()],
+            0,
+            0.0
+        ));
+    } else {
+        assert!(advance_playlist_on_eof(&player.state));
+    }
+    drop(writer);
+
+    // The pipe was unlinked as soon as the reader opened it. The new file
+    // can therefore be chosen under exactly the same name while it parses.
+    let name = if same_path { "slow.srt" } else { "mine.srt" };
+    let path = player.root.path().join(name);
+    fs::write(&path, "1\n00:00:00,000 --> 00:00:50,000\nNew film\n\n").unwrap();
+    let mut replies = std::collections::HashSet::new();
+    let mut chosen = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while replies.len() < 2 || chosen.is_none() {
+        for event in player.mpv(Mpv::take_lifecycle_events_with_entries) {
+            match event.event {
+                MpvEvent::FileLoaded { .. }
+                    if !is_stale_engine_entry(&player.state, event.playlist_entry_id) =>
+                {
+                    player.state.borrow_mut().media_load_state =
+                        network_media::MediaLoadState::Playing;
+                    assert!(load_subtitle_path(&player.state, path.clone()));
+                }
+                MpvEvent::CommandReply { request_id, error } if request_id >= 1 << 63 => {
+                    replies.insert(request_id);
+                    let result =
+                        complete_subtitle_import(&mut player.state.borrow_mut(), request_id, error);
+                    if let Some(ok) = result {
+                        assert!(ok);
+                        chosen = Some(player.number_of(name).expect("the user's new track"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for both sub-add replies"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    player.engine_has_answered();
+    let tracks = player.mpv(Mpv::observed_tracks);
+    let subs: Vec<_> = tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    assert_eq!(subs.len(), if song { 1 } else { 3 }, "{subs:?}");
+    assert_eq!(player.number_of(name), chosen);
+    assert_eq!(player.shown().first, chosen);
+    assert_eq!(
+        subs.iter()
+            .find(|track| Some(track.id) == chosen)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some(name)
+    );
+    assert!(same_path || player.number_of("slow.srt").is_none());
+}
+
+#[test]
+fn late_sub_add_leaves_the_song_alone() {
+    late_sub_add(true, false);
+}
+
+#[test]
+fn late_sub_add_leaves_the_next_film_alone() {
+    late_sub_add(false, false);
+}
+
+#[test]
+fn late_sub_add_keeps_the_same_file_chosen_for_the_next_film() {
+    late_sub_add(false, true);
+}

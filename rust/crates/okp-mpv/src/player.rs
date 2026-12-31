@@ -523,6 +523,15 @@ pub(crate) struct RawReader {
 unsafe impl Send for RawReader {}
 unsafe impl Sync for RawReader {}
 
+const IMPORT_TAG: &str = "\u{1f}okp-sub:";
+
+struct TrackNames {
+    title: Option<String>,
+    language: Option<String>,
+    file: Option<String>,
+    import: Option<u64>,
+}
+
 impl RawReader {
     pub(crate) fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
         let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
@@ -711,21 +720,45 @@ impl RawReader {
 
     /// The title and the language of a track. A subtitle chosen on the page of a Jellyfin film is
     /// one of the server's, though libmpv knows only its temporary file.
-    fn track_names(&self, prefix: &str) -> Result<[Option<String>; 2], MpvError> {
+    fn track_names(&self, prefix: &str, kind: TrackKind) -> Result<TrackNames, MpvError> {
         let file = self.get_string(&format!("{prefix}/external-filename"))?;
-        if let Some(language) = file
+        let mut title = self.get_string(&format!("{prefix}/title"))?;
+        let mut import = None;
+        if kind == TrackKind::Subtitle
+            && file.is_some()
+            && let Some((label, id)) = title
+                .as_deref()
+                .and_then(|text| text.rsplit_once(IMPORT_TAG))
+            && let Ok(id) = id.parse()
+        {
+            import = Some(id);
+            title = Some(label.to_owned());
+        }
+        let language = if let Some(language) = file
             .as_deref()
             .and_then(okp_core::jellyfin::page_subtitle_language)
         {
-            return Ok([Some("Jellyfin".to_owned()), Some(language.to_owned())]);
-        }
-        Ok([
-            self.get_string(&format!("{prefix}/title"))?,
-            self.get_string(&format!("{prefix}/lang"))?,
-        ])
+            title = Some("Jellyfin".to_owned());
+            Some(language.to_owned())
+        } else {
+            self.get_string(&format!("{prefix}/lang"))?
+        };
+        Ok(TrackNames {
+            title,
+            language,
+            file,
+            import,
+        })
     }
 
     pub(crate) fn tracks(&self) -> Result<Vec<Track>, MpvError> {
+        self.tracks_with_imports(|_, _| true)
+    }
+
+    pub(crate) fn tracks_with_imports(
+        &self,
+        mut include: impl FnMut(u64, &Track) -> bool,
+    ) -> Result<Vec<Track>, MpvError> {
         let count = self.get_i64("track-list/count")?.unwrap_or(0).max(0);
         let mut tracks = Vec::new();
 
@@ -740,7 +773,12 @@ impl RawReader {
                 _ => continue,
             };
 
-            let [title, lang] = self.track_names(&prefix)?;
+            let TrackNames {
+                title,
+                language: lang,
+                file,
+                import,
+            } = self.track_names(&prefix, kind)?;
             let flag = |name: &str| {
                 let value = self.get_flag(&format!("{prefix}/{name}"));
                 value.map(|value| value.unwrap_or(false))
@@ -754,14 +792,14 @@ impl RawReader {
                 hearing_impaired: flag("hearing-impaired")?,
             };
             let marks = subtitle_kind::kind_of(flags, told);
-            tracks.push(Track {
+            let track = Track {
                 id: self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0),
                 kind,
                 selected: self
                     .get_flag(&format!("{prefix}/selected"))?
                     .unwrap_or(false),
                 external,
-                external_filename: self.get_string(&format!("{prefix}/external-filename"))?,
+                external_filename: file,
                 default: self
                     .get_flag(&format!("{prefix}/default"))?
                     .unwrap_or(false),
@@ -772,7 +810,11 @@ impl RawReader {
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
                 audio_channels: self.get_string(&format!("{prefix}/audio-channels"))?,
-            });
+            };
+            if external && import.is_some_and(|request| !include(request, &track)) {
+                continue;
+            }
+            tracks.push(track);
         }
 
         Ok(tracks)
@@ -1193,7 +1235,9 @@ impl RawReader {
             };
 
             let id = self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0);
-            let [title, language] = self.track_names(&prefix)?;
+            let TrackNames {
+                title, language, ..
+            } = self.track_names(&prefix, kind)?;
             let title = title
                 .or_else(|| language.clone())
                 .filter(|title| !title.is_empty())
@@ -2694,6 +2738,34 @@ impl Mpv {
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
         check(crate::subtitle_charset::add(&self.reader(), path)?)
+    }
+
+    /// Add without selecting. The pump owns this request until libmpv replies,
+    /// even if the caller has already discarded the old file's UI state.
+    pub fn import_subtitle_async(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let Some(pump) = &self.pump else {
+            return self.command_async_with_userdata(
+                &["sub-add", path, "auto", title, language],
+                request_id,
+            );
+        };
+        // sub-add does not return a track ID. Give the new track an identity
+        // independent of its filename, which can be in use by both films.
+        let label = if title.is_empty() {
+            path.rsplit('/').next().unwrap_or(path)
+        } else {
+            title
+        };
+        let tagged = format!("{label}{IMPORT_TAG}{request_id}");
+        pump.begin_subtitle_import(request_id, path);
+        self.command_async_with_userdata(&["sub-add", path, "auto", &tagged, language], request_id)
+            .inspect_err(|_| pump.cancel_subtitle_import(request_id))
     }
 
     /// Add a file again that the viewer had added before the same media was loaded once more, and
@@ -6996,6 +7068,45 @@ mod tests {
         wav.extend((samples.len() as u32).to_le_bytes());
         wav.extend(samples);
         fs::write(path, wav).expect("wav fixture should be written");
+    }
+
+    #[test]
+    fn closing_during_load_or_playback_does_not_need_a_live_hook_reader() {
+        if !enter_real_mpv_case(
+            "unload-shutdown",
+            "player::tests::closing_during_load_or_playback_does_not_need_a_live_hook_reader",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-unload");
+        let song = root.path().join("song.wav");
+        write_silent_wav(&song);
+        for playing in [false, true] {
+            for stop_pump_first in [false, true] {
+                let mut mpv =
+                    Mpv::new_headless_with_options(&[("ao".into(), "null".into())]).unwrap();
+                mpv.start_event_pump_without_audio_devices();
+                mpv.load_file(&song).unwrap();
+                if playing {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !mpv
+                        .take_lifecycle_events()
+                        .iter()
+                        .any(|event| matches!(event, MpvEvent::PlaybackRestart { .. }))
+                    {
+                        assert!(Instant::now() < deadline, "the song did not start");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                // Also exercise synchronous destruction after the reader has gone.
+                // A hook waiting for that reader would hang this child process,
+                // even if normal Drop could return by deferring to the reaper.
+                if stop_pump_first && let Some(worker) = mpv.pump.take().unwrap().shutdown() {
+                    worker.join().unwrap();
+                }
+                drop(mpv);
+            }
+        }
     }
 
     #[test]

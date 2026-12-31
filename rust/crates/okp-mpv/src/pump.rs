@@ -13,7 +13,7 @@
 //! Lifecycle and requested async-command events are queued for the shell to
 //! drain in order; property changes only ever mutate the snapshot.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -549,6 +549,8 @@ struct PumpShared {
     entry_floor: AtomicI64,
     /// Subtitle files that libmpv was asked for in the background, by the request.
     subtitles_asked: Mutex<Vec<(u64, PathBuf)>>,
+    /// Non-selecting sub-add requests and the entry and path each belongs to.
+    subtitle_imports: Mutex<HashMap<u64, (i64, String)>>,
     /// The threads that look at those files once more. They use the handle.
     subtitle_loaders: Mutex<Vec<JoinHandle<()>>>,
     /// The engine has not answered [`EventPump::ask`] yet.
@@ -667,6 +669,7 @@ impl EventPump {
             subtitle_layout,
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
+            subtitle_imports: Mutex::default(),
             subtitle_loaders: Mutex::new(Vec::new()),
             asking: AtomicBool::new(false),
             holds: AtomicBool::new(false),
@@ -944,6 +947,15 @@ impl EventPump {
     /// `path` is being added by the command `request_id`.
     pub(crate) fn note_subtitle(&self, request_id: u64, path: PathBuf) {
         lock(&self.shared.subtitles_asked).push((request_id, path));
+    }
+
+    pub(crate) fn begin_subtitle_import(&self, request: u64, path: &str) {
+        let entry = self.shared.entry_floor.load(Ordering::Acquire);
+        lock(&self.shared.subtitle_imports).insert(request, (entry, path.to_owned()));
+    }
+
+    pub(crate) fn cancel_subtitle_import(&self, request: u64) {
+        lock(&self.shared.subtitle_imports).remove(&request);
     }
 
     /// Record a playlist entry id libmpv reported for this engine.
@@ -1427,6 +1439,26 @@ fn read_ffmpeg(shared: &PumpShared, lifecycle: &mut Lifecycle) {
     }
 }
 
+/// on_unload keeps this entry alive until the pump has handled the reply.
+/// Match both the request and file before using a track ID: the next entry
+/// can reuse IDs, and another request can import the very same path.
+fn remove_late_subtitle(reader: &RawReader, request: u64, path: &str) {
+    let mut leaked = Vec::new();
+    if let Err(error) = reader.tracks_with_imports(|id, track| {
+        if id == request && track.external_filename.as_deref() == Some(path) {
+            leaked.push(track.id);
+        }
+        false
+    }) {
+        eprintln!("[okp-mpv] could not identify a late subtitle: {error}");
+    }
+    for id in leaked {
+        if let Err(error) = reader.command(&["sub-remove", &id.to_string()]) {
+            eprintln!("[okp-mpv] could not remove a late subtitle: {error}");
+        }
+    }
+}
+
 fn drain_events(
     shared: &Arc<PumpShared>,
     started: Option<i64>,
@@ -1703,6 +1735,16 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
+                let import = lock(&shared.subtitle_imports).remove(&event.reply_userdata);
+                if let Some((owner, path)) = import
+                    && event.error >= 0
+                {
+                    if lifecycle.loaded != Some(owner) {
+                        remove_late_subtitle(&shared.reader, event.reply_userdata, &path);
+                    }
+                    flags.tracks = true;
+                    flags.media_info = true;
+                }
                 let asked = {
                     let mut asked = lock(&shared.subtitles_asked);
                     asked
@@ -2015,7 +2057,13 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
 
-    let tracks = flags.tracks.then(|| reader.tracks().unwrap_or_default());
+    // track-list can change before the command reply arrives. A pending
+    // track must not become a candidate for a new file's explicit selection.
+    let tracks = flags.tracks.then(|| {
+        reader
+            .tracks_with_imports(|id, _| !lock(&shared.subtitle_imports).contains_key(&id))
+            .unwrap_or_default()
+    });
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
