@@ -2155,6 +2155,14 @@ impl Mpv {
         self.pump.as_ref().and_then(EventPump::end)
     }
 
+    /// Whether the engine has put out a picture of `entry`, the number that a load was given. Until
+    /// then it may still have the last one of the file before. None: of whatever it plays.
+    pub fn shows_picture_since(&self, entry: Option<i64>) -> bool {
+        self.pump
+            .as_ref()
+            .is_some_and(|pump| pump.shows_picture_since(entry))
+    }
+
     /// Go from the end that is held to the start. The start is what is reported until
     /// [`Self::started_again`].
     pub fn start_again(&self) -> Result<(), MpvError> {

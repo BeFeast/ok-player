@@ -2909,6 +2909,9 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_web_page = None;
     reset_storyboard_state(state);
     state.presented_generation = None;
+    if let Some(cover) = &state.picture_cover {
+        cover.put();
+    }
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();

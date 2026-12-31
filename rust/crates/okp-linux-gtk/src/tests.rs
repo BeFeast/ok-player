@@ -5,7 +5,7 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod av1_choice;
-mod file_choices;
+pub(crate) mod file_choices;
 mod first_minutes;
 mod fullscreen_ack;
 mod history_in_place;

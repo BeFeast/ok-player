@@ -158,6 +158,7 @@ mod track_popovers;
 mod up_next_view;
 mod updates;
 mod vaapi_probe;
+mod picture_cover;
 mod video_redraw;
 mod video_still;
 mod window;
@@ -541,6 +542,8 @@ struct PlayerState {
     render_target_size: Option<okp_mpv::RenderTargetSize>,
     native_video_plane: Option<Arc<NativeVideoPlane>>,
     native_render_loop: Option<NativeRenderLoop>,
+    /// Lies over the video until the open source has a picture of its own.
+    picture_cover: Option<picture_cover::PictureCover>,
     /// Demand-driven redraw of the GtkGLArea / software video area (#1277).
     video_redraw: Option<video_redraw::VideoRedrawSignal>,
     presentation_recorder: Option<Arc<PresentationRecorder>>,
