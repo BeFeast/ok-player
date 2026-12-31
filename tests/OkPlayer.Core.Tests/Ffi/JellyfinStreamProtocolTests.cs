@@ -189,7 +189,11 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
             engine.Mpv.CommandAsync("sub-add", "memory://" + text, "auto", track.EngineTitle, track.Language);
         }
         engine.Until(() => engine.Mpv.GetPropertyLong("track-list/count") == 4, "all three subtitles load");
-        Assert.Equal(tracks[2].EngineTitle, engine.Mpv.GetPropertyString("track-list/3/title"));
+        // Asynchronous sub-add commands can complete in any order.
+        var titles = Enumerable.Range(0, 4)
+            .Where(i => engine.Mpv.GetPropertyString($"track-list/{i}/type") == "sub")
+            .Select(i => engine.Mpv.GetPropertyString($"track-list/{i}/title"));
+        Assert.Equal(tracks.Select(track => track.EngineTitle).Order(StringComparer.Ordinal), titles.Order(StringComparer.Ordinal));
         engine.Open(playback.Stream);
         engine.Until(() => engine.Loaded == 2, "the film reopens");
         Assert.Equal(tracks.Select(t => t.Key), JellyfinMedia.SubtitleTracks(playback.Stream)!.Select(t => t.Key));
