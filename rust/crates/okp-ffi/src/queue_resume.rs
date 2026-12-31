@@ -413,8 +413,9 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
 ///   back, and what waits stays on disk. On exit the reply may carry a queue to reopen paused after any required grants.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   or supplies an active local or Jellyfin `queue`, `position` and `resume`. A worker writes the checkpoint.
-///   `heldLocal` acknowledges the snapshot. Playback continues. Only `returnsLocal` asks
+///   or supplies an active local or Jellyfin `queue`, `position` and `resume`. `heldLocal` acknowledges
+///   the in-memory snapshot. With resume enabled a worker can write the checkpoint
+///   while playback continues. Only `returnsLocal` asks
 ///   the shell to retire guest playback before exiting private mode. For a waiting queue,
 ///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it

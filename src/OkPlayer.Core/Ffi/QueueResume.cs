@@ -325,7 +325,9 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         Ask(new SignOutQueue());
     }
 
-    /// <summary>Checkpoint public playback without stopping the engine.</summary>
+    /// <summary>Capture the public queue in memory while the video keeps playing.
+    /// With resume enabled, the core can write a checkpoint in the background.</summary>
+    /// <returns>True when the core captured the queue, even if the disk write is still pending.</returns>
     public bool HoldLocal(FrontQueue front, bool resume)
     {
         if (_private || _guest || _withheld || _across || PutAway is not null
