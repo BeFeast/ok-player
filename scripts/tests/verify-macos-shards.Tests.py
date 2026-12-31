@@ -2489,7 +2489,7 @@ class JellyfinFixtureTests(unittest.TestCase):
         events = [f"Viewer/{action}" for action in (
             "login", "views", "folders", "Vinyl", "studio-ancestry", "Studio", "Night Shift@0", "Night Shift@36",
             "Live Sessions", "On Stage", "Cinema", "edition", "details", "similar", "renamed", "folders",
-            "private-Vinyl", "studio-ancestry", "logout")]
+            "Cinema", "private-Vinyl", "studio-ancestry", "logout")]
         events += [f"Guest/{action}" for action in ("login", "views", "folders", "Cinema", "logout")]
         self.assertTrue(ordered(events))
         self.assertFalse(ordered([event for event in events if event != "Guest/folders"]))
