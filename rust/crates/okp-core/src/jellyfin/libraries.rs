@@ -420,6 +420,12 @@ fn visible_set(
             {
                 continue;
             }
+            if !visibility.restricted()
+                && visibility.folders().set() > 0
+                && !visibility.folders().hides_some()
+            {
+                return Ok(true);
+            }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
             if visibility.permits_found(member) {
                 return Ok(true);
@@ -882,11 +888,8 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
-        // A complete empty folder list and no library restrictions need no per-set queries.
-        let check_sets = !visibility.shows_all()
-            && (visibility.restricted()
-                || visibility.folders().set() == 0
-                || visibility.folders().hides_some());
+        // Folder metadata never tells whether the members themselves carry adult labels.
+        let check_sets = !visibility.shows_all();
         let sets = std::sync::Mutex::new(HashSet::new());
         if check_sets {
             let pending = rows

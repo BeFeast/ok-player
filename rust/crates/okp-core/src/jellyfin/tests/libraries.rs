@@ -2000,7 +2000,7 @@ fn window_playlist_filters_hidden_ancestry() {
 }
 
 #[test]
-fn a_complete_empty_folder_check_does_not_expand_each_set() {
+fn a_complete_empty_folder_check_still_checks_member_labels_without_ancestry() {
     let (address, calls) = serve(vec![
         body(LOGIN),
         page(vec![root(1, "Collections", "boxsets")]),
@@ -2009,6 +2009,8 @@ fn a_complete_empty_folder_check_does_not_expand_each_set() {
             child(1, 2, "Shows", "BoxSet"),
             child(1, 3, "More", "BoxSet"),
         ]),
+        page(vec![child(4, 5, "Season", "Season")]),
+        page(vec![child(4, 6, "Album", "MusicAlbum")]),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -2023,5 +2025,50 @@ fn a_complete_empty_folder_check_does_not_expand_each_set() {
     }
     let sets = children(&mut client, 1, 1, 0);
     assert_eq!(sets["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(calls.join().unwrap().len(), 4);
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(!calls.iter().any(|call| call.line.contains("/Ancestors")));
+}
+
+#[test]
+fn empty_folder_list_never_exposes_a_set_of_labelled_films() {
+    for phone in [false, true] {
+        let mut set = child(1, 2, "Private Set", "BoxSet");
+        set["ImageTags"] = json!({"Primary":"cover"});
+        let mut film = child(4, 3, "Private Film", "Movie");
+        film["Tags"] = json!(["Adult"]);
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![
+                root(1, "Collections", "boxsets"),
+                root(4, "Films", "movies"),
+            ]),
+            page(vec![]),
+            page(vec![set]),
+            page(vec![film]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+        );
+        let deadline = Instant::now() + SERVER_WAIT;
+        while request(&mut client, json!({"action":"folders"}))["folders"] == "loading" {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let root = Uuid::from_u128(1);
+        let id = format!("{:032x}", 2);
+        if phone {
+            let page = client.remote_children(root, root, 0).unwrap();
+            assert!(page.rows.is_empty(), "{:?}", page.rows);
+            assert!(!client.remote.catalogue.allows_artwork(&id));
+        } else {
+            let page = children(&mut client, 1, 1, 0);
+            assert_eq!(page["entries"], json!([]), "{page}");
+            assert!(!client.catalogue.allows_artwork(&id));
+        }
+        assert_eq!(calls.join().unwrap().len(), 5);
+    }
 }
