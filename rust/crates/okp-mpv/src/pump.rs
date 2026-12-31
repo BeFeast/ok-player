@@ -1204,7 +1204,7 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         flags.tracks |= unsettled;
         unsettled = !recompute(shared, flags, loaded, &imports);
         if unsettled {
-            *lock(&shared.pending) = true; // no event needs to come for the next look
+            *lock(&shared.wake) = true; // no event needs to come for the next look
         }
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
@@ -1309,7 +1309,6 @@ fn is_still_open(shared: &PumpShared, duration: Option<f64>) -> bool {
     duration.is_some()
         && playback.duration == duration
         && reader.path() == lock(&shared.snapshot).location
-    settled
 }
 
 /// The file stands at its end: look at it once, and let it go.
@@ -2301,6 +2300,7 @@ fn recompute(
     if inspect {
         shared.inspect_statistics.store(false, Ordering::Release);
     }
+    settled
 }
 
 unsafe fn audio_device_entries(

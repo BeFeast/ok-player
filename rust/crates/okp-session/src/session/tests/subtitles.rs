@@ -1219,8 +1219,8 @@ fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
             };
             handle.publish(|_| {}, vec![error]);
             assert!(wait_for(|| lock(&session.shared.state)
-                .handoff_file
-                .is_none()));
+                .handoff_files
+                .is_empty()));
             let state = lock(&session.shared.state);
             let files = state.pending_handoff_subtitles.as_ref().unwrap();
             let expected = if first_on.is_none() {
