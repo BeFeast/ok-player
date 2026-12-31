@@ -2,8 +2,7 @@
 //! server, in the format of the Mac app.
 //!
 //! The second subtitle has the fields `second` and `secondRank` beside those of the first. A version
-//! that does not know them reads the entry as before. The player for Linux leaves them where they
-//! are, and the Mac app drops them when it writes the file.
+//! that does not know them reads the entry as before. All shared writers preserve those fields.
 //!
 //! A key is a digest of the account, the film and its edition, so the file names none of them. A
 //! file that this version does not understand is never written over: it may be that of a newer
@@ -112,6 +111,18 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// The common choice document, including both subtitle slots.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "pick": self.pick.as_ref().map(Pick::to_json),
+            "rank": self.rank,
+            "second": self.second.as_ref().map(Pick::to_json),
+            "secondRank": self.second_rank,
+            "delay": self.delay,
+        })
+    }
+
     pub(super) fn of(self, place: Place) -> Option<(Pick, u8)> {
         match place {
             Place::First => Some((self.pick?, self.rank)),
@@ -187,6 +198,8 @@ pub(super) fn now() -> f64 {
 pub struct SubtitleChoices {
     /// None keeps them until the player quits.
     file: Option<PathBuf>,
+    /// Older macOS versions replace this file without taking the shared lock.
+    legacy: Option<PathBuf>,
     unsaved: BTreeMap<String, Change>,
     /// The time that each film has in the file since it was last written from here.
     written: BTreeMap<String, f64>,
@@ -205,10 +218,21 @@ impl SubtitleChoices {
         }
     }
 
+    /// Keep the old macOS file readable as a seed until this profile has its own locked store.
+    /// An older process can then keep writing its file without replacing the new store.
+    #[must_use]
+    pub fn isolated_from_legacy(legacy: PathBuf) -> Self {
+        Self {
+            file: Some(legacy.with_file_name("jellyfin-subtitles-v2.json")),
+            legacy: Some(legacy),
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn choice(&self, film: &str) -> Option<Choice> {
         let file = self.file.as_deref();
-        let films = file.and_then(|file| read(file).ok());
+        let films = file.and_then(|file| read_store(file, self.legacy.as_deref()).ok());
         let entry = films.as_ref().and_then(|films| films.get(film));
         let saved = entry.map(|entry| Choice {
             pick: Pick::from_json(&entry["pick"]),
@@ -266,7 +290,11 @@ impl SubtitleChoices {
         match lock(file, LOCK_TRIES_TO_CLEAR) {
             Ok(lock) => Ok(LockToClear(Some(lock))),
             // Where files cannot be locked none was ever written.
-            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock && !file.exists() => {
+            Err(error)
+                if error.kind() != std::io::ErrorKind::WouldBlock
+                    && !file.exists()
+                    && self.legacy.as_deref().is_none_or(|legacy| !legacy.exists()) =>
+            {
                 Ok(LockToClear(None))
             }
             Err(error) => Err(error),
@@ -280,9 +308,11 @@ impl SubtitleChoices {
         let (Some(file), Some(mut lock)) = (self.file.as_deref(), lock.0) else {
             return Ok(());
         };
-        match std::fs::remove_file(file) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
+        for path in self.legacy.as_deref().into_iter().chain([file]) {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         }
         // For the players that still have a choice to write.
         lock.set_len(0)?;
@@ -298,12 +328,27 @@ impl SubtitleChoices {
         let Some(file) = self.file.as_deref().filter(|_| !self.unsaved.is_empty()) else {
             return;
         };
-        match write(file, &self.unsaved, &mut self.written) {
+        match write(
+            file,
+            self.legacy.as_deref(),
+            &self.unsaved,
+            &mut self.written,
+        ) {
             Ok(()) => self.unsaved.clear(),
             // They hold until the player quits, and the next write tries again.
             Err(error) => eprintln!("The chosen subtitles were not saved: {error}"),
         }
     }
+}
+
+fn read_store(file: &Path, legacy: Option<&Path>) -> std::io::Result<Map<String, Value>> {
+    if let Some(legacy) = legacy
+        && !file.try_exists()?
+        && cleared(file).is_none()
+    {
+        return read(legacy);
+    }
+    read(file)
 }
 
 fn unfamiliar(what: &str) -> std::io::Error {
@@ -372,11 +417,12 @@ fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
 
 fn write(
     file: &Path,
+    legacy: Option<&Path>,
     changes: &BTreeMap<String, Change>,
     written: &mut BTreeMap<String, f64>,
 ) -> std::io::Result<()> {
     let _lock = lock(file, LOCK_TRIES)?;
-    let mut films = read(file)?;
+    let mut films = read_store(file, legacy)?;
     let cleared = cleared(file);
     let mut times = Vec::new();
     for (film, change) in changes {
@@ -458,6 +504,38 @@ mod tests {
 
     /// As `JSONEncoder` of the Mac app writes a dictionary of its `Choice`.
     const OF_THE_MAC: &str = r#"{"a":{"used":820454400.5,"pick":{"sidecar":{"index":4,"language":"heb"}},"delay":-2.4},"b":{"delay":0,"pick":{"off":{}},"used":820454401},"c":{"pick":{"embedded":{"id":2,"language":"rus"}},"used":820454402,"delay":0},"d":{"pick":{"embedded":{"id":3}},"used":820454403,"delay":0},"e":{"used":820454404,"delay":1.5}}"#;
+
+    #[test]
+    fn an_old_mac_writer_cannot_replace_the_shared_store_or_revive_a_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("jellyfin-subtitles.json");
+        std::fs::write(&legacy, OF_THE_MAC).unwrap();
+        let mut first = SubtitleChoices::isolated_from_legacy(legacy.clone());
+        let mut second = SubtitleChoices::isolated_from_legacy(legacy.clone());
+        assert_eq!(first.choice("a").unwrap().pick, Some(sidecar(4, "heb")));
+        first.keep_pick(Place::First, "a", Pick::Off, 0);
+        std::fs::write(&legacy, OF_THE_MAC).unwrap(); // unlocked legacy writer
+        second.keep_pick(Place::Second, "b", sidecar(8, "eng"), 0);
+        assert_eq!(first.choice("a").unwrap().pick, Some(Pick::Off));
+        assert_eq!(first.choice("b").unwrap().second, Some(sidecar(8, "eng")));
+        let lock = first.lock_to_clear().unwrap();
+        first.clear(lock).unwrap();
+        assert!(!legacy.exists());
+        std::fs::write(&legacy, OF_THE_MAC).unwrap();
+        assert!(second.choice("a").is_none());
+    }
+
+    #[test]
+    fn an_unreadable_legacy_store_remains_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("jellyfin-subtitles.json");
+        std::fs::write(&legacy, "{broken").unwrap();
+        let mut choices = SubtitleChoices::isolated_from_legacy(legacy.clone());
+        choices.keep_pick(Place::First, "a", Pick::Off, 0);
+        assert!(choices.has_unsaved());
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "{broken");
+        assert!(!root.path().join("jellyfin-subtitles-v2.json").exists());
+    }
 
     #[test]
     fn the_file_of_the_mac_app_is_read_and_written_as_it_is() {

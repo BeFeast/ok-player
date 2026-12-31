@@ -1189,7 +1189,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
         // The primary session owns this handoff. Never substitute a parked
         // movie for the active, independently decoded Music queue.
-        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
+        if usesQueueResume {
+            client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete))
+        } else {
+            MainActor.assumeIsolated { jellyfinSubtitleMemory.settle { jellyfinPlaying(asksPlayer: true) } }
+        }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {

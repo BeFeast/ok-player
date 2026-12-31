@@ -937,6 +937,27 @@ fn a_delay_is_written_once_it_rests() {
     assert_eq!(player.now.delay, 6.0);
 }
 
+#[test]
+fn events_do_not_age_a_delay_and_a_paused_film_can_save_it_with_timed_samples() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    for step in 1..10 {
+        player.now.asked_delay = f64::from(step) / 2.0;
+        player.now.delay = player.now.asked_delay;
+        player.memory.asked_event(Request::Delay, &player.now);
+        for _ in 0..10 {
+            player.memory.observe_event(&player.now);
+        }
+        assert!(player.memory.delay_pending());
+        assert_eq!(player.kept_delay("film"), None);
+    }
+    for _ in 0..Rules::RESTS {
+        player.memory.observe(&player.now);
+    }
+    assert!(!player.memory.delay_pending());
+    assert_eq!(player.kept_delay("film"), Some(4.5));
+}
+
 /// A delay is written some polls after the viewer moved it. What another player does meanwhile is
 /// the newer one.
 #[test]

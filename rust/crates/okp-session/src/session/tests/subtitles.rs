@@ -1199,6 +1199,143 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
     ));
 }
 
+#[test]
+fn server_subtitle_observation_includes_unselected_files_and_identifies_a_retry() {
+    let dir = unique_temp_dir("okp-server-subtitle-observation");
+    let (session, engine) = session_with_profile(dir.path());
+    let source = "okpjellyfin://first/movie.mkv";
+    let playback = || {
+        let QueryResult::JellyfinSubtitlePlayback { playback } =
+            session.query(&Query::JellyfinSubtitlePlayback { at_engine: false })
+        else {
+            panic!("missing subtitle observation");
+        };
+        playback.filter(|playback| playback.active)
+    };
+    let play = || {
+        assert!(matches!(
+            session.dispatch(&Command::Open {
+                source: MediaSource::url(source),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }),
+            DispatchResult::Accepted { .. }
+        ));
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", true, Some("/media/movie.ru.srt"), false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| playback().is_some()));
+        playback().unwrap()
+    };
+    assert!(playback().is_none());
+    let first = play();
+    assert_eq!(first.selected, Some(1));
+    assert_eq!(first.tracks[1].file.as_deref(), Some("/media/movie.ru.srt"));
+    assert!(!first.again);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::RestoreSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
+    *lock(&engine.subtitle_now) = Some((Some(1), -0.5));
+    let QueryResult::JellyfinSubtitlePlayback {
+        playback: Some(actual),
+    } = session.query(&Query::JellyfinSubtitlePlayback { at_engine: true })
+    else {
+        panic!("missing engine observation");
+    };
+    assert_eq!(
+        (actual.selected, actual.other, actual.delay),
+        (Some(1), Some(2), -0.5)
+    );
+    // A normal open of the same address is a fresh play, while a retry keeps what the viewer asked for.
+    let fresh = play();
+    assert_ne!(fresh.opening, first.opening);
+    assert!(!fresh.again);
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| playback().is_none()));
+    let retry = play();
+    assert_ne!(retry.opening, fresh.opening);
+    assert!(retry.again);
+}
+
+#[test]
+fn restoring_the_second_subtitle_on_one_queue_row_does_not_pick_it_for_the_next() {
+    let dir = unique_temp_dir("okp-server-secondary-restore");
+    let (session, engine) = session_with_profile(dir.path());
+    let films = ["first", "second", "third"].map(|name| {
+        let folder = dir.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let film = folder.join("film.mkv");
+        fs::write(&film, "film").unwrap();
+        film
+    });
+    let loaded = |path: &Path| {
+        let location = path.to_str().unwrap();
+        assert!(
+            wait_for(|| session
+                .snapshot()
+                .source
+                .is_some_and(|source| source.location == location)),
+            "never opened {location}"
+        );
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", false, None, false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    };
+    session.dispatch(&Command::Open {
+        source: MediaSource::local(&films[0]),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    loaded(&films[0]);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Queue {
+            sources: films[1..]
+                .iter()
+                .map(|film| MediaSource::local(film))
+                .collect(),
+            mode: QueueMode::Append,
+        },
+    });
+    let next = || {
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        })
+    };
+    next();
+    loaded(&films[1]);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::RestoreSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
+    let after_restore = lock(&engine.secondary_subtitles).len();
+    assert_eq!(lock(&engine.secondary_subtitles).last(), Some(&Some(2)));
+    next();
+    loaded(&films[2]);
+    assert!(!lock(&engine.secondary_subtitles)[after_restore..].contains(&Some(2)));
+}
+
 /// A film of a server has no subtitles as it loads: they come later.
 #[test]
 fn subtitles_turned_off_stay_off_in_a_row_that_has_none_yet() {
