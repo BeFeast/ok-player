@@ -4,8 +4,6 @@
 //! the text with its own spacing. A cue starts with its first word and may
 //! linger for a second so the viewer has time to read it.
 
-use std::fmt::Write;
-
 /// Longest row of a cue, in characters.
 const ROW_CHARS: usize = 42;
 const ROWS: usize = 2;
@@ -113,6 +111,12 @@ fn join_lines(last: &mut Cue, next: &Cue) -> bool {
         return false;
     }
     let dash = next.text.starts_with("- ") && !last.text.starts_with("- ");
+    if dash {
+        let first = last.text.lines().next().unwrap_or_default();
+        if first.chars().count() + 2 > ROW_CHARS {
+            return false;
+        }
+    }
     let separator = if last.text.contains('\n') {
         let tail = last.text.lines().last().unwrap_or_default();
         if tail.chars().count() + 1 + next.text.chars().count() > ROW_CHARS {
@@ -130,10 +134,16 @@ fn join_lines(last: &mut Cue, next: &Cue) -> bool {
     true
 }
 
+struct Waiting {
+    text: String,
+    space_before: bool,
+    event_before: bool,
+    turn: bool,
+}
+
 fn units(words: &[TimedWord]) -> Result<Vec<Unit>, CueError> {
     let mut units: Vec<Unit> = Vec::new();
-    let mut waiting = String::new();
-    let mut waiting_space = false;
+    let mut waiting: Vec<Waiting> = Vec::new();
     let mut event_before = false;
     let mut speaker: Option<&str> = None;
     let mut turn = false;
@@ -155,40 +165,56 @@ fn units(words: &[TimedWord]) -> Result<Vec<Unit>, CueError> {
             turn |= speaker.is_some_and(|before| before != name);
             speaker = Some(name);
         }
-        match (word.time, units.last_mut()) {
-            // An untimed word of a new speaker waits for a time of theirs.
-            (None, Some(last)) if !turn && waiting.is_empty() => {
-                if word.space_before {
-                    last.text.push(' ');
+        let glue_mark = !turn && !word.space_before && text.chars().all(|c| !c.is_alphanumeric());
+        match word.time {
+            None if !turn && waiting.is_empty() && !units.is_empty() => {
+                if glue_mark && let Some(last) = units.last_mut() {
+                    last.text.push_str(text);
+                    last.chars = last.text.chars().count();
+                } else if let Some(&Unit { start, end, .. }) = units.last() {
+                    units.push(Unit {
+                        chars: text.chars().count(),
+                        text: text.to_owned(),
+                        space_before: word.space_before,
+                        start,
+                        end,
+                        event_before: std::mem::take(&mut event_before),
+                        turn: false,
+                    });
                 }
-                last.text.push_str(text);
-                last.chars = last.text.chars().count();
             }
-            (None, _) => {
-                if waiting.is_empty() {
-                    waiting_space = word.space_before;
-                } else if word.space_before {
-                    waiting.push(' ');
+            // An untimed word before any timestamp, or from a new speaker, waits for a time.
+            None => {
+                if glue_mark && let Some(prev) = waiting.last_mut() {
+                    prev.text.push_str(text);
+                } else {
+                    waiting.push(Waiting {
+                        text: text.to_owned(),
+                        space_before: word.space_before,
+                        event_before: std::mem::take(&mut event_before),
+                        turn: std::mem::take(&mut turn),
+                    });
                 }
-                waiting.push_str(text);
             }
-            (Some((start, end)), last) => {
-                if last.is_some_and(|last| start < last.start) {
+            Some((start, end)) => {
+                if units.last().is_some_and(|last| start < last.start) {
                     return Err(CueError::Unordered);
                 }
-                let (text, space_before) = if waiting.is_empty() {
-                    (text.to_owned(), word.space_before)
-                } else {
-                    let gap = if word.space_before { " " } else { "" };
-                    (
-                        format!("{}{gap}{text}", std::mem::take(&mut waiting)),
-                        waiting_space,
-                    )
-                };
+                for item in waiting.drain(..) {
+                    units.push(Unit {
+                        chars: item.text.chars().count(),
+                        text: item.text,
+                        space_before: item.space_before,
+                        start,
+                        end,
+                        event_before: item.event_before,
+                        turn: item.turn,
+                    });
+                }
                 units.push(Unit {
                     chars: text.chars().count(),
-                    text,
-                    space_before,
+                    text: text.to_owned(),
+                    space_before: word.space_before,
                     start,
                     end,
                     event_before: std::mem::take(&mut event_before),
@@ -197,15 +223,18 @@ fn units(words: &[TimedWord]) -> Result<Vec<Unit>, CueError> {
             }
         }
     }
-    if !waiting.is_empty()
-        && let Some(last) = units.last_mut()
-    {
-        let _ = write!(
-            last.text,
-            "{}{waiting}",
-            if waiting_space { " " } else { "" }
-        );
-        last.chars = last.text.chars().count();
+    if let Some((start, end)) = units.last().map(|last| (last.start, last.end)) {
+        for item in waiting {
+            units.push(Unit {
+                chars: item.text.chars().count(),
+                text: item.text,
+                space_before: item.space_before,
+                start,
+                end,
+                event_before: item.event_before,
+                turn: item.turn,
+            });
+        }
     }
     Ok(units)
 }
@@ -216,19 +245,22 @@ fn best_cuts(units: &[Unit]) -> Vec<(usize, usize)> {
     best[0].0 = 0.0;
     for to in 1..=units.len() {
         let mut chars = 0;
+        let mut end = 0.0_f64;
         for from in (to.saturating_sub(MAX_WORDS)..to).rev() {
             let unit = &units[from];
             chars += unit.chars + usize::from(from + 1 < to && units[from + 1].space_before);
-            let seconds = units[to - 1].end - unit.start;
+            end = end.max(unit.end);
+            let cue_chars = chars + if unit.turn { 2 } else { 0 };
+            let seconds = end - unit.start;
             let alone = to - from == 1;
             if !alone && (seconds > MAX_SECONDS || chars > ROW_CHARS * ROWS) {
                 break;
             }
             // Two rows of 42 do not always hold 84 characters: words do not split.
-            if !alone && chars > ROW_CHARS && split(&units[from..to]).is_none() {
+            if !alone && cue_chars > ROW_CHARS && split(&units[from..to]).is_none() {
                 continue;
             }
-            let fill = (chars as f64 - TARGET_CHARS) / TARGET_CHARS;
+            let fill = (cue_chars as f64 - TARGET_CHARS) / TARGET_CHARS;
             let whole = from == 0 && to == units.len();
             let short = if to - from <= 2 && !whole { 2.0 } else { 0.0 };
             let edge = if from == 0 {
@@ -293,8 +325,13 @@ fn joined(units: &[Unit]) -> String {
 /// Where the second row begins when both rows fit: close to the middle, and
 /// after punctuation when there is some.
 fn split(units: &[Unit]) -> Option<usize> {
-    let total: usize = joined(units).chars().count();
-    let mut left = 0;
+    let dash = if units.first().is_some_and(|unit| unit.turn) {
+        2
+    } else {
+        0
+    };
+    let total: usize = dash + joined(units).chars().count();
+    let mut left = dash;
     let mut found: Option<(f64, usize)> = None;
     for at in 1..units.len() {
         left += units[at - 1].chars + usize::from(at > 1 && units[at - 1].space_before);
@@ -311,9 +348,10 @@ fn split(units: &[Unit]) -> Option<usize> {
 }
 
 fn cue(units: &[Unit]) -> Cue {
+    let dash = if units[0].turn { 2 } else { 0 };
     let whole = joined(units);
     let text = match split(units) {
-        Some(at) if whole.chars().count() > ROW_CHARS => {
+        Some(at) if dash + whole.chars().count() > ROW_CHARS => {
             format!("{}\n{}", joined(&units[..at]), joined(&units[at..]))
         }
         _ => whole,
@@ -354,13 +392,75 @@ mod tests {
             .collect()
     }
 
+    /// Exact word and intra-line spacing conservation across all scripts.
+    fn assert_words_preserved(words: &[TimedWord], cues: &[Cue]) {
+        let has_speakers = words
+            .iter()
+            .any(|w| w.speaker.as_deref().is_some_and(|s| !s.is_empty()));
+        let lines: Vec<&str> = cues
+            .iter()
+            .flat_map(|cue| cue.text.lines())
+            .map(|line| {
+                if has_speakers {
+                    line.strip_prefix("- ").unwrap_or(line)
+                } else {
+                    line
+                }
+            })
+            .collect();
+        let spoken: Vec<(&str, bool)> = words
+            .iter()
+            .filter(|word| word.kind == TokenKind::Word)
+            .filter_map(|word| {
+                let text = word.text.trim();
+                (!text.is_empty()).then_some((text, word.space_before))
+            })
+            .collect();
+        if spoken.is_empty() {
+            assert!(lines.is_empty(), "unexpected subtitle lines: {lines:?}");
+            return;
+        }
+        assert!(!lines.is_empty(), "no word is lost or moved: {spoken:?}");
+        let mut line_idx = 0;
+        let mut rest = lines[0];
+        let mut at_line_start = true;
+        for (text, space_before) in spoken {
+            if rest.is_empty() && !at_line_start {
+                line_idx += 1;
+                assert!(
+                    line_idx < lines.len(),
+                    "no word is lost or moved: missing {text:?} in {cues:?}"
+                );
+                rest = lines[line_idx];
+                at_line_start = true;
+            }
+            if !at_line_start {
+                if has_speakers && let Some(after_dash) = rest.strip_prefix(" - ") {
+                    rest = after_dash;
+                } else if space_before {
+                    rest = rest.strip_prefix(' ').unwrap_or_else(|| {
+                        panic!("expected space before {text:?} in {rest:?} ({cues:?})")
+                    });
+                }
+            }
+            rest = rest.strip_prefix(text).unwrap_or_else(|| {
+                panic!("no word is lost or moved: expected {text:?} at {rest:?} ({cues:?})")
+            });
+            at_line_start = false;
+        }
+        assert!(
+            rest.is_empty() && line_idx + 1 == lines.len(),
+            "no word is lost or moved: trailing {rest:?} in {cues:?}"
+        );
+    }
+
     /// What every result must satisfy, whatever the words were.
     fn check(words: &[TimedWord]) -> Vec<Cue> {
         let cues = cut(words).unwrap();
         for cue in &cues {
             assert!(cue.end > cue.start, "{cue:?}");
             assert!(cue.end - cue.start <= MAX_SECONDS + 1e-9, "{cue:?}");
-            let rows: Vec<_> = cue.text.trim_start_matches("- ").lines().collect();
+            let rows: Vec<_> = cue.text.lines().collect();
             assert!(rows.len() <= ROWS, "{cue:?}");
             assert!(
                 rows.iter().all(|row| row.chars().count() <= ROW_CHARS),
@@ -377,19 +477,7 @@ mod tests {
             cues.windows(2).all(|pair| pair[0].end <= pair[1].start),
             "{cues:?}"
         );
-        let flat = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let shown = cues
-            .iter()
-            .map(|cue| cue.text.trim_start_matches("- ").to_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let spoken = words
-            .iter()
-            .filter(|word| word.kind == TokenKind::Word)
-            .map(|word| word.text.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(flat(shown), flat(spoken), "no word is lost or moved");
+        assert_words_preserved(words, &cues);
         cues
     }
 
@@ -551,5 +639,236 @@ mod tests {
         }
         let words = [word("late", 5.0, 5.5), word("early", 4.0, 4.5)];
         assert_eq!(cut(&words), Err(CueError::Unordered));
+    }
+
+    #[test]
+    fn speaker_dash_counts_toward_the_first_line_character_limit() {
+        let mut single = speech("Hello.", 0.0, 0.4);
+        for w in &mut single {
+            w.speaker = Some("a".into());
+        }
+        // 41 characters without "- ", 43 with "- ": must wrap onto two rows <= 42 chars.
+        let mut reply = speech("We waited down by the quiet harbour wall.", 2.0, 0.35);
+        for w in &mut reply {
+            w.speaker = Some("b".into());
+        }
+        single.extend(reply);
+        let cues = check(&single);
+        assert!(cues[1].text.starts_with("- "), "{cues:?}");
+        assert_eq!(cues[1].text.lines().count(), 2, "{cues:?}");
+
+        // Two-row speaker turn whose clause before the comma is 41 chars (43 with "- ").
+        let mut two_row = speech("Yes.", 0.0, 0.4);
+        two_row[0].speaker = Some("a".into());
+        let mut long_turn = speech(
+            "We waited down by the quiet harbour wall, and nobody came until morning.",
+            2.0,
+            0.3,
+        );
+        for w in &mut long_turn {
+            w.speaker = Some("b".into());
+        }
+        two_row.extend(long_turn);
+        check(&two_row);
+
+        // Simultaneous second speaker within 1s must not push a 41-char first speaker past 42.
+        let mut overlap = speech("We waited down by the quiet harbour wall.", 0.0, 0.11);
+        for w in &mut overlap {
+            w.speaker = Some("a".into());
+        }
+        let mut interjection = word("No.", 0.8, 1.2);
+        interjection.speaker = Some("b".into());
+        overlap.push(interjection);
+        let overlap_cues = cut(&overlap).unwrap();
+        for cue in &overlap_cues {
+            assert!(
+                cue.text.lines().all(|row| row.chars().count() <= ROW_CHARS),
+                "{overlap_cues:?}"
+            );
+        }
+        assert_words_preserved(&overlap, &overlap_cues);
+    }
+
+    #[test]
+    fn cue_duration_uses_the_maximum_word_end_not_the_last_word() {
+        let words = [
+            word("one", 0.0, 0.4),
+            word("two", 1.0, 7.6),
+            word("three", 2.0, 2.4),
+        ];
+        let cues = check(&words);
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        assert_eq!(cues[0].text, "one");
+        assert_eq!(cues[1].text, "two three");
+        assert_eq!((cues[1].start, cues[1].end), (1.0, 7.6));
+    }
+
+    #[test]
+    fn untimed_words_of_a_trailing_speaker_are_not_glued_to_the_previous_speaker() {
+        let untimed = |text: &str, speaker: &str| TimedWord {
+            text: text.into(),
+            space_before: true,
+            speaker: Some(speaker.into()),
+            ..TimedWord::default()
+        };
+        let mut words = speech("We waited at the harbour.", 0.0, 0.5);
+        for w in &mut words {
+            w.speaker = Some("a".into());
+        }
+        for reply in ["Not", "for", "long."] {
+            words.push(untimed(reply, "b"));
+        }
+        let cues = check(&words);
+        let texts: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["We waited at the harbour.", "- Not for long."]);
+
+        // Brief opening turn (< 1s) + trailing untimed speaker shares a 2-line dialogue cue.
+        let mut brief = vec![TimedWord {
+            speaker: Some("a".into()),
+            ..word("Ready?", 0.0, 0.4)
+        }];
+        brief.push(untimed("Always.", "b"));
+        let brief_cues = check(&brief);
+        assert_eq!(brief_cues.len(), 1);
+        assert_eq!(brief_cues[0].text, "- Ready?\n- Always.");
+    }
+
+    #[test]
+    fn no_word_is_lost_or_moved_across_mixed_scripts_speakers_and_timing() {
+        let latin = [
+            "harbour",
+            "sunrise",
+            "lanterns",
+            "fishermen",
+            "weather",
+            "channel",
+            "anchor",
+            "horizon,",
+            "compass.",
+        ];
+        let hebrew = [
+            "הגענו",
+            "לנמל",
+            "לפני",
+            "הזריחה,",
+            "והסירות",
+            "חיכו",
+            "שקטות.",
+        ];
+        let cjk = [
+            "今", "天", "海", "风", "很", "安", "静", "，", "我", "们", "出", "发", "。",
+        ];
+
+        for seed in 0_u64..48 {
+            let mut state = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next_u64 = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state
+            };
+            let mut words = Vec::new();
+            let mut t = 0.5;
+            let mut has_timed = false;
+            let count = 10 + (next_u64() % 18) as usize;
+            let mut current_speaker = "s0";
+
+            for idx in 0..count {
+                if next_u64().is_multiple_of(7) {
+                    words.push(TimedWord {
+                        text: "(laughter)".into(),
+                        kind: TokenKind::Event,
+                        time: Some((t, t + 0.2)),
+                        ..TimedWord::default()
+                    });
+                }
+                if idx > 0 && next_u64().is_multiple_of(5) {
+                    current_speaker = if current_speaker == "s0" { "s1" } else { "s0" };
+                    t += 1.2;
+                }
+                let script = (next_u64() % 3) as usize;
+                let (token, is_cjk_token) = match script {
+                    0 => (latin[(next_u64() as usize) % latin.len()], false),
+                    1 => (hebrew[(next_u64() as usize) % hebrew.len()], false),
+                    _ => (cjk[(next_u64() as usize) % cjk.len()], true),
+                };
+                let prev_is_cjk = words
+                    .iter()
+                    .rev()
+                    .find(|w: &&TimedWord| w.kind == TokenKind::Word)
+                    .is_some_and(|w| w.text.chars().next().is_some_and(|c| c >= '\u{3000}'));
+                let space_before = !(is_cjk_token && prev_is_cjk);
+                let timed = !has_timed || !next_u64().is_multiple_of(4);
+                let time = if timed {
+                    has_timed = true;
+                    let start = t;
+                    // Occasionally emit a longer overlapping word end (Case 3).
+                    let duration = if next_u64().is_multiple_of(9) {
+                        3.4
+                    } else {
+                        0.32
+                    };
+                    t += 0.38;
+                    Some((start, start + duration))
+                } else {
+                    None
+                };
+                words.push(TimedWord {
+                    text: token.into(),
+                    space_before,
+                    time,
+                    speaker: Some(current_speaker.into()),
+                    kind: TokenKind::Word,
+                });
+            }
+
+            let cues = cut(&words).unwrap();
+            for cue in &cues {
+                assert!(cue.end > cue.start, "seed {seed}: {cue:?}");
+                assert!(
+                    cue.end - cue.start <= MAX_SECONDS + 1e-9,
+                    "seed {seed}: {cue:?}"
+                );
+                assert!(
+                    !cue.text.contains("laughter"),
+                    "seed {seed}: event leaked into {cue:?}"
+                );
+                let rows: Vec<_> = cue.text.lines().collect();
+                assert!(rows.len() <= ROWS, "seed {seed}: {cue:?}");
+                assert!(
+                    rows.iter().all(|row| row.chars().count() <= ROW_CHARS),
+                    "seed {seed}: row exceeded {ROW_CHARS} in {cue:?}"
+                );
+            }
+            assert_words_preserved(&words, &cues);
+
+            // Verify no trailing untimed new speaker is glued without a "- " turn marker.
+            let joined_cues = cues
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(last_timed_idx) = words
+                .iter()
+                .rposition(|w| w.kind == TokenKind::Word && w.time.is_some())
+            {
+                let last_speaker = words[last_timed_idx].speaker.as_deref();
+                if let Some(trailing_turn) = words[last_timed_idx + 1..]
+                    .iter()
+                    .find(|w| w.kind == TokenKind::Word && w.speaker.as_deref() != last_speaker)
+                {
+                    let expected_prefix = format!("- {}", trailing_turn.text);
+                    let spaced_prefix = format!(" {expected_prefix}");
+                    assert!(
+                        joined_cues.lines().any(|line| {
+                            line.starts_with(&expected_prefix) || line.contains(&spaced_prefix)
+                        }),
+                        "seed {seed}: trailing speaker word {trailing_turn:?} glued in {cues:?}"
+                    );
+                }
+            }
+        }
     }
 }
