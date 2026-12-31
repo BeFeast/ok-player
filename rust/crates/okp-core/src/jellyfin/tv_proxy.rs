@@ -2136,7 +2136,8 @@ mod tests {
         let header = list.split('"').nth(1).unwrap();
         assert_eq!(get(&format!("{origin}{header}")), "init");
         assert_eq!(get(&format!("{origin}{}", paths[0])), "part");
-        for (part, expected) in [(1, vec!["1"]), (2, vec!["1", "2"]), (3, vec!["3"])] {
+        // Not again once the copy has been there.
+        for (part, expected) in [(2, vec!["1", "2"]), (1, vec!["1"]), (3, vec!["3"])] {
             asked.lock().unwrap().clear();
             assert_eq!(get(&format!("{origin}{}", paths[part])), "part");
             assert_eq!(*asked.lock().unwrap(), expected);
