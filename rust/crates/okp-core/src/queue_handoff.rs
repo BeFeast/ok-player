@@ -1636,6 +1636,34 @@ mod tests {
     }
 
     #[test]
+    fn private_local_queue_late_trash_removes_only_the_file_after_quit() {
+        let shelf = shelf();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(shelf.profile.path()), true, false, true);
+        let rows = shelf.films.clone().map(PlaylistItem::Local);
+        let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        let (release, wait) = mpsc::channel();
+        let (started, blocked) = mpsc::channel();
+        let mut front = front_at(&list, 42.0);
+        assert!(side.hold_local_with_sync(&front, move |file| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            file.sync_all()
+        }));
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        side.set_private(true);
+        front.private_session = true;
+        let writer = side.quit(&front, Duration::from_secs(10)).unwrap();
+        let start = Instant::now();
+        let edit = side.saved_without(&shelf.films[1]);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        edit.expect("the private checkpoint is also saved at quit")();
+        writer.join().unwrap();
+        assert_eq!(shelf.next(), ["a.mkv", "c.mkv"]);
+    }
+
+    #[test]
     fn private_local_queue_keeps_a_newer_document_and_respects_resume_off() {
         for resume_enabled in [false, true] {
             let shelf = shelf();

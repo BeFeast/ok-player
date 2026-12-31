@@ -203,6 +203,54 @@ fn private_local_queue_toggle_without_opening_never_interrupts_playback() {
 }
 
 #[test]
+fn private_local_queue_discards_edits_in_place_and_can_be_saved() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let public = run.items();
+    let generation = run.state.borrow().source_generation;
+    run.private(true);
+    {
+        let mut state = run.state.borrow_mut();
+        state.playlist.remove_unavailable_source(&folder.item(2));
+    }
+    run.private(false);
+    assert_eq!(run.state.borrow().source_generation, generation);
+    assert_eq!(run.items(), public);
+    assert!(!run.state.borrow().playlist.is_private());
+    assert!(run.state.borrow().playlist.for_next_start().is_some());
+    run.stop();
+    let next = folder.start();
+    next.until_loaded();
+    assert_eq!(next.items(), public);
+}
+
+#[test]
+fn private_local_queue_keeps_its_public_place_until_playing_again() {
+    for plays in [false, true] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        seek_absolute(&run.state, 35.0);
+        run.until("the public seek", |run| run.position() >= 35.0);
+        run.private(true);
+        seek_absolute(&run.state, 65.0);
+        run.until("the private seek", |run| run.position() >= 65.0);
+        run.state.borrow().mpv.as_ref().unwrap().set_paused(true).unwrap();
+        run.until("paused", |run| run.playback().paused);
+        run.private(false);
+        if plays {
+            run.state.borrow().mpv.as_ref().unwrap().set_paused(false).unwrap();
+            run.until("public playback", |run| !run.playback().paused && run.position() > 66.0);
+        }
+        run.stop();
+        let next = folder.start();
+        next.until_loaded();
+        next.until("resumed paused", |run| run.playback().paused && run.position() > 0.0);
+        let expected = if plays { 66.0..70.0 } else { 35.0..39.0 };
+        assert!(expected.contains(&next.position()), "{}", next.position());
+    }
+}
+
+#[test]
 fn private_local_queue_returns_paused_after_close() {
     let folder = Folder::new();
     let run = folder.playing();

@@ -115,6 +115,40 @@ public sealed class QueueResumeTests : IDisposable
     }
 
     [Fact]
+    public void Private_local_queue_is_public_again_and_can_be_saved()
+    {
+        var player = Start();
+        var original = Queue();
+        var saved = new OkPlayer.Core.Playlists.PrivateQueues();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        Assert.False(player.ReturnsLocal);
+        var returned = player.PrivateChanged(false);
+        var front = returned?.Playlist ?? original;
+        saved.PrivateChanged(false, front, player.Guest, parked: null);
+        Assert.False(saved.Holds(front));
+        Assert.False(player.Withheld);
+        Quit(player, Playing(front));
+        using var next = Start();
+        Assert.Equal(original.Items, Taken(next)!.Playlist.Items);
+    }
+
+    [Fact]
+    public void Private_local_history_edits_only_remove_matching_rows()
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        player.HistoryRemoved([Path.Combine(_profile, "unrelated.mkv")], original);
+        Assert.True(Saved);
+        player.HistoryRemoved([_files[2]], original);
+        player.Cancel();
+        Assert.Equal(_files[..2], player.PrivateChanged(false)!.Playlist.Items);
+    }
+
+    [Fact]
     public void Clear_history_in_private_drops_the_public_copy_and_checkpoint()
     {
         using var player = Start();

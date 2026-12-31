@@ -589,6 +589,22 @@ mod tests {
     }
 
     #[test]
+    fn private_local_queue_puts_public_edits_back_without_a_reload() {
+        let profile = tempfile::tempdir().unwrap();
+        let public = queue(profile.path());
+        let shell = Shell::start(profile.path(), json!({"explicit":true}));
+        shell.ask(json!({"op":"hold", "queue":public, "position":42.5, "resume":true}));
+        shell.ask(json!({"op":"setPrivate", "private":true}));
+        let mut guest = public.clone();
+        guest["repeat"] = json!("off");
+        guest["order"] = json!([]);
+        let reply = shell.ask(json!({"op":"setPrivate", "private":false, "front":guest}));
+        assert_eq!(reply["queue"], public);
+        assert_eq!(reply["continuesLocal"], true);
+        assert_eq!(reply["position"], 42.5);
+    }
+
+    #[test]
     fn private_local_queue_returns_or_recovers_only_the_public_occurrence() {
         for crash in [false, true] {
             let profile = tempfile::tempdir().unwrap();
