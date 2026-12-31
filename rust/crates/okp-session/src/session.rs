@@ -3606,11 +3606,13 @@ impl State {
         let mut shown = self.tracks.shown_subtitles().into_iter();
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
+        let hold_playhead = self.place_before_private().is_some();
         let direction = &mut self.text_direction;
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                hold_playhead,
                 arriving: observation.arriving,
                 title: history_title,
             },

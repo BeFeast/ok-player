@@ -542,12 +542,6 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         var commands: [Command] = []
         let session = library.musicSession
         session.bindVolume(to: chrome, snapshot: { primary }) { [weak library, weak chrome] command in
-            if let index = opening {
-                opening = nil
-                reply(failOpen ? nil : MusicSnapshot(index: index, next: nil, position: returns.last?.2,
-                                                      paused: true, failed: false, finished: false, codec: "flac"))
-                return
-            }
             commands.append(command)
             switch command {
             case .setVolume(let level): primary.volume = level

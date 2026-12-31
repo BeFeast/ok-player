@@ -76,6 +76,11 @@ fn authorize(
     })
 }
 
+struct PrivateLocal {
+    generation: u64,
+    return_to_history: bool,
+}
+
 struct PublicPlayhead {
     generation: u64,
     before_private: f64,
@@ -122,7 +127,7 @@ pub(super) struct Relaunch {
     public_queue: Option<KeptQueue>,
     // macOS checkpoints the whole queue and closes media whose grants must be reissued.
     pub(super) closes_on_private_switch: bool,
-    private_local_generation: Option<u64>,
+    private_local: Option<PrivateLocal>,
     // Until playback advances again in public, quit at the last public place.
     public_playhead: Option<PublicPlayhead>,
     // The current row was playing or paused, rather than merely waiting for Play.
@@ -1128,7 +1133,12 @@ impl State {
             self.relaunch.reopen_paused |= active;
             self.relaunch.public_queue = Some(queue);
             if keep_playing {
-                self.relaunch.private_local_generation = Some(self.source_generation);
+                self.relaunch.private_local = Some(PrivateLocal {
+                    generation: self.source_generation,
+                    return_to_history: self.history.checkpoint_public_local(row, &mut self.queue),
+                });
+                self.playlist
+                    .remove_unavailable_matching(|row| row.url().is_some_and(waits_for_account));
                 return;
             }
         }
@@ -1138,19 +1148,22 @@ impl State {
     /// Put the public queue back around a decoder that never changed rows. If a
     /// private open or EOF advanced it, retire that decoder and restore paused.
     pub(super) fn restore_after_private(&mut self, engine: &dyn Engine) {
-        if let Some(generation) = self.relaunch.private_local_generation.take() {
+        if let Some(local) = self.relaunch.private_local.take() {
             let current = self.machine.machine().snapshot();
-            if generation == self.source_generation
+            if local.generation == self.source_generation
                 && current.status.is_active()
                 && let Some((row, position)) = self.relaunch.page.as_ref()
                 && current.source.as_ref() == Some(row)
                 && let Some(queue) = self.relaunch.public_queue.take()
             {
                 self.relaunch.public_playhead = Some(PublicPlayhead {
-                    generation,
+                    generation: local.generation,
                     before_private: *position,
                     at_return: current.time_pos,
                 });
+                if local.return_to_history {
+                    self.history.return_public_local(row);
+                }
                 self.relaunch.page = None;
                 self.relaunch.reopen_paused = false;
                 self.restore_public_queue(queue);
@@ -1170,7 +1183,7 @@ impl State {
         self.playlist.set_guest(false);
     }
 
-    fn place_before_private(&self) -> Option<f64> {
+    pub(super) fn place_before_private(&self) -> Option<f64> {
         self.relaunch
             .public_playhead
             .as_ref()

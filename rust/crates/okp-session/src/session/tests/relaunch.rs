@@ -1853,6 +1853,213 @@ fn mac_private_local_queue_returns_in_place_with_its_public_rows_and_modes() {
     }
 }
 
+fn private_local_at_37(root: &Path) -> (Session, Arc<FakeState>, ResumeQueue) {
+    let queue = fixture(root);
+    let (session, engine) = session_at(root);
+    lock(&session.shared.state)
+        .relaunch
+        .closes_on_private_switch = true;
+    open_queue(&session, &engine, &queue);
+    report_position(&session, &engine, 37.0, false);
+    (session, engine, queue)
+}
+
+fn report_position(session: &Session, engine: &FakeState, position: f64, paused: bool) {
+    engine.publish(
+        |state| {
+            state.playback.time_pos = Some(position);
+            state.playback.paused = paused;
+        },
+        vec![],
+    );
+    let status = if paused {
+        Status::Paused
+    } else {
+        Status::Playing
+    };
+    assert!(wait_for(|| {
+        let snapshot = session.snapshot();
+        snapshot.time_pos == Some(position) && snapshot.status == status
+    }));
+}
+
+fn history_file(root: &Path) -> PathBuf {
+    root.join("data").join(crate::history::HISTORY_FILE_NAME)
+}
+
+fn read_history(root: &Path) -> Option<okp_core::history::History> {
+    let text = match fs::read_to_string(history_file(root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => panic!("{error}"),
+    };
+    Some(okp_core::history::History::load(&text).unwrap())
+}
+
+fn add_bookmark(session: &Session) -> crate::chapters::ChaptersActionResult {
+    let DispatchResult::Chapters { result } = session.dispatch(&Command::Chapters {
+        action: crate::chapters::ChaptersAction::AddBookmark {
+            time: None,
+            title: None,
+        },
+    }) else {
+        panic!("missing bookmark result");
+    };
+    result
+}
+
+#[test]
+fn mac_private_history_keeps_37_when_closed_at_80() {
+    for quit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (session, engine, queue) = private_local_at_37(root);
+        let key = queue.entries[queue.index]
+            .local_path()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !history_file(root).exists(),
+            "the periodic save has not run"
+        );
+
+        session.dispatch(&private(true));
+        let position =
+            read_history(root).and_then(|history| history.files.get(key).map(|row| row.position));
+        assert_eq!(
+            position,
+            Some(37.0),
+            "public progress must be written at entry"
+        );
+        let before = fs::read(history_file(root)).unwrap();
+        report_position(&session, &engine, 80.0, false);
+        session.dispatch(&Command::SetSpeed { speed: 1.5 });
+        session.dispatch(&Command::SetPaused { paused: true });
+        report_position(&session, &engine, 80.0, true);
+        assert_eq!(
+            add_bookmark(&session),
+            crate::chapters::ChaptersActionResult::Suppressed {
+                message: "Private session — bookmark not saved".into(),
+            }
+        );
+        assert_eq!(fs::read(history_file(root)).unwrap(), before);
+        let (_, checkpoint) = queue_resume::claim(root).unwrap().unwrap();
+        assert_eq!(checkpoint.read().unwrap().unwrap().position, 37.0);
+
+        session.dispatch(&private(false));
+        let close = if quit {
+            Command::CloseForQuit {
+                queue_incomplete: false,
+            }
+        } else {
+            Command::Close {}
+        };
+        assert!(matches!(
+            session.dispatch(&close),
+            DispatchResult::Accepted { .. }
+        ));
+        drop(session);
+        let history = read_history(root).unwrap();
+        assert_eq!(history.files[key].position, 37.0);
+        assert_eq!(history.files[key].preferences.speed, None);
+        assert!(history.files[key].bookmarks.is_empty());
+        let saved = queue_resume::take(root).unwrap();
+        assert_eq!(saved.map(|queue| queue.position), quit.then_some(37.0));
+    }
+}
+
+#[test]
+fn mac_private_history_records_95_and_a_bookmark_after_playing_publicly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (session, engine, queue) = private_local_at_37(root);
+    let key = queue.entries[queue.index]
+        .local_path()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    session.dispatch(&private(true));
+    report_position(&session, &engine, 80.0, false);
+    session.dispatch(&private(false));
+    report_position(&session, &engine, 95.0, false);
+    session.dispatch(&Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: None,
+    });
+    let result = add_bookmark(&session);
+    assert!(
+        matches!(result, crate::chapters::ChaptersActionResult::Done { .. }),
+        "{result:?}"
+    );
+
+    assert!(matches!(
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    drop(session);
+    let history = read_history(root).unwrap();
+    assert_eq!(history.files[key].position, 95.0);
+    assert_eq!(history.files[key].bookmarks, vec![95.0]);
+    assert_eq!(history.files[key].preferences.subtitle_enabled, Some(false));
+    assert_eq!(queue_resume::take(root).unwrap().unwrap().position, 95.0);
+}
+
+#[test]
+fn mac_private_local_queue_hides_and_restores_jellyfin_placeholders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let files = fixture(root);
+    let local =
+        |index: usize| PlaylistItem::Local(files.entries[index].local_path().unwrap().into());
+    let jellyfin = |item| {
+        let film = queue_resume::JellyfinRef {
+            profile: "a".repeat(64),
+            item: uuid::Uuid::from_u128(item),
+            edition: "original".into(),
+        };
+        PlaylistItem::Url(film.unavailable_row())
+    };
+    let mut mixed = okp_core::playlist::Playlist::default();
+    mixed.reset(
+        vec![local(0), jellyfin(1), local(1), jellyfin(2)],
+        &local(0),
+    );
+    let queue = ResumeQueue::capture(&mixed, 77.0).unwrap();
+    queue_resume::save(root, &queue).unwrap();
+    let (session, engine) = restore_paused(root);
+    lock(&session.shared.state)
+        .relaunch
+        .closes_on_private_switch = true;
+    session.dispatch(&Command::SetPaused { paused: false });
+    report_position(&session, &engine, 78.0, false);
+
+    let rows = || {
+        playlist(&session)
+            .items
+            .into_iter()
+            .map(|row| row.source)
+            .collect::<Vec<_>>()
+    };
+    let sources = rows();
+    assert_eq!(sources.len(), 4);
+    for index in [1, 3] {
+        assert!(okp_core::jellyfin::is_resume_placeholder(
+            &sources[index].location
+        ));
+    }
+    let locals = [sources[0].clone(), sources[2].clone()];
+    session.dispatch(&private(true));
+    assert!(playlist(&session).guest);
+    assert_eq!(rows(), locals);
+    session.dispatch(&private(false));
+    assert!(!playlist(&session).guest);
+    assert_eq!(rows(), sources);
+    assert_eq!(session.snapshot().source.as_ref(), sources.first());
+}
+
 #[test]
 fn mac_private_eof_restores_the_previous_occurrence_paused_even_for_the_same_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -1870,6 +2077,12 @@ fn mac_private_eof_restores_the_previous_occurrence_paused_even_for_the_same_pat
         || playlist(&session).current_index == Some(queue.index + 1)
     ));
     report_loaded(&session, &engine);
+    let key = original.as_ref().unwrap().to_item().history_key();
+    assert!(wait_for(|| read_history(dir.path()).is_some()));
+    let public = read_history(dir.path()).unwrap();
+    let row = &public.files[&key];
+    assert!(!row.finished);
+    assert_eq!(row.position, 77.0);
     assert_eq!(session.snapshot().source, original);
     engine.publish(|state| state.playback.time_pos = Some(12.0), vec![]);
     assert!(wait_for(|| session.snapshot().time_pos == Some(12.0)));
@@ -1886,6 +2099,42 @@ fn mac_private_eof_restores_the_previous_occurrence_paused_even_for_the_same_pat
     );
     report_loaded(&session, &engine);
     assert_eq!(session.snapshot().status, Status::Paused);
+}
+
+#[test]
+fn mac_private_history_does_not_restore_an_explicitly_removed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (session, engine, _) = private_local_at_37(root);
+    session.dispatch(&private(true));
+    let source = session.snapshot().source.unwrap();
+    assert!(matches!(
+        session.dispatch(&Command::History {
+            action: HistoryAction::Remove {
+                source: source.clone()
+            },
+        }),
+        DispatchResult::History {
+            result: HistoryActionResult::Done {}
+        }
+    ));
+    session.dispatch(&private(false));
+    report_position(&session, &engine, 95.0, false);
+    let result = add_bookmark(&session);
+    assert_eq!(
+        result,
+        crate::chapters::ChaptersActionResult::Suppressed {
+            message: "Removed from history — reopen the file to save bookmarks".into(),
+        }
+    );
+    session.dispatch(&Command::Close {});
+    drop(session);
+    assert!(
+        !read_history(root)
+            .unwrap()
+            .files
+            .contains_key(&source.to_item().history_key())
+    );
 }
 
 #[test]

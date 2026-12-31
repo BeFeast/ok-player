@@ -672,6 +672,7 @@ fn report(loaded: bool) -> Report<'static> {
     Report {
         loaded,
         end_failed: false,
+        hold_playhead: false,
         arriving: None,
         title: None,
     }
