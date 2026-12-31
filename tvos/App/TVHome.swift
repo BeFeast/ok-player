@@ -31,7 +31,10 @@ struct TVHome: View {
                 LibraryScreen(artwork: artwork, inspect: { card in
                     details = continuing.first(where: { $0.id == card.id })
                         ?? recent.first(where: { $0.id == card.id }) ?? card
-                }, libraries: $libraries, session: session)
+                }, playNow: { card in
+                    let item = continuing.first(where: { $0.id == card.id }) ?? card
+                    play(item, resume: true)
+                }, inspecting: details != nil, libraries: $libraries, session: session)
                 .disabled(details != nil)
             } else {
                 home
@@ -42,11 +45,16 @@ struct TVHome: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: revision) { await load() }
+        .task(id: revision) {
+            if revision > 0 { await session.settled() }
+            guard !Task.isCancelled else { return }
+            await load()
+        }
         .onChange(of: session.presentation?.id) { old, new in
             if old != nil && new == nil {
                 revision += 1
-                if details == nil && !libraries { focus = origin }
+                if details != nil { focus = "play" }
+                else if !libraries { focus = origin }
             }
         }
         .onChange(of: libraries) { _, _ in details = nil }

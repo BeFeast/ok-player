@@ -32,6 +32,9 @@ IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number
 
 class Jellyfin(remote.Jellyfin):
     failed = False
+    hidden = uuid.UUID(int=90).hex
+    child = uuid.UUID(int=91).hex
+    leaked = False
 
     def log_message(self, *_):
         pass
@@ -47,6 +50,21 @@ class Jellyfin(remote.Jellyfin):
         uri = urlsplit(self.path)
         params = {key: values[0] for key, values in parse_qs(uri.query).items()}
         parent = params.get("parentId", "").replace("-", "")
+        hover = remote.fake.hover
+        if hover.asks_for_folders(uri):
+            time.sleep(0.6)
+            self.reply_folders(uri, hover.folder_row(hover.STORAGE, "movies", hover.DISKS),
+                               dict(hover.folder_row(self.hidden, "A folder", hover.STORAGE), Tags=["adult"]))
+            return
+        if self.child in uri.path and "/Images/" in uri.path:
+            Jellyfin.leaked = True
+            return self.send_error(404)
+        child = dict(self.server.fixture[0], Id=self.child, Name="Hidden child", ParentId=self.hidden,
+                     ImageTags={"Primary": "cover"}, BackdropImageTags=["wide"])
+        if uri.path == "/UserItems/Resume":
+            return self.rows(child)
+        if uri.path == "/Items" and (parent == hover.FOLDER or "sortBy" in params and not parent and "ids" not in params):
+            return self.rows(child, self.server.fixture[0])
         if uri.path != "/Items" or "startIndex" not in params or parent not in [SHOWS, *IDS]:
             return super().do_GET()
         if parent == SHOWS:
@@ -74,6 +92,8 @@ def main():
              "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/ReturnFocusTests",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env)
         server.shutdown()
+    if Jellyfin.leaked:
+        sys.exit("An image was requested for a child of a hidden folder")
     return result.returncode
 
 

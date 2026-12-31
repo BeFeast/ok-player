@@ -60,8 +60,9 @@ final class SubtitlePlaceTests: XCTestCase {
         app.launch()
         let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
         XCTAssertTrue(film.waitForExistence(timeout: 30))
-        press(.down)
-        press(.select)
+        for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
+        XCTAssertTrue(film.hasFocus)
+        press(.playPause)
         _ = try lineEnds("the film plays")
 
         // The transport bar, the button of the subtitles above it, and the second track.

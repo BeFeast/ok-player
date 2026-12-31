@@ -32,6 +32,8 @@ struct TVDevice {
     }
     var name = "Apple TV"
     var own: Own?
+    /// Home mixes entries from different libraries. Check their parents before showing anything.
+    var opensHome = false
 }
 
 struct TVReply: Decodable {
@@ -59,6 +61,8 @@ struct TVReply: Decodable {
     var sounds: Int?
     /// The server may still copy a film that was closed.
     var ending: Bool?
+    var folders: String?
+    var hiddenSet: UInt64?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -346,6 +350,7 @@ final class TVSession {
             policy["private_session"] = privateSession
             policy["viewing"] = ["directory": own.places.path]
         }
+        if device.opensHome { policy["check_folders"] = true }
         let result = await send(policy)
         guard accept(result, current) else { return }
         guard let roots = result.libraries else {
@@ -368,6 +373,27 @@ final class TVSession {
                 warning = "Could not save this connection. Sign in again next time."
             }
             status = nil
+        }
+        if device.opensHome {
+            // Keep both the shelves and the library picker unavailable until the core has
+            // checked parent tags. A failed scan can be retried, never treated as an empty list.
+            status = "Checking libraries…"
+            while current == epoch {
+                let reply = await send(["action": "folders"])
+                guard current == epoch else { return }
+                if reply.error != nil { _ = accept(reply, current); return }
+                if reply.folders == "ready", (reply.hiddenSet ?? 0) > 0 { break }
+                guard reply.folders == "loading", !Task.isCancelled else {
+                    status = nil
+                    error = "Could not check library folders. Try again shortly."
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard current == epoch else { return }
+            status = nil
+            libraries = roots
+            return
         }
         libraries = roots
         guard device.own == nil else {

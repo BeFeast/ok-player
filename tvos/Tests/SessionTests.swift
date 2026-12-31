@@ -21,6 +21,31 @@ final class SessionTests: XCTestCase {
     private let root = TVItem(id: "root", title: "Music", kind: "CollectionFolder", folder: true, collection: "music")
     private let album = TVItem(id: "album", title: "Live", kind: "MusicAlbum", folder: true, collection: nil)
 
+    @MainActor func testHomeWaitsForHiddenParentsAndDoesNotOpenAnUnfilteredPage() async {
+        for state in ["ready", "later"] {
+            var polls = 0
+            let session = TVSession(store: MemoryStore(), address: "https://example.org",
+                                    device: TVDevice(opensHome: true), waitForPoll: {}) { [self] request in
+                switch request["action"] as? String {
+                case "connect": return TVReply(user: "Ada")
+                case "visibility":
+                    XCTAssertEqual(request["check_folders"] as? Bool, true)
+                    return TVReply(libraries: [root])
+                case "credential": return TVReply(server: "https://example.org", credential: "opaque")
+                case "folders":
+                    polls += 1
+                    if polls == 1 { return TVReply(folders: "loading", hiddenSet: 0) }
+                    return TVReply(folders: state, hiddenSet: state == "ready" ? 1 : 0)
+                default: XCTFail("Home must not open the first library"); return TVReply()
+                }
+            }
+            await session.pair()
+            XCTAssertEqual(polls, 2)
+            XCTAssertEqual(session.libraries, state == "ready" ? [root] : [])
+            XCTAssertEqual(session.error == nil, state == "ready")
+        }
+    }
+
     func testEnrollmentRequiresSecureOriginAndValidIdentity() throws {
         for value in ["http://example.org", "https://name:pw@example.org", "https://example.org?a=b", "https://example.org/#a"] {
             var copy = fields

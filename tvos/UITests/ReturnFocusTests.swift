@@ -38,11 +38,16 @@ final class ReturnFocusTests: XCTestCase {
     /// Down the list, by the numbers in its names.
     private func walk(to name: String, line: UInt = #line) {
         let number = { (label: String) in Int(label.split(separator: " ").dropFirst().first?.prefix(3) ?? "") }
-        for _ in 0..<60 {
+        for _ in 0..<70 {
             let now = focused
             if now.hasPrefix(name) { return }
-            let steps = number(now).flatMap { from in number(name).map { $0 - from } } ?? 1
-            press(steps < 0 ? .up : .down, min(12, max(1, abs(steps) - 1)))
+            guard let from = number(now), let to = number(name) else { break }
+            let rows = (to - 1) / 4 - (from - 1) / 4
+            if rows != 0 {
+                press(rows > 0 ? .down : .up, min(4, abs(rows)))
+            } else {
+                press(from < to ? .right : .left)
+            }
             usleep(300_000)
         }
         XCTFail("no way to \(name), the focus is on \(focused)", line: line)
@@ -68,7 +73,18 @@ final class ReturnFocusTests: XCTestCase {
         app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
         app.launch()
         XCTAssertTrue(button("Last Local").waitForExistence(timeout: 30))
-        // The app opens with the focus in its top row.
+        assertFocus("Last Local", "the first Home card")
+        XCTAssertFalse(button("Hidden child").exists)
+        press(.select)
+        XCTAssertTrue(button("Play").waitForExistence(timeout: 5))
+        press(.menu)
+        assertFocus("Last Local", "Back from the movie")
+        press(.up)
+        for _ in 0..<3 where !focused.hasPrefix("Libraries") { press(.left) }
+        assertFocus("Libraries", "open the library picker")
+        press(.select)
+        XCTAssertTrue(button("Movies").waitForExistence(timeout: 10))
+        XCTAssertFalse(button("Hidden child").exists)
         for way in [XCUIRemote.Button.down, .left, .left, .down, .down] where !focused.hasPrefix("Shows") {
             press(way)
             usleep(400_000)
@@ -126,7 +142,7 @@ final class ReturnFocusTests: XCTestCase {
         assertFocus("Show 003", "Menu returns")
         open("Show 004")
         loadMore(after: "Season 036")
-        press(.up, 3)
+        press(.up, 2)
         let row = focused
         XCTAssertTrue(row.hasPrefix("Season 03"), "on \(row)")
         XCTAssertFalse(button("Season 037").exists, "the page still loads")
@@ -158,7 +174,7 @@ final class ReturnFocusTests: XCTestCase {
         XCTAssertTrue(button("Last Local").waitForExistence(timeout: 10))
         press(.right)
         assertFocus("Last Local", "in the list")
-        press(.select)
+        press(.playPause)
         // The server has no film to send. Only the way back counts here.
         XCTAssertTrue(button("Back to Library").waitForExistence(timeout: 20), "the player covers the library")
         press(.menu)

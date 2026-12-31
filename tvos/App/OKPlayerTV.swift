@@ -27,7 +27,7 @@ struct OKPlayerTV: App {
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
-                                               recordPlayback: TVReceipt.record,
+                                               device: TVDevice(opensHome: true), recordPlayback: TVReceipt.record,
                                                send: connection.send))
     }
 
@@ -186,6 +186,8 @@ private struct SignInScreen: View {
 struct LibraryScreen: View {
     let artwork: TVArtwork
     let inspect: (TVCard) -> Void
+    let playNow: (TVCard) -> Void
+    let inspecting: Bool
     @Binding var libraries: Bool
     let session: TVSession
     private enum Spot: Hashable {
@@ -274,7 +276,15 @@ struct LibraryScreen: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .modifier(FolderExit(enabled: session.presentation == nil) {
+        .task {
+            if session.path.isEmpty, let first = session.libraries.first {
+                await session.open([first])
+            }
+        }
+        .onChange(of: inspecting) { _, shown in
+            if !shown { focus = lastPlayed.map(Spot.row) }
+        }
+        .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
         .onChange(of: session.presentation?.id) { old, current in
@@ -311,46 +321,48 @@ struct LibraryScreen: View {
 
     private var rows: some View {
         ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: episodes ? 3 : 4),
-                      alignment: .leading, spacing: 32) {
-                ForEach(session.entries) { item in
-                    Button {
-                        if item.folder {
-                            open(session.path + [item], from: .loading)
-                        } else {
-                            lastPlayed = item.id
-                            inspect(card(item))
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ZStack {
-                                Color(.surfaceRaised)
-                                Image(systemName: symbol(item)).font(.title)
-                                TVPicture(artwork: artwork, id: item.id)
+            VStack(spacing: 24) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: episodes ? 3 : 4),
+                          alignment: .leading, spacing: 32) {
+                    ForEach(session.entries) { item in
+                        Button {
+                            if item.folder {
+                                open(session.path + [item], from: .loading)
+                            } else {
+                                lastPlayed = item.id
+                                inspect(card(item))
                             }
-                            .frame(height: episodes ? 196 : 354)
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                            Text(item.title).font(.callout).lineLimit(1)
-                            if let subtitle = card(item).subtitle {
-                                Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ZStack {
+                                    Color(.surfaceRaised)
+                                    Image(systemName: symbol(item)).font(.title)
+                                    TVPicture(artwork: artwork, id: item.id)
+                                }
+                                .frame(height: episodes ? 196 : 354)
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                Text(item.title).font(.callout).lineLimit(1)
+                                if let subtitle = card(item).subtitle {
+                                    Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
+                                }
+                            }
+                            .padding(10).background(Color(.surface))
+                        }
+                        .buttonStyle(.card)
+                        .disabled(!item.folder && item.video == nil)
+                        .focused($focus, equals: .row(item.id))
+                        .accessibilityLabel(item.title)
+                        .onPlayPauseCommand {
+                            if item.video != nil {
+                                lastPlayed = item.id
+                                playNow(card(item))
                             }
                         }
-                        .padding(10).background(Color(.surface))
-                    }
-                    .buttonStyle(.card)
-                    .disabled(!item.folder && item.video == nil)
-                    .focused($focus, equals: .row(item.id))
-                    .accessibilityLabel(item.title)
-                    .onPlayPauseCommand {
-                        if item.video != nil {
-                            lastPlayed = item.id
-                            session.play(item)
+                        .onChange(of: target, initial: true) { _, id in
+                            guard id == item.id else { return }
+                            focus = .row(item.id)
+                            target = nil
                         }
-                    }
-                    .onChange(of: target, initial: true) { _, id in
-                        guard id == item.id else { return }
-                        focus = .row(item.id)
-                        target = nil
                     }
                 }
                 if let offset = session.nextOffset {
