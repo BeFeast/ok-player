@@ -1988,7 +1988,7 @@ impl Jellyfin {
         titles.extend(stream.map(|stream| stream.id.clone()));
         self.catalogue.forget_folders(&closed, &titles);
         if closed.iter().any(|(root, folder)| root == folder) {
-            self.catalogue.forget_shelves();
+            self.catalogue.doubt_shelves();
             self.libraries.lists.forget_shelves();
         }
         self.remote.catalogue.forget_folders(&closed, &titles);

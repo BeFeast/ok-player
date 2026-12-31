@@ -330,14 +330,3 @@ fn a_reading_that_nobody_waits_for_asks_nothing_more() {
         assert_eq!(desk.news.number(), 0, "what it read is not told");
     }
 }
-
-#[test]
-fn a_tape_never_asks_the_server_where_a_title_is() {
-    let desk = Desk::new(Vec::new());
-    let (_peer, ..) = desk.accept();
-    let tape = super::super::server::Tape::default();
-    let asked = super::super::server::replay(tape, || desk.server.ancestors(FILM));
-    assert!(asked.is_err());
-    desk.listener.set_nonblocking(true).unwrap();
-    assert!(desk.listener.accept().is_err(), "it asked");
-}

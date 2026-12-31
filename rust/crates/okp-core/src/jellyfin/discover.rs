@@ -213,6 +213,8 @@ impl MovieIdentity {
 
 #[derive(Default)]
 pub(super) struct Catalogue {
+    /// Not shown until they are read again: see [`Self::doubt_shelves`].
+    doubted: std::collections::BTreeSet<Shelf>,
     generation: u64,
     pages: BTreeMap<Shelf, Page>,
     /// Where the rows of [`Shelf::Opened`] and [`Shelf::Offered`] come from: a copy opens a title
@@ -513,16 +515,16 @@ impl Catalogue {
     }
 
     /// A library is closed. The shelves have titles of all libraries, and nobody knows which of them
-    /// were in that one: they are to be read again.
-    pub(super) fn forget_shelves(&mut self) {
-        for shelf in [
+    /// were in that one: they are shown again once they are read again. Who asks for one of these
+    /// titles still hears from the server whether it is open elsewhere.
+    pub(super) fn doubt_shelves(&mut self) {
+        let shelves = [
             Shelf::Resume,
             Shelf::Recent,
             Shelf::NewFilms,
             Shelf::History,
-        ] {
-            self.pages.remove(&shelf);
-        }
+        ];
+        self.doubted.extend(shelves);
     }
 
     /// The titles that were given and are hidden by now.
@@ -611,6 +613,7 @@ impl Catalogue {
     ) -> Result<Value, Failure> {
         let complete = reply["nextOffset"].is_null();
         let rows = reply["items"].as_array_mut().ok_or(Failure::InvalidReply)?;
+        self.doubted.remove(&shelf);
         if shelf != Shelf::Single {
             let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row["id"].clone()));
@@ -878,6 +881,9 @@ impl Catalogue {
     }
 
     fn rows(&self, shelf: Shelf) -> &[Value] {
+        if self.doubted.contains(&shelf) {
+            return &[];
+        }
         self.pages.get(&shelf).map_or(&[], |page| &page.rows)
     }
 

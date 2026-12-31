@@ -582,8 +582,8 @@ impl Server {
     /// itself and with a set's members: the others can still be checked. A
     /// 503, a timeout and no connection are a server that is away.
     pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
-        if is_replay() || !is_wanted() {
-            return Err(Failure::Unavailable); // others wait while a tape is played
+        if !is_wanted() {
+            return Err(Failure::Unavailable);
         }
         let path = format!("/Items/{}/Ancestors", item.simple());
         let request = self
@@ -617,7 +617,7 @@ impl Server {
     }
 
     fn of_title(&self, path: &str, probe: bool) -> Result<Value, Failure> {
-        if is_replay() || !is_wanted() {
+        if !is_wanted() {
             return Err(Failure::Unavailable);
         }
         let reply = self
