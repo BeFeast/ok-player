@@ -69,8 +69,8 @@ pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
     chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
     initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
-    is_withdrawn_song, load_options, opens_again, outlives_policy, played, private_session_over,
-    queued_music_album, queued_music_track, resume_pin, starts_over,
+    is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
+    private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -98,6 +98,7 @@ pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
 pub use subtitle_memory::{
     Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing,
     Loads as SubtitleLoads, OpenTrack, Playing, Request as SubtitleRequest, SubtitleMemory,
+    SubtitlePlayback,
 };
 pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitle_as_written, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};

@@ -267,6 +267,14 @@ impl Film {
     }
 }
 
+/// Whether [`options`] has a subtitle for it, or none.
+pub(super) fn names_subtitles(location: &str) -> bool {
+    film(location).is_some_and(|film| {
+        let on = film.tracks.as_ref().map(|it| &it.subtitle);
+        film.subtitle_stands() || matches!(on, Some(Selected::Inside(_) | Selected::Nothing))
+    })
+}
+
 /// What the engine opens `location` with, when it has been open before.
 pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
     let mut films = films();

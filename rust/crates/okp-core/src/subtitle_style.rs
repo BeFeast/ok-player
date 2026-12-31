@@ -137,7 +137,7 @@ use crate::subtitle_format::{SubtitlePresetApplicability, SubtitlePresetFormat};
 /// Curated subtitle default language option for Settings → Subtitles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubtitleLanguageOption {
-    /// Value written to mpv `slang` (`None` = Auto / file default).
+    /// Value written to mpv `slang` (`None`: only the last choice of the viewer counts).
     pub value: Option<&'static str>,
     pub label: &'static str,
 }
@@ -147,7 +147,7 @@ pub struct SubtitleLanguageOption {
 pub const LANGUAGE_OPTIONS: &[SubtitleLanguageOption] = &[
     SubtitleLanguageOption {
         value: None,
-        label: "Auto (file default)",
+        label: "Last chosen language",
     },
     SubtitleLanguageOption {
         value: Some("en,eng"),
@@ -193,7 +193,7 @@ pub fn display_label(style: &SubtitleStyle) -> &'static str {
 }
 
 /// Normalize a persisted or user-entered preferred subtitle language list (`slang`).
-/// Returns `None` when empty (Auto / file default).
+/// Returns `None` when empty.
 #[must_use]
 pub fn normalize_language_preference(raw: Option<&str>) -> Option<String> {
     let raw = raw?;

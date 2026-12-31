@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
+use crate::hand_picked_tracks::SubtitleWish;
 use crate::hwdec_policy::{self, HwdecPlan};
 use crate::settings::{
     AppearancePalette, AppearanceTheme, HistoryRetention, ResolvedAppearance, ResolvedPalette,
@@ -153,6 +154,8 @@ pub struct SubtitleSettingsPatch {
     /// `None` leaves the default language unchanged; `Some(None)` clears to Auto;
     /// `Some(Some(value))` stores normalized preferred language codes.
     pub default_language: Option<Option<String>>,
+    /// What the viewer chose last, empty for nothing any more. Another language in the settings takes it away.
+    pub last_choice: Option<String>,
     pub auto_load_external: Option<bool>,
 }
 
@@ -520,6 +523,14 @@ impl SettingsStore {
     pub fn subtitle_default_language(&self) -> Option<String> {
         subtitle_style::normalize_language_preference(
             self.data.subtitles.default_language.as_deref(),
+        )
+    }
+
+    /// The subtitles for a file that says nothing itself.
+    pub fn subtitle_wish(&self) -> SubtitleWish {
+        SubtitleWish::new(
+            self.data.subtitles.last_choice.as_deref(),
+            self.subtitle_default_language().as_deref(),
         )
     }
 
@@ -1859,6 +1870,15 @@ impl SettingsStore {
             data.subtitles.default_language = language.clone();
             changed = true;
         }
+        let last_choice = match (&patch.last_choice, &normalized_language) {
+            (Some(last), _) => Some(last.clone()).filter(|last| !last.is_empty()),
+            (None, Some(_)) => None,
+            (None, None) => data.subtitles.last_choice.clone(),
+        };
+        if data.subtitles.last_choice != last_choice {
+            data.subtitles.last_choice.clone_from(&last_choice);
+            changed = true;
+        }
         if let Some(auto_load) = patch.auto_load_external
             && current.subtitle_auto_load_external() != auto_load
         {
@@ -1888,6 +1908,14 @@ impl SettingsStore {
                             if let Some(object) = raw["subtitles"].as_object_mut() {
                                 object.remove("default_language");
                             }
+                        }
+                    }
+                }
+                match last_choice {
+                    Some(last) => raw["subtitles"]["last_choice"] = last.into(),
+                    None => {
+                        if let Some(object) = raw["subtitles"].as_object_mut() {
+                            object.remove("last_choice");
                         }
                     }
                 }
@@ -3200,6 +3228,7 @@ mod tests {
                 position: Some(90),
                 style: Some("Classic".to_owned()),
                 default_language: Some(Some(" ru, RUS , ru ".to_owned())),
+                last_choice: None,
                 auto_load_external: Some(false),
             },
         )
@@ -3220,6 +3249,23 @@ mod tests {
         assert_eq!(saved["subtitles"]["default_language"], "ru,rus");
         assert_eq!(saved["subtitles"]["auto_load_external"], false);
 
+        // The last choice goes before the language, until another language is set.
+        let choose = |last: &str| SubtitleSettingsPatch {
+            last_choice: Some(last.to_owned()),
+            ..SubtitleSettingsPatch::default()
+        };
+        let wish = |last| SubtitleWish::new(last, Some("ru,rus"));
+        assert_eq!(store.subtitle_wish(), wish(None));
+        let (chosen, changed) =
+            SettingsStore::edit_subtitles_at(path.clone(), choose("he")).unwrap();
+        assert!(changed && chosen.subtitle_wish() == wish(Some("he")));
+        let (off, _) = SettingsStore::edit_subtitles_at(path.clone(), choose("off")).unwrap();
+        assert_eq!(off.subtitle_wish(), wish(Some("off")));
+        assert_eq!(
+            SettingsStore::open_at(path.clone()).subtitle_wish(),
+            wish(Some("off"))
+        );
+
         // Clearing default_language removes the key and returns Auto (None).
         let (cleared, cleared_changed) = SettingsStore::edit_subtitles_at(
             path.clone(),
@@ -3231,6 +3277,7 @@ mod tests {
         .unwrap();
         assert!(cleared_changed);
         assert_eq!(cleared.subtitle_default_language(), None);
+        assert_eq!(cleared.subtitle_wish(), SubtitleWish::default());
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved["subtitles"].get("default_language").is_none());
 
