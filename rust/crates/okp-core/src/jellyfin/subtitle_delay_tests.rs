@@ -338,6 +338,96 @@ fn a_delay_that_is_written_late_is_kept_beside_that_of_another_player() {
     }
 }
 
+/// Each writes a 0 for the twin that it did not touch.
+#[test]
+fn two_players_that_move_one_twin_each_lose_neither() {
+    let twins = [(8, "eng"), (9, "eng")];
+    for first_writes_first in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let opens = || {
+            let mut player = Player::of(folder.path(), "");
+            player.server = twins.map(|it| listed(it, 0)).to_vec();
+            player.open(&[]);
+            player.arrive_all(&twins);
+            player
+        };
+        let mut players = [opens(), opens()];
+        for (player, id) in players.iter_mut().zip(1..) {
+            player.choose(Some(id));
+        }
+        for (player, delay) in players.iter_mut().zip([1.0, 2.0]) {
+            player.now.asked_delay = delay;
+            player.now.delay = delay;
+            player.memory.asked(Request::Delay, &player.now);
+        }
+        if !first_writes_first {
+            players.reverse();
+        }
+        for player in &mut players {
+            player.rests();
+        }
+        let mut player = opens();
+        for (id, wanted) in [(1, 1.0), (2, 2.0)] {
+            player.choose(Some(id));
+            assert_eq!(player.now.delay, wanted, "{first_writes_first}: {id}");
+        }
+    }
+}
+
+/// It knows one delay, and the film stays open in the newer player meanwhile.
+#[test]
+fn what_an_older_player_moves_while_the_film_is_open_is_kept() {
+    for moves in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut player = Player::film_of(folder.path());
+        player.choose(Some(2));
+        player.set_delay(1.0);
+        player.rests();
+        let mut entry = on_disk(folder.path());
+        entry["delay"] = json!(3.0);
+        entry["used"] = json!(time());
+        write(folder.path(), &entry);
+        player.choose(Some(3));
+        if moves {
+            player.set_delay(0.5);
+        }
+        player.rests();
+        let mut player = Player::film_of(folder.path());
+        for (id, wanted) in [(2, 3.0), (3, if moves { 0.5 } else { 0.0 })] {
+            player.choose(Some(id));
+            assert_eq!(player.now.delay, wanted, "{moves}: {id}");
+        }
+    }
+}
+
+/// The engine still tells of the one before, twice.
+#[test]
+fn a_step_right_after_another_second_subtitle_is_of_that_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut player = Player::film_of(folder.path());
+    player.choose(None);
+    player.choose_second(Some(2));
+    player.set_delay(1.0);
+    player.at_once = false;
+    player.choose_second(Some(3));
+    assert_eq!(player.now.asked_delay, 0.0, "it begins with its own");
+    player.set_delay(-2.0);
+    player.look();
+    assert_eq!(player.now.other, Some(2), "nothing was told yet");
+    player.answer();
+    player.look();
+    player.answer();
+    assert_eq!((player.both(), player.now.delay), ((None, Some(3)), -2.0));
+    player.rests();
+    player.at_once = true;
+    let mut player = Player::film_of(folder.path());
+    for (id, wanted) in [(2, 1.0), (3, -2.0)] {
+        player.choose_second(None);
+        player.choose(Some(id));
+        assert_eq!(player.now.delay, wanted, "{id}");
+    }
+}
+
 /// The first player has read the entry and is about to give the delay to its subtitle.
 #[test]
 fn what_an_older_player_left_does_not_come_back_after_a_clear() {

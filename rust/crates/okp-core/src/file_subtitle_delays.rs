@@ -87,8 +87,14 @@ impl FileSubtitleDelays {
     /// The file has loaded, and `choices` is what History has for it.
     #[must_use]
     pub fn loaded(choices: &Preferences, shown: &Shown) -> Self {
-        let was_on = match (choices.subtitle_enabled, choices.subtitle_track_id) {
-            (Some(true), Some(id)) => shown.subtitle(id).map_or(WasOn::Gone, WasOn::Track),
+        // Without a first one it was that of the second.
+        let first = (choices.subtitle_enabled, choices.subtitle_track_id);
+        let second = choices.secondary_subtitle_track_id;
+        let second = second.filter(|_| choices.secondary_subtitle_enabled == Some(true));
+        let was_on = match (first, second) {
+            ((Some(true), Some(id)), _) | ((Some(false), _), Some(id)) => {
+                shown.subtitle(id).map_or(WasOn::Gone, WasOn::Track)
+            }
             _ => WasOn::Unknown,
         };
         let stored = Stored {
@@ -144,6 +150,13 @@ impl FileSubtitleDelays {
             delay: (!is_there).then_some(wanted),
             keep,
         }
+    }
+
+    /// What this one would have if it were on.
+    #[must_use]
+    pub fn delay_of(&self, id: i64, shown: &Shown) -> f64 {
+        let track = shown.subtitle(id);
+        self.now.wanted(track.as_ref(), &shown.subtitles())
     }
 
     /// The viewer has moved the subtitle that is on, and the engine was asked for `delay`.
@@ -347,6 +360,28 @@ mod tests {
         for id in 1..4 {
             player.choose(Some(id));
             assert_eq!(player.delay, 0.0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_delay_of_before_goes_to_the_second_when_the_first_was_off() {
+        for (second, wanted) in [(3, [0.0, 0.0, -2.0]), (9, [0.0; 3])] {
+            let history = Preferences {
+                subtitle_enabled: Some(false),
+                secondary_subtitle_enabled: Some(true),
+                secondary_subtitle_track_id: Some(second),
+                subtitle_delay: Some(-2.0),
+                ..Preferences::default()
+            };
+            let mut player = Player::open(history);
+            // The file has turned another one on before the second is back.
+            player.first = Some(1);
+            player.look(false);
+            assert_eq!(player.delay, 0.0);
+            for (id, wanted) in (1..).zip(wanted) {
+                player.choose(Some(id));
+                assert_eq!(player.delay, wanted, "{second}: {id}");
+            }
         }
     }
 

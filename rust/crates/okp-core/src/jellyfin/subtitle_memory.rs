@@ -390,11 +390,6 @@ impl Playing {
         listed.map_or(track.rank, |it| it.rank)
     }
 
-    /// Whose delay the engine has: that of the first one, and without it that of the second.
-    fn leading(&self) -> Option<i64> {
-        self.selected.or(self.other)
-    }
-
     /// The name of a track for its delay. An added file is known by its text.
     fn subtitle(&self, id: i64) -> Option<Subtitle> {
         let track = self.track(Some(id))?;
@@ -638,6 +633,9 @@ thread_local! {
 #[derive(Debug, Default)]
 struct Rules {
     place: Place,
+    /// The second subtitle that the engine was asked for and has not told of, and for how many looks
+    /// that holds. Only the first place needs it, for the delay.
+    second_asked: Option<(Option<i64>, u32)>,
     moved: Option<Moved>,
     playback: Option<Playback>,
     following: Option<(String, Option<Habit>)>,
@@ -778,6 +776,12 @@ impl SubtitleMemory {
 
     fn asked_at(&mut self, request: Request, now: &Playing, sample_delay: bool) -> Vec<Action> {
         if let Request::Second(id) = request {
+            // A delay that nobody owns belongs to the one that was on alone.
+            if now.selected.is_none() {
+                self.first
+                    .leaves(&mut self.choices, now, &Request::Track(id));
+            }
+            self.first.second_asked = Some((id, Rules::ANSWERS));
             let first = self.first.observe(&mut self.choices, now, sample_delay);
             let request = Request::Track(id);
             let now_second = now.of_second();
@@ -833,6 +837,10 @@ impl SubtitleMemory {
     }
 
     fn observe_at(&mut self, now: &Playing, sample_delay: bool) -> Vec<Action> {
+        if let Some((id, looks)) = self.first.second_asked {
+            let waits = id != now.other && looks > 0;
+            self.first.second_asked = waits.then(|| (id, looks - 1));
+        }
         let first = self.first.observe(&mut self.choices, now, sample_delay);
         let second = self
             .second
@@ -857,6 +865,18 @@ impl SubtitleMemory {
 impl Rules {
     /// A step of the delay looks once itself. With two polls after it no key is held any more.
     const RESTS: u32 = 3;
+
+    /// By then the engine has the second subtitle, or has refused it.
+    const ANSWERS: u32 = 20;
+
+    fn other(&self, now: &Playing) -> Option<i64> {
+        self.second_asked.map_or(now.other, |(id, _)| id)
+    }
+
+    /// Whose delay the engine has: that of the first one, and without it that of the second.
+    fn leading(&self, now: &Playing) -> Option<i64> {
+        now.selected.or(self.other(now))
+    }
 
     fn wish(&self) -> Option<&Wish> {
         self.playback.as_ref().map(|it| &it.wish)
@@ -900,6 +920,10 @@ impl Rules {
                 track.file.is_none(),
                 playback.own_rank,
             ),
+        };
+        self.take_over_delays(choices, last);
+        let Some(playback) = &self.playback else {
+            return;
         };
         // No engine will tell that it has it.
         if let Some(film) = last.film.key().filter(|_| !playback.cleared)
@@ -947,6 +971,17 @@ impl Rules {
 
     /// Read the delays of the film as soon as it is known whose they are.
     fn read_delays(&mut self, choices: &mut SubtitleChoices, now: &Playing) {
+        let is_read = |it: &Playback| it.delays.kept.is_some();
+        if !self.playback.as_ref().is_some_and(is_read) {
+            self.take_over_delays(choices, now);
+        }
+    }
+
+    /// What is in the file. An older player can also have moved the one delay that it knows while the
+    /// film is open here. What is written next says whose that one is, so it goes to its subtitle
+    /// before.
+    fn take_over_delays(&mut self, choices: &mut SubtitleChoices, now: &Playing) {
+        let leading = self.leading(now);
         let Some(playback) = self
             .playback
             .as_mut()
@@ -957,9 +992,6 @@ impl Rules {
         let Some(film) = now.film.key().filter(|_| !playback.cleared) else {
             return;
         };
-        if playback.delays.kept.is_some() {
-            return;
-        }
         let choice = choices.choice(film).unwrap_or_default();
         #[cfg(test)]
         if let Some(meanwhile) = AFTER_READ.take() {
@@ -971,23 +1003,38 @@ impl Rules {
             delay: choice.delay,
             delay_of: choice.delay_of,
         };
+        if playback.delays.kept.is_some() && !stored.is_of_older_player() {
+            return;
+        }
         let subtitles = now.subtitles();
+        let delay = stored.delay;
         let kept = SubtitleDelays::from_stored(stored, &was_on, &subtitles);
+        let owner = match &was_on {
+            WasOn::Track(track) => Some(track),
+            WasOn::Unknown | WasOn::Gone => None,
+        };
         // An older player has written the one delay. It is told whose that is, also for the
         // case that something else is written first.
-        let placed = kept.since(&choice.delays.unwrap_or_default());
+        let placed = kept.since(&choice.delays.unwrap_or_default(), owner);
         // That is as old as the entry, so a history that was cleared since stays so.
         if !placed.is_empty()
             && let Some(used) = choice.used
         {
-            let on = match &was_on {
-                WasOn::Track(track) => Some(track),
-                WasOn::Unknown | WasOn::Gone => None,
-            };
-            let on = on_of(&kept, on, &subtitles);
+            let on = on_of(&kept, owner, &subtitles);
             choices.keep_delays(film, placed, Some(on), used);
         }
-        playback.delays.kept = Some(kept);
+        let Some(known) = &mut playback.delays.kept else {
+            playback.delays.kept = Some(kept);
+            return;
+        };
+        if was_on != WasOn::Gone {
+            known.moved(owner, delay, &subtitles);
+            // What is on here keeps the delay that the viewer sees.
+            let on = leading.and_then(|id| now.subtitle(id));
+            if owner.is_some() && owner != on.as_ref() {
+                playback.delays.now.moved(owner, delay, &subtitles);
+            }
+        }
     }
 
     /// Another subtitle is on, or none: the engine gets the delay of that one.
@@ -997,6 +1044,7 @@ impl Rules {
         now: &Playing,
         actions: &mut Vec<Action>,
     ) {
+        let on = self.leading(now);
         let Some(playback) = self
             .playback
             .as_mut()
@@ -1004,7 +1052,6 @@ impl Rules {
         else {
             return;
         };
-        let on = now.leading();
         if on.is_some() && now.track(on).is_none() {
             return;
         }
@@ -1062,9 +1109,10 @@ impl Rules {
         kept.moved(of.as_ref(), asked.delay, &subtitles);
         let waiting = self.moved.take();
         let mut delays = waiting.map(|it| it.delays).unwrap_or_default();
-        for (name, mut moved) in kept.since(&before) {
+        for (name, mut moved) in kept.since(&before, of.as_ref()) {
             if let Some(waiting) = delays.get(&name) {
                 moved.before = waiting.before;
+                moved.is_own |= waiting.is_own;
             }
             delays.insert(name, moved);
         }
@@ -1108,7 +1156,7 @@ impl Rules {
         }
         // What waits is older, and so is what it says of the subtitle that is on.
         self.write_delay(choices);
-        let on = id.or(now.other);
+        let on = id.or(self.other(now));
         let track = on.and_then(|id| now.subtitle(id));
         self.turned_on(choices, now, track.as_ref(), track.as_ref());
     }
@@ -1136,7 +1184,7 @@ impl Rules {
         if let Some(owner) = owner {
             kept.turned_on(owner, &subtitles);
         }
-        let changes = kept.since(&before);
+        let changes = kept.since(&before, owner);
         let is_added = on.is_some_and(Subtitle::is_added);
         let on = (!is_added).then(|| on_of(kept, on, &subtitles));
         choices.keep_delays(film, changes, on, time());
@@ -1161,9 +1209,10 @@ impl Rules {
         self.begin(choices, now);
         self.read_delays(choices, now);
         self.leaves(choices, now, &request);
+        let other = self.other(now);
         let playback = self.begin(choices, now);
         if request == Request::Delay {
-            let of = playback.delays_go_to(now);
+            let of = playback.delays_go_to(now, other);
             playback.delays.given = now.asked_delay;
             if let Some(of) = &of {
                 let delays = &mut playback.delays;
@@ -1476,6 +1525,14 @@ impl Rules {
             Some(Request::File(path)) => now.selected_file() == Some(path),
             Some(Request::Second(_) | Request::Delay) | None => false,
         };
+        let has_delay = |it: &AskedDelay| (now.delay - it.delay).abs() < SAME;
+        if taken || playback.owed || playback.asked_delay.as_ref().is_some_and(has_delay) {
+            self.take_over_delays(choices, now);
+        }
+        let leading = self.leading(now);
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
         if taken {
             playback.asked = None;
             playback.owed = false;
@@ -1498,7 +1555,7 @@ impl Rules {
             if is_kept {
                 self.chosen(choices, now, now.selected);
             } else if self.place == Place::First
-                && let Some(track) = now.leading().and_then(|id| now.subtitle(id))
+                && let Some(track) = leading.and_then(|id| now.subtitle(id))
             {
                 playback.delays.now.turned_on(&track, &now.subtitles());
             }
@@ -1522,7 +1579,7 @@ impl Rules {
         if playback.asked.is_none()
             && let Some(asked) = playback.asked_delay.as_mut().filter(|it| it.of.is_none())
         {
-            let track = now.leading().and_then(|id| now.subtitle(id));
+            let track = leading.and_then(|id| now.subtitle(id));
             let delays = &mut playback.delays;
             delays.moves(track.as_ref(), asked.delay, &now.subtitles());
             asked.of = Some(track);
@@ -1578,21 +1635,22 @@ fn on_of(delays: &SubtitleDelays, on: Option<&Subtitle>, subtitles: &[Subtitle])
 impl Playback {
     /// The subtitle that the viewer moves now. It can be one that was just asked for and is not on
     /// yet. None: the engine has not told of it.
-    fn delays_go_to(&self, now: &Playing) -> Option<Option<Subtitle>> {
+    fn delays_go_to(&self, now: &Playing, other: Option<i64>) -> Option<Option<Subtitle>> {
+        let leading = now.selected.or(other);
         let of = |id: Option<i64>| match id {
             Some(id) => now.subtitle(id).map(Some),
             None => Some(None),
         };
         match &self.asked {
-            Some(Request::Track(id)) => of(id.or(now.other)),
+            Some(Request::Track(id)) => of(id.or(other)),
             Some(Request::File(file)) => {
                 let mut tracks = now.tracks.iter();
                 let track = tracks.find(|it| it.file.as_deref() == Some(file))?;
                 now.subtitle(track.id).map(Some)
             }
             _ => match &self.delays.on {
-                Some((id, track)) if *id == now.leading() => Some(track.clone()),
-                _ => of(now.leading()),
+                Some((id, track)) if *id == leading => Some(track.clone()),
+                _ => of(leading),
             },
         }
     }

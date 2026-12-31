@@ -997,6 +997,38 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     assert!(!another.forwarded().contains(&primary_command(Some(9))));
 }
 
+/// #1880. The subtitle was moved in an earlier opening and is off in this one.
+#[test]
+fn replay_from_off_knows_the_delay_from_before() {
+    let dir = unique_temp_dir("okp-session-replay-kept");
+    let path = dir.path().join("movie.he.srt");
+    fs::write(&path, "1\n00:00:15,000 --> 00:00:17,500\nשלום\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let source = "/media/test.mkv";
+    let track = |on| vec![mpv_sub(9, "he", "subrip", true, path.to_str(), on)];
+    load_file(&session, &handle, source, track(true));
+    session.dispatch(&Command::SetSubtitleDelay { seconds: 1.0 });
+    session.dispatch(&primary_command(None));
+    handle.publish(|obs| obs.tracks[0].selected = false, vec![]);
+    load_file(&session, &handle, "/media/Other.mkv", vec![]);
+    load_file(&session, &handle, source, track(false));
+    handle.publish(|obs| obs.playback.time_pos = Some(17.0), vec![]);
+    let before = handle.forwarded().len();
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {}),
+        SubtitleActionResult::Done { .. }
+    ));
+    let seek = Command::Seek {
+        seconds: 15.65,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    };
+    assert_eq!(
+        &handle.forwarded()[before..],
+        &[primary_command(Some(9)), seek]
+    );
+}
+
 #[test]
 fn replay_of_a_paused_embedded_track_waits_for_the_seek_and_restores_pause() {
     let dir = unique_temp_dir("okp-session-replay-paused");

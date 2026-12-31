@@ -9779,9 +9779,19 @@ impl State {
         (tracks.collect(), [first, second])
     }
 
+    /// The delay that a subtitle will have when it comes on. That of a film of a server is known only
+    /// from when it was on in this opening: its rules are not here.
+    fn delay_of_subtitle(&mut self, id: i64) -> f64 {
+        if self.has_file_delays() {
+            return self.with_file_delays(|rules, shown| rules.delay_of(id, shown));
+        }
+        self.shown_delays.1.get(&id).copied().unwrap_or_default()
+    }
+
     fn note_shown_delay(&mut self) {
         let snapshot = self.machine.machine().snapshot();
-        if !is_loaded(snapshot.status) {
+        // Those of a file are asked of their rules.
+        if !is_loaded(snapshot.status) || self.has_file_delays() {
             return;
         }
         let delay = self.tracks.delay(snapshot.subtitle_delay);

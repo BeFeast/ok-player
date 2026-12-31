@@ -16,7 +16,7 @@
 //! choice for the same film stays, and so does a cleared history. The lock file says when that was.
 
 use super::subtitle_memory::OpenTrack;
-use crate::subtitle_delays::Moved;
+use crate::subtitle_delays::{Moved, is_alike};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
@@ -219,14 +219,23 @@ impl Change {
             pick: self.pick.clone().filter(|(_, at)| *at >= latest),
             second: self.second.clone().filter(|(_, at)| *at >= latest),
             delays: {
-                // Another player has written for the film since, but not for this subtitle.
+                // Another player has written for the film since, but not for this subtitle. No delay
+                // is as good as 0, which can stand there for the sake of another one.
                 let is_as_before = |name: &str, moved: &Moved| {
                     let entry = entry.map(|entry| entry["delays"][name].as_f64());
-                    entry.is_some_and(|it| is_same(it, moved.before))
+                    let before = moved.before.unwrap_or_default();
+                    entry.is_some_and(|it| is_same(it, before))
                 };
+                // That one is there for the first time.
+                let is_new = entry.is_none_or(|entry| entry["delays"].is_null());
                 let cleared = cleared.filter(|it| *it <= now).unwrap_or(f64::MIN);
                 let delays = self.delays.iter().filter(|(name, (moved, at))| {
-                    *at >= latest || *at >= cleared && is_as_before(name, moved)
+                    let is_untouched = is_as_before(name, moved);
+                    if moved.is_own {
+                        *at >= latest || *at >= cleared && is_untouched
+                    } else {
+                        *at >= cleared && (is_untouched || is_new && *at >= latest)
+                    }
                 });
                 delays.map(|(name, it)| (name.clone(), *it)).collect()
             },
@@ -259,11 +268,13 @@ impl Change {
         let of = entry["delayOf"].as_str().map(str::to_owned);
         let of = of.filter(|of| {
             let own = entry["delays"][of].as_f64().unwrap_or_default();
-            is_same(entry["delay"].as_f64(), Some(own))
+            is_same(entry["delay"].as_f64(), own)
         });
         if let Some(delays) = entry["delays"].as_object_mut() {
             for (name, (moved, _)) in &self.delays {
                 match moved.now {
+                    // It is there for the sake of the one that was moved.
+                    Some(_) if !moved.is_own && delays.contains_key(name) => None,
                     Some(delay) => delays.insert(name.clone(), delay.into()),
                     None => delays.remove(name),
                 };
@@ -274,7 +285,7 @@ impl Change {
                 let Some(out) = names.find(|it| !self.delays.contains_key(*it)).cloned() else {
                     break;
                 };
-                delays.remove(&out);
+                delays.retain(|it, _| !is_alike(it, &out) || self.delays.contains_key(it));
             }
         }
         match self.on.as_ref().map(|(on, _)| on) {
@@ -307,11 +318,8 @@ impl Change {
 }
 
 /// JSON gives a number back but for its last bit.
-fn is_same(one: Option<f64>, other: Option<f64>) -> bool {
-    match (one, other) {
-        (Some(one), Some(other)) => (one - other).abs() < 1e-6,
-        (one, other) => one.is_none() && other.is_none(),
-    }
+fn is_same(one: Option<f64>, other: f64) -> bool {
+    (one.unwrap_or_default() - other).abs() < 1e-6
 }
 
 /// As Swift counts it.
@@ -415,6 +423,7 @@ impl SubtitleChoices {
         for (name, mut moved) in delays {
             if let Some((waiting, _)) = change.delays.get(&name) {
                 moved.before = waiting.before;
+                moved.is_own |= waiting.is_own;
             }
             change.delays.insert(name, (moved, at));
         }

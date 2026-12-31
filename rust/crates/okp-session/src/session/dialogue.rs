@@ -215,13 +215,11 @@ impl State {
         });
         let temporary_track = track.map(|t| t.id).filter(|_| primary.is_none());
         // One that was off comes on with a delay of its own.
-        let delay = match temporary_track {
-            Some(id) => self.shown_delays.1.get(&id).copied().unwrap_or_default(),
-            None => self.tracks.delay(snapshot.subtitle_delay),
-        };
+        let has_captions = track.is_some() || secondary.is_some();
+        let delay = self.tracks.delay(snapshot.subtitle_delay);
+        let delay = temporary_track.map_or(delay, |id| self.delay_of_subtitle(id));
         let plan = dialogue_replay(index.as_ref(), origin, delay, paused)
             .ok_or_else(|| unavailable("Play a little more before replaying."))?;
-        let has_captions = track.is_some() || secondary.is_some();
         if let Some(id) = temporary_track {
             // Don't route a temporary selection through the user's settings or history.
             engine

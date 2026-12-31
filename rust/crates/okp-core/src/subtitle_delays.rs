@@ -95,6 +95,20 @@ pub struct Stored {
     pub delay_of: Option<String>,
 }
 
+impl Stored {
+    /// An older player has written `delay` since. It does not touch the others.
+    #[must_use]
+    pub fn is_of_older_player(&self) -> bool {
+        let delay = clean(self.delay);
+        let Some(of) = &self.delay_of else {
+            return self.delays.is_none() && delay != 0.0;
+        };
+        let own = self.delays.as_ref().and_then(|it| it.get(of));
+        // JSON gives a number back but for its last bit.
+        (own.copied().unwrap_or_default() - delay).abs() >= 1e-6
+    }
+}
+
 /// What the viewer had on when an older player wrote the entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WasOn {
@@ -110,6 +124,13 @@ pub enum WasOn {
 pub struct Moved {
     pub before: Option<f64>,
     pub now: Option<f64>,
+    /// The viewer moved this one. Otherwise it only stands beside that, as one of the same kind.
+    pub is_own: bool,
+}
+
+/// Whether two names are of one language and kind.
+pub(crate) fn is_alike(one: &str, other: &str) -> bool {
+    one == other || likeness(one).is_some() && likeness(one) == likeness(other)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,20 +144,14 @@ impl SubtitleDelays {
     #[must_use]
     pub fn from_stored(stored: Stored, was_on: &WasOn, present: &[Subtitle]) -> Self {
         let delay = clean(stored.delay);
-        let is_new = stored.delays.is_some();
-        let delays = stored.delays.unwrap_or_default();
-        let known = stored.delay_of.as_ref();
-        let known = known.map(|name| delays.get(name).copied().unwrap_or_default());
+        let is_of_older = stored.is_of_older_player();
+        let waits = stored.delay_of.is_none() && delay != 0.0;
+        let delays = stored.delays.unwrap_or_default().into_iter();
         let mut all = Self {
-            delays: delays.into_iter().filter(|it| it.1.is_finite()).collect(),
-            unplaced: None,
+            delays: delays.filter(|it| it.1.is_finite()).collect(),
+            unplaced: Some(delay).filter(|_| waits && !is_of_older),
         };
-        // JSON gives a number back but for its last bit.
-        let agrees = match known {
-            Some(known) => (known - delay).abs() < 1e-6,
-            None => is_new && delay == 0.0,
-        };
-        if !agrees {
+        if is_of_older {
             match was_on {
                 WasOn::Track(track) => all.set(track, delay, present),
                 WasOn::Unknown => all.unplaced = Some(delay).filter(|it| *it != 0.0),
@@ -159,14 +174,20 @@ impl SubtitleDelays {
         }
     }
 
-    /// What was changed since `before`.
+    /// What was changed since `before`, when the viewer moved `own`.
     #[must_use]
-    pub fn since(&self, before: &BTreeMap<String, f64>) -> BTreeMap<String, Moved> {
+    pub fn since(
+        &self,
+        before: &BTreeMap<String, f64>,
+        own: Option<&Subtitle>,
+    ) -> BTreeMap<String, Moved> {
+        let own = own.map(Subtitle::name);
         let names = before.keys().chain(self.delays.keys());
         let moved = names.map(|name| {
             let moved = Moved {
                 before: before.get(name).copied(),
                 now: self.delays.get(name).copied(),
+                is_own: own.as_ref() == Some(name),
             };
             (name.clone(), moved)
         });
@@ -220,34 +241,34 @@ impl SubtitleDelays {
         if known != now {
             self.delays.retain(|it, _| !known.contains(it));
         }
-        let has_twins = now.len() > 1;
+        if now.len() == 1 && delay == 0.0 {
+            self.delays.remove(&name);
+            return;
+        }
+        self.make_room(&now, present);
         for name in now {
-            self.make_room(present);
             self.delays.entry(name).or_insert(0.0);
         }
-        self.delays.insert(name.clone(), delay);
-        let (alike, _) = self.alike(&name, present);
-        let is_moved = |name: &String| self.delays.get(name).is_some_and(|it| *it != 0.0);
-        if !(has_twins && alike.iter().any(is_moved)) && delay == 0.0 {
-            self.delays.retain(|it, _| !alike.contains(it));
-        }
+        self.delays.insert(name, delay);
     }
 
-    fn make_room(&mut self, present: &[Subtitle]) {
-        while self.delays.len() >= LIMIT {
+    /// Those of a kind go together: what is left of them would say nothing.
+    fn make_room(&mut self, comes: &BTreeSet<String>, present: &[Subtitle]) {
+        let new = comes.iter().filter(|it| !self.delays.contains_key(*it));
+        let new = new.count();
+        while self.delays.len() + new > LIMIT {
             let is_gone = |name: &&String| !present.iter().any(|it| it.name() == **name);
-            let mut names = self.delays.keys();
-            let out = names.find(is_gone).or_else(|| self.delays.keys().next());
+            let others = || self.delays.keys().filter(|it| !comes.contains(*it));
+            let out = others().find(is_gone).or_else(|| others().next());
             let Some(out) = out.cloned() else { break };
-            self.delays.remove(&out);
+            self.delays.retain(|it, _| !is_alike(it, &out));
         }
     }
 
     /// The names of the tracks like this one, itself among them: those that are written down, and
     /// those that the film has now. A file is like no other.
     fn alike(&self, name: &str, present: &[Subtitle]) -> (BTreeSet<String>, BTreeSet<String>) {
-        let like = likeness(name);
-        let is_like = |other: &String| other == name || like.is_some() && likeness(other) == like;
+        let is_like = |other: &String| is_alike(name, other);
         let known = self.delays.keys().filter(|it| is_like(it)).cloned();
         let now = present.iter().map(Subtitle::name).filter(is_like);
         (known.collect(), now.chain([name.to_owned()]).collect())
@@ -461,7 +482,31 @@ mod tests {
         let more = [film[0].clone(), film[1].clone(), server(5, "eng", 0)];
         assert_eq!(delays.get(&film[1], &more), 0.0);
         delays.set(&film[1], 0.0, &film);
-        assert_eq!(delays, SubtitleDelays::default(), "nothing is left of it");
+        assert_eq!(delays.get(&film[1], &film), 0.0);
+    }
+
+    #[test]
+    fn at_the_limit_a_known_one_is_moved_and_no_other_goes() {
+        let film: Vec<_> = (0..LIMIT as i32 / 2)
+            .flat_map(|it| [it, it + 100].map(|index| server(index, &format!("l{it}"), 0)))
+            .collect();
+        let mut delays = SubtitleDelays::default();
+        for (track, delay) in film.iter().zip(1..) {
+            delays.set(track, f64::from(delay), &film);
+        }
+        assert_eq!(delays.by_name().len(), LIMIT);
+        for delay in [50.0, 0.0] {
+            delays.set(&film[LIMIT - 1], delay, &film);
+            for (track, delay) in film[..LIMIT - 1].iter().zip(1..) {
+                assert_eq!(delays.get(track, &film), f64::from(delay));
+            }
+            assert_eq!(delays.get(&film[LIMIT - 1], &film), delay);
+        }
+        // One more takes the place of a pair and not of half of one.
+        let mut more = film.clone();
+        more.push(server(500, "new", 0));
+        delays.set(&more[LIMIT], 1.0, &more);
+        assert_eq!(delays.by_name().len(), LIMIT - 1);
     }
 
     #[test]
