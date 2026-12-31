@@ -1445,10 +1445,12 @@ def media_information_fixtures(ffmpeg, video, provenance):
 
 
 def track_fixtures(ffmpeg, video, provenance):
-    # Saturated bars keep neutral-white subtitle glyphs independently measurable.
+    # Saturated bars keep neutral-white subtitle glyphs independently measurable. They follow the colour
+    # wheel: where two of them meet the picture mixes them, and yellow beside blue gave a line that was
+    # nearly white (#1938).
     bars = ",".join(f"drawbox=x={320 * column}:y=0:w=320:h=1080:color={color}:t=fill"
-                    for column, color in enumerate(("0xff1900", "0x00da00", "0xffeb00", "0x1414f8",
-                                                    "0xff00ff", "0x00deec")))
+                    for column, color in enumerate(("0xff1900", "0xffeb00", "0x00da00", "0x00deec",
+                                                    "0x1414f8", "0xff00ff")))
     sources = ["-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r=24:d=18,{bars}"]
     subtitles = []
     for name, text in (("embedded-en", "EMBEDDED EN line one"), ("embedded-ru", "RU"),
