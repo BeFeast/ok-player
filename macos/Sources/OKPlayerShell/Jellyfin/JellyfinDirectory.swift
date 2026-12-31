@@ -45,6 +45,8 @@ final class JellyfinDirectory {
     private var seen: Set<String> = []
     private(set) var files: [String: [JellyfinTitle]] = [:]
 
+    var reloadFolder = false
+
     // Retry only the unchecked sets of this page. The ordinary cursor keeps advancing.
     private(set) var missingPages: [Int: String] = [:]
 
@@ -177,7 +179,7 @@ final class JellyfinDirectory {
 
     /// Start again from the first server page in another order. Pages already
     /// requested for the old order are dropped when they arrive.
-    func restart(_ sort: JellyfinSort) {
+    func restart(_ sort: JellyfinSort?) {
         for node in entries where retained[node.id] == nil { retained[node.id] = node }
         self.sort = sort
         generation += 1
@@ -185,6 +187,7 @@ final class JellyfinDirectory {
         seen = []
         files = [:]
         missingPages.removeAll()
+        reloadFolder = false
         nextOffset = 0
         loading = false
         error = nil

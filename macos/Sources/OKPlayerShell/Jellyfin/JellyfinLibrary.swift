@@ -115,6 +115,7 @@ struct JellyfinReply: Decodable {
     /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
     var folders: String?
     var missing: String?
+    var reloadFolder: Bool?
     var again: Double?
     /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
     var hiddenSet: Int?
@@ -1672,6 +1673,11 @@ final class JellyfinLibrary {
             grid?.holds(page.node) == true
         guard directory === page || grid === page || album else { return }
         if let retry, page.missingPages[retry] == nil { return }
+        if retry != nil, page.reloadFolder, !page.loading {
+            page.restart(page.sort)
+            fetchChildren(page, in: root)
+            return
+        }
         fetchChildren(page, in: root, retry: retry)
     }
 
@@ -1756,6 +1762,7 @@ final class JellyfinLibrary {
                 finishAlbumPage(page)
                 return
             }
+            if reply.reloadFolder == true { page.reloadFolder = true }
             page.showPage(entries, offset: offset, retry: retry != nil, missing: reply.missing)
             if retry != nil { return }
             page.nextOffset = reply.nextOffset

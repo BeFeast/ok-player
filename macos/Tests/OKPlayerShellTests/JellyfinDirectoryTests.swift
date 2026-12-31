@@ -35,10 +35,10 @@ final class JellyfinDirectoryTests: XCTestCase {
         return try JSONDecoder().decode(JellyfinNode.self, from: JSONSerialization.data(withJSONObject: row))
     }
 
-    private func film() throws -> JellyfinNode {
+    private func film(grouped: Bool = false) throws -> JellyfinNode {
         let json = """
         {"id":"film","title":"Sea","kind":"Movie","folder":false,"video":{
-            "id":"film","title":"Sea","kind":"Movie","duration":600,"position":0,"progress":0,"artwork":false}}
+            "id":"film","title":"Sea","kind":"Movie","movieKey":\(grouped ? "\"sea\"" : "null"),"duration":600,"position":0,"progress":0,"artwork":false}}
         """
         return try JSONDecoder().decode(JellyfinNode.self, from: Data(json.utf8))
     }
@@ -73,6 +73,24 @@ final class JellyfinDirectoryTests: XCTestCase {
         library.openLibrary(try login())
         try deliver(JellyfinReply(entries: [try folder("below", title: "Seaside"), try film()]))
         return try XCTUnwrap(library.directory)
+    }
+
+    func testReloadRebuildsMovieFilesFromTheFirstPage() throws {
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: [try folder("below")], nextOffset: 36))
+        let page = try XCTUnwrap(library.directory)
+        library.loadMore(page)
+        try deliver(JellyfinReply(entries: [], missing: "Unchecked", reloadFolder: true))
+        library.loadMore(page, retry: 36)
+        XCTAssertEqual(requests.last?["offset"] as? Int, 0)
+        XCTAssertNil(requests.last?["retry"])
+        try deliver(JellyfinReply(entries: [try film(grouped: true)]))
+        let video = try XCTUnwrap(page.entries.first?.video)
+        XCTAssertEqual(page.files(of: video), [video])
+        XCTAssertFalse(page.reloadFolder)
+        XCTAssertTrue(page.missingPages.isEmpty)
+        library.selectVideo(try XCTUnwrap(page.entries.first))
+        XCTAssertEqual(library.selection?.id, "film")
     }
 
     func testRetryAddsOnlyRecoveredCollectionsWithoutRestoringWithdrawnRows() throws {
