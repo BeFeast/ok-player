@@ -46,6 +46,7 @@ impl Drop for Permit<'_> {
 
 #[derive(PartialEq)]
 struct Version {
+    source: Option<String>,
     kind: &'static str,
     tag: Option<String>,
     photo: bool,
@@ -67,6 +68,9 @@ impl Version {
         };
         let field = if wide { "backdropTag" } else { "artworkTag" };
         Self {
+            source: row
+                .and_then(|r| r["coverSource"].as_str())
+                .map(str::to_owned),
             kind,
             tag: row.and_then(|r| r[field].as_str()).map(str::to_owned),
             photo: row.is_some_and(|r| r["kind"] == "Photo"),
@@ -143,7 +147,8 @@ impl Picture {
         if let Some(bytes) = path.as_deref().and_then(posters::read) {
             return Some(Download { bytes, write: None });
         }
-        let bytes = download_artwork(&self.server, &self.id, self.version.kind, self.wide).ok()?;
+        let source = self.version.source.as_deref().unwrap_or(&self.id);
+        let bytes = download_artwork(&self.server, source, self.version.kind, self.wide).ok()?;
         Some(Download { bytes, write: path })
     }
 }
