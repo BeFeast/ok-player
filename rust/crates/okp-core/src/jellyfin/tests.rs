@@ -9,6 +9,7 @@ mod focus;
 mod hidden_folders;
 mod identity;
 mod libraries;
+mod live_parts;
 mod music;
 mod playlists;
 mod resume;
