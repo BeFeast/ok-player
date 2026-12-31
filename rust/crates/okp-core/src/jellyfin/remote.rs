@@ -77,10 +77,22 @@ pub(crate) struct RemoteLibraries {
     pub(crate) others: Vec<Value>,
 }
 
+/// What a phone or a window is told of the sets that could not be checked.
+pub(crate) fn collections_missing(count: usize) -> String {
+    if count == 1 {
+        "Could not check 1 collection. Try again.".to_owned()
+    } else {
+        format!("Could not check {count} collections. Try again.")
+    }
+}
+
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
     pub(crate) missing: Option<String>,
+    /// How many sets were left out of this page, so a phone answer that read
+    /// on to another page can add them up instead of dropping the first.
+    pub(crate) missing_count: usize,
 }
 
 impl Jellyfin {
@@ -97,6 +109,7 @@ impl Jellyfin {
                     rows: Vec::new(),
                     next: None,
                     missing: None,
+                    missing_count: 0,
                 });
             }
             // A row over the main films and the shows. Films of other libraries
@@ -330,6 +343,7 @@ impl Jellyfin {
             Ok(RemotePage {
                 rows: entries,
                 missing,
+                missing_count: reply["missingCount"].as_u64().unwrap_or(0) as usize,
                 next: reply["nextOffset"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok()),
@@ -432,6 +446,7 @@ impl Jellyfin {
             rows,
             next,
             missing: None,
+            missing_count: 0,
         })
     }
 

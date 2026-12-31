@@ -2,7 +2,7 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage};
+use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage, collections_missing};
 use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
@@ -447,15 +447,25 @@ impl RemoteCatalogue {
         let offset = offset(cursor)?;
         // Photos count towards a page and are not offered. A phone takes a page without any item for
         // the end of the list, so the next one is read for it.
+        let mut missing_count = 0usize;
+        let mut missing_text: Option<String> = None;
         let page = in_turn(TURN, || {
             let mut page =
                 self.jellyfin(host, |client| client.remote_children(root, parent, offset))?;
+            missing_count += page.missing_count;
+            if page.missing.is_some() {
+                missing_text = page.missing.clone();
+            }
             for _ in 0..MAX_PAGES_WITHOUT_ITEMS {
                 let Some(next) = page.next else { break };
                 if turn_is_over() || page.rows.iter().any(is_offered) {
                     break;
                 }
                 page = self.jellyfin(host, |client| client.remote_children(root, parent, next))?;
+                missing_count += page.missing_count;
+                if page.missing.is_some() {
+                    missing_text = page.missing.clone();
+                }
             }
             Ok::<_, ApiError>(page)
         })?;
@@ -475,7 +485,9 @@ impl RemoteCatalogue {
             .collect();
         let layout = if episodes { "videos" } else { "posters" };
         let mut answer = self.page(title, layout, items, page.next.map(|next| next.to_string()));
-        if let Some(why) = page.missing {
+        if missing_count > 0 {
+            answer["missing"] = collections_missing(missing_count).into();
+        } else if let Some(why) = missing_text {
             answer["missing"] = why.into();
         }
         Ok(answer)
