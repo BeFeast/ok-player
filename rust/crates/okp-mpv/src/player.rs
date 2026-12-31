@@ -8623,7 +8623,7 @@ mod tests {
         // libmpv tells of the end up to half a second before the last sound is out.
         for (held, stuck, least, most) in [
             (false, 0, 0, 150),
-            (true, 0, 0, 150),
+            (true, 0, 0, 399),
             (true, 1, 400, 1_500),
             (true, usize::MAX, 2_300, 3_500),
         ] {

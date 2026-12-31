@@ -90,6 +90,13 @@ fn an_address_ends_while_the_server_is_silent_and_the_last_place_is_saved() {
         };
         let mut film = DirectStream::open(stream.as_str().unwrap()).unwrap();
         assert_eq!(film.read_chunk(2).unwrap(), [7, 7]);
+        // Let the single-threaded server finish writing the block before it accepts history.
+        let mut offset = 2;
+        while offset < 1_048_576 {
+            let chunk = film.read_chunk(1_048_576 - offset).unwrap();
+            assert!(!chunk.is_empty());
+            offset += chunk.len();
+        }
         let reads = begins(&client, json!({"action":"history"}));
         server.asked.recv_timeout(SERVER_WAIT).unwrap();
         if leaves {
