@@ -17,7 +17,8 @@ available build. Automatic checks run at launch, every 28 minutes, and on activa
 with a five-minute throttle. **Install & Relaunch** verifies and stages the package
 beside the managed AppImage. It waits for the player to exit, advances the current
 link, then checks that the expected build reports startup. An unconfirmed startup
-restores and reopens the previous build.
+restores and reopens the previous build. When the offered build, or a newer one, was
+installed while the player stayed open, the button downloads nothing and opens that build.
 
 For a manual update with the player closed, run `ok-player --update beta` or
 `ok-player --update stable`. Both routes share the install lock and verify the

@@ -115,6 +115,7 @@ enum Snapshots {
                       title: String? = nil, chapters: Int = 0, buffering: Bool = false) -> SessionSnapshot {
         var snapshot = SessionSnapshot()
         snapshot.status = status
+        snapshot.presented = status == .playing || status == .paused
         snapshot.source = MediaSource(kind: kind, location: path)
         snapshot.timePos = time
         snapshot.duration = duration

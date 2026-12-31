@@ -1077,12 +1077,105 @@ impl Segment {
         plain(&kept)
     }
 
+    /// Map source slots to byte ranges in the normalized paragraph. Unmapped
+    /// source words disappear, while gaps in the paragraph remain untimed.
+    fn edited_ranges(
+        source: &[SpokenWord],
+        speech: &str,
+    ) -> Option<Vec<Option<std::ops::Range<usize>>>> {
+        let original: Vec<_> = source
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.kind.as_deref() != Some("audio_event"))
+            .map(|(i, w)| (i, w.text.trim()))
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        // plain() separates tokens with exactly one ASCII space.
+        let mut offset = 0;
+        let tokens: Vec<_> = speech
+            .split_whitespace()
+            .map(|token| {
+                let start = offset;
+                offset += token.len() + 1;
+                (token, start..start + token.len())
+            })
+            .collect();
+        if original.is_empty()
+            || tokens.is_empty()
+            || original
+                .iter()
+                .any(|(_, t)| t.contains(char::is_whitespace))
+        {
+            return None;
+        }
+
+        // Limit the quadratic work to the edited span, even in long paragraphs.
+        let mut ranges = vec![None; source.len()];
+        let mut left = 0;
+        let (mut right, mut tail) = (original.len(), tokens.len());
+        let longest = right.max(tail);
+        while left < right.min(tail) && original[left].1 == tokens[left].0 {
+            ranges[original[left].0] = Some(tokens[left].1.clone());
+            left += 1;
+        }
+        while left < right.min(tail) && original[right - 1].1 == tokens[tail - 1].0 {
+            right -= 1;
+            tail -= 1;
+            ranges[original[right].0] = Some(tokens[tail].1.clone());
+        }
+        let matched = left + original.len() - right;
+        let original = &original[left..right];
+        let tokens = &tokens[left..tail];
+        let (n, m) = (original.len(), tokens.len());
+        if n == 0 || m == 0 {
+            return (matched * 2 >= longest).then_some(ranges);
+        }
+        let width = m + 1;
+        let cells = (n + 1).checked_mul(width)?;
+        if cells > 1_000_000 {
+            return None;
+        }
+        let mut lengths = vec![0usize; cells];
+        for (i, &(_, word)) in original.iter().enumerate() {
+            for (j, (token, _)) in tokens.iter().enumerate() {
+                let k = i * width + j;
+                lengths[k + width + 1] = if word == *token {
+                    lengths[k] + 1
+                } else {
+                    lengths[k + 1].max(lengths[k + width])
+                };
+            }
+        }
+        // A few coincidental matches cannot anchor a rewritten paragraph.
+        if (matched + lengths[cells - 1]) * 2 < longest {
+            return None;
+        }
+
+        let (mut i, mut j) = (n, m);
+        while i > 0 && j > 0 {
+            let k = i * width + j;
+            let (index, word) = original[i - 1];
+            let (token, range) = &tokens[j - 1];
+            // Prefer a substitution when it preserves all remaining matches.
+            if word == *token || lengths[k] == lengths[k - width - 1] {
+                ranges[index] = Some(range.clone());
+                i -= 1;
+            } else if lengths[k] == lengths[k - width] {
+                i -= 1;
+                continue;
+            }
+            j -= 1;
+        }
+        Some(ranges)
+    }
+
     /// Align against speech only. Some providers leave untimed words out of
     /// the list, and an event may be absent from the paragraph altogether.
     fn timed_words(&self, speech: &str, offset: f64, prev_char: Option<char>) -> Vec<TimedWord> {
         let Some(source) = self.words.as_ref().filter(|words| !words.is_empty()) else {
             return Vec::new();
         };
+        let edits = Self::edited_ranges(source, speech);
         let mut rest = speech;
         let mut words = Vec::new();
         let speaker = self.speaker_id().map(str::to_owned);
@@ -1098,7 +1191,7 @@ impl Segment {
                 }
             }
         };
-        for word in source {
+        for (index, word) in source.iter().enumerate() {
             if word.kind.as_deref() == Some("audio_event") {
                 words.push(TimedWord {
                     kind: TokenKind::Event,
@@ -1106,13 +1199,25 @@ impl Segment {
                 });
                 continue;
             }
-            let text = plain(&word.text);
-            if text.is_empty() {
-                continue;
-            }
-            let Some((gap, tail)) = rest.split_once(&text) else {
-                // Mismatched or reordered tokens cannot safely supply times.
-                return Vec::new();
+            let (text, gap, tail) = if let Some(ranges) = &edits {
+                let Some(range) = &ranges[index] else {
+                    continue;
+                };
+                let consumed = speech.len() - rest.len();
+                (
+                    speech[range.clone()].to_owned(),
+                    &speech[consumed..range.start],
+                    &speech[range.end..],
+                )
+            } else {
+                let text = plain(&word.text);
+                if text.is_empty() {
+                    continue;
+                }
+                let Some((gap, tail)) = rest.split_once(&text) else {
+                    return Vec::new();
+                };
+                (text, gap, tail)
             };
             fill(&mut words, gap);
             words.push(TimedWord {
@@ -2208,6 +2313,137 @@ mod tests {
     fn transcript_track(segments: Value) -> String {
         let export = json!({"transcript_id":7,"segments":segments});
         convert(export.to_string().as_bytes(), Some(7), 0.0).unwrap()
+    }
+
+    fn edited_segment(text: &str) -> serde_json::Value {
+        let words: Vec<_> = "one two three four five six seven eight nine"
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, text)| {
+                let start = i as f64 * 1.25;
+                json!({"start":start, "end":start + 0.5, "text":text})
+            })
+            .collect();
+        json!({"start":0.0, "end":11.0, "text":text, "words":words})
+    }
+
+    fn check_manual_edit(text: &str, slots: &[Option<usize>]) {
+        let value = edited_segment(text);
+        let segment: Segment = serde_json::from_value(value.clone()).unwrap();
+        let words = segment.timed_words(&segment.speech_text(), 0.0, None);
+        assert_eq!(words.len(), slots.len());
+        for ((word, token), slot) in words.iter().zip(text.split_whitespace()).zip(slots) {
+            assert_eq!(word.text, token);
+            assert_eq!(
+                word.time,
+                slot.map(|i| {
+                    let start = i as f64 * 1.25;
+                    (start, start + 0.5)
+                })
+            );
+        }
+        let track = transcript_track(json!([value]));
+        let cues = srt::parse(Some(&track));
+        let rendered: Vec<_> = cues
+            .iter()
+            .flat_map(|cue| cue.text.split_whitespace())
+            .collect();
+        assert_eq!(rendered.join(" "), text, "{track}");
+        assert!(
+            cues.iter()
+                .all(|cue| cue.end_seconds - cue.start_seconds <= 7.0),
+            "{track}"
+        );
+    }
+
+    #[test]
+    fn manual_edit_multiple_replacements_keep_their_slots() {
+        check_manual_edit(
+            "one too tree four five six even eight nine",
+            &(0..9).map(Some).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn manual_edit_insertion_does_not_steal_a_prefix_match() {
+        let mut slots: Vec<_> = (0..9).map(Some).collect();
+        slots.insert(3, None);
+        check_manual_edit(
+            "one two three fourth four five six seven eight nine",
+            &slots,
+        );
+    }
+
+    #[test]
+    fn manual_edit_deletion_skips_only_the_removed_slot() {
+        let mut slots: Vec<_> = (0..9).map(Some).collect();
+        slots.remove(3);
+        check_manual_edit("one two three five six seven eight nine", &slots);
+    }
+
+    #[test]
+    fn manual_edit_unrelated_rewrite_uses_paragraph_bounds() {
+        let text = "a different story with one incidental match in it";
+        let track = transcript_track(json!([edited_segment(text)]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues.len(), 1, "{track}");
+        assert_eq!(cues[0].text, text);
+        assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (0.0, 11.0));
+    }
+
+    #[test]
+    fn manual_edit_keeps_short_cues_and_displays_the_correction() {
+        let words: Vec<_> = "one two three four old six seven eight nine"
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, text)| {
+                let start = i as f64 * 1.2;
+                json!({"start":start, "end":start + 0.66, "text":text})
+            })
+            .collect();
+        let text = "one two three four new six seven eight nine";
+        let track = transcript_track(json!([{
+            "start":0.0, "end":10.26, "text":text, "words":words
+        }]));
+        let cues = srt::parse(Some(&track));
+        let rendered = cues
+            .iter()
+            .flat_map(|cue| cue.text.split_whitespace())
+            .collect::<Vec<_>>();
+        assert_eq!(rendered.join(" "), text, "{track}");
+        assert!(
+            cues.iter()
+                .all(|cue| cue.end_seconds - cue.start_seconds <= 7.0),
+            "{track}"
+        );
+    }
+
+    #[test]
+    fn manual_edit_preserves_word_times_even_when_the_old_word_recurs() {
+        let segment: Segment = serde_json::from_value(json!({
+            "start":0.0, "end":10.26, "text":"cart (music) car park",
+            "words":[
+                {"start":0.2,"end":0.8,"text":"car"},
+                {"type":"audio_event","text":"(music)"},
+                {"start":4.1,"end":4.9,"text":"car"},
+                {"start":9.0,"end":9.5,"text":"park"}
+            ]
+        }))
+        .unwrap();
+        let words = segment.timed_words(&segment.speech_text(), 0.0, None);
+        let speech: Vec<_> = words
+            .iter()
+            .filter(|word| word.kind == TokenKind::Word)
+            .map(|word| (word.text.as_str(), word.time))
+            .collect();
+        assert_eq!(
+            speech,
+            [
+                ("cart", Some((0.2, 0.8))),
+                ("car", Some((4.1, 4.9))),
+                ("park", Some((9.0, 9.5))),
+            ]
+        );
     }
 
     #[test]

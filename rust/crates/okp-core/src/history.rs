@@ -157,6 +157,11 @@ impl HistoryRecordingSession {
 
     /// An ordinary queue came to `source` by itself, and it has loaded.
     pub fn queue_reached(&mut self, source: &PlaylistItem) {
+        self.release_private(source);
+    }
+
+    /// Only the private session ended for this source. A viewer's removal still holds.
+    pub fn release_private(&mut self, source: &PlaylistItem) {
         self.private_sources.remove(&source.history_key());
     }
 

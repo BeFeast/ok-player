@@ -3,7 +3,9 @@
 //! decoder request, even after a pause, seek to another row, or repeat.
 use super::*;
 use crate::jellyfin::viewing::{PlaceOf, Places};
-use crate::jellyfin::{Jellyfin, Visibility, field, in_turn, posters, turn_left};
+use crate::jellyfin::{
+    Jellyfin, Visibility, field, hidden_folders::HiddenFolders, in_turn, posters, turn_left,
+};
 use crate::playlist_library::{PlaylistEntry, PlaylistSource};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -68,6 +70,7 @@ struct CheckedRows {
     rows: HashMap<Uuid, Value>,
     unchecked: HashMap<Uuid, Value>,
     verified_sets: HashMap<Uuid, u64>,
+    pending_folders: Option<Arc<HiddenFolders>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,6 +253,9 @@ fn checked_rows(
         let set = folders.set();
         let folders_ready = !policy.restricted() && !folders.waiting() && set > 0;
         let mut checked = CheckedRows::default();
+        if !policy.restricted() && set == 0 && (folders.waiting() || folders.set() > 0) {
+            checked.pending_folders = Some(Arc::clone(folders));
+        }
         let mut group_order = Vec::new();
         let mut groups: HashMap<GroupKey, Vec<(Uuid, Value)>> = HashMap::new();
         for (id, row) in candidates {
@@ -680,6 +686,8 @@ struct Ticket {
     /// answers, its last place is still to be saved.
     asked_again: bool,
     open_error: Option<OpenError>,
+    /// This row was unchecked while its policy was waiting for the first folder list.
+    pending_folders: Option<Weak<HiddenFolders>>,
     /// Who has the place in this film, as the list of the server described its file.
     place: Option<PlaceOf>,
     /// The tracks that were chosen on the page of the film. They are kept here and written nowhere.
@@ -1119,6 +1127,9 @@ impl Batch {
                 state,
                 asked_again: false,
                 open_error,
+                pending_folders: open_error
+                    .and(checked.pending_folders.as_ref())
+                    .map(Arc::downgrade),
                 place: if state == State::Ready && !music {
                     rows.get(&item)
                         .and_then(|row| same_file(row, edition))
@@ -1143,6 +1154,12 @@ impl Batch {
                 crate::jellyfin::films::given_out(&location, owner.account, item);
             }
             batch.streams.push(location);
+        }
+        // The folder worker may have finished before these tickets entered the registry.
+        if let Some(folders) = &checked.pending_folders
+            && folders.set() > 0
+        {
+            refresh_folder_titles(server, folders);
         }
         Ok((batch, discs))
     }
@@ -1547,6 +1564,7 @@ fn allowed_rows(
                 checked.rows.extend(found.rows);
                 checked.unchecked.extend(found.unchecked);
                 checked.verified_sets.extend(found.verified_sets);
+                checked.pending_folders = checked.pending_folders.or(found.pending_folders);
             }
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
             Err(Failure::Unavailable | Failure::RateLimited) => {
@@ -1564,6 +1582,91 @@ fn allowed_rows(
         }
     }
     Ok((checked, away))
+}
+
+/// Recheck the incomplete batch after its first full folder list. Claim each ticket once
+/// so completion and concurrent batch registration can both schedule this work.
+pub(in crate::jellyfin) fn refresh_folder_titles(
+    server: &Arc<Server>,
+    folders: &Arc<HiddenFolders>,
+) {
+    let server = Arc::clone(server);
+    let folders = Arc::clone(folders);
+    let _ = std::thread::Builder::new()
+        .name("okp-jf-queue-titles".to_owned())
+        .spawn(move || refresh_folder_titles_now(&server, &folders));
+}
+
+fn refresh_folder_titles_now(server: &Arc<Server>, folders: &Arc<HiddenFolders>) {
+    let Ok(policy) = server.visibility() else {
+        return;
+    };
+    if !Arc::ptr_eq(policy.folders(), folders) || server.stopped() {
+        return;
+    }
+    let set = folders.set();
+    let pending = Arc::downgrade(folders);
+    let owner = Arc::downgrade(server);
+    let rows: Vec<_> = registry()
+        .iter_mut()
+        .filter(|(_, entry)| {
+            entry.server.ptr_eq(&owner)
+                && entry
+                    .pending_folders
+                    .as_ref()
+                    .is_some_and(|f| f.ptr_eq(&pending))
+                && entry.lives()
+                && !entry.held
+                && matches!(entry.open_error, Some(OpenError::Unchecked))
+        })
+        .map(|(location, entry)| {
+            entry.pending_folders = None;
+            (location.clone(), entry.policies, entry.pin.item)
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let ids: Vec<_> = rows.iter().map(|(_, _, item)| *item).collect();
+    let Ok((checked, away)) = allowed_rows(server, &ids) else {
+        return;
+    };
+
+    let mut changed = false;
+    let mut map = registry();
+    if folders.set() != set
+        || !server
+            .visibility()
+            .is_ok_and(|current| Arc::ptr_eq(&current, &policy))
+    {
+        return;
+    }
+    for (location, policies, item) in rows {
+        let Some(entry) = map.get_mut(&location).filter(|entry| {
+            entry.policies == policies
+                && !entry.held
+                && entry.lives()
+                && matches!(entry.open_error, Some(OpenError::Unchecked))
+        }) else {
+            continue;
+        };
+        if checked.unchecked.contains_key(&item) || away.contains(&item) {
+            continue;
+        }
+        let row = checked.rows.get(&item).filter(|_| !hidden_since(entry));
+        if let Ok(Some(found)) = resolve(row, &entry.pin.edition) {
+            entry.pin = Pin::new(item, &entry.pin.edition, found.title);
+            // Publish the label. The decoder still verifies everything on open.
+            entry.state = State::Restored;
+            entry.music = found.music;
+        }
+        entry.open_error = None;
+        changed = true;
+    }
+    drop(map);
+    if changed {
+        rows_changed();
+    }
 }
 
 impl Ticket {
@@ -1604,6 +1707,7 @@ impl Ticket {
     /// proves membership and the edition again.
     fn withdraw(&mut self) {
         self.state = State::Unavailable;
+        self.pending_folders = None;
         self.asked_again = false;
         self.artwork = None;
         self.music = false;
@@ -1755,6 +1859,7 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
     let mut ticket = ticket(location).ok_or(Failure::InvalidRequest)?;
     let server = ticket.server.upgrade().ok_or(Failure::Expired)?;
     ticket.open_error = None;
+    ticket.pending_folders = None;
     let generation_changed = server
         .visibility()
         .is_ok_and(|policy| !policy.shows_all() && policy.folders().set() != ticket.verified_set);

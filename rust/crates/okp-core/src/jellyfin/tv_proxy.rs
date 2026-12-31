@@ -589,6 +589,17 @@ impl Asking {
         self.last.abs_diff(part) < ROW
     }
 
+    /// Whether `part` follows one that was asked for before it, that the player still wants and that
+    /// may begin another copy itself. A copy for `part` would begin too far on for that one.
+    fn follows(&self, part: usize, far: usize) -> bool {
+        let mut before = self.open.iter().take_while(|open| **open != part);
+        before.any(|open| {
+            (open + 1..=open + NEAR).contains(&part)
+                && self.wants(*open)
+                && self.patience(*open, far).is_some()
+        })
+    }
+
     /// How long to wait for `part`. None if the copy that runs is about to get there.
     fn patience(&self, part: usize, far: usize) -> Option<Duration> {
         let ahead = part.saturating_sub(self.copy?);
@@ -1024,29 +1035,36 @@ impl Session {
         if asked.is_err() {
             return Answer::Came(self.call(get, path, range));
         }
-        let response = match answered.recv_timeout(jump.patience) {
-            Ok(response) => response,
-            Err(_) => {
-                {
-                    let mut asking = self.asking.lock().unwrap();
-                    if asking.restarts != jump.restarts {
-                        return Answer::Ended;
-                    }
-                    if asking.wants(jump.part)
-                        && asking.patience(jump.part, jump.far).is_some()
-                        && !self.done.load(Ordering::Acquire)
-                    {
-                        self.begin(&mut asking, anew, jump.part, jump.begins);
-                        return Answer::Anew(self.in_line(
-                            &mut asking,
-                            jump.part,
-                            jump.begins,
-                            jump.far,
-                        ));
-                    }
-                }
-                answered.recv().unwrap_or(Err(Failure::Unavailable))
+        let response = loop {
+            match answered.recv_timeout(jump.patience) {
+                Ok(response) => break response,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(Failure::Unavailable),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            {
+                let mut asking = self.asking.lock().unwrap();
+                if asking.restarts != jump.restarts {
+                    return Answer::Ended;
+                }
+                let is_open = !self.done.load(Ordering::Acquire);
+                // It has only waited in line, while the one before is asked for again.
+                if is_open && asking.follows(jump.part, jump.far) {
+                    continue;
+                }
+                if is_open
+                    && asking.wants(jump.part)
+                    && asking.patience(jump.part, jump.far).is_some()
+                {
+                    self.begin(&mut asking, anew, jump.part, jump.begins);
+                    return Answer::Anew(self.in_line(
+                        &mut asking,
+                        jump.part,
+                        jump.begins,
+                        jump.far,
+                    ));
+                }
+            }
+            break answered.recv().unwrap_or(Err(Failure::Unavailable));
         };
         if self.done.load(Ordering::Acquire) {
             (self.stop)();
@@ -1713,11 +1731,21 @@ mod tests {
 
     const ORIGIN: &str = "https://media.example.test/sub";
 
+    /// Nothing takes this long unless it never comes. A busy machine can stand still for seconds.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Waits for a state, however long the machine takes to get there.
+    fn until(what: &str, is_so: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !is_so() {
+            assert!(since.elapsed() < PATIENCE, "never: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn load(url: &Uri, target: &str, headers: &str) -> String {
         let mut stream = TcpStream::connect(url.authority().unwrap().as_str()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         write!(
             stream,
             "GET {target} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"
@@ -1777,12 +1805,7 @@ mod tests {
         let first = load(&url, init, "");
         assert!(first.ends_with("\r\n\r\ninit"));
         // Wait for primer's 0.mp4 call before issuing the explicit Range request so the log order is deterministic.
-        for _ in 0..200 {
-            if calls.lock().unwrap().len() >= 4 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        until("it has come so far", || calls.lock().unwrap().len() >= 4);
         let segment = load(&url, part, "Range: bytes=2-3\r\nAuthorization: fake\r\n");
         assert!(segment.starts_with("HTTP/1.1 206"));
         assert!(segment.contains("Content-Range: bytes 2-3/8"));
@@ -1810,7 +1833,7 @@ mod tests {
             ]
         );
         drop(proxy);
-        stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+        stopped.recv_timeout(PATIENCE).unwrap();
         okp_test_fixtures::assert_port_closes(url.authority().unwrap().as_str());
     }
 
@@ -2059,12 +2082,7 @@ mod tests {
             load(&url, part.unwrap(), "")
         };
         assert!(!part(&lists[0], 0).contains("Привет"));
-        for _ in 0..200 {
-            if !proxy.subtitles().loading {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        until("it has come so far", || !proxy.subtitles().loading);
         let second = part(&lists[0], 1);
         assert!(
             second.ends_with("00:01:01.000 --> 00:01:02.500\nПривет\n\n"),
@@ -2402,10 +2420,27 @@ mod tests {
                 let mut last = None;
                 for part in to {
                     last = Some(scope.spawn(|| self.plays(*part)));
-                    thread::sleep(Duration::from_millis(50));
+                    self.has_in_line(*part);
+                    self.is_asked();
                 }
                 last.unwrap().join().unwrap()
             })
+        }
+
+        /// Waits until the server is asked for something.
+        fn is_asked(&self) {
+            until("the server is asked", || {
+                !self.log.lock().unwrap().is_empty()
+            });
+        }
+
+        /// Waits until the player's request for `part` has its place in line. A thread can take
+        /// longer to begin than any time that a test would wait.
+        fn has_in_line(&self, part: usize) {
+            let asking = &self._proxy.session.asking;
+            until("a part is in line", || {
+                asking.lock().unwrap().open.contains(&part)
+            });
         }
 
         /// What the server was asked for since.
@@ -2430,8 +2465,8 @@ mod tests {
     /// The viewer does not wait for a server that is slow, and the app knows when it may sleep.
     #[test]
     fn a_closed_film_tells_when_the_server_has_ended_it() {
-        let ended = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&ended);
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
         let id = Uuid::new_v4();
         let proxy = Proxy::start(
             ORIGIN,
@@ -2441,22 +2476,16 @@ mod tests {
             Subtitles::default(),
             |path, _| Ok(Response::new(ureq::Body::builder().data(film(path)))),
             move || {
-                thread::sleep(Duration::from_millis(800));
-                seen.store(true, Ordering::Release);
+                let _ = released.lock().unwrap().recv_timeout(PATIENCE);
             },
         )
         .unwrap();
         let url = proxy.url().parse::<Uri>().unwrap();
         assert!(load(&url, url.path(), "").contains("#EXTM3U"));
-        let asked = Instant::now();
         proxy.end();
-        assert!(!proxy.is_over());
-        assert!(asked.elapsed() < Duration::from_millis(400));
-        while !proxy.is_over() {
-            assert!(asked.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(ended.load(Ordering::Acquire));
+        assert!(!proxy.is_over(), "the server has not ended it yet");
+        release.send(()).unwrap();
+        until("the server has ended it", || proxy.is_over());
     }
 
     /// The server would let a part within 24 of the last one wait for the copy that runs.
@@ -2554,7 +2583,8 @@ mod tests {
             let since = Instant::now();
             thread::scope(|scope| {
                 scope.spawn(|| film.plays(to));
-                thread::sleep(Duration::from_millis(100));
+                film.has_in_line(to);
+                film.is_asked();
                 assert!(film.plays(back));
                 assert!(since.elapsed() < Duration::from_secs(3), "{to} to {back}");
             });
@@ -2665,7 +2695,7 @@ mod tests {
         film.fails.store(1, Ordering::Release);
         thread::scope(|scope| {
             let wanted = scope.spawn(|| film.plays(12));
-            thread::sleep(Duration::from_millis(80));
+            film.is_asked();
             assert!(film.plays(13));
             assert!(wanted.join().unwrap());
         });
@@ -2673,11 +2703,49 @@ mod tests {
         film.fails.store(1, Ordering::Release);
         thread::scope(|scope| {
             let wanted = scope.spawn(|| film.plays(39));
-            thread::sleep(Duration::from_millis(80));
+            film.is_asked();
             assert!(film.plays(40));
             assert!(wanted.join().unwrap(), "the player hears nothing of it");
         });
         assert_eq!(film.asked(), ["39", "39", "40"]);
+    }
+
+    /// The time of the next part runs out while the one before is asked for again.
+    #[test]
+    fn a_part_that_waits_behind_a_second_request_begins_no_copy() {
+        let film = Copying::start(close_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        film.fails.store(1, Ordering::Release);
+        film.odd.lock().unwrap().slow = Some((12, Duration::from_millis(900)));
+        thread::scope(|scope| {
+            let wanted = scope.spawn(|| film.plays(12));
+            film.is_asked();
+            assert!(film.plays(13));
+            assert!(wanted.join().unwrap());
+        });
+        assert_eq!(film.asked(), ["11", "11", "12", "13"]);
+    }
+
+    #[test]
+    fn only_a_part_right_behind_one_that_is_wanted_waits_for_its_decision() {
+        let asking = |copy: usize, open: Vec<usize>| Asking {
+            last: *open.last().unwrap(),
+            copy: Some(copy),
+            open,
+            ..Asking::default()
+        };
+        assert!(asking(0, vec![12, 13]).follows(13, 24));
+        assert!(!asking(0, vec![12, 13]).follows(12, 24));
+        assert!(!asking(0, vec![12, 20]).follows(20, 24), "another jump");
+        assert!(
+            !asking(0, vec![13, 12]).follows(12, 24),
+            "it would begin first"
+        );
+        // The player has jumped on, and nobody waits for the first ones.
+        assert!(!asking(0, vec![12, 13, 30]).follows(13, 24));
+        // Quick steps ahead: those before wait for the copy that runs, and begin none.
+        assert!(!asking(100, (101..=105).collect()).follows(105, 24));
     }
 
     /// A key frame each second, and later one too many: ffmpeg counts right only from the beginning.
@@ -2752,14 +2820,7 @@ mod tests {
     fn a_part_that_waited_long_for_its_turn_is_asked_for_again_too() {
         let slow = TRIES_LAST + Duration::from_millis(300);
         let film = Copying::start(even_keys(), 0.0, 99, slow);
-        let since = Instant::now();
-        while film.log.lock().unwrap().is_empty() {
-            assert!(
-                since.elapsed() < Duration::from_secs(5),
-                "nothing is asked for"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        film.is_asked();
         film.odd.lock().unwrap().fails = Some(1);
         let session = &film._proxy.session;
         assert!(session.read("/hls1/main/1.mp4?a=1", None).is_ok());
@@ -2794,12 +2855,7 @@ mod tests {
                     let film = &film;
                     scope.spawn(move || assert!(film.plays(*part)));
                     // The next one only when this one is in line.
-                    let since = Instant::now();
-                    let asking = &film._proxy.session.asking;
-                    while !asking.lock().unwrap().open.contains(part) {
-                        assert!(since.elapsed() < Duration::from_secs(1), "{part}");
-                        thread::sleep(Duration::from_millis(2));
-                    }
+                    film.has_in_line(*part);
                 }
             });
             assert_eq!(film.asked(), asked);
@@ -2840,9 +2896,9 @@ mod tests {
         film.fails.store(TRIES, Ordering::Release);
         thread::scope(|scope| {
             let lost = scope.spawn(|| film.plays(10));
-            thread::sleep(Duration::from_millis(60));
+            film.has_in_line(10);
             let next = scope.spawn(|| film.plays(12));
-            thread::sleep(Duration::from_millis(60));
+            film.has_in_line(12);
             assert!(film.plays(11));
             assert!(next.join().unwrap() && !lost.join().unwrap());
         });
@@ -3217,12 +3273,7 @@ mod tests {
         ] {
             let (_proxy, url, asked) = play_film(start);
             // Priming completes before AVPlayer makes its first loopback request.
-            for _ in 0..200 {
-                if asked.lock().unwrap().len() >= 4 {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
+            until("it has come so far", || asked.lock().unwrap().len() >= 4);
             assert_eq!(*asked.lock().unwrap(), expected, "start={start}");
             // AVPlayer's requests are served from the primed cache without duplicate upstream calls.
             let master = load(&url, url.path(), "");
@@ -3247,6 +3298,8 @@ mod tests {
         let id = Uuid::new_v4();
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
         let proxy = Proxy::start(
@@ -3258,7 +3311,7 @@ mod tests {
             move |path, _| {
                 seen.lock().unwrap().push(path.to_owned());
                 let _ = started_tx.send(());
-                thread::sleep(Duration::from_millis(60));
+                let _ = release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 Ok(Response::new(ureq::Body::builder().data(film(path))))
             },
             move || {
@@ -3266,9 +3319,12 @@ mod tests {
             },
         )
         .unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(PATIENCE).unwrap();
         drop(proxy);
-        stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stopped_rx.recv_timeout(PATIENCE).unwrap();
+        release_tx.send(()).unwrap();
+        // Once more, after the request that was on its way.
+        stopped_rx.recv_timeout(PATIENCE).unwrap();
         thread::sleep(Duration::from_millis(100));
         assert_eq!(
             calls.lock().unwrap().len(),
@@ -3297,12 +3353,9 @@ mod tests {
             || {},
         )
         .unwrap();
-        for _ in 0..200 {
-            if attempts.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        until("it has come so far", || {
+            attempts.load(Ordering::SeqCst) >= 1
+        });
         let url = proxy.url().parse::<Uri>().unwrap();
         let master = load(&url, url.path(), "");
         assert!(master.starts_with("HTTP/1.1 200"), "{master}");
@@ -3325,10 +3378,7 @@ mod tests {
             Subtitles::default(),
             move |path, _| {
                 let _ = in_get_tx.send(());
-                let _ = release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(2));
+                let _ = release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 Ok(Response::new(ureq::Body::builder().data(film(path))))
             },
             move || {
@@ -3336,26 +3386,16 @@ mod tests {
             },
         )
         .unwrap();
-        in_get_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        in_get_rx.recv_timeout(PATIENCE).unwrap();
         drop(proxy);
-        for _ in 0..200 {
-            if stops.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        until("it has come so far", || stops.load(Ordering::SeqCst) >= 1);
         assert_eq!(
             stops.load(Ordering::SeqCst),
             1,
             "listener calls stop immediately"
         );
         let _ = release_tx.send(());
-        for _ in 0..200 {
-            if stops.load(Ordering::SeqCst) >= 2 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        until("it has come so far", || stops.load(Ordering::SeqCst) >= 2);
         assert_eq!(
             stops.load(Ordering::SeqCst),
             2,
@@ -3381,10 +3421,7 @@ mod tests {
                 let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
                 if name == "1.mp4" {
                     let _ = seg_started_tx.send(());
-                    let _ = seg_release_rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2));
+                    let _ = seg_release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 }
                 seen.lock()
                     .unwrap()
@@ -3414,7 +3451,7 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        seg_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        seg_started_rx.recv_timeout(PATIENCE).unwrap();
         let url_clone = url.clone();
         let init_thread = thread::spawn(move || load(&url_clone, &init, "Range: bytes=0-3\r\n"));
         thread::sleep(Duration::from_millis(50));
@@ -3467,12 +3504,9 @@ mod tests {
             || {},
         )
         .unwrap();
-        for _ in 0..200 {
-            if attempts.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        until("it has come so far", || {
+            attempts.load(Ordering::SeqCst) >= 1
+        });
         let url = proxy.url().parse::<Uri>().unwrap();
         let master = load(&url, url.path(), "");
         let list = load(&url, master.lines().last().unwrap(), "");
@@ -3488,13 +3522,13 @@ mod tests {
         let _init_thread = thread::spawn(move || {
             let _ = load(&url_clone, &init, "");
         });
-        blocked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        blocked_rx.recv_timeout(PATIENCE).unwrap();
         let started = Instant::now();
         drop(proxy);
         let elapsed = started.elapsed();
         let _ = release_tx.send(());
         assert!(
-            elapsed < Duration::from_millis(300),
+            elapsed < Duration::from_secs(2),
             "Proxy::drop blocked on First::Listed upstream I/O: {elapsed:?}"
         );
     }
@@ -3518,10 +3552,7 @@ mod tests {
                 seen.lock().unwrap().push(name.to_owned());
                 if name == "1.mp4" {
                     let _ = seg_started_tx.send(());
-                    let _ = seg_release_rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2));
+                    let _ = seg_release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 }
                 Ok(Response::new(ureq::Body::builder().data(film(path))))
             },
@@ -3539,7 +3570,7 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        seg_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        seg_started_rx.recv_timeout(PATIENCE).unwrap();
         let url_clone = url.clone();
         let init_thread = thread::spawn(move || load(&url_clone, &init, ""));
         thread::sleep(Duration::from_millis(50));

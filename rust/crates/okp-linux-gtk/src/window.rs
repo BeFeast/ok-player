@@ -4075,7 +4075,7 @@ pub(crate) fn build_empty_surface(
         let priv_toast = Rc::clone(&status_toast);
         Rc::new(move |desired: bool| {
             if priv_state.borrow().private_session != desired {
-                set_private_session(&mut priv_state.borrow_mut(), desired);
+                crate::playback::switch_private_session(&priv_state);
                 priv_surface.sync_private(desired);
                 priv_surface.mark_stale();
                 priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));

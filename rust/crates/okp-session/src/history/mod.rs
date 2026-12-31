@@ -105,6 +105,8 @@ pub(crate) struct Report<'a> {
     pub(crate) loaded: bool,
     /// The end of file that ended the current media carried an error.
     pub(crate) end_failed: bool,
+    /// The decoder still reports the position where the private session ended.
+    pub(crate) hold_playhead: bool,
     /// See [`EngineReport::arriving`].
     pub(crate) arriving: Option<SeekUnderWay>,
     /// The engine's title for the current media.
@@ -163,6 +165,10 @@ struct Current {
     choices: Preferences,
     /// A private session has begun since it opened. What is chosen from then on is told to nobody.
     passed_private: bool,
+    /// A public local video may keep recording if this very open survives the switch.
+    resume_public_history: bool,
+    /// The clock at the private boundary. Wait for public playback before sampling again.
+    private_exit_playhead: Option<Option<f64>>,
     /// The length the engine has told before that.
     duration: Option<f64>,
     /// The remembered position it was opened at, announced once it has loaded.
@@ -310,6 +316,40 @@ impl SessionHistory {
 
     pub(crate) fn store(&self) -> &HistoryStore {
         &self.store
+    }
+
+    /// Checkpoint an uninterrupted local file while it is still public.
+    /// Returns whether this decoder can record again when it returns.
+    pub(crate) fn checkpoint_public_local(
+        &mut self,
+        source: &PlaylistItem,
+        queue: &mut Coalescer,
+    ) -> bool {
+        let was_public = self.current.as_ref().is_some_and(|current| {
+            current.source == *source && current.loaded && !current.passed_private
+        }) && self.store.records(source);
+        if was_public {
+            self.save_progress(queue, Instant::now());
+            if let Some(writer) = &self.writer {
+                writer.wait_idle();
+            }
+            self.collect(queue);
+        }
+        was_public
+    }
+
+    /// The same decoder is public again. Wait for a public sample before
+    /// writing its position; the caller holds the playhead until then.
+    pub(crate) fn return_public_local(&mut self, source: &PlaylistItem) {
+        if let Some(current) = self.current.as_mut().filter(|item| item.source == *source)
+            && !self.store.marks(source).removed
+        {
+            self.store.release_private(source);
+            current.passed_private = false;
+            current.sample = None;
+            current.target = None;
+            current.preview = PreviewGuard::new(self.store.resume_position_for_source(source));
+        }
     }
 
     /// Navigation within a guest queue can outlive the private-mode toggle.
@@ -711,6 +751,8 @@ impl SessionHistory {
             was_removed: false,
             choices,
             passed_private: self.private_session,
+            resume_public_history: false,
+            private_exit_playhead: None,
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
@@ -1018,7 +1060,7 @@ impl SessionHistory {
         let observed = EngineReport {
             loaded: report.loaded,
             status: snapshot.status,
-            time_pos: snapshot.time_pos,
+            time_pos: snapshot.time_pos.filter(|_| !report.hold_playhead),
             arriving: report.arriving,
             duration: snapshot.duration,
             end_reason: snapshot.end_reason,
@@ -1138,6 +1180,17 @@ impl SessionHistory {
         }
         match status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
+                if let Some(at_exit) = current.private_exit_playhead {
+                    if status != PlaybackStatus::Playing
+                        || arriving.is_some()
+                        || time_pos.is_none_or(|position| {
+                            !position.is_finite() || Some(position) == at_exit
+                        })
+                    {
+                        return followed;
+                    }
+                    current.private_exit_playhead = None;
+                }
                 if let (Some(position), Some(duration)) = (time_pos, duration)
                     && position.is_finite()
                     && duration.is_finite()
@@ -1237,7 +1290,11 @@ impl SessionHistory {
     fn save_progress(&mut self, queue: &mut Coalescer, now: Instant) {
         if let Some(current) = self.current.as_mut() {
             current.last_saved = now;
-            if current.loaded && !current.awaiting_play && !current.ended {
+            if current.loaded
+                && !current.awaiting_play
+                && !current.ended
+                && current.private_exit_playhead.is_none()
+            {
                 if let Some((position, _)) = current.sample
                     && current.preview.protects(position)
                 {
@@ -1586,7 +1643,7 @@ impl SessionHistory {
                 }
                 if *enabled && let Some(current) = self.current.as_mut() {
                     // Saving a guest sample after switching back would reveal it.
-                    // Only a later explicit open can release the write guard.
+                    // Only a public continuation or later public open can release the guard.
                     self.store.suppress_private(&current.source);
                     current.reached = false;
                     current.passed_private = true;

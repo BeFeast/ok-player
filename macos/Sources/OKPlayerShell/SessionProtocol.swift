@@ -519,6 +519,11 @@ struct SessionSnapshot: Codable, Equatable {
     var cacheAhead: Double?
     /// `timePos` is where the player is going. It has not arrived, so that is no place to keep.
     var seeking = false
+    /// The first frame of this source has been shown, or its sound has begun. Before that the video
+    /// layer can still hold the picture of the source before.
+    var presented = false
+    /// That picture is of this same source, which was opened again right behind itself, as Repeat does.
+    var pictureKept = false
 
     /// Apply one change of a `snapshot_changed` event, as the Rust
     /// `SessionSnapshot::apply` does.
@@ -540,6 +545,8 @@ struct SessionSnapshot: Codable, Equatable {
         case .buffering(let value): buffering = value
         case .cacheAhead(let value): cacheAhead = value
         case .seeking(let value): seeking = value
+        case .presented(let value): presented = value
+        case .pictureKept(let value): pictureKept = value
         }
     }
 }
@@ -562,6 +569,8 @@ enum SnapshotChange: Codable, Equatable {
     case buffering(value: Bool)
     case cacheAhead(value: Double?)
     case seeking(value: Bool)
+    case presented(value: Bool)
+    case pictureKept(value: Bool)
 }
 
 /// One entry of a drained batch: at most one `snapshotChanged`, first; then at
@@ -935,6 +944,7 @@ struct PlaylistState: Codable, Equatable {
 struct WaitingVideo: Equatable {
     let title: String
     let place: Int
+    let heading: String
 
     var clock: String { LocalEditionText.clock(Double(place)) ?? "0:00" }
 }
@@ -944,8 +954,20 @@ extension PlaylistState {
         guard let waitingAt, let currentIndex, items.indices.contains(currentIndex) else { return nil }
         let entry = items[currentIndex]
         let title = entry.source.playbackTitle(entry.title)
-        let unnamed = entry.source.isJellyfinStream ? "Jellyfin title" : "YouTube video"
-        return WaitingVideo(title: title == "OK Player" ? unnamed : title, place: waitingAt)
+        let unnamed: String
+        let resume: String
+        if entry.source.isYouTubeVideoPage {
+            unnamed = "YouTube video"
+            resume = "You stopped in a YouTube video"
+        } else if entry.source.isJellyfinStream {
+            unnamed = "Jellyfin title"
+            resume = "Resume a Jellyfin title"
+        } else {
+            unnamed = "Video"
+            resume = "Resume playback"
+        }
+        return WaitingVideo(title: title == "OK Player" || title.isEmpty ? unnamed : title,
+                            place: waitingAt, heading: waitingAt > 0 ? resume : "Up next")
     }
 
     /// The entry that plays next: the one that waits, or else the one after what plays.

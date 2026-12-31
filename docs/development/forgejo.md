@@ -3,9 +3,10 @@
 The canonical repository and issue tracker are [Forgejo](https://git.oklabs.uk/BeFeast/ok-player).
 [GitHub](https://github.com/BeFeast/ok-player) remains the public downstream and existing distribution surface.
 
-`.forgejo/workflows/rust.yml` has two jobs. "Rust workspace (Linux)" is the required
+`.forgejo/workflows/rust.yml` has three jobs. "Rust workspace (Linux)" is the required
 check: repository gates, formatting, Clippy and the workspace tests. "Linux smokes" runs
-the packaging policy tests, the virtual display smokes and the longest playback test on
+the virtual display smokes, and "Linux packaging and playback" the policy tests of scripts
+and packages, the signed updater and the long playback tests. Both run side by side on
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job for same-repository pull
 requests (40-minute job timeout, with a 32-minute build-queue client deadline so the client
@@ -33,7 +34,7 @@ reruns cannot approve a stale title or acceptance block. The initial bootstrap b
 push exercised Actions before the workflow reached `main`; its push trigger
 was removed once the canonical PR existed. Only PR runs exercise declarations.
 
-A failed check does not stop "Linux smokes": every check runs, the job is red if any of them
+A failed check does not stop either smoke job: every check runs, the job is red if any of them
 failed, and its last step lists what failed and how long each check took. A check whose
 precondition (packages, toolchain, player build) failed is listed as not run; its own step
 shows green, because the step that broke the precondition is the red one. A cancelled job,

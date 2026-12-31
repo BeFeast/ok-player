@@ -128,7 +128,7 @@ fn serve(
                 0 => (200, String::new(), json!({"User":{"Name":"Harbour"},"AccessToken":"synthetic-secret"}).to_string().into_bytes()),
                 1 => (200, String::new(), json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]}).to_string().into_bytes()),
                 2 => (200, String::new(), json!({"MediaSources":[{"Id":EDITION,"Protocol":"File","SupportsDirectPlay":true,"Container":container,"MediaStreams":[
-                       {"Type":"Subtitle","Index":8,"Codec":"srt","Language":"eng","IsExternal":true},
+                       {"Type":"Subtitle","Index":8,"Codec":"srt","Language":"eng","IsExternal":true,"IsHearingImpaired":true},
                        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng"},
                        {"Type":"Audio","Index":7,"Codec":"aac","Language":"rus","Path":"/movies/Film.ru.m4a","IsExternal":true}
                     ]}]}).to_string().into_bytes()),
@@ -185,7 +185,7 @@ fn direct_play_reaches_the_main_player_seeks_and_leaves_no_history() {
 }
 
 #[test]
-fn movie_page_starts_with_selected_external_audio_and_subtitles() {
+fn movie_page_keeps_server_subtitle_name_and_hides_import_tag() {
     exercise_playback(true);
 }
 
@@ -932,8 +932,9 @@ fn exercise_playback(preselect: bool) {
         let QueryResult::Tracks { tracks } = session.query(&Query::Tracks {}) else {
             panic!("no tracks");
         };
-        assert_eq!(tracks.subtitles[1].label, "English");
+        assert_eq!(tracks.subtitles[1].label, "English · SDH");
         assert!(tracks.subtitles[1].selected);
+        check_subtitle_import_names(&session, root.path());
         let information = session.query(&Query::MediaInformation {
             app_build: "test".to_owned(),
             platform: "test".to_owned(),
@@ -1027,6 +1028,60 @@ fn exercise_playback(preselect: bool) {
     drop(session);
     drop(library);
     root.close().unwrap();
+}
+
+fn check_subtitle_import_names(session: &Session, root: &Path) {
+    use okp_mpv::{Mpv, MpvEvent, TrackKind};
+
+    let mut page_path = None;
+    assert!(wait_for(|| {
+        if let QueryResult::SubtitleNow { answer: Some(now) } =
+            session.query(&Query::SubtitleNow {})
+        {
+            page_path = now.path;
+        }
+        page_path.is_some()
+    }));
+    let page_path = page_path.unwrap();
+
+    let film = root.join("direct.mp4");
+    let options = [
+        ("vo", "null"),
+        ("ao", "null"),
+        ("pause", "yes"),
+        ("sub-auto", "no"),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    mpv.start_event_pump_without_audio_devices();
+    mpv.load_file(&film).unwrap();
+    assert!(wait_for(|| mpv
+        .take_lifecycle_events()
+        .iter()
+        .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))));
+
+    let local_path = root.join("local.srt");
+    std::fs::write(&local_path, "1\n00:00:00,000 --> 00:00:01,900\nLocal\n").unwrap();
+    // Both imports get internal IDs from the same path used by the GTK shell.
+    mpv.import_subtitle_async(&page_path, "Raw mpv title", "eng", 41)
+        .unwrap();
+    mpv.import_subtitle_async(local_path.to_str().unwrap(), "Local captions", "eng", 42)
+        .unwrap();
+    assert!(wait_for(|| mpv
+        .observed_tracks()
+        .iter()
+        .filter(|track| track.kind == TrackKind::Subtitle)
+        .count()
+        == 2));
+    let tracks = mpv.observed_tracks();
+    let title = |path: &str| {
+        tracks
+            .iter()
+            .find(|track| track.external_filename.as_deref() == Some(path))
+            .and_then(|track| track.title.as_deref())
+    };
+    assert_eq!(title(&page_path), Some("Jellyfin · English · SDH"));
+    assert_eq!(title(local_path.to_str().unwrap()), Some("Local captions"));
 }
 
 fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {

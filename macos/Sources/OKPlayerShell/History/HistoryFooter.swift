@@ -58,9 +58,12 @@ struct HistoryFooter: View {
 struct HistoryControl: Equatable {
     let frame: CGRect
     var activate: (() -> Void)?
+    /// The object that `activate` works on. Two actions cannot be compared, and SwiftUI reports only what has
+    /// changed: without this, a reloaded row in the same place would keep the action of the row before.
+    var owner: ObjectIdentifier?
 
     static func == (left: Self, right: Self) -> Bool {
-        left.frame == right.frame && (left.activate == nil) == (right.activate == nil)
+        left.frame == right.frame && (left.activate == nil) == (right.activate == nil) && left.owner == right.owner
     }
 }
 
@@ -74,28 +77,32 @@ struct HistoryBoundsKey: PreferenceKey {
 
 struct HistoryButton<Label: View>: View {
     let id: String
+    let owner: AnyObject?
     let action: () -> Void
     let label: () -> Label
 
-    init(_ id: String, action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+    init(_ id: String, owner: AnyObject? = nil, action: @escaping () -> Void,
+         @ViewBuilder label: @escaping () -> Label) {
         self.id = id
+        self.owner = owner
         self.action = action
         self.label = label
     }
 
     var body: some View {
         Button(action: action, label: label)
-            .historyBounds(id, action: action)
+            .historyBounds(id, action: action, owner: owner)
     }
 }
 
 extension View {
-    func historyBounds(_ id: String, action: (() -> Void)? = nil) -> some View {
+    func historyBounds(_ id: String, action: (() -> Void)? = nil, owner: AnyObject? = nil) -> some View {
         background {
             GeometryReader { proxy in
                 Color.clear.preference(key: HistoryBoundsKey.self,
                                        value: [id: HistoryControl(frame: proxy.frame(in: .named("history-surface")),
-                                                                  activate: action)])
+                                                                  activate: action,
+                                                                  owner: owner.map(ObjectIdentifier.init))])
             }
             .allowsHitTesting(false)
         }

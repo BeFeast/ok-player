@@ -12,6 +12,7 @@ namespace OkPlayer.App;
 public sealed partial class MainWindow : Window
 {
     private bool _fullscreen;
+    private bool _closingForTrash;
     private Services.SystemMediaControlsService? _systemMediaControls;
 
     public MainWindow(LaunchTarget launch)
@@ -30,7 +31,12 @@ public sealed partial class MainWindow : Window
         UpdateMaxRestoreGlyph(); // seed the maximize/restore glyph for the window's starting state
         Player.CaptionMinimizeRequested += (_, _) => { if (AppWindow.Presenter is OverlappedPresenter p) p.Minimize(); };
         Player.CaptionMaximizeRestoreRequested += (_, _) => ToggleMaximize();
-        Player.CaptionCloseRequested += (_, _) => Close();
+        Player.CaptionCloseRequested += (_, _) =>
+        {
+            if (!FinishPrivateTrashBeforeClose())
+                Close();
+        };
+        AppWindow.Closing += (_, args) => args.Cancel = FinishPrivateTrashBeforeClose();
 
         Player.ToggleFullscreenRequested += (_, _) => SetFullscreen(!_fullscreen);
         Player.ExitFullscreenRequested += (_, _) => SetFullscreen(false);
@@ -90,6 +96,25 @@ public sealed partial class MainWindow : Window
         App.Settings.Changed += Player.ApplyVideoDefaults;     // picture adjustment sliders apply live
         Player.BeginQueueResume(launch.Named);
         Open(launch); // command-line / library launch
+    }
+
+    private bool FinishPrivateTrashBeforeClose()
+    {
+        if (_closingForTrash)
+            return true;
+        if (Player.PrivateTrashAtClose is not { } trash)
+            return false;
+        _closingForTrash = true;
+        Player.IsEnabled = false;
+        _ = CloseAfterTrashAsync(trash);
+        return true;
+    }
+
+    private async Task CloseAfterTrashAsync(Task trash)
+    {
+        try { await Player.SaveQueueWhileTrashFinishes(trash); }
+        catch (Exception ex) { Services.Log.Exception("close: finish the private queue", ex); }
+        Close();
     }
 
     private void ApplyAppTheme()

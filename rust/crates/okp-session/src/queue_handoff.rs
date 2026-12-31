@@ -136,6 +136,30 @@ mod tests {
     }
 
     #[test]
+    fn private_local_queue_returns_without_retiring_the_source() {
+        let profile = Profile::new();
+        let mut queue = profile.queue();
+        let mut shell = profile.started(true, false, true);
+        assert!(shell.hold_local(&FrontQueue {
+            playlist: queue.for_next_start(),
+            lane: MediaLane::Video,
+            source: queue.list().current(),
+            position: Some(20.0),
+            private_session: false,
+            resume_enabled: true,
+        }));
+        shell.set_private(true);
+        queue.private_session_changed(true);
+        queue.clear_queue();
+        assert!(!shell.returns_local());
+        shell.set_private(false);
+        let returned = shell
+            .take_public_local()
+            .expect("the public Up Next list returns");
+        assert_eq!(returned.position, 20.0);
+    }
+
+    #[test]
     fn a_start_with_something_to_open_or_resume_off_drops_the_queue() {
         for (explicit, resume) in [(true, true), (false, false)] {
             let profile = Profile::new();

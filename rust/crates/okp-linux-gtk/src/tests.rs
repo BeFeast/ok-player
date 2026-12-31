@@ -2265,6 +2265,41 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
 }
 
 #[test]
+fn mpris_private_session_toggle_keeps_playing_position() {
+    let mut state = PlayerState {
+        current_file: Some(PathBuf::from("/media/film.mkv")),
+        source_generation: 4,
+        ..PlayerState::default()
+    };
+    let snapshot = |state: &PlayerState, seconds| {
+        mpris_snapshot_from_state(
+            state,
+            Some(PlaybackState {
+                paused: false,
+                time_pos: Some(seconds),
+                ..PlaybackState::default()
+            }),
+        )
+    };
+    let public = snapshot(&state, 37.0);
+    assert!(public.uri.is_some());
+    set_private_session(&mut state, true);
+    let mut private = snapshot(&state, 37.167);
+    assert_eq!(private.title, "OK Player");
+    assert!(private.uri.is_none());
+    assert!(!mpris_metadata(&private).contains_key("xesam:url"));
+    assert!(private.tracklist.is_empty());
+    assert_eq!(mpris_track_transition_seek(&public, &mut private), None);
+    assert_eq!(private.position_us, 37_167_000);
+
+    set_private_session(&mut state, false);
+    let mut visible = snapshot(&state, 37.583);
+    assert_eq!(visible.uri, public.uri);
+    assert_eq!(mpris_track_transition_seek(&private, &mut visible), None);
+    assert_eq!(visible.position_us, 37_583_000);
+}
+
+#[test]
 fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
     let previous = MprisSnapshot {
         has_media: true,

@@ -76,7 +76,7 @@ extension VerifyRun {
                 self.swaps > initialSwaps + 4 && (self.snapshot.timePos ?? 0) > start + 0.5
             }
             let rect = video.convert(video.bounds, to: root)
-            guard video.window === window, !video.isHiddenOrHasHiddenAncestor, !video.videoLayer.isHidden,
+            guard video.window === window, !video.isHiddenOrHasHiddenAncestor, video.isSeen,
                   rect.width < root.bounds.width * 0.56, root.bounds.contains(rect),
                   rect.midX > root.bounds.midX, rect.midY < root.bounds.midY,
                   audio != nil, snapshot.tracks.first(where: { $0.kind == .audio && $0.selected })?.id == audio
