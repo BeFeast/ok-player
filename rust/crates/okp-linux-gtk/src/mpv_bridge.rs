@@ -1629,8 +1629,8 @@ pub(crate) fn commit_native_embed_parent(state: &PlayerState) {
     }
 }
 
-/// Draw what the engine has now, on whichever surface the video is. After a video has gone that is
-/// nothing, and the surface becomes black.
+/// Draw what the engine has now, on whichever surface the video is. Between two files that is nothing,
+/// and the surface would become black: a film that repeats would flash.
 pub(crate) fn render_picture_again(state: &PlayerState) {
     request_video_redraw(state);
     if let Some(render_loop) = state.native_render_loop.as_ref() {

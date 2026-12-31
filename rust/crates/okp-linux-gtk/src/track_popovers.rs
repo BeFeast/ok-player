@@ -2588,7 +2588,7 @@ pub(crate) fn drain_mpv_events(
                 // (close media, end of a video), and its render update callback stays
                 // silent then: repaint once so the area clears instead of keeping the
                 // last frame (#1277).
-                crate::mpv_bridge::render_picture_again(&state.borrow());
+                crate::mpv_bridge::request_video_redraw(&state.borrow());
             }
             MpvEvent::EndFile {
                 reason,
