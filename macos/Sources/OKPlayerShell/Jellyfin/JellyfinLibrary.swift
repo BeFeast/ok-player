@@ -688,7 +688,15 @@ final class JellyfinLibrary {
     /// The viewer signed out of this account, and nothing of it stays here. Not when it has only expired.
     @ObservationIgnored var accountSignedOut: ((String) -> Void)?
     /// The account that was here last. A sign-in can be forgotten while its server is away.
-    @ObservationIgnored private var lastProfile: String?
+    /// Also after a launch that did not reach the server.
+    private var lastProfile: String? {
+        get { sortStore?.lastProfile ?? knownProfile }
+        set {
+            knownProfile = newValue
+            sortStore?.lastProfile = newValue
+        }
+    }
+    @ObservationIgnored private var knownProfile: String?
 
     func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
 
@@ -1148,7 +1156,7 @@ final class JellyfinLibrary {
 
     private func policyExpired(_ reply: JellyfinReply) {
         if restoring || usingSavedLogin { expireSignIn(); return }
-        signOut(forgetMusic: false)
+        signOut(byViewer: false)
         problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
     }
 
@@ -1224,7 +1232,7 @@ final class JellyfinLibrary {
                 sessionNotice = "Couldn’t read the Jellyfin private library list. Check its configuration, then retry."
                 return
             }
-            signOut(forgetMusic: false)
+            signOut(byViewer: false)
             problem = "Could not read the Jellyfin private library list. Check its configuration and sign in again."
             return
         }
@@ -1285,7 +1293,7 @@ final class JellyfinLibrary {
                     restoreFailed(reason + " Your sign-in is still saved.")
                     return
                 }
-                signOut(forgetMusic: false)
+                signOut(byViewer: false)
                 problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
                 return
             }
@@ -2522,20 +2530,20 @@ final class JellyfinLibrary {
         }
     }
 
-    func signOut() {
-        signOut(forgetMusic: true)
-    }
+    func signOut() { signOut(byViewer: true) }
 
-    private func signOut(forgetMusic: Bool) {
+    /// `byViewer`: not a sign-in that has ended by itself or did not come about. Its account may come back, and
+    /// finds its album and the files that are kept for it.
+    private func signOut(byViewer: Bool) {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
         if discard {
             hintCache()?.clear()
-            if forgetMusic { forgetAlbum() }
+            if byViewer { forgetAlbum() }
         }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
-        let left = discard ? lastProfile : nil
+        let left = discard && byViewer ? lastProfile : nil
         reset()
         if let left {
             lastProfile = nil
@@ -2659,7 +2667,7 @@ final class JellyfinLibrary {
         cancelComparison()
         if user == nil {
             // Navigation during auto-restore must never revoke the saved token.
-            if !restoring && (busy || pairing != nil) { signOut(forgetMusic: false) }
+            if !restoring && (busy || pairing != nil) { signOut(byViewer: false) }
         } else if !applyingVisibility {
             // A pending Play must not replace the movie after returning to it.
             revision += 1

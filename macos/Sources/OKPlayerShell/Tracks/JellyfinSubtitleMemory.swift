@@ -197,10 +197,10 @@ final class JellyfinSubtitleMemory {
         let _: Bool? = bridge.call(["operation": "close_stored", "opening": opening])
     }
 
-    /// The account has signed out. When the disk or another player keeps the files from going now, the core
-    /// removes them later and offers them to nobody.
-    func removeStored(account: String) async {
-        let _: Bool? = await offMain(["operation": "remove_stored", "account": account])
+    /// The viewer has signed out of the account. The core writes that down at once, as the app can be closed
+    /// next, and removes the files on a thread of its own. Until they are gone it offers them to nobody.
+    func removeStored(account: String) {
+        let _: Bool? = bridge.call(["operation": "remove_stored", "account": account])
     }
 
     /// What an earlier launch has left: files that were to go, and those of a write that broke off.
