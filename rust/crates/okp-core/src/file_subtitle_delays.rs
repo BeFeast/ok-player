@@ -161,9 +161,12 @@ impl FileSubtitleDelays {
 
     /// The viewer has moved the subtitle that is on, and the engine was asked for `delay`.
     pub fn moved(&mut self, delay: f64, shown: &Shown) -> Option<Preferences> {
+        let leading = shown.leading();
         let track = match &self.on {
-            Some((id, track)) if *id == shown.leading() => track.clone(),
-            _ => shown.leading().and_then(|id| shown.subtitle(id)),
+            // While the engine changes to another copy of the file it shows none for a moment, and nobody has
+            // turned it off: a look would have seen that.
+            Some((id, track)) if *id == leading || leading.is_none() => track.clone(),
+            _ => leading.and_then(|id| shown.subtitle(id)),
         };
         let subtitles = shown.subtitles();
         self.given = delay;
@@ -571,5 +574,38 @@ mod tests {
             let back = delays.look(&shown(&with_file, Some(1), 0.25), true);
             assert_eq!(back.delay, Some(0.0));
         }
+    }
+
+    /// #1880. The engine changes to a copy of the same video, and the viewer moves the subtitle meanwhile.
+    #[test]
+    fn a_delay_while_the_engine_shows_no_tracks_is_of_the_one_that_was_on() {
+        let tracks = vec![track(1, "eng", None), track(2, "rus", None)];
+        let shown = |tracks, first, delay| Shown {
+            film: None,
+            tracks,
+            first,
+            second: None,
+            delay,
+            private: false,
+        };
+        let mut delays =
+            FileSubtitleDelays::loaded(&Preferences::default(), &shown(&tracks, Some(2), 0.0));
+        delays.look(&shown(&tracks, Some(2), 0.0), false);
+        delays.moved(1.0, &shown(&tracks, Some(2), 0.0));
+        delays.moved(1.5, &shown(&[], None, 1.0));
+        // The tracks are back, and none is on yet.
+        delays.moved(1.75, &shown(&tracks, None, 1.5));
+        let answer = delays.look(&shown(&tracks, Some(2), 1.75), false);
+        assert_eq!(answer.delay, None);
+        assert_eq!(delays.delay_of(2, &shown(&tracks, Some(2), 1.75)), 1.75);
+        assert_eq!(delays.delay_of(1, &shown(&tracks, Some(2), 1.75)), 0.0);
+        // Off is what the viewer sees after a look, and then it is nobody's.
+        delays.look(&shown(&tracks, None, 1.75), true);
+        delays.moved(3.0, &shown(&tracks, None, 0.0));
+        assert_eq!(
+            delays.delay_of(2, &shown(&tracks, None, 3.0)),
+            3.0,
+            "it waits for the next one"
+        );
     }
 }
