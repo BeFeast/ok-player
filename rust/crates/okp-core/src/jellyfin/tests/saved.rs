@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Condvar, Mutex};
 
 fn account() -> Vec<u8> {
     serde_json::to_vec(&json!({"User":{"Id":Uuid::from_u128(1),"Name":"Viewer"},
@@ -1110,14 +1110,26 @@ enum AncestryFault {
     Body(u16, Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderListMode {
+    Normal,
+    Status(u16),
+    Delay(Duration),
+    Hang,
+}
+
 type FolderNode = (Uuid, &'static str, String, Vec<String>);
+type ServerHook = Box<dyn FnOnce() + Send>;
 
 struct SavedFolderWorld {
     folders: Mutex<HashMap<Uuid, FolderNode>>,
     videos: Mutex<Vec<Value>>,
     faults: Mutex<HashMap<Uuid, AncestryFault>>,
     all_ancestors: Mutex<Option<AncestryFault>>,
-    folder_list_fault: Mutex<Option<u16>>,
+    folder_list_mode: Mutex<FolderListMode>,
+    folder_list_signal: Condvar,
+    playback_fault: Mutex<Option<u16>>,
+    before_users_me: Mutex<Option<ServerHook>>,
     ancestors_log: Mutex<Vec<Uuid>>,
     folder_list_requests: AtomicUsize,
     image_requests: AtomicUsize,
@@ -1132,6 +1144,7 @@ struct SavedFolderServer {
 impl Drop for SavedFolderServer {
     fn drop(&mut self) {
         self.world.stop.store(true, Ordering::SeqCst);
+        self.world.folder_list_signal.notify_all();
     }
 }
 
@@ -1173,7 +1186,10 @@ impl SavedFolderServer {
             videos: Mutex::new(Vec::new()),
             faults: Mutex::new(HashMap::new()),
             all_ancestors: Mutex::new(None),
-            folder_list_fault: Mutex::new(None),
+            folder_list_mode: Mutex::new(FolderListMode::Normal),
+            folder_list_signal: Condvar::new(),
+            playback_fault: Mutex::new(None),
+            before_users_me: Mutex::new(None),
             ancestors_log: Mutex::new(Vec::new()),
             folder_list_requests: AtomicUsize::new(0),
             image_requests: AtomicUsize::new(0),
@@ -1237,6 +1253,38 @@ impl SavedFolderServer {
             .insert(id, (parent, "Folder", name.to_owned(), Vec::new()));
     }
 
+    fn add_labelled_video(&self, id: Uuid, parent: Uuid, title: &str, tag: &str) {
+        let info: Value = serde_json::from_slice(&playback_info("cut")).unwrap();
+        self.world.videos.lock().unwrap().push(json!({
+            "Id": id.simple().to_string(),
+            "ParentId": parent.simple().to_string(),
+            "Name": title,
+            "Type": "Movie",
+            "Tags": [tag],
+            "MediaSources": info["MediaSources"],
+        }));
+    }
+
+    fn add_episode(&self, id: Uuid, parent: Uuid, season: Uuid, title: &str) {
+        let info: Value = serde_json::from_slice(&playback_info("cut")).unwrap();
+        self.world.videos.lock().unwrap().push(json!({
+            "Id": id.simple().to_string(),
+            "ParentId": parent.simple().to_string(),
+            "SeasonId": season.simple().to_string(),
+            "Name": title,
+            "Type": "Episode",
+            "MediaSources": info["MediaSources"],
+        }));
+    }
+
+    fn add_season(&self, id: Uuid, parent: Uuid, name: &str) {
+        self.world
+            .folders
+            .lock()
+            .unwrap()
+            .insert(id, (parent, "Season", name.to_owned(), Vec::new()));
+    }
+
     fn add_album(&self, id: Uuid, parent: Uuid, name: &str) {
         self.world
             .folders
@@ -1272,8 +1320,21 @@ impl SavedFolderServer {
         }
     }
 
+    fn set_folder_list_mode(&self, mode: FolderListMode) {
+        *self.world.folder_list_mode.lock().unwrap() = mode;
+        self.world.folder_list_signal.notify_all();
+    }
+
     fn set_folder_list_fault(&self, status: Option<u16>) {
-        *self.world.folder_list_fault.lock().unwrap() = status;
+        self.set_folder_list_mode(status.map_or(FolderListMode::Normal, FolderListMode::Status));
+    }
+
+    fn set_playback_fault(&self, status: Option<u16>) {
+        *self.world.playback_fault.lock().unwrap() = status;
+    }
+
+    fn set_before_users_me(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.world.before_users_me.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn take_ancestors_log(&self) -> Vec<Uuid> {
@@ -1324,6 +1385,10 @@ impl SavedFolderWorld {
             return (200, account(), "");
         }
         if path == "/Users/Me" {
+            let hook = self.before_users_me.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             let me = json!({"Id": Uuid::from_u128(1), "Policy": {"EnableAllFolders": true}});
             return (200, me.to_string().into_bytes(), "");
         }
@@ -1340,8 +1405,33 @@ impl SavedFolderWorld {
         }
         if let Some(included) = query("includeItemTypes") {
             self.folder_list_requests.fetch_add(1, Ordering::SeqCst);
-            if let Some(status) = *self.folder_list_fault.lock().unwrap() {
-                return (status, Vec::new(), "");
+            let mode = *self.folder_list_mode.lock().unwrap();
+            match mode {
+                FolderListMode::Normal => {}
+                FolderListMode::Status(status) => return (status, Vec::new(), ""),
+                FolderListMode::Delay(delay) => {
+                    let deadline = Instant::now() + delay;
+                    let mut guard = self.folder_list_mode.lock().unwrap();
+                    while !self.stop.load(Ordering::SeqCst) {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = self.folder_list_signal.wait_timeout(guard, rem).unwrap();
+                        guard = next;
+                    }
+                }
+                FolderListMode::Hang => {
+                    let mut guard = self.folder_list_mode.lock().unwrap();
+                    while *guard == FolderListMode::Hang && !self.stop.load(Ordering::SeqCst) {
+                        guard = self.folder_list_signal.wait(guard).unwrap();
+                    }
+                    if self.stop.load(Ordering::SeqCst) {
+                        return (503, Vec::new(), "");
+                    }
+                }
             }
             let wanted_types: HashSet<&str> = included.split(',').collect();
             let mut list: Vec<(Uuid, FolderNode)> = self
@@ -1438,6 +1528,9 @@ impl SavedFolderWorld {
             .strip_suffix("/PlaybackInfo")
             .and_then(|prefix| prefix.rsplit_once('/'))
         {
+            if let Some(status) = *self.playback_fault.lock().unwrap() {
+                return (status, Vec::new(), "");
+            }
             if let Some(song) = self
                 .videos
                 .lock()
@@ -2329,4 +2422,478 @@ fn saved_song_in_a_hidden_music_album_is_hidden() {
     assert!(DirectStream::open(streams[0].as_str().unwrap()).is_none());
     assert!(DirectStream::open(streams[1].as_str().unwrap()).is_none());
     assert!(DirectStream::open(visible).is_some());
+}
+
+#[test]
+fn startup_folder_check_finishing_after_300ms_titles_all_100_films_with_one_folder_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let videos = many(&server, 100);
+    server.set_folder_list_mode(FolderListMode::Delay(Duration::from_millis(300)));
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let refs: Vec<_> = videos
+        .iter()
+        .map(|&item| crate::queue_resume::JellyfinRef {
+            profile: profile.clone(),
+            item,
+            edition: "cut".to_owned(),
+        })
+        .collect();
+    let rows = client.authorize_resume_pins(&refs).unwrap();
+    let named = rows
+        .iter()
+        .filter(|r| direct_play_title(r).is_some())
+        .count();
+    assert_eq!(named, 100);
+    assert_eq!(server.world.folder_list_requests.load(Ordering::SeqCst), 1);
+    assert!(server.take_ancestors_log().is_empty());
+}
+
+#[test]
+fn startup_folder_check_that_never_arrives_finishes_within_5s_and_opens_films_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let videos = many(&server, 100);
+    server.set_folder_list_mode(FolderListMode::Hang);
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let deadline = Instant::now() + SERVER_WAIT;
+    while server.world.folder_list_requests.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "folder list was never requested");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let refs: Vec<_> = videos
+        .iter()
+        .map(|&item| crate::queue_resume::JellyfinRef {
+            profile: profile.clone(),
+            item,
+            edition: "cut".to_owned(),
+        })
+        .collect();
+    let began = Instant::now();
+    let rows = client
+        .authorize_resume_pins(&refs)
+        .expect("queue restores within turn");
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "turn must finish within 5s, took {elapsed:?}"
+    );
+    assert_eq!(server.world.folder_list_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(rows.len(), 100);
+    let named = rows
+        .iter()
+        .filter(|r| direct_play_title(r).is_some())
+        .count();
+    assert_eq!(named, 72);
+    assert!(DirectStream::open(&rows[0]).is_some());
+    assert!(DirectStream::open(&rows[99]).is_some());
+    assert_eq!(direct_play_title(&rows[99]).as_deref(), Some("Film 99"));
+}
+
+#[test]
+fn recapture_and_unavailable_title_never_leak_titles_hidden_after_prepare() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let secret = Uuid::from_u128(0x7501);
+    let open = Uuid::from_u128(0x7502);
+    server.add_video(secret, SavedFolderServer::DEEP, "Private Cove", "secret");
+    server.add_video(open, SavedFolderServer::TRIPS, "Harbour Morning", "open");
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 1);
+
+    let pin = |item: Uuid| {
+        json!({
+            "kind": "jellyfin",
+            "profile": profile,
+            "item": item,
+            "edition": "cut"
+        })
+    };
+    let prepared = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(secret), pin(open)]}),
+    );
+    request(
+        &mut client,
+        json!({"action": "activateplaylist", "batch": prepared["playlistBatch"]}),
+    );
+    let streams = prepared["playlistStreams"].as_array().unwrap();
+    let secret_stream = streams[0].as_str().unwrap();
+    let open_stream = streams[1].as_str().unwrap();
+    assert_eq!(
+        direct_play_title(secret_stream).as_deref(),
+        Some("Private Cove")
+    );
+
+    // Once `HiddenFolders` refreshes and hides `BEACH`, re-capturing the active Ready stream must not leak its title.
+    server.mark_folder(SavedFolderServer::BEACH, true);
+    let Session::Ready(active) = &client.session else {
+        panic!("expected ready session");
+    };
+    active.visibility().unwrap().folders().ask_now();
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 2);
+    assert_eq!(direct_play_title(secret_stream), None);
+
+    let captured = request(
+        &mut client,
+        json!({"action": "captureplaylist", "streams": [secret_stream, open_stream]}),
+    );
+    assert_eq!(captured["playlistEntries"][0]["label"], "Jellyfin title");
+    assert!(!captured.to_string().contains("Private Cove"));
+    assert_eq!(captured["playlistEntries"][1]["label"], "Harbour Morning");
+
+    // Also test `unavailable_title()` when a visible row first fails transiently (503) and is hidden afterwards.
+    server.mark_folder(SavedFolderServer::BEACH, false);
+    let Session::Ready(active) = &client.session else {
+        panic!("expected ready session");
+    };
+    active.visibility().unwrap().folders().ask_now();
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 3);
+
+    let second = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(secret)]}),
+    );
+    request(
+        &mut client,
+        json!({"action": "activateplaylist", "batch": second["playlistBatch"]}),
+    );
+    let transient = second["playlistStreams"][0].as_str().unwrap();
+    server.set_playback_fault(Some(503));
+    assert!(DirectStream::open(transient).is_none());
+    server.set_playback_fault(None);
+    assert_eq!(
+        unavailable_title(transient).as_deref(),
+        Some("Private Cove")
+    );
+
+    server.mark_folder(SavedFolderServer::BEACH, true);
+    let Session::Ready(active) = &client.session else {
+        panic!("expected ready session");
+    };
+    active.visibility().unwrap().folders().ask_now();
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 4);
+    assert_eq!(unavailable_title(transient), None);
+}
+
+#[test]
+fn stale_verified_generation_and_fresh_retry_enforce_hidden_seasons_and_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let hidden_season = Uuid::from_u128(0x7601);
+    let episode = Uuid::from_u128(0x7602);
+    let secret = Uuid::from_u128(0x7603);
+    let open = Uuid::from_u128(0x7604);
+    server.add_season(hidden_season, SavedFolderServer::LIBRARY, "Season 2");
+    server.mark_folder(hidden_season, true);
+    // Episode's filesystem ParentId is the open TRIPS folder, while its SeasonId is hidden.
+    server.add_episode(
+        episode,
+        SavedFolderServer::TRIPS,
+        hidden_season,
+        "Hidden Finale",
+    );
+    server.add_video(secret, SavedFolderServer::DEEP, "Private Cove", "secret");
+    server.add_video(open, SavedFolderServer::TRIPS, "Harbour Morning", "open");
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 1);
+
+    let pin = |item: Uuid| {
+        json!({
+            "kind": "jellyfin",
+            "profile": profile,
+            "item": item,
+            "edition": "cut"
+        })
+    };
+
+    // Part A: Explicit Retry (`CheckMode::Fresh`) must not bypass `hides_row` on a hidden SeasonId.
+    let ep_batch = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(episode)]}),
+    );
+    request(
+        &mut client,
+        json!({"action": "activateplaylist", "batch": ep_batch["playlistBatch"]}),
+    );
+    let ep_stream = ep_batch["playlistStreams"][0].as_str().unwrap();
+    assert!(is_unavailable_playlist_stream(ep_stream));
+    assert!(DirectStream::open(ep_stream).is_none());
+    assert_eq!(direct_play_title(ep_stream), None);
+    assert!(!ep_batch.to_string().contains("Hidden Finale"));
+
+    // Part B: Background refresh hiding `BEACH` strictly between `checked_rows()` and `Batch::of()`
+    // must still revoke `secret` instead of stamping the newer set onto the ticket.
+    let Session::Ready(active) = &client.session else {
+        panic!("expected ready session");
+    };
+    let active_server = Arc::clone(active);
+    let world = Arc::clone(&server.world);
+    server.set_before_users_me(move || {
+        world
+            .folders
+            .lock()
+            .unwrap()
+            .get_mut(&SavedFolderServer::BEACH)
+            .unwrap()
+            .3 = vec!["Adult".to_owned()];
+        let folders = Arc::clone(active_server.visibility().unwrap().folders());
+        folders.ask_now();
+        folders.start(&active_server);
+        let deadline = Instant::now() + SERVER_WAIT;
+        while folders.set() < 2 {
+            assert!(Instant::now() < deadline, "refresh did not advance set");
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let raced = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(secret), pin(open)]}),
+    );
+    let raced_streams = raced["playlistStreams"].as_array().unwrap();
+    let raced_secret = raced_streams[0].as_str().unwrap();
+    let raced_open = raced_streams[1].as_str().unwrap();
+    assert!(is_unavailable_playlist_stream(raced_secret));
+    assert_eq!(direct_play_title(raced_secret), None);
+    assert_eq!(
+        unavailable_reason(raced_secret),
+        "Jellyfin item unavailable"
+    );
+    assert!(!raced.to_string().contains("Private Cove"));
+    request(
+        &mut client,
+        json!({"action": "activateplaylist", "batch": raced["playlistBatch"]}),
+    );
+    assert!(DirectStream::open(raced_secret).is_none());
+    assert_eq!(
+        direct_play_title(raced_open).as_deref(),
+        Some("Harbour Morning")
+    );
+}
+
+#[test]
+fn structurally_invalid_ancestors_replies_do_not_poison_folder_cache_or_hide_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    server.set_folder_list_fault(Some(500));
+
+    let empty_arr = Uuid::from_u128(0x7701);
+    let dup_id = Uuid::from_u128(0x7702);
+    let no_root = Uuid::from_u128(0x7703);
+    let valid_sibling = Uuid::from_u128(0x7704);
+    let solo_cloudy = Uuid::from_u128(0x7705);
+    for (id, title) in [
+        (empty_arr, "Empty Array"),
+        (dup_id, "Duplicate Uuid"),
+        (no_root, "Missing Root"),
+        (valid_sibling, "Valid Sibling"),
+    ] {
+        server.add_video(id, SavedFolderServer::TRIPS, title, "t");
+    }
+    server.add_video(solo_cloudy, SavedFolderServer::CLOUDY, "Solo Cloudy", "c");
+
+    server.set_fault(empty_arr, Some(AncestryFault::Body(200, b"[]".to_vec())));
+    server.set_fault(
+        dup_id,
+        Some(AncestryFault::Body(
+            200,
+            json!([
+                {"Id": SavedFolderServer::TRIPS.simple().to_string(), "Name": "Trips", "Type": "Folder"},
+                {"Id": SavedFolderServer::TRIPS.simple().to_string(), "Name": "Films", "Type": "CollectionFolder"}
+            ])
+            .to_string()
+            .into_bytes(),
+        )),
+    );
+    server.set_fault(
+        no_root,
+        Some(AncestryFault::Body(
+            200,
+            json!([
+                {"Id": SavedFolderServer::TRIPS.simple().to_string(), "Name": "Trips", "Type": "Folder"}
+            ])
+            .to_string()
+            .into_bytes(),
+        )),
+    );
+    server.set_fault(solo_cloudy, Some(AncestryFault::Body(200, b"[]".to_vec())));
+
+    let (mut client, profile) = probe_client(&server, &dir);
+    let pin = |item: Uuid| {
+        json!({
+            "kind": "jellyfin",
+            "profile": profile,
+            "item": item,
+            "edition": "cut"
+        })
+    };
+    let prepared = request(
+        &mut client,
+        json!({
+            "action": "prepareplaylist",
+            "sources": [
+                pin(empty_arr),
+                pin(dup_id),
+                pin(no_root),
+                pin(valid_sibling),
+                pin(solo_cloudy)
+            ]
+        }),
+    );
+    let streams = prepared["playlistStreams"].as_array().unwrap();
+    assert_eq!(
+        direct_play_title(streams[3].as_str().unwrap()).as_deref(),
+        Some("Valid Sibling")
+    );
+    // `CLOUDY` had only `200 []`: it stays unverified and uncached rather than cached as hidden.
+    let cloudy_stream = streams[4].as_str().unwrap();
+    assert!(is_unavailable_playlist_stream(cloudy_stream));
+    assert_eq!(
+        unavailable_reason(cloudy_stream),
+        "Jellyfin check unavailable"
+    );
+
+    server.set_fault(solo_cloudy, None);
+    let recovered = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(solo_cloudy)]}),
+    );
+    assert_eq!(
+        direct_play_title(recovered["playlistStreams"][0].as_str().unwrap()).as_deref(),
+        Some("Solo Cloudy")
+    );
+}
+
+#[test]
+fn forbidden_parent_library_row_hides_only_itself_while_own_adult_row_still_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let private_sub = Uuid::from_u128(0x7801);
+    let top_private = Uuid::from_u128(0x7802);
+    let deep_private = Uuid::from_u128(0x7803);
+    let open_film = Uuid::from_u128(0x7804);
+    let own_adult = Uuid::from_u128(0x7805);
+    server.add_folder(private_sub, SavedFolderServer::PRIVATE_LIBRARY, "Drawer");
+    server.add_video(
+        top_private,
+        SavedFolderServer::PRIVATE_LIBRARY,
+        "Top Vault Film",
+        "tv",
+    );
+    server.add_video(deep_private, private_sub, "Deep Vault Film", "dv");
+    server.add_video(
+        open_film,
+        SavedFolderServer::TRIPS,
+        "Harbour Morning",
+        "open",
+    );
+    server.add_labelled_video(own_adult, SavedFolderServer::TRIPS, "Explicit Row", "Adult");
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["private_libraries"] = json!([SavedFolderServer::PRIVATE_LIBRARY]);
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pin = |item: Uuid| {
+        json!({
+            "kind": "jellyfin",
+            "profile": profile,
+            "item": item,
+            "edition": "cut"
+        })
+    };
+
+    let mixed = request(
+        &mut client,
+        json!({
+            "action": "prepareplaylist",
+            "sources": [pin(top_private), pin(deep_private), pin(open_film)]
+        }),
+    );
+    let streams = mixed["playlistStreams"]
+        .as_array()
+        .expect("mixed playlist opens");
+    assert_eq!(streams.len(), 3);
+    for stream in &streams[..2] {
+        let hidden = stream.as_str().unwrap();
+        assert!(is_unavailable_playlist_stream(hidden));
+        assert_eq!(unavailable_reason(hidden), "Jellyfin item unavailable");
+    }
+    assert!(!mixed.to_string().contains("Top Vault Film"));
+    assert!(!mixed.to_string().contains("Deep Vault Film"));
+    assert_eq!(
+        direct_play_title(streams[2].as_str().unwrap()).as_deref(),
+        Some("Harbour Morning")
+    );
+
+    let captured = request(
+        &mut client,
+        json!({
+            "action": "captureplaylist",
+            "streams": [],
+            "videos": [top_private, deep_private, open_film]
+        }),
+    );
+    let entries = captured["playlistEntries"]
+        .as_array()
+        .expect("capture succeeds");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["label"], "Harbour Morning");
+
+    // Own-row adult tag still rejects a forged playlist outright under `Refused::Fails`.
+    let forged = request(
+        &mut client,
+        json!({"action": "prepareplaylist", "sources": [pin(own_adult), pin(open_film)]}),
+    );
+    assert_eq!(forged["error"], Failure::NotListed.message());
+    assert!(forged["playlistStreams"].is_null());
 }

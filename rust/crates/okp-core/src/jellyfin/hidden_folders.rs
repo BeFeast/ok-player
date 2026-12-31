@@ -13,7 +13,7 @@ use super::visibility::{labelled, names_hidden};
 use super::{Failure, Server, field};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -36,6 +36,7 @@ pub(super) struct HiddenFolders {
     /// Adult content is off. Otherwise nothing is hidden, and nobody is asked.
     filters: bool,
     state: Mutex<State>,
+    settled: Condvar,
     /// The folder, the season and the series of each title that was listed.
     above: RwLock<HashMap<Uuid, [Option<Uuid>; 3]>>,
 }
@@ -69,6 +70,7 @@ impl Asking {
     fn learned(mut self, hidden: HashSet<Uuid>) {
         if let Some(folders) = self.0.take() {
             folders.state().learned(hidden);
+            folders.settled.notify_all();
         }
     }
 }
@@ -77,6 +79,7 @@ impl Drop for Asking {
     fn drop(&mut self) {
         if let Some(folders) = self.0.take() {
             folders.state().failed();
+            folders.settled.notify_all();
         }
     }
 }
@@ -198,15 +201,51 @@ impl HiddenFolders {
         Ok(())
     }
 
-    /// Read the folder list in this bounded turn when a large saved list needs it
-    /// before any background folder check has run.
-    pub(super) fn load_in_turn(self: &Arc<Self>, server: &Server) -> Result<(), Failure> {
-        {
+    /// Wait up to `timeout` for an in-flight folder request to settle, without starting another.
+    pub(super) fn wait_in_flight(&self, server: &Server, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        while state.asks && !server.stopped() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(Duration::from_millis(100));
+            let (next, _) = self
+                .settled
+                .wait_timeout(state, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+    }
+
+    /// Re-read the folder list in this bounded turn before an explicit Retry decides
+    /// whether a previously hidden folder, season or series still hides a saved row.
+    pub(super) fn refresh_in_turn(
+        self: &Arc<Self>,
+        server: &Server,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
+        let already_asking = {
             let mut state = self.state();
-            if !self.filters || state.asks || state.failures > 0 || state.set != 0 {
+            if !self.filters {
                 return Ok(());
             }
-            state.asks = true;
+            if state.asks {
+                true
+            } else {
+                state.asks = true;
+                false
+            }
+        };
+        if already_asking {
+            self.wait_in_flight(server, timeout);
+            return Ok(());
         }
         let asking = Asking(Some(Arc::clone(self)));
         match read(server, self) {

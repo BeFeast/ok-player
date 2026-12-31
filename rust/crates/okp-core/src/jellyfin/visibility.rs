@@ -344,8 +344,22 @@ impl Visibility {
         reply: &Value,
         overwrite: bool,
     ) -> Result<bool, Failure> {
-        let chain = reply.as_array().ok_or(Failure::InvalidReply)?;
-        if chain.iter().any(|entry| id(entry).is_err()) {
+        let chain = reply
+            .as_array()
+            .filter(|rows| (1..=MAX_DEPTH).contains(&rows.len()))
+            .ok_or(Failure::InvalidReply)?;
+        let mut seen = HashSet::from([item]);
+        let mut roots = 0usize;
+        for entry in chain {
+            let above = id(entry)?;
+            if !seen.insert(above) {
+                return Err(Failure::InvalidReply);
+            }
+            if entry["Type"] == "CollectionFolder" {
+                roots += 1;
+            }
+        }
+        if roots != 1 {
             return Err(Failure::InvalidReply);
         }
         if self.restricted() {
@@ -387,6 +401,17 @@ impl Visibility {
                 absent.insert(item);
             }
         }
+    }
+
+    /// Whether `row` itself fails the content policy (closed policy, forbidden item ID,
+    /// or adult label/name on the row itself), independent of its `ParentId`.
+    pub(super) fn refuses_row_itself(&self, row: &Value) -> bool {
+        let folder = row["IsFolder"] == true
+            || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
+        let hidden_name = folder && row["Name"].as_str().is_some_and(explicit);
+        self.closed
+            || !id(row).is_ok_and(|item| !self.forbidden.contains(&item))
+            || (!self.show_adult && (labelled(row) || hidden_name))
     }
 
     // Keep posters visible for ordinary cinema (including R-rated and unrated
