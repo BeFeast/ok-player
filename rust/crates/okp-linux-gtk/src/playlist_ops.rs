@@ -3037,16 +3037,12 @@ fn save_current_preferences_impl(
     let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
         return;
     };
-    let mut choice = playback_preferences_with_overrides(
+    let choice = playback_preferences_with_overrides(
         preferences,
         subtitle_delay_override,
         subtitle_scale_override,
         audio_delay_override,
     );
-    // The engine can still tell the delay of the subtitle that was on before.
-    if subtitle_delay_override.is_none() && crate::file_choices::has_film_of_server(&state) {
-        choice.subtitle_delay = None;
-    }
     // Written with the history's next save, as on macOS: a slider or a held key sends many.
     crate::file_choices::chose(&mut state, choice);
 }
@@ -3149,6 +3145,8 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
+    crate::file_choices::follow_delays(&mut state.borrow_mut());
+    crate::file_choices::delay_waited(&mut state.borrow_mut());
     crate::youtube_captions::poll(state);
     crate::file_choices::follow_text_direction(&mut state.borrow_mut());
     let (report, jellyfin) = {

@@ -104,6 +104,11 @@ impl FileSubtitleDelays {
         }
     }
 
+    /// The engine has the file anew, with a delay of its own.
+    pub fn loads_again(&mut self) {
+        (self.on, self.given) = (None, 0.0);
+    }
+
     /// Another subtitle is on, or none: the engine gets the delay of that one. `chosen`: the viewer
     /// did it, and not the file.
     pub fn look(&mut self, shown: &Shown, chosen: bool) -> Answer {

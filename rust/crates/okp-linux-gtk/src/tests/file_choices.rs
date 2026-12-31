@@ -1043,3 +1043,33 @@ fn a_refused_stream_leaves_the_subtitles_that_the_viewer_added() {
         player.has_files(&files, Some("b.srt"), None, what);
     }
 }
+
+/// #1880. Each step is asked for before the engine has told of the one before.
+#[test]
+fn each_subtitle_of_a_file_has_its_own_delay() {
+    let player = Player::new();
+    player.own();
+    player.queue(&[0]);
+    let choose = |id| assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(id)));
+    let has = |id, delay| {
+        player.until("it has its own delay", || {
+            let shown = player.shown();
+            (shown.first, shown.subtitle_delay) == (Some(id), delay)
+        });
+    };
+    choose(1);
+    adjust_subtitle_delay(&player.state, -0.5);
+    has(1, -0.5);
+    choose(2);
+    adjust_subtitle_delay(&player.state, 0.25);
+    has(2, 0.25);
+    choose(1);
+    has(1, -0.5);
+    choose(2);
+    has(2, 0.25);
+    player.queue(&[2]);
+    player.queue(&[0]);
+    has(2, 0.25);
+    choose(1);
+    has(1, -0.5);
+}
