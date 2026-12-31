@@ -131,6 +131,9 @@ pub(crate) struct PlayTakenBack {
 /// in the pause of the player when it was `held` there.
 pub(crate) fn take_play_back(state: &Rc<RefCell<PlayerState>>, waited: bool, held: bool) -> bool {
     let sent = switch_pause(state);
+    if sent {
+        state.borrow_mut().played_while_loading = None;
+    }
     if sent && (waited || held) {
         let mut state = state.borrow_mut();
         state.play_taken_back = Some(PlayTakenBack {
