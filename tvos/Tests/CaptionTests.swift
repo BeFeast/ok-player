@@ -39,6 +39,7 @@ final class CaptionTests: XCTestCase {
         XCTAssertNil(TVLacks().sentence)
         XCTAssertNil(TVLacks(captions: TVCaptions(tracks: 1, pictures: 3)).sentence)
         XCTAssertEqual(TVLacks(captions: TVCaptions()).sentence, "This video has no subtitles.")
+        XCTAssertEqual(TVLacks(captions: TVCaptions(forced: 1)).sentence, "This video has subtitles only for its foreign lines.")
         XCTAssertEqual(TVLacks(captions: TVCaptions(pictures: 2), sounds: true).sentence,
                        "The subtitles of this video are pictures, which this iPhone cannot show. "
                            + "This iPhone plays only the first audio track yet.")
@@ -66,6 +67,42 @@ final class CaptionTests: XCTestCase {
         XCTAssertTrue(isOwn(nil, nil))
         XCTAssertTrue(isOwn(nil, "und"))
         XCTAssertFalse(isOwn("en", forced: "en"))
+    }
+
+    func testOffInTheMenuOfTheAppIsKeptUntilATrackIsOn() {
+        var memory = TVCaptionMemory()
+        XCTAssertNil(memory.keep(nil), "the settings of the device decide")
+        XCTAssertEqual(memory.keep("English"), .track("English"))
+        XCTAssertNil(memory.keep(nil), "Off in the menu of AVKit is in the settings of the device")
+        memory.applied(.off)
+        XCTAssertEqual(memory.keep(nil), .off)
+        XCTAssertEqual(memory.keep(nil), .off)
+        XCTAssertEqual(memory.keep("Russian"), .track("Russian"))
+        XCTAssertNil(memory.keep(nil))
+        memory.applied(.off)
+        memory.applied(.track("English"))
+        XCTAssertNil(memory.keep(nil), "a track that is not there any more is not Off")
+        XCTAssertTrue(memory.isAskedFor("English"))
+        XCTAssertFalse(memory.isAskedFor("English (Forced)"), "the system shows that one by itself")
+        memory.applied(.track("English (Forced)"))
+        XCTAssertTrue(memory.isAskedFor("English (Forced)"))
+        XCTAssertEqual(memory.keep("English (Forced)"), .track("English (Forced)"))
+        XCTAssertEqual(memory.keep("Russian"), .track("Russian"), "chosen in the menu of AVKit")
+        XCTAssertFalse(memory.isAskedFor("English (Forced)"))
+    }
+
+    func testTheMenuOfAPhonePromisesOnlyWhatItCanShow() {
+        var rows = TVCaptionRows(names: ["English", "English (SDH)"], chosen: nil, failed: true)
+        XCTAssertNil(rows.trouble, "nothing is on")
+        XCTAssertNil(rows.remark)
+        rows.chosen = "English (SDH)"
+        XCTAssertEqual(rows.trouble, "Did not load. Choose it again to retry.")
+        rows.failed = false
+        XCTAssertNil(rows.trouble)
+        rows.pictures = 1
+        XCTAssertEqual(rows.remark, "1 more is pictures, which this iPhone cannot show")
+        rows.pictures = 3
+        XCTAssertEqual(rows.remark, "3 more are pictures, which this iPhone cannot show")
     }
 
     func testTheReplyOfTheCoreIsRead() throws {

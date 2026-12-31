@@ -43,6 +43,8 @@ pub(super) struct Pictures {
 pub(super) struct Report {
     /// Tracks to choose from. One with only the foreign lines of a film is not among them.
     tracks: usize,
+    /// Tracks with only the foreign lines of a film.
+    forced: usize,
     /// Tracks that are pictures, which this player cannot show by itself.
     pictures: usize,
     /// Those of them that the server can draw into the film.
@@ -134,12 +136,10 @@ impl Subtitles {
     pub(super) fn report(&self) -> Report {
         let loads = self.loads.lock().unwrap();
         let last = loads.last.map(|track| &loads.texts[track]);
+        let forced = self.tracks.iter().filter(|track| track.kind.forced).count();
         Report {
-            tracks: self
-                .tracks
-                .iter()
-                .filter(|track| !track.kind.forced)
-                .count(),
+            tracks: self.tracks.len() - forced,
+            forced,
             pictures: self.pictures,
             picture_tracks: self.picture_tracks.clone(),
             loading: matches!(last, Some(Text::Asked)),
@@ -225,6 +225,16 @@ impl Subtitles {
             self.source,
             self.tracks[track].index
         ))
+    }
+
+    /// The viewer chose a track. A text that was refused just now is asked for at once then; only the
+    /// parts that AVPlayer asks for by itself wait for [`REFUSED`].
+    pub(super) fn ask_again(&self) {
+        for text in &mut self.loads.lock().unwrap().texts {
+            if matches!(text, Text::Failed(_)) {
+                *text = Text::Unasked;
+            }
+        }
     }
 
     pub(super) fn arrived(&self, track: usize, bytes: Result<Vec<u8>, Failure>) {
@@ -380,6 +390,9 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
         if kind.hearing_impaired && !kind_of(SubtitleKind::default(), Some(&name)).hearing_impaired
         {
             name.push_str(" (SDH)");
+        }
+        if kind.forced && !kind_of(SubtitleKind::default(), Some(&name)).forced {
+            name.push_str(" (Forced)");
         }
         let names = if is_picture {
             &mut picture_names
@@ -619,8 +632,10 @@ mod tests {
             {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng","IsForced":true},
             {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"},
         ]));
-        assert!(film.media("/p").contains("FORCED=YES"));
-        assert_eq!((film.report().tracks, film.report().pictures), (0, 1));
+        let media = film.media("/p");
+        assert!(media.contains("FORCED=YES") && media.contains("NAME=\"English (Forced)\""));
+        let report = film.report();
+        assert_eq!((report.tracks, report.forced, report.pictures), (0, 1, 1));
     }
 
     #[test]
@@ -674,6 +689,13 @@ mod tests {
         film.arrived(0, Ok(b"<html>no</html>".to_vec()));
         assert!(film.report().failed && !film.report().loading);
         assert_eq!(film.wanted(id, 0), None, "not once for each part");
+        film.ask_again();
+        assert!(!film.report().failed);
+        assert!(film.wanted(id, 0).is_some(), "the viewer does not wait");
+        film.ask_again();
+        assert_eq!(film.wanted(id, 0), None, "one request is enough");
+        film.arrived(0, Err(Failure::Unavailable));
+        assert_eq!(film.wanted(id, 0), None, "the parts wait again");
         later(&film);
         assert!(film.wanted(id, 0).is_some());
         film.arrived(0, Err(Failure::Unavailable));
