@@ -153,7 +153,8 @@ enum Action {
     },
     /// With `films` the reply's `home` also has `films`: the films that were added last, the newest
     /// first, without what can be continued. A season that was just added leaves none of them in
-    /// `recent`.
+    /// `recent`. When the server did not list them, those of before stay and the reply has
+    /// `filmsMissing`: ask again later.
     Recent {
         #[serde(default)]
         browse: bool,
@@ -2211,20 +2212,27 @@ type Listed = (
 /// What was added last.
 struct Newest {
     titles: Listed,
-    films: Option<Listed>,
+    films: Option<Result<Listed, Failure>>,
 }
 
 impl Newest {
-    /// Keep the films, and give back the titles for a shelf of their own.
+    /// Keep the films, and give back the titles for a shelf of their own. Without an answer for the
+    /// films those that were listed before stay, and the page says so.
     fn shelve(
         self,
         catalogue: &mut Catalogue,
         viewing: &viewing::Viewing,
     ) -> Result<Listed, Failure> {
-        if let Some((page, identities)) = self.films {
-            catalogue.update_with_identities(Shelf::NewFilms, page, identities, viewing)?;
+        let (mut page, identities) = self.titles;
+        match self.films {
+            None => {}
+            Some(Ok((films, who))) => {
+                catalogue.update_with_identities(Shelf::NewFilms, films, who, viewing)?;
+            }
+            Some(Err(error @ (Failure::Expired | Failure::AccountClosed))) => return Err(error),
+            Some(Err(_)) => page["filmsMissing"] = true.into(),
         }
-        Ok(self.titles)
+        Ok((page, identities))
     }
 }
 
@@ -2248,10 +2256,7 @@ fn recent(
             viewing,
         )
     });
-    Ok(Newest {
-        titles,
-        films: films.transpose()?,
-    })
+    Ok(Newest { titles, films })
 }
 
 /// These titles, as far as they are films, as the pages of all films list them.

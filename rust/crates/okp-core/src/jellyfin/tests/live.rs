@@ -28,6 +28,10 @@ struct World {
     silent: AtomicBool,
     /// It takes no connection for events.
     deaf: AtomicBool,
+    /// The answer about its folders does not come yet.
+    slow_folders: AtomicBool,
+    /// It does not list films alone.
+    no_films: AtomicBool,
     /// This film was begun, unless it is 0.
     resumes: AtomicU64,
     stop: AtomicBool,
@@ -81,6 +85,9 @@ impl World {
             let library = json!({"Id":hex(LIBRARY),"Name":"Films","Type":"CollectionFolder","CollectionType":"movies"});
             return Some(page(vec![library], 0, 10));
         } else if path.contains("includeItemTypes=Folder") {
+            while self.slow_folders.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
             if self.no_folders.load(Ordering::SeqCst) {
                 return None;
             }
@@ -102,6 +109,9 @@ impl World {
         }
         let mut films = self.films.lock().unwrap().clone();
         if query("includeItemTypes").as_deref() == Some("Movie") {
+            if self.no_films.load(Ordering::SeqCst) {
+                return None;
+            }
             films.retain(|film| film["Type"] == "Movie");
         }
         if query("sortBy").as_deref() == Some("DateCreated") {
@@ -641,4 +651,109 @@ fn a_film_that_is_continued_is_not_among_the_newest_as_well() {
     assert_eq!(titles(&home["films"]), ["Anna"]);
     let plain = good(&mut client, json!({"action":"home"}));
     assert_eq!(titles(&plain["home"]["films"]), ["Anna"]);
+}
+
+const NEWEST: &str = r#"{"action":"recent","browse":true,"films":true}"#;
+
+fn newest(client: &mut Jellyfin) -> Value {
+    good(client, serde_json::from_str(NEWEST).unwrap())
+}
+
+/// Signed in, and the folders may not be known yet.
+fn just_signed_in(fake: &Fake) -> Jellyfin {
+    let mut client = Jellyfin::default();
+    login(&mut client, &fake.url);
+    good(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[],"libraries":true,
+            "live":true,"check_folders":true,"viewing":{"directory":fake.dir.path()}}),
+    );
+    client
+}
+
+#[test]
+fn a_film_in_a_marked_folder_is_not_among_the_newest_ones() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", MARKED);
+    let mut client = fake.client();
+    let reply = newest(&mut client);
+    assert_eq!(titles(&reply["home"]["films"]), ["Anna"]);
+    assert!(!reply["home"].to_string().contains("Secret"), "{reply}");
+    // And one that comes later, while the page is open.
+    fake.add(6, "Hidden too", MARKED);
+    fake.say("ItemsAdded", &[6]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert!(!reply.to_string().contains("Hidden"), "{reply}");
+    let home = good(&mut client, json!({"action":"home"}));
+    assert_eq!(titles(&home["home"]["films"]), ["Anna"]);
+}
+
+#[test]
+fn no_newest_film_is_shown_before_its_folder_is_known() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", MARKED);
+    fake.world.slow_folders.store(true, Ordering::SeqCst);
+    let mut client = just_signed_in(&fake);
+    let reply = newest(&mut client);
+    assert_eq!(
+        reply["home"]["films"],
+        json!([]),
+        "the answer is on its way"
+    );
+    assert!(!reply["items"].to_string().contains("Secret"), "{reply}");
+    // The server does not tell its folders at all.
+    fake.world.no_folders.store(true, Ordering::SeqCst);
+    fake.world.slow_folders.store(false, Ordering::SeqCst);
+    until("the refusal", || {
+        good(&mut client, json!({"action":"folders"}))["folders"] == "later"
+    });
+    let reply = newest(&mut client);
+    assert!(!reply.to_string().contains("Secret"), "{reply}");
+    // Now it does.
+    fake.world.no_folders.store(false, Ordering::SeqCst);
+    until("the folders", || {
+        good(&mut client, json!({"action":"folders","retry":true}))["folders"] == "ready"
+    });
+    let home = good(&mut client, json!({"action":"home"}));
+    assert_eq!(titles(&home["home"]["films"]), ["Anna"]);
+}
+
+#[test]
+fn a_private_session_has_the_newest_films_and_no_marked_one_or_place() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", MARKED);
+    fake.world.resumes.store(1, Ordering::SeqCst);
+    let mut client = fake.client();
+    fake.policy(&mut client, true, true);
+    good(&mut client, json!({"action":"resume","browse":true}));
+    let reply = newest(&mut client);
+    assert_eq!(reply["home"]["continuing"], json!([]));
+    assert_eq!(titles(&reply["home"]["films"]), ["Anna"]);
+    assert!(!reply.to_string().contains("Secret"), "{reply}");
+    let place = &reply["home"]["films"][0]["position"];
+    assert!(place.is_null() || *place == 0.0, "{place}");
+}
+
+#[test]
+fn newest_films_that_do_not_come_take_nothing_away() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    newest(&mut client);
+    fake.world.no_films.store(true, Ordering::SeqCst);
+    let reply = newest(&mut client);
+    assert_eq!(reply["filmsMissing"], true);
+    assert_eq!(titles(&reply["home"]["films"]), ["Anna"]);
+    assert_eq!(titles(&reply["home"]["continuing"]), ["Berta"]);
+    // A new film waits until the server lists it, and is told then.
+    fake.add(3, "Carol", DISK);
+    fake.say("ItemsAdded", &[3]);
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(client.news().number(), 0);
+    fake.world.no_films.store(false, Ordering::SeqCst);
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(titles(&home["films"]), ["Carol", "Anna"]);
 }

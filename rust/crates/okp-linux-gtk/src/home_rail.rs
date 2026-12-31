@@ -18,7 +18,8 @@ struct Card {
     position: Rc<Cell<f64>>,
 }
 
-/// Both rails, under each other.
+/// Both rails, under each other. The history of this computer has its own "Continue" above, so the
+/// first one says where its films come from.
 pub(crate) struct HomeRails {
     host: gtk::Box,
     to_continue: HomeRail,
@@ -30,7 +31,7 @@ impl HomeRails {
     pub(crate) fn new(host: &gtk::Box, surface: &EmptySurface) -> Self {
         Self {
             host: host.clone(),
-            to_continue: HomeRail::new(host, surface, "Continue watching"),
+            to_continue: HomeRail::new(host, surface, "Continue from Jellyfin"),
             added: HomeRail::new(host, surface, "Recently added"),
         }
     }

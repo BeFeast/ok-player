@@ -310,7 +310,11 @@ impl Lists {
         if let Some((browse, films)) = home {
             let (page, tape) =
                 server::record(|| recent(server, &visibility, browse, films, &Viewing::default()));
-            let (page, _) = page?.titles;
+            let newest = page?;
+            if let Some(Err(error)) = newest.films {
+                return Err(error);
+            }
+            let (page, _) = newest.titles;
             let rows = page["items"].as_array().into_iter().flatten();
             let rows = rows.filter_map(|row| id(row, "id")).collect();
             let mut state = lock(state);

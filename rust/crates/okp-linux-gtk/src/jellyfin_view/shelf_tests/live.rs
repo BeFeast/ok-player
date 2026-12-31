@@ -168,3 +168,23 @@ fn a_folder_that_cannot_be_patched_is_read_again_behind_its_cards() {
         assert_eq!(player.library.model.borrow().path[0].next, None);
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_server_that_is_away_takes_nothing_off_home() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        server.change(&number(1), |film| *film = reported(film.clone(), 60.0));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let home = || player.library.model.borrow().home_movies.clone();
+        let before = home();
+        let begun: Vec<_> = before.iter().filter(|film| film.continues).collect();
+        assert_eq!((begun.len(), before.len()), (1, 5));
+        assert_eq!(begun[0].id, number(1), "and not among the new ones too");
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.load_shelves();
+        player.settle();
+        assert!(home() == before);
+    });
+}

@@ -354,3 +354,85 @@ fn coming_back_to_home_from_the_video_starts_at_its_top() {
         home.window.destroy();
     });
 }
+
+fn library_film(id: &str, continues: bool) -> crate::jellyfin_view::HomeMovieItem {
+    crate::jellyfin_view::HomeMovieItem {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        year: None,
+        episode: None,
+        duration: Some(3600.0),
+        position: continues.then_some(600.0),
+        cover: None,
+        backdrop: false,
+        continues,
+    }
+}
+
+/// The names of the shelves on screen, and the cards of the library in each of them.
+fn shelves(home: &PlayingHome) -> Vec<String> {
+    descendants_with_class(
+        home.surface.welcome_host.upcast_ref(),
+        "okp-home-section-title",
+    )
+    .into_iter()
+    .filter(gtk::Widget::is_mapped)
+    .filter_map(|title| Some(title.downcast::<gtk::Label>().ok()?.text().to_string()))
+    .collect()
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn home_names_each_shelf_once_and_shows_no_empty_one() {
+    on_gtk_thread(|| {
+        let home = PlayingHome::open(&half_watched_history());
+        let ways = || {
+            descendants_with_class(
+                home.surface.welcome_host.upcast_ref(),
+                "okp-home-section-link",
+            )
+            .into_iter()
+            .filter(|way| way.is_mapped())
+            .filter_map(|way| way.downcast::<gtk::Button>().ok()?.label())
+            .filter(|label| label == "Library")
+            .count()
+        };
+        let show = |films: &[(&str, bool)]| {
+            let films = films.iter().map(|(id, begun)| library_film(id, *begun));
+            home.surface
+                .set_home_movies(films.collect(), Default::default());
+            settle_main_loop(20);
+            shelves(&home)
+        };
+        let own = show(&[]);
+        assert!(!own.is_empty());
+        for title in ["Continue from Jellyfin", "Recently added"] {
+            assert!(!own.iter().any(|shown| shown == title), "{own:?}");
+        }
+        let with = |titles: &[&str]| {
+            let mut all: Vec<_> = own.clone();
+            all.extend(titles.iter().map(|title| (*title).to_owned()));
+            all.sort();
+            all
+        };
+        for (films, titles) in [
+            (vec![("a", true)], vec!["Continue from Jellyfin"]),
+            (vec![("b", false)], vec!["Recently added"]),
+            (
+                vec![("a", true), ("b", false)],
+                vec!["Continue from Jellyfin", "Recently added"],
+            ),
+        ] {
+            let mut shown = show(&films);
+            shown.sort();
+            assert_eq!(shown, with(&titles));
+            let names: std::collections::HashSet<_> = shown.iter().collect();
+            assert_eq!(
+                names.len(),
+                shown.len(),
+                "two shelves with one name: {shown:?}"
+            );
+            assert_eq!(ways(), 1, "one way to all films");
+        }
+    });
+}

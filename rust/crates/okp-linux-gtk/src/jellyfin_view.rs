@@ -2851,8 +2851,28 @@ impl LibrarySurface {
                     return;
                 }
                 me.take_shelf(turn, &reply);
+                me.films_again(turn, &reply);
             });
         }
+    }
+
+    /// The server did not list its newest films. Those that are shown stay, and it is asked again.
+    fn films_again(&self, turn: u64, reply: &Value) {
+        if reply["filmsMissing"] != true {
+            return;
+        }
+        let me = self.me.borrow().clone();
+        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+            let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) else {
+                return;
+            };
+            me.send(ShelfReply::Recent.request(), move |me, reply| {
+                if reply["error"].is_null() && me.shelf_turn.get() == turn {
+                    me.take_shelf(turn, &reply);
+                    me.films_again(turn, &reply);
+                }
+            });
+        });
     }
 
     /// Take the titles of hidden folders off the shelves once the client knows these folders. It
