@@ -4,11 +4,13 @@ mod common;
 
 use common::{engine_lock, headless_config, wait_for};
 use okp_session::Session;
+use okp_session::history::HistoryAction;
 use okp_session::playlist::{PlaylistAction, RepeatMode};
 use okp_session::protocol::{
-    Command, EndReason, Event, MediaSource, SeekMode, SeekPrecision, Status,
+    Command, EndReason, Event, MediaSource, SeekMode, SeekPrecision, SnapshotChange, Status,
 };
-use okp_session::repeat_round::WEB_BROKE_OFF;
+use okp_session::repeat_round::{WEB_BROKE_OFF, WEB_STOPPED, is_break};
+use okp_session::seek_details::SeekDetailsAction;
 use okp_test_fixtures::unique_temp_dir;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -81,6 +83,10 @@ struct Page {
     to: Option<String>,
     /// The server sends a minute at first and no more, and takes so long for anything behind it.
     slow: Duration,
+    /// A connection gives so many bytes at once, and the rest little by little.
+    stalls: Option<usize>,
+    /// What a new connection gets: this answer, or none at all when it is empty.
+    refuses: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -97,6 +103,9 @@ struct Web {
     host: Arc<Mutex<Host>>,
     sources: Vec<MediaSource>,
     failures: Vec<String>,
+    /// What a shell was told since the last clear: each status, and the furthest place.
+    statuses: Vec<Status>,
+    furthest: f64,
     dir: tempfile::TempDir,
 }
 
@@ -128,6 +137,15 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         }
         host.pages[number].clone()
     };
+    if let Some(answer) = page.refuses {
+        if answer.is_empty() {
+            return Ok(());
+        }
+        return write!(
+            stream,
+            "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
     if let Some(to) = page.to {
         return write!(
             stream,
@@ -179,7 +197,41 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         // Until the player hangs up.
         return stream.read(&mut [0]).map(drop);
     }
+    if let Some(stalls) = page.stalls {
+        let (now, later) = page.body[from..end].split_at(stalls.min(end - from));
+        stream.write_all(now)?;
+        for part in later.chunks(4096) {
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(part)?; // until the player hangs up
+        }
+        return Ok(());
+    }
     stream.write_all(&page.body[from..end])
+}
+
+/// What ffmpeg makes of `options`, in a file called `name`.
+fn made(name: &str, options: &[&str]) -> Vec<u8> {
+    let dir = unique_temp_dir("okp-web-made");
+    let file = dir.path().join(name);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(options)
+        .arg(&file)
+        .status()
+        .expect("ffmpeg is required");
+    assert!(status.success(), "{options:?}");
+    std::fs::read(file).unwrap()
+}
+
+const SOUND: &str = "sine=frequency=330:sample_rate=48000:duration=900";
+
+/// 900 seconds of sound in an MP4 file, with its index in front.
+fn mp4() -> Vec<u8> {
+    let front = ["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"];
+    made(
+        "film.mp4",
+        &[&["-f", "lavfi", "-i", SOUND][..], &front].concat(),
+    )
 }
 
 /// `body` in blocks that are only stored, as a gzip file.
@@ -255,6 +307,8 @@ impl Web {
             host,
             sources,
             failures: Vec::new(),
+            statuses: Vec::new(),
+            furthest: 0.0,
             dir,
         }
     }
@@ -280,8 +334,20 @@ impl Web {
         let since = Instant::now();
         loop {
             for event in self.session.drain_events() {
-                if let Event::Error { message, .. } = event {
-                    self.failures.push(message);
+                match event {
+                    Event::Error { message, .. } => self.failures.push(message),
+                    Event::SnapshotChanged { changes } => {
+                        for change in changes {
+                            match change {
+                                SnapshotChange::Status { value } => self.statuses.push(value),
+                                SnapshotChange::TimePos { value } => {
+                                    self.furthest = self.furthest.max(value.unwrap_or(0.0));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if reached(self) {
@@ -379,6 +445,23 @@ fn an_address_that_breaks_off_says_so_and_goes_on_there() {
         );
         assert_eq!(web.failures, [] as [&str; 0]);
     }
+}
+
+/// ffmpeg has one log in a process, and libmpv gives it to the engine that was there first. That can be
+/// one that takes long to close, or one that makes a picture.
+#[test]
+fn a_break_is_told_beside_an_engine_that_was_there_first() {
+    let _lock = engine_lock();
+    let mut first = Web::plays(vec![whole(200)], RepeatMode::Off);
+    let mut web = Web::plays(vec![breaks_at(200, 60), whole(3)], RepeatMode::Off);
+    web.seek(57.0);
+    web.until("a card", |web| !web.failures.is_empty());
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert_eq!(web.row(), 0);
+    // That line is not of the first one, which comes to its end.
+    first.seek(198.0);
+    first.until("its end", Web::ended);
+    assert_eq!(first.failures, [] as [&str; 0]);
 }
 
 /// A server that is back in time costs nothing, and what is whole is an end, whatever way it came.
@@ -678,6 +761,404 @@ fn a_quit_keeps_the_place_that_was_played() {
             place.contains(&at),
             "arrives {arrives}, paused {paused}: {at}"
         );
+    }
+}
+
+/// The server is gone for new connections only, and the one that is open lives on. A seek to what it has
+/// not sent yet then ends an MP4 at once, and libmpv logs no lost connection.
+#[test]
+fn a_seek_to_a_server_that_is_gone_is_no_end() {
+    let _lock = engine_lock();
+    let film = Page {
+        body: mp4(),
+        stalls: Some(2 * 1024 * 1024),
+        ..Page::default()
+    };
+    for refuses in ["", "404 Not Found", "503 Busy"] {
+        let mut web = Web::plays(vec![film.clone(), whole(3)], RepeatMode::Off);
+        web.seek(20.0);
+        web.until("it plays", |web| web.at() > 20.4);
+        web.host.lock().unwrap().pages[0].refuses = Some(refuses);
+        web.seek(700.0);
+        web.until("a card", |web| {
+            assert_eq!(web.row(), 0, "{refuses:?}: the next row plays");
+            !web.failures.is_empty() && web.ended()
+        });
+        // A libmpv that logs the refusal knows more.
+        assert!(
+            is_break(&web.failures[0]),
+            "{refuses:?}: {:?}",
+            web.failures
+        );
+        // Nobody asks the server again by itself.
+        let asked = web.host.lock().unwrap().opened.len();
+        std::thread::sleep(Duration::from_millis(1500));
+        web.until("nothing more", |_| true);
+        assert_eq!(web.failures.len(), 1, "{refuses:?}: {:?}", web.failures);
+        assert_eq!(web.host.lock().unwrap().opened.len(), asked, "{refuses:?}");
+        let kept = || web.history(0);
+        assert!(
+            wait_for(|| kept().is_some_and(|(_, at)| (20.0..24.0).contains(&at))),
+            "{refuses:?}: {:?}",
+            kept()
+        );
+        assert!(!kept().unwrap().0, "{refuses:?}: watched");
+        // The server is back, and Retry goes on there.
+        {
+            let page = &mut web.host.lock().unwrap().pages[0];
+            (page.refuses, page.stalls) = (None, None);
+        }
+        web.failures.clear();
+        let action = PlaylistAction::Jump { index: 0 };
+        web.session.dispatch(&Command::Playlist { action });
+        web.until("it goes on", |web| {
+            web.session.snapshot().status == Status::Playing && web.at() > 20.0
+        });
+        assert!(web.at() < 26.0, "{refuses:?}: {}", web.at());
+        assert_eq!(web.failures, [] as [&str; 0]);
+        // And its honest end is one.
+        web.seek(899.5);
+        web.until("the next row", |web| web.row() == 1);
+        assert_eq!(web.failures, [] as [&str; 0]);
+        assert!(wait_for(|| web
+            .history(0)
+            .is_some_and(|(watched, _)| watched)));
+    }
+}
+
+/// The film stands at its honest end, paused, and its last picture keeps it there. The server goes, and
+/// the viewer goes back to what has not come yet. That second end is none.
+#[test]
+fn a_seek_back_from_a_paused_end_is_looked_at_too() {
+    let _lock = engine_lock();
+    let film = Page {
+        body: mp4_with_a_picture(),
+        stalls: Some(2 * 1024 * 1024),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![film, whole(3)], RepeatMode::Off);
+    web.seek(20.0);
+    web.until("it plays", |web| web.at() > 20.4);
+    web.session.dispatch(&Command::SetPaused { paused: true });
+    web.seek(899.9);
+    web.until("it is at its end", |web| web.at() > 899.0);
+    web.seek(905.0);
+    std::thread::sleep(Duration::from_millis(1000));
+    web.until("it stays there", |web| web.row() == 0 && !web.ended());
+    web.host.lock().unwrap().pages[0].refuses = Some("404 Not Found");
+    web.seek(500.0);
+    // libmpv closes the file at once, or has its last pictures left and closes it after them.
+    std::thread::sleep(Duration::from_millis(1000));
+    web.until("nothing follows", |web| web.row() == 0);
+    if web.failures.is_empty() {
+        web.session.dispatch(&Command::SetPaused { paused: false });
+    }
+    web.until("a card", |web| {
+        assert_eq!(web.row(), 0, "the next row plays");
+        !web.failures.is_empty() && web.ended()
+    });
+    assert!(is_break(&web.failures[0]), "{:?}", web.failures);
+    let kept = || web.history(0);
+    assert!(wait_for(|| kept().is_some_and(
+        |(watched, at)| !watched && (20.0..30.0).contains(&at)
+    )));
+}
+
+/// The same with a picture. libmpv looks for a last one at an end, and shows its place meanwhile.
+fn mp4_with_a_picture() -> Vec<u8> {
+    let picture = "testsrc2=s=128x72:r=5:d=900";
+    let made_of = ["-f", "lavfi", "-i", SOUND, "-f", "lavfi", "-i", picture];
+    let how = ["-c:v", "mpeg4", "-g", "10", "-b:v", "60k"];
+    let sound = ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"];
+    made("film.mp4", &[&made_of[..], &how, &sound].concat())
+}
+
+/// The file on the server is not whole. A seek to what is not there says that it stopped, and nothing of
+/// a connection, and one Retry is one try.
+#[test]
+fn a_seek_to_what_the_file_does_not_have_says_that_it_stopped() {
+    let _lock = engine_lock();
+    let mut body = mp4();
+    body.truncate(body.len() * 6 / 10);
+    let half = Page {
+        body,
+        // Otherwise all of it has come before the seek, and the end is taken for one.
+        stalls: Some(2 * 1024 * 1024),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![half, whole(1)], RepeatMode::Off);
+    web.seek(20.0);
+    web.until("it plays", |web| web.at() > 20.4);
+    for _ in 0..2 {
+        web.seek(800.0);
+        web.until("a card", |web| !web.failures.is_empty() || web.row() == 1);
+        assert_eq!(web.failures, [WEB_STOPPED]);
+        web.until("its end", Web::ended);
+        assert_eq!(web.row(), 0);
+        assert!(wait_for(|| web.history(0).is_some_and(
+            |(watched, at)| !watched && (20.0..30.0).contains(&at)
+        )));
+        std::thread::sleep(Duration::from_millis(1000));
+        web.until("nothing more", |_| true);
+        assert_eq!(web.failures.len(), 1);
+        web.failures.clear();
+        let action = PlaylistAction::Jump { index: 0 };
+        web.session.dispatch(&Command::Playlist { action });
+        web.until("it goes on", |web| {
+            web.session.snapshot().status == Status::Playing && web.at() > 20.5
+        });
+    }
+}
+
+/// What looks like a seek that led nowhere, and is none. All of these are whole.
+#[test]
+fn a_whole_address_ends_however_it_is_watched() {
+    let _lock = engine_lock();
+    // Six pictures of a megabyte or so, one in 15 s, and no sound. The last seconds have no picture.
+    let slides = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720:r=1/15:d=90,noise=alls=90:allf=t",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "2",
+    ];
+    let front = [&slides[..], &["-movflags", "+faststart"]].concat();
+    let cover = [
+        &["-f", "lavfi", "-i", SOUND, "-f", "lavfi", "-i"][..],
+        &["testsrc2=s=64x64:r=1:d=1", "-map", "0", "-map", "1"],
+        &["-frames:v", "1", "-c:v", "mjpeg", "-b:a", "128k"],
+        &["-disposition:v", "attached_pic"],
+    ]
+    .concat();
+    let page = |body| Page {
+        body,
+        ..Page::default()
+    };
+    let pictures = page(made("slides.mp4", &front));
+    assert!(pictures.body.len() > 1024 * 1024, "{}", pictures.body.len());
+    let film = page(mp4());
+    let cases: [(&str, Page, &[f64]); 8] = [
+        ("the last gap of the pictures", pictures.clone(), &[82.0]),
+        ("the gap before it", pictures.clone(), &[62.0]),
+        (
+            "with the index behind",
+            page(made("slides.mp4", &slides)),
+            &[82.0],
+        ),
+        ("in Matroska", page(made("slides.mkv", &slides)), &[82.0]),
+        ("the end of the pictures", pictures.clone(), &[90.0]),
+        ("behind it", pictures.clone(), &[95.0]),
+        ("a cover", page(made("song.mp3", &cover)), &[894.0]),
+        ("seeks in a row", film.clone(), &[700.0, 300.0, 894.0]),
+    ];
+    for (what, page, seeks) in cases {
+        let mut web = Web::plays(vec![page, whole(1)], RepeatMode::Off);
+        // A picture that stands still has no clock that goes.
+        web.until("it is open", |web| {
+            web.session.snapshot().status == Status::Playing
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        seeks.iter().for_each(|to| web.seek(*to));
+        web.until(what, |web| web.row() == 1 && web.ended());
+        assert_eq!(web.failures, [] as [&str; 0], "{what}");
+    }
+    // It is paused while it seeks, and then plays on slowly.
+    let mut web = Web::plays(vec![film.clone(), whole(1)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    web.session.dispatch(&Command::SetPaused { paused: true });
+    web.seek(893.0);
+    web.until("it is there", |web| web.at() > 892.0);
+    std::thread::sleep(Duration::from_millis(700));
+    web.session.dispatch(&Command::SetSpeed { speed: 0.25 });
+    web.session.dispatch(&Command::SetPaused { paused: false });
+    web.until("it plays slowly", |web| web.at() > 893.3);
+    web.session.dispatch(&Command::SetSpeed { speed: 2.0 });
+    web.until("the next row", |web| web.row() == 1);
+    assert_eq!(web.failures, [] as [&str; 0]);
+    assert!(wait_for(|| web
+        .history(0)
+        .is_some_and(|(watched, _)| watched)));
+    // A loop from A to B near the end, and then on to it.
+    drop(web); // the log of ffmpeg goes to one engine of the process
+    let mut web = Web::plays(vec![film.clone(), whole(1)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    let toggle = || Command::SeekDetails {
+        action: SeekDetailsAction::ToggleAbLoop {},
+    };
+    web.seek(888.0);
+    web.until("A", |web| (888.1..889.0).contains(&web.at()));
+    web.session.dispatch(&toggle());
+    web.until("B", |web| web.at() > 891.0);
+    web.session.dispatch(&toggle());
+    for _ in 0..2 {
+        web.until("back at A", |web| web.at() < 889.0);
+        web.until("near B", |web| web.at() > 890.0);
+    }
+    web.session.dispatch(&toggle());
+    web.until("the next row", |web| web.row() == 1);
+    assert_eq!(web.failures, [] as [&str; 0]);
+    // It repeats: twice through its end.
+    drop(web); // the log of ffmpeg goes to one engine of the process
+    let mut web = Web::plays(vec![film], RepeatMode::One);
+    for _ in 0..2 {
+        web.until("it plays", |web| (0.3..100.0).contains(&web.at()));
+        web.seek(894.0);
+        web.until("near its end", |web| web.at() > 893.0);
+        web.until("its start", |web| web.at() < 100.0);
+    }
+    assert_eq!(web.failures, [] as [&str; 0]);
+}
+
+/// The file is held at its end for one look, and a shell is told of no pause there, nor of a place that
+/// nobody has been to. A pause of the viewer keeps the last picture as before.
+#[test]
+fn nobody_is_told_that_the_end_was_held() {
+    let _lock = engine_lock();
+    let film = Page {
+        body: mp4_with_a_picture(),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![whole(2), film.clone(), whole(2)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    web.statuses.clear();
+    web.until("the film", |web| web.row() == 1 && web.at() > 0.3);
+    web.seek(897.0);
+    web.until("the last one, at its end", |web| {
+        web.row() == 2 && web.ended()
+    });
+    assert!(
+        !web.statuses.contains(&Status::Paused),
+        "{:?}",
+        web.statuses
+    );
+    assert_eq!(web.failures, [] as [&str; 0]);
+    // The connection breaks while it plays, and the log says so.
+    let broken = Page {
+        wall: Some(film.body.len() / 10),
+        ..film.clone()
+    };
+    drop(web); // the log of ffmpeg goes to one engine of the process
+    let mut web = Web::plays(vec![broken, whole(2)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    web.seek(60.0);
+    web.furthest = 0.0;
+    web.until("a card", |web| {
+        assert_eq!(web.row(), 0);
+        !web.failures.is_empty() && web.ended()
+    });
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert!(web.furthest < 120.0, "{}", web.furthest);
+    // A seek that the server refuses.
+    let film = Page {
+        stalls: Some(film.body.len() / 5),
+        ..film
+    };
+    drop(web); // the log of ffmpeg goes to one engine of the process
+    let mut web = Web::plays(vec![film, whole(2)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    web.host.lock().unwrap().pages[0].refuses = Some("503 Busy");
+    (web.furthest, web.statuses) = (0.0, Vec::new());
+    web.seek(700.0);
+    web.until("a card", |web| !web.failures.is_empty() && web.ended());
+    assert!(web.furthest < 701.0, "{}", web.furthest);
+    assert!(
+        !web.statuses.contains(&Status::Paused),
+        "{:?}",
+        web.statuses
+    );
+}
+
+/// The end is the same whatever the queue does then, and for a viewer who leaves in that moment.
+#[test]
+fn a_held_end_goes_with_a_private_session_a_shuffle_and_a_quit() {
+    let _lock = engine_lock();
+    let rows = 4;
+    let mut web = Web::plays((0..rows).map(|_| whole(1)).collect(), RepeatMode::Off);
+    for command in [
+        Command::History {
+            action: HistoryAction::SetPrivate { enabled: true },
+        },
+        Command::Playlist {
+            action: PlaylistAction::SetShuffle {
+                enabled: true,
+                seed: Some(7),
+            },
+        },
+    ] {
+        web.session.dispatch(&command);
+    }
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    web.until("the last row ends", |web| {
+        seen.borrow_mut().insert(web.row());
+        seen.borrow().len() == rows && web.ended()
+    });
+    assert_eq!(web.failures, [] as [&str; 0]);
+    let rest = (1..rows).filter_map(|row| web.history(row)).count();
+    assert_eq!(rest, 0, "a private session is told to nobody");
+    // One second of sound: some of these leave before the end is held, some at it, and some after.
+    for wait in (0..12).map(|step| Duration::from_millis(300 + step * 70)) {
+        drop(web); // the log of ffmpeg goes to one engine of the process
+        web = Web::plays(vec![whole(1)], RepeatMode::Off);
+        std::thread::sleep(wait);
+        let since = Instant::now();
+        web.session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        let took = since.elapsed();
+        assert!(took < Duration::from_secs(2), "{wait:?}: {took:?}");
+        assert!(wait_for(
+            || web.session.snapshot().status == Status::Idle || web.ended()
+        ));
+    }
+}
+
+/// A playlist of parts has its own ends, and is not held.
+#[test]
+fn a_playlist_of_parts_goes_on_to_the_next_row() {
+    let _lock = engine_lock();
+    let part = Page {
+        body: made(
+            "part.ts",
+            &["-f", "lavfi", "-i", SOUND, "-t", "12", "-c:a", "aac"],
+        ),
+        ..Page::default()
+    };
+    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXTINF:12.0,\n1.ts\n#EXT-X-ENDLIST\n";
+    let list = Page {
+        body: list.as_bytes().to_vec(),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![list, part, whole(1)], RepeatMode::Off);
+    web.until("it plays", |web| web.at() > 0.3);
+    web.seek(5.0);
+    web.until("the last row, at its end", |web| {
+        web.row() == 2 && web.ended()
+    });
+    assert_eq!(web.failures, [] as [&str; 0]);
+}
+
+/// Such a film is over when the viewer goes to its end, and the next one follows.
+#[test]
+fn a_seek_to_the_end_of_a_film_is_its_end() {
+    let _lock = engine_lock();
+    let film = Page {
+        body: mp4(),
+        ..Page::default()
+    };
+    // More than once: the file can end before anybody has seen its clock at the target.
+    for to in [899.5, 900.0, 950.0].repeat(3) {
+        let mut web = Web::plays(vec![film.clone(), whole(1)], RepeatMode::Off);
+        web.until("it plays", |web| web.at() > 0.3);
+        web.seek(to);
+        web.until("the next one, at its end", |web| {
+            web.row() == 1 && web.ended()
+        });
+        assert_eq!(web.failures, [] as [&str; 0], "{to}");
+        let watched = || web.history(0).is_some_and(|(watched, _)| watched);
+        assert!(wait_for(watched), "{to}: {:?}", web.history(0));
     }
 }
 

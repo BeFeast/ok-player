@@ -2,6 +2,7 @@ use super::*;
 use okp_core::url_resolver::youtube_playlist::{self, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::url_start::{UrlStart, split_start_time};
+use okp_core::web_stream::WebEnd;
 use okp_session::history::EngineReport;
 
 pub(crate) const fn select_codec_environment(
@@ -1748,7 +1749,11 @@ fn load_new_url_source(
     url: &str,
     lane_start: Option<f64>,
 ) -> Option<Result<Option<i64>, okp_mpv::MpvError>> {
-    let options = url_load_file_options(url, lane_start);
+    let mut options = url_load_file_options(url, lane_start);
+    let plain = okp_session::repeat_round::is_plain_address(&PlaylistItem::Url(url.to_owned()));
+    if let Some(mpv) = state.mpv.as_ref().filter(|_| plain) {
+        options.extend(mpv.held_end(url));
+    }
     load_new_source(state, |mpv| mpv.load_with_file_options(url, &options))
 }
 
@@ -2547,12 +2552,14 @@ fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
-/// Whether the engine read the address of `source` itself, and lost its server before the end.
-fn web_address_broke_off(state: &PlayerState, source: &PlaylistItem) -> bool {
-    okp_session::repeat_round::is_plain_address(source)
-        && state.resolved_engine_url.is_none()
-        && state.replay_engine_path.is_none()
-        && state.mpv.as_ref().is_some_and(Mpv::cut_short)
+/// How `source` ended, when the engine read its web address itself.
+fn web_end(state: &PlayerState, source: &PlaylistItem) -> WebEnd {
+    let mpv = state.mpv.as_ref().filter(|_| {
+        okp_session::repeat_round::is_plain_address(source)
+            && state.resolved_engine_url.is_none()
+            && state.replay_engine_path.is_none()
+    });
+    mpv.map(Mpv::web_end).unwrap_or_default()
 }
 
 /// The connection to the server broke, and the engine took that for the end of the film (#1762).
@@ -2562,10 +2569,16 @@ pub(crate) fn film_broke_off(
     entry: Option<i64>,
     path: Option<&str>,
 ) -> bool {
-    use okp_session::repeat_round::{broke_off, failure, reason};
+    use okp_session::repeat_round::{broke_off, failure, reason, web_reason};
     let card = current_history_source(&state.borrow())
-        .filter(|source| broke_off(source) || web_address_broke_off(&state.borrow(), source))
-        .and_then(|source| failure(reason(&source)));
+        .and_then(|source| {
+            if broke_off(&source) {
+                Some(reason(&source))
+            } else {
+                web_reason(web_end(&state.borrow(), &source))
+            }
+        })
+        .and_then(failure);
     if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
         return false;
     }
@@ -3853,10 +3866,17 @@ pub(crate) fn load_subtitle_import(
         return true;
     }
 
-    submit_subtitle(&mut state.borrow_mut(), path, true)
+    submit_subtitle(&mut state.borrow_mut(), path, true, Import::New)
+}
+
+#[derive(Clone, Copy)]
+enum Import {
+    New,
+    Restore,
 }
 
 pub(crate) struct PendingSubtitleCommand {
+    import: Import,
     id: u64,
     path: PathBuf,
     title: String,
@@ -3866,6 +3886,20 @@ pub(crate) struct PendingSubtitleCommand {
     select: bool,
     selecting: bool,
     submitted: Option<Instant>,
+}
+
+impl PendingSubtitleCommand {
+    fn is_private(&self, state: &PlayerState) -> bool {
+        self.private || self.private_switches != state.private_switches
+    }
+}
+
+/// Only the latest choice can still turn a subtitle on. An older read may finish after it.
+pub(crate) fn pending_subtitle_choice(state: &PlayerState) -> Option<(&Path, bool)> {
+    let pending = state.subtitle_commands.back()?;
+    pending
+        .select
+        .then(|| (pending.path.as_path(), pending.is_private(state)))
 }
 
 /// A later track, Off or another file wins even when the disk has not answered yet.
@@ -3878,7 +3912,32 @@ pub(crate) fn supersede_subtitle_import(state: &mut PlayerState) {
     }
 }
 
-fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool {
+/// Restore the menu without reading any files on the window thread. Submit the selected
+/// file last, so a later choice (including Off) can still supersede it while the disk waits.
+pub(crate) fn restore_subtitles(
+    state: &mut PlayerState,
+    files: Vec<PathBuf>,
+    first: Option<PathBuf>,
+) {
+    if !state.subtitle_commands.is_empty() {
+        return;
+    }
+    for file in files {
+        if Some(&file) != first.as_ref() {
+            submit_subtitle(state, file, false, Import::Restore);
+        }
+    }
+    if let Some(file) = first {
+        let select = state.pending_subtitles.is_empty()
+            && state
+                .pending_launch_tracks
+                .as_ref()
+                .is_none_or(|tracks| tracks.subtitle.is_none());
+        submit_subtitle(state, file, select, Import::Restore);
+    }
+}
+
+fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import: Import) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // Screenshots and poster captures have their own ranges of libmpv command IDs.
@@ -3913,6 +3972,7 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool
         state.choices.youtube_captions_mut().forget();
     }
     state.subtitle_commands.push_back(PendingSubtitleCommand {
+        import,
         id,
         path,
         title,
@@ -4015,8 +4075,16 @@ pub(crate) fn complete_subtitle_import(
     }
     let pending = state.subtitle_commands.remove(index)?;
     if success {
-        let private = pending.private || pending.private_switches != state.private_switches;
-        crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
+        match pending.import {
+            Import::New => {
+                let private = pending.is_private(state);
+                crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
+            }
+            Import::Restore if pending.select => {
+                crate::file_choices::subtitle_restored(state, &pending.path);
+            }
+            Import::Restore => {}
+        }
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");
     }
@@ -4047,7 +4115,7 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
     }
     let select = !std::mem::take(&mut state.pending_subtitles_overruled);
     for path in std::mem::take(&mut state.pending_subtitles) {
-        submit_subtitle(&mut state, path, select);
+        submit_subtitle(&mut state, path, select, Import::New);
     }
 }
 
@@ -4099,6 +4167,29 @@ mod queue_tests {
             history,
             ..PlayerState::default()
         }))
+    }
+
+    #[test]
+    fn the_choice_waiting_for_submission_is_already_the_one_to_park() {
+        let mut state = PlayerState::default();
+        let file = Path::new("second.srt");
+        state.subtitle_commands.push_back(PendingSubtitleCommand {
+            import: Import::New,
+            id: 2,
+            path: file.to_owned(),
+            title: String::new(),
+            language: String::new(),
+            private: false,
+            private_switches: state.private_switches,
+            select: true,
+            selecting: false,
+            submitted: None,
+        });
+        assert_eq!(pending_subtitle_choice(&state), Some((file, false)));
+        state.private_switches += 1;
+        assert_eq!(pending_subtitle_choice(&state), Some((file, true)));
+        supersede_subtitle_import(&mut state);
+        assert_eq!(pending_subtitle_choice(&state), None);
     }
 
     #[test]

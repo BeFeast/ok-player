@@ -64,6 +64,9 @@ final class SessionStore {
             case .clipExportChanged:
                 // Handled by ClipExportPanel; nothing to keep in the store.
                 break
+            case .captionsChanged:
+                // Handled by TrackControls; nothing to keep in the store.
+                break
             case .subtitlesChanged:
                 // Handled by TrackControls and PlayerSettings; nothing to keep in the store.
                 break

@@ -558,8 +558,9 @@ extension TrackControlsTests {
         root.addSubview(panel)
         NSLayoutConstraint.activate([panel.leadingAnchor.constraint(equalTo: root.leadingAnchor),
                                      panel.topAnchor.constraint(equalTo: root.topAnchor)])
-        for tracks in [1, 5] {
-            panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: tracks))
+        let languages = (0..<50).map { caption("l\($0)") }
+        for (tracks, captions) in [(1, []), (5, []), (1, languages)] {
+            panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: tracks), captions: captions)
             panel.isHidden = false
             root.layoutSubtreeIfNeeded()
             func top(_ view: NSView) -> CGFloat { -view.convert(view.bounds, to: root).maxY }
@@ -590,6 +591,141 @@ extension TrackControlsTests {
         XCTAssertEqual(visited, [.invoke(id: TrackMenus.delayBack), .resetDelay, .invoke(id: TrackMenus.delayForward),
                                  .invoke(id: TrackMenus.sizeDown), .resetSize, .invoke(id: TrackMenus.sizeUp),
                                  .matchLine, .openSubtitleServices, .openTranscription, .replayDialogue])
+    }
+
+    /// The session with a YouTube video, whose subtitles are in `offers`.
+    private func offerCaptions(_ offers: @escaping () -> [CaptionOffer]) {
+        controls.querySubtitles = { self.settings(tracks: 1) }
+        controls.queryCaptions = offers
+        controls.dispatch = { [unowned self] command in
+            _ = self.session(command)
+            if case .selectCaption = command { return .applied }
+            return .accepted(requestId: 1)
+        }
+    }
+
+    private func caption(_ language: String, automatic: Bool = false, _ state: CaptionOffer.State = .offered,
+                         message: String? = nil) -> CaptionOffer {
+        CaptionOffer(language: language, automatic: automatic, label: automatic ? "\(language) · YouTube, automatic" : "\(language) · YouTube",
+                     state: state, message: message)
+    }
+
+    func testAChosenSubtitleOfYouTubeLoadsWhileTheVideoGoesOn() throws {
+        var offers = [caption("he"), caption("ru", automatic: true)]
+        offerCaptions { offers }
+        let menu = controls.menuItems(.subtitle)
+        let row = try XCTUnwrap(menu.first { $0.title == "ru · YouTube, automatic" })
+        XCTAssertLessThan(try XCTUnwrap(menu.firstIndex { $0.title == "he · YouTube" }), try XCTUnwrap(menu.firstIndex(of: row)))
+        XCTAssertTrue(row.isEnabled)
+        offers[1].state = .loading
+        XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(row.action), to: row.target, from: row))
+        XCTAssertEqual(dispatched, [.selectCaption(language: "ru", automatic: true)])
+        XCTAssertEqual(controls.readout.text, "Loading subtitles: ru · YouTube, automatic")
+        let waiting = try XCTUnwrap(controls.menuItems(.subtitle).first { $0.title.hasPrefix("ru ") })
+        XCTAssertEqual(waiting.title, "ru · YouTube, automatic · loading…")
+        XCTAssertFalse(waiting.isEnabled)
+        // It is a track now.
+        offers.removeLast()
+        controls.captionsChanged()
+        XCTAssertEqual(controls.failuresShown, 0)
+        XCTAssertFalse(controls.menuItems(.subtitle).contains { $0.title.hasPrefix("ru ") })
+    }
+
+    func testOnlyTheFailureOfTheAwaitedSubtitleIsTold() {
+        var offers = [caption("he", .failed, message: "An old one"), caption("ru", automatic: true)]
+        offerCaptions { offers }
+        controls.captionsChanged()
+        XCTAssertEqual(controls.failuresShown, 0, "nobody waits for it")
+
+        offers[1].state = .loading
+        controls.choose(.selectCaption(language: "ru", automatic: true))
+        controls.captionsChanged()
+        XCTAssertEqual(controls.failuresShown, 0, "it still loads")
+        offers[1] = caption("ru", automatic: true, .failed, message: "YouTube has no text")
+        controls.captionsChanged()
+        XCTAssertEqual(controls.lastShown, "YouTube has no text")
+        controls.captionsChanged()
+        XCTAssertEqual(controls.failuresShown, 1, "once")
+        XCTAssertEqual(dispatched, [.selectCaption(language: "ru", automatic: true)], "the video and its tracks are left alone")
+
+        // A later choice, or another video, has the word.
+        for after in [[caption("he"), caption("ru", automatic: true)], [caption("en")], []] {
+            offers = [caption("he"), caption("ru", automatic: true, .loading)]
+            controls.choose(.selectCaption(language: "ru", automatic: true))
+            offers = after
+            controls.captionsChanged()
+            offers = [caption("ru", automatic: true, .failed, message: "Late")]
+            controls.captionsChanged()
+            XCTAssertEqual(controls.failuresShown, 1)
+        }
+    }
+
+    func testASubtitleOfAVideoThatIsGoneIsNotAskedFor() {
+        offerCaptions { [] }
+        controls.choose(.selectCaption(language: "ru", automatic: true))
+        XCTAssertTrue(dispatched.isEmpty)
+        XCTAssertEqual(controls.lastShown, TrackControls.changeFailed)
+    }
+
+    func testFiftyLanguagesScrollAndTheAutomaticOneIsReachedByTheKeys() throws {
+        let window = offscreenWindow()
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 640, height: 540))
+        let root = try XCTUnwrap(window.contentView), panel = controls.panel
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(panel)
+        NSLayoutConstraint.activate([panel.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                                     panel.topAnchor.constraint(equalTo: root.topAnchor)])
+        let captions = (0..<49).map { caption("l\($0)") } + [caption("en", automatic: true)]
+        func inSight(_ row: NSView) throws -> Bool {
+            root.layoutSubtreeIfNeeded()
+            let list = try XCTUnwrap(row.enclosingScrollView)
+            return list.documentVisibleRect.contains(row.convert(row.bounds, to: list.documentView))
+        }
+        panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: 1), captions: captions)
+        panel.isHidden = false
+        let automatic = try XCTUnwrap(panel.choiceButtons.first { $0.trackAction == .selectCaption(language: "en", automatic: true) })
+        XCTAssertFalse(try inSight(automatic))
+        XCTAssertLessThanOrEqual(panel.frame.height, 460)
+        // Up from the top goes to the end of the list.
+        for _ in 0..<20 where window.firstResponder !== automatic {
+            XCTAssertTrue(panel.handleKey(KeyPress(key: "Up", modifiers: ShortcutModifiers(), isRepeat: false)))
+        }
+        XCTAssertTrue(window.firstResponder === automatic)
+        XCTAssertTrue(try inSight(automatic))
+
+        // Once chosen it is a track, and in sight when the panel opens.
+        var chosen = settings(tracks: 3)
+        chosen.primaryTracks = chosen.primaryTracks.map { TrackChoice(id: $0.id, label: $0.label, selected: $0.id == 3) }
+        panel.isHidden = true
+        panel.update(kind: .subtitle, tracks: view, subtitles: chosen, captions: Array(captions.dropLast()))
+        panel.isHidden = false
+        XCTAssertTrue(try inSight(try XCTUnwrap(panel.choiceButtons.first { $0.state == .on })))
+    }
+
+    func testThePanelFollowsTheSubtitlesOfYouTube() throws {
+        let rig = try PlayerRig(controls: controls, commands: commands)
+        defer { rig.close() }
+        var offers: [CaptionOffer] = []
+        offerCaptions { offers }
+        controls.sessionChanged(SessionSnapshot(status: .paused))
+        controls.subtitleButton.performClick(nil)
+        func rows() -> [TrackRowButton] {
+            controls.panel.choiceButtons.filter { if case .selectCaption = $0.trackAction { return true }; return false }
+        }
+        XCTAssertTrue(rows().isEmpty)
+        offers = [caption("he"), caption("ru", automatic: true, .failed, message: "No answer")]
+        controls.captionsChanged()
+        XCTAssertEqual(rows().map(\.title), ["he · YouTube", "ru · YouTube, automatic · did not load, try again"])
+        XCTAssertEqual(rows().map(\.toolTip), ["he · YouTube", "No answer"])
+        offers[0].state = .loading
+        try XCTUnwrap(rows().first).performClick(nil)
+        XCTAssertEqual(dispatched, [.selectCaption(language: "he", automatic: false)])
+        XCTAssertFalse(controls.isPopoverShown, "as after the choice of a track")
+        controls.subtitleButton.performClick(nil)
+        XCTAssertEqual(rows().map(\.isEnabled), [false, true])
+        controls.audioButton.performClick(nil)
+        XCTAssertTrue(rows().isEmpty, "they are no sounds")
     }
 
     func testMatchingALineIsOfferedWhereItsLinesCanBeRead() {

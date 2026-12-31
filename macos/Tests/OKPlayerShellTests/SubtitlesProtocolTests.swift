@@ -93,6 +93,59 @@ final class SubtitlesProtocolTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    /// The documents of docs/session-abi.md, "Subtitles of YouTube".
+    func testTheSubtitlesOfYouTubeSpeakTheSessionsProtocol() throws {
+        func object(_ text: String) throws -> NSDictionary {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary)
+        }
+        func decode<Value: Decodable>(_ type: Value.Type, _ text: String) throws -> Value {
+            try SessionJSON.makeDecoder().decode(type, from: Data(text.utf8))
+        }
+        let query = #"{"schema_version":1,"query":{"captions":{}}}"#
+        XCTAssertEqual(try GoldenFixtures.encodedObject(QueryEnvelope(query: .captions)), try object(query))
+        let command = #"{"schema_version":1,"command":{"select_caption":{"language":"ru","automatic":true}}}"#
+        XCTAssertEqual(try GoldenFixtures.encodedObject(CommandEnvelope(command: .selectCaption(language: "ru", automatic: true))),
+                       try object(command))
+        let reply = try decode(QueryReply.self, #"""
+        {"schema_version":1,"result":{"captions":{"captions":[
+          {"language":"he","automatic":false,"label":"עברית · YouTube","state":"failed","message":"No answer"},
+          {"language":"ru","automatic":true,"label":"Русский · YouTube, automatic","state":"offered"}]}}}
+        """#)
+        XCTAssertEqual(reply.result, .captions(captions: [
+            CaptionOffer(language: "he", automatic: false, label: "עברית · YouTube", state: .failed, message: "No answer"),
+            CaptionOffer(language: "ru", automatic: true, label: "Русский · YouTube, automatic", state: .offered),
+        ]))
+        let batch = try decode(EventBatch.self, #"{"schema_version":1,"events":[{"captions_changed":{}}]}"#)
+        XCTAssertEqual(batch.events, [.captionsChanged])
+    }
+
+    func testTheSubtitlesOfYouTubeStandBelowTheTracksInTheOrderOfTheSession() throws {
+        var view = SubtitleSettingsView.default
+        view.hasMedia = true
+        view.primaryTracks = [TrackChoice(id: nil, label: "Off", selected: true), TrackChoice(id: 4, label: "eng · SRT", selected: false)]
+        view.canOfferSecondary = true
+        let captions = [
+            CaptionOffer(language: "he", automatic: false, label: "עברית · YouTube", state: .offered),
+            CaptionOffer(language: "en", automatic: false, label: "English · YouTube", state: .failed, message: "No answer"),
+            CaptionOffer(language: "ru", automatic: true, label: "Русский · YouTube, automatic", state: .loading),
+        ]
+        let items = TrackMenus.extendedSubtitleItems(view, captions: captions)
+        XCTAssertEqual(items.prefix(6).map(\.title), [
+            "Off", "eng · SRT", "עברית · YouTube", "English · YouTube · did not load, try again",
+            "Русский · YouTube, automatic · loading…", "",
+        ])
+        XCTAssertEqual(items[5].kind, .separator)
+        XCTAssertEqual(items[2..<5].map(\.enabled), [true, true, false], "one that loads is not asked for twice")
+        XCTAssertEqual(items[2..<5].map(\.checked), [false, false, false], "they are no tracks yet")
+        XCTAssertEqual(items[2..<5].map(\.help), [nil, "No answer", nil])
+        XCTAssertEqual(try XCTUnwrap(items[4].action), .selectCaption(language: "ru", automatic: true))
+        XCTAssertEqual(TrackMenus.command(for: try XCTUnwrap(items[2].action)), .selectCaption(language: "he", automatic: false))
+        XCTAssertEqual(items.filter { $0.title.contains("YouTube") }.count, 3, "and not among the second subtitles")
+        view.hasMedia = false
+        XCTAssertFalse(TrackMenus.extendedSubtitleItems(view, captions: captions).contains { $0.kind == .choice && $0.enabled })
+        XCTAssertEqual(TrackMenus.extendedSubtitleItems(view), TrackMenus.extendedSubtitleItems(view, captions: []))
+    }
+
     func testExtendedSubtitleMenuIsolatesPrimaryFromSecondaryAndGatesUnsupportedActions() {
         var view = SubtitleSettingsView.default
         view.hasMedia = true

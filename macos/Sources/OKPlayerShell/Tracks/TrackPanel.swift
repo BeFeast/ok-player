@@ -57,7 +57,7 @@ final class TrackPanel: PalettePanel {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func update(kind: TrackKind, tracks: TracksView?, subtitles: SubtitleSettingsView? = nil,
+    func update(kind: TrackKind, tracks: TracksView?, subtitles: SubtitleSettingsView? = nil, captions: [CaptionOffer] = [],
                 secondaryGuardDisabled: Bool = false) {
         let heading = kind == .audio ? "Audio" : "Subtitles"
         let kindChanged = title.stringValue != heading
@@ -78,7 +78,7 @@ final class TrackPanel: PalettePanel {
         let items: [TrackMenuItem]
         let adjustments: [SubtitleAdjustment]
         if kind == .subtitle, let subtitles {
-            items = TrackMenus.extendedSubtitleItems(subtitles, secondaryGuardDisabled: secondaryGuardDisabled)
+            items = TrackMenus.extendedSubtitleItems(subtitles, captions: captions, secondaryGuardDisabled: secondaryGuardDisabled)
             adjustments = TrackMenus.extendedAdjustments(subtitles)
         } else {
             items = TrackMenus.items(kind, tracks)
@@ -108,9 +108,16 @@ final class TrackPanel: PalettePanel {
             }
             var rows = zip(choiceRows, rowHeights).filter { $0.0 !== addFile }
             if rows.last?.0 is PaletteSurface { rows.removeLast() }
-            // Late subtitles are put right here, next to the tracks and without scrolling.
+            // Late subtitles are put right here, next to the tracks and without scrolling. YouTube can
+            // have fifty languages, so those come after.
             let steps = adjustmentRows.map { ($0 as NSView, CGFloat(38)) }
-            if let place = rows.firstIndex(where: { ($0.0 as? TrackRowButton)?.trackAction == .matchLine }) {
+            let place = rows.firstIndex {
+                switch ($0.0 as? TrackRowButton)?.trackAction {
+                case .matchLine?, .selectCaption?: return true
+                default: return false
+                }
+            }
+            if let place {
                 rows.insert(contentsOf: steps, at: place)
             } else if !steps.isEmpty {
                 rows += [(adjustmentDivider, 1)] + steps
@@ -371,7 +378,7 @@ final class TrackRowButton: TrackPanelButton {
         setButtonType(.momentaryPushIn)
         title = item.title
         isEnabled = item.enabled
-        toolTip = item.title
+        toolTip = item.help ?? item.title
         target = self
         self.action = #selector(activate)
         setAccessibilityLabel(item.title)

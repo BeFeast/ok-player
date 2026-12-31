@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use okp_core::playback_failure::PlaybackFailureDiagnostic;
 use okp_core::playlist::PlaylistItem;
+use okp_core::web_stream::WebEnd;
 
 /// How long the start of the next round may take while the film is not paused.
 pub const START_LIMIT: Duration = Duration::from_secs(20);
@@ -28,6 +29,9 @@ pub const BROKE_OFF: &str = "The connection was lost before the end of the film.
 pub use okp_core::jellyfin::SONG_BROKE_OFF;
 /// The same for a web address, which can be anything.
 pub const WEB_BROKE_OFF: &str = "The connection was lost before the end.";
+/// A web address stopped at the target of a seek. The server may have refused it, or its file is not
+/// whole: nothing says that a connection was lost.
+pub const WEB_STOPPED: &str = "Playback stopped before the end.";
 /// The film did not start again.
 pub const NOT_STARTED: &str =
     "The film could not start again. Open it again from where you found it.";
@@ -36,12 +40,28 @@ pub const NOT_STARTED: &str =
 /// could not be opened. None for any other text.
 #[must_use]
 pub fn failure(message: &str) -> Option<PlaybackFailureDiagnostic> {
-    [BROKE_OFF, SONG_BROKE_OFF, WEB_BROKE_OFF, NOT_STARTED]
-        .contains(&message)
-        .then(|| PlaybackFailureDiagnostic {
-            message: message.to_owned(),
-            ..PlaybackFailureDiagnostic::application(message)
-        })
+    let known = message == NOT_STARTED || is_break(message);
+    known.then(|| PlaybackFailureDiagnostic {
+        message: message.to_owned(),
+        ..PlaybackFailureDiagnostic::application(message)
+    })
+}
+
+/// Whether `message` says that something ended before its end. Its place is kept, and Retry goes on
+/// there.
+#[must_use]
+pub fn is_break(message: &str) -> bool {
+    [BROKE_OFF, SONG_BROKE_OFF, WEB_BROKE_OFF, WEB_STOPPED].contains(&message)
+}
+
+/// What the card says of a web address that ended so, if it gets one.
+#[must_use]
+pub fn web_reason(end: WebEnd) -> Option<&'static str> {
+    match end {
+        WebEnd::Lost => Some(WEB_BROKE_OFF),
+        WebEnd::Stopped => Some(WEB_STOPPED),
+        WebEnd::Whole => None,
+    }
 }
 
 /// Whether `source` repeats in its open stream: a film of a Jellyfin library. Everything else can

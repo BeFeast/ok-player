@@ -587,7 +587,11 @@ fn an_added_film_does_not_stand_twice_after_a_private_quit() {
     player.library.lock().unwrap().hides("");
     let (session, _) = player.starts(false);
     assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
-    assert!(wait_for(|| shared(player.root.path()).exists()));
+    // The queue that is written now has the film, and nothing beside it is left to come back later.
+    let beside = player.root.path().join("queue-resume-added.json");
+    assert!(wait_for(
+        || shared(player.root.path()).exists() && !beside.exists()
+    ));
     session.dispatch(&private(true));
     quits(session);
     let (session, engine) = player.starts(true);
@@ -621,4 +625,109 @@ fn it_stays_known_whose_the_unseen_films_are() {
     assert!(known(), "it is closed");
     quits(session);
     assert!(known(), "after the quit");
+}
+
+/// A launch without the drive, with "Second" and a file behind it in Up Next.
+#[cfg(unix)]
+fn with_a_film_and_a_file(
+    player: &Player,
+    says_so: bool,
+) -> (Session, Arc<FakeState>, MediaSource) {
+    let (session, engine) = starts_without_it(player, says_so);
+    let other = player.root.path().join("other.wav");
+    fs::write(&other, b"media").unwrap();
+    let source = MediaSource::local(&other);
+    player.adds(&session, SECOND);
+    queues(&session, &source);
+    let shown = wait_for(|| titles(&session) == ["Second", "other.wav"]);
+    assert!(shown, "{:?}", titles(&session));
+    (session, engine, source)
+}
+
+#[cfg(unix)]
+fn queues(session: &Session, source: &MediaSource) {
+    let action = PlaylistAction::Queue {
+        sources: vec![source.clone()],
+        mode: QueueMode::Append,
+    };
+    act(session, action);
+}
+
+#[cfg(unix)]
+fn leaves_the_history(session: &Session, source: &MediaSource) {
+    let source = source.clone();
+    let action = HistoryAction::Remove { source };
+    session.dispatch(&Command::History { action });
+}
+
+/// A private session has put Up Next aside, and what is removed meanwhile is removed from that too.
+#[test]
+#[cfg(unix)]
+fn a_file_that_leaves_the_history_in_a_private_session_does_not_come_back() {
+    for says_so in [false, true] {
+        for ended in [false, true] {
+            let said = format!("{says_so} ended: {ended}");
+            let player = Player::new();
+            let mut drive = Drive::new(&player, true);
+            drive.goes(says_so);
+            let (session, _, source) = with_a_film_and_a_file(&player, says_so);
+            session.dispatch(&private(true));
+            leaves_the_history(&session, &source);
+            if ended {
+                session.dispatch(&private(false));
+            }
+            quits(session);
+            drive.comes(says_so);
+            let (session, _) = player.starts(true);
+            let shown = wait_for(|| titles(&session) == ["away.wav", "Second", "last.wav"]);
+            assert!(shown, "{said}: {:?}", titles(&session));
+        }
+    }
+}
+
+/// It was removed from the history, and is wanted in Up Next after that.
+#[test]
+#[cfg(unix)]
+fn a_file_that_is_added_after_it_left_the_history_is_kept() {
+    for says_so in [false, true] {
+        let player = Player::new();
+        let mut drive = Drive::new(&player, true);
+        drive.goes(says_so);
+        let (session, _, source) = with_a_film_and_a_file(&player, says_so);
+        leaves_the_history(&session, &source);
+        act(&session, PlaylistAction::Remove { index: 1 });
+        assert!(wait_for(|| titles(&session) == ["Second"]));
+        queues(&session, &source);
+        assert!(wait_for(|| titles(&session) == ["Second", "other.wav"]));
+        quits(session);
+        drive.comes(says_so);
+        let (session, _) = player.starts(true);
+        let all = ["away.wav", "Second", "other.wav", "last.wav"];
+        let shown = wait_for(|| titles(&session) == all);
+        assert!(shown, "{says_so}: {:?}", titles(&session));
+    }
+}
+
+/// The film before it plays. Only the row of that file is not kept, and not the whole queue.
+#[test]
+#[cfg(unix)]
+fn a_file_that_left_the_history_does_not_take_the_playing_queue_along() {
+    for says_so in [false, true] {
+        let player = Player::new();
+        let mut drive = Drive::new(&player, true);
+        drive.goes(says_so);
+        let (session, engine, source) = with_a_film_and_a_file(&player, says_so);
+        leaves_the_history(&session, &source);
+        let result = session.dispatch(&Command::TogglePause {});
+        assert!(
+            matches!(result, DispatchResult::Accepted { .. }),
+            "{result:?}"
+        );
+        report_loaded(&session, &engine);
+        assert_eq!(titles(&session), ["Second", "other.wav"], "{says_so}");
+        quits(session);
+        let (session, _) = player.starts(true);
+        let shown = wait_for(|| titles(&session) == ["Second"]);
+        assert!(shown, "{says_so}: {:?}", titles(&session));
+    }
 }
