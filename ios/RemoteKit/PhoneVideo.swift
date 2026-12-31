@@ -59,6 +59,21 @@ public struct VideoWait: Sendable {
     }
 }
 
+/// The room for the status bar and the Dynamic Island over a video. A small iPhone gives it back while
+/// AVKit hides the status bar, and what stands below it would move up and down with the buttons.
+public struct VideoTopBar: Sendable {
+    private var upright = 0.0
+
+    public init() {}
+
+    /// `inset`: what the window says now. Nil before there is one.
+    public mutating func height(inset: Double?, isOnItsSide: Bool) -> Double {
+        guard !isOnItsSide else { return inset ?? 0 }
+        upright = max(upright, inset ?? 0)
+        return upright
+    }
+}
+
 /// What a video that is out of sight does with the time that iOS lends the app. Sound keeps the app
 /// running, and nothing else does: neither a paused film nor one whose stream is still being opened.
 public enum VideoErrand: Sendable {
