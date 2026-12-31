@@ -8,6 +8,7 @@ mod chains;
 mod kept;
 mod private;
 mod restart;
+mod unshown;
 
 struct Player {
     root: tempfile::TempDir,
