@@ -1045,6 +1045,7 @@ impl Segment {
             return plain(&self.text);
         };
         let mut rest = self.text.as_str();
+        let words_only = rest.trim().is_empty();
         let mut kept = String::with_capacity(self.text.len());
         for word in words {
             let token = word.text.trim();
@@ -1052,7 +1053,16 @@ impl Segment {
                 continue;
             }
             let is_event = word.kind.as_deref() == Some("audio_event");
-            if let Some(at) = rest.find(token) {
+            if words_only {
+                if is_event {
+                    continue;
+                }
+                let join = kept.ends_with(is_cjk) && token.starts_with(is_cjk);
+                if !kept.is_empty() && !join {
+                    kept.push(' ');
+                }
+                kept.push_str(token);
+            } else if let Some(at) = rest.find(token) {
                 if is_event {
                     kept.push_str(&rest[..at]);
                 } else {
@@ -1067,67 +1077,67 @@ impl Segment {
         plain(&kept)
     }
 
-    /// The words of this paragraph for the cutter. The spaces between them are
-    /// only in the text of the paragraph.
-    fn timed_words(
-        &self,
-        offset: f64,
-        mut prev_char: Option<char>,
-    ) -> (Vec<TimedWord>, Option<char>) {
-        let mut rest = self.text.as_str();
-        let mut first_speech = true;
-        let words = self
-            .words
-            .iter()
-            .flatten()
-            .map(|word| {
-                let raw = word.text.trim();
-                let is_event = word.kind.as_deref() == Some("audio_event");
-                let gap_has_space = match (!raw.is_empty()).then(|| rest.find(raw)).flatten() {
-                    Some(at) => {
-                        let gap = &rest[..at];
-                        rest = &rest[at + raw.len()..];
-                        Some(gap.contains(char::is_whitespace))
-                    }
-                    None => None,
-                };
-                let text = plain(raw);
-                let cjk_join =
-                    prev_char.is_some_and(is_cjk) && text.chars().next().is_some_and(is_cjk);
-                let space_before = if is_event || text.is_empty() {
-                    false
-                } else if first_speech {
-                    first_speech = false;
-                    gap_has_space == Some(true) || !cjk_join
-                } else {
-                    gap_has_space.unwrap_or(!cjk_join)
-                };
-                if !is_event && !text.is_empty() {
-                    prev_char = text.chars().last();
+    /// Align against speech only. Some providers leave untimed words out of
+    /// the list, and an event may be absent from the paragraph altogether.
+    fn timed_words(&self, speech: &str, offset: f64, prev_char: Option<char>) -> Vec<TimedWord> {
+        let Some(source) = self.words.as_ref().filter(|words| !words.is_empty()) else {
+            return Vec::new();
+        };
+        let mut rest = speech;
+        let mut words = Vec::new();
+        let speaker = self.speaker_id().map(str::to_owned);
+        let fill = |words: &mut Vec<TimedWord>, gap: &str| {
+            for (i, part) in gap.split(' ').enumerate() {
+                if !part.is_empty() {
+                    words.push(TimedWord {
+                        text: part.to_owned(),
+                        space_before: i != 0,
+                        speaker: speaker.clone(),
+                        ..TimedWord::default()
+                    });
                 }
-                TimedWord {
-                    text,
-                    space_before,
-                    time: word
-                        .start
-                        .zip(word.end)
-                        .map(|(start, end)| (start + offset, end + offset)),
-                    speaker: self.speaker_id().map(str::to_owned),
-                    kind: if is_event {
-                        TokenKind::Event
-                    } else {
-                        TokenKind::Word
-                    },
-                }
-            })
-            .collect();
-        (words, prev_char)
+            }
+        };
+        for word in source {
+            if word.kind.as_deref() == Some("audio_event") {
+                words.push(TimedWord {
+                    kind: TokenKind::Event,
+                    ..TimedWord::default()
+                });
+                continue;
+            }
+            let text = plain(&word.text);
+            if text.is_empty() {
+                continue;
+            }
+            let Some((gap, tail)) = rest.split_once(&text) else {
+                // Mismatched or reordered tokens cannot safely supply times.
+                return Vec::new();
+            };
+            fill(&mut words, gap);
+            words.push(TimedWord {
+                text,
+                space_before: gap.ends_with(' '),
+                time: word
+                    .start
+                    .zip(word.end)
+                    .map(|(start, end)| (start + offset, end + offset)),
+                speaker: speaker.clone(),
+                kind: TokenKind::Word,
+            });
+            rest = tail;
+        }
+        fill(&mut words, rest);
+        if let Some(first) = words.iter_mut().find(|w| w.kind == TokenKind::Word) {
+            first.space_before = self.text.starts_with(char::is_whitespace)
+                || !(prev_char.is_some_and(is_cjk) && first.text.starts_with(is_cjk));
+        }
+        words
     }
 
     /// The whole paragraph as one cue, for a transcript without word times. A
     /// sentence break does not tell us when the next word was spoken.
-    fn paragraph(&self, offset: f64) -> Option<cue_lines::Cue> {
-        let text = self.speech_text();
+    fn paragraph(&self, offset: f64, text: String) -> Option<cue_lines::Cue> {
         let speaker = plain(self.speaker.as_deref().unwrap_or_default());
         (!text.is_empty()).then(|| cue_lines::Cue {
             start: self.start + offset,
@@ -1179,42 +1189,36 @@ fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
     let mut last_char = None;
     for segment in segments {
         let speech_text = segment.speech_text();
-        let (words, next_char) = segment.timed_words(offset, last_char);
+        let words = segment.timed_words(&speech_text, offset, last_char);
         let mut speech = 0;
         let mut timed = 0;
         let mut previous = last_start;
         let mut ordered = true;
         for word in &words {
-            if word.kind == TokenKind::Event || word.text.is_empty() {
+            if word.kind == TokenKind::Event {
                 continue;
             }
-            speech += 1;
+            let spoken = word.text.chars().any(char::is_alphanumeric);
+            speech += usize::from(spoken);
             if let Some((start, end)) = word.time {
                 ordered &= start >= previous.unwrap_or(offset)
                     && end >= start
                     && end.max(start + 1.0) < 359_999.999_5;
                 previous = Some(start);
-                timed += 1;
+                timed += usize::from(spoken);
             }
         }
-        if speech == 0 && speech_text.is_empty() && words.iter().any(|w| w.kind == TokenKind::Event)
-        {
+        if speech_text.is_empty() && words.iter().any(|w| w.kind == TokenKind::Event) {
             continue;
         }
-        // Some exports omit untimed words altogether. A minority of anchors
-        // cannot represent the timing of the whole paragraph.
-        let total = speech.max(speech_text.split_whitespace().count());
-        if ordered && timed > 0 && timed * 2 >= total {
-            run.extend(
-                words
-                    .into_iter()
-                    .filter(|word| word.kind == TokenKind::Event || !word.text.is_empty()),
-            );
+        // Punctuation alone neither supplies nor needs a speech anchor.
+        if ordered && timed > 0 && timed * 2 >= speech {
+            run.extend(words);
             last_start = previous;
-            last_char = next_char;
+            last_char = speech_text.chars().last();
         } else {
             flush(&mut run, &mut cues)?;
-            cues.extend(segment.paragraph(offset));
+            cues.extend(segment.paragraph(offset, speech_text));
             last_start = None;
             last_char = None;
         }
@@ -2262,6 +2266,52 @@ mod tests {
             assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (1.2, 30.0));
             assert_eq!(cues[0].text, "speaker_0: one two three four");
         }
+    }
+
+    #[test]
+    fn missing_speech_stays_in_place_with_or_without_event_annotations() {
+        let hello = json!({"start":2.0, "end":2.3, "text":"Hello"});
+        let world = json!({"start":2.4, "end":2.7, "text":"world"});
+        let event = json!({"type":"audio_event", "text":"(music)", "start":1.2, "end":1.5});
+        for (text, words, expected) in [
+            ("", json!([event, hello, world]), "Hello world"),
+            ("(music) Hello world", json!([event, hello]), "Hello world"),
+            ("Hello world", json!([hello]), "Hello world"),
+            ("Hello world", json!([world]), "Hello world"),
+            (
+                "Hello dear world",
+                json!([hello, world]),
+                "Hello dear world",
+            ),
+            ("Hello, world!", json!([hello]), "Hello, world!"),
+            ("Hello — world!", json!([hello]), "Hello — world!"),
+            (
+                "今天真好。",
+                json!([
+                    {"start":2.0,"end":2.3,"text":"今天"},
+                    {"start":2.4,"end":2.7,"text":"好"}
+                ]),
+                "今天真好。",
+            ),
+        ] {
+            let track = transcript_track(json!([with_words(words, text)]));
+            let cues = srt::parse(Some(&track));
+            assert_eq!(cues.len(), 1, "{track}");
+            assert_eq!(cues[0].text, expected, "{track}");
+            assert!(cues[0].end_seconds < 4.0, "{track}");
+        }
+    }
+
+    #[test]
+    fn mismatched_speech_falls_back_to_the_event_free_paragraph() {
+        let words = json!([
+            {"type":"audio_event", "text":"(music)"},
+            {"start":2.0, "end":2.3, "text":"Goodbye"}
+        ]);
+        let track = transcript_track(json!([with_words(words, "(music) Hello world")]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues[0].text, "speaker_0: Hello world");
+        assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (1.2, 30.0));
     }
 
     #[test]
