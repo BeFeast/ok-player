@@ -106,10 +106,15 @@ mod tests {
         for before in [20, 60, 95, 140] {
             let (server, copy) = (Server::default(), FilmCopy::new(String::new()));
             thread::scope(|scope| {
-                scope.spawn(|| copy.ask(|| server.part(before, 10)));
-                while copy.is_free() {
-                    thread::yield_now();
-                }
+                let (asks, asked) = std::sync::mpsc::channel();
+                let (server, copy) = (&server, &copy);
+                scope.spawn(move || {
+                    copy.ask(|| {
+                        asks.send(()).unwrap();
+                        server.part(before, 10);
+                    })
+                });
+                asked.recv().unwrap();
                 copy.end(|| server.end());
             });
             assert!(!server.runs.load(Ordering::Acquire), "{before}");

@@ -695,10 +695,25 @@ impl Server {
             item.simple(),
             format.query
         );
-        let reader = Arc::clone(self);
+        let (reader, first) = (Arc::clone(self), session.clone());
         // Another copy of the film is another session with files of its own. The server deletes those
         // of a session a while after its end, also what the same one has written since.
-        let current = Arc::new(Mutex::new(Arc::new(FilmCopy::new(session.clone()))));
+        let asks = move |copy: &Arc<FilmCopy>| {
+            let (reader, copy) = (Arc::clone(&reader), Arc::clone(copy));
+            let session = session.clone();
+            move |path: &str, range: Option<&str>| {
+                let path = path.replace(&session, &copy.session);
+                // The header too: the server begins a copy for it as well.
+                if !path.contains("/hls1/main/") {
+                    return reader.tv_resource(&path, range);
+                }
+                let answer = copy.ask(|| reader.tv_resource(&path, range));
+                answer.unwrap_or(Err(Failure::Unavailable))
+            }
+        };
+        let first = Arc::new(FilmCopy::new(first));
+        let get = asks(&first);
+        let current = Arc::new(Mutex::new(first));
         let end = {
             let owner = Arc::clone(self);
             // Scope cancellation to this player even when a new session on the same device has
@@ -715,16 +730,17 @@ impl Server {
                 });
             }
         };
-        let (asked, stopped, ended) = (Arc::clone(&current), Arc::clone(&current), end.clone());
+        let (stopped, ended) = (Arc::clone(&current), end.clone());
         let anew: super::tv_proxy::Anew = Box::new(move || {
             let next = Arc::new(FilmCopy::new(Uuid::new_v4().simple().to_string()));
+            let get: Arc<super::tv_proxy::Get> = Arc::new(asks(&next));
             let before = std::mem::replace(&mut *current.lock().unwrap(), next);
             let ended = ended.clone();
             // The part that is waited for does not wait for this as well.
-            std::thread::Builder::new()
+            let end = std::thread::Builder::new()
                 .name("tv-hls-end".into())
-                .spawn(move || ended(&before))
-                .ok()
+                .spawn(move || ended(&before));
+            (get, end.ok())
         });
         super::tv_proxy::Proxy::start(
             self.origin(),
@@ -736,16 +752,7 @@ impl Server {
                 anew: format.copies_video.then_some(anew),
             },
             subtitles,
-            move |path, range| {
-                let copy = Arc::clone(&asked.lock().unwrap());
-                let path = path.replace(&session, &copy.session);
-                // The header too: the server begins a copy for it as well.
-                if !path.contains("/hls1/main/") {
-                    return reader.tv_resource(&path, range);
-                }
-                let answer = copy.ask(|| reader.tv_resource(&path, range));
-                answer.unwrap_or(Err(Failure::Unavailable))
-            },
+            get,
             move || {
                 let session = Arc::clone(&stopped.lock().unwrap());
                 end(&session);
