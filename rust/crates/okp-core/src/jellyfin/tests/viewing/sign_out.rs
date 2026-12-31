@@ -235,6 +235,83 @@ fn changes_the_account(goes_ahead: bool) {
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);
 }
 
+/// The same when the sign-in had no turn until after the sign-out, also with a saved credential.
+#[test]
+fn a_sign_in_that_has_its_turn_after_the_sign_out_opens_nothing() {
+    for saved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies = vec![(200, account(1), "")];
+        if saved {
+            let public = json!({"Id":Uuid::from_u128(801)});
+            let me = json!({"Id":Uuid::from_u128(1),"Name":"Viewer"});
+            replies.push((200, public.to_string().into_bytes(), ""));
+            replies.push((200, me.to_string().into_bytes(), ""));
+        }
+        replies.push((200, page(), ""));
+        // The file is not asked for.
+        replies.extend([film()[0].clone(), (204, vec![], "")]);
+        let (url, calls) = serve_with_headers(replies);
+        let mut client = Jellyfin::default();
+        let mut sign_in =
+            json!({"action":"login","server":url,"username":"Ada","password":"a secret"});
+        if saved {
+            assert!(request(&mut client, sign_in)["user"].is_string());
+            let kept = request(&mut client, json!({"action":"credential"}));
+            sign_in = json!({"action":"restore","server":kept["server"],
+                "credential":kept["credential"]});
+            request(&mut client, json!({"action":"disconnect"}));
+        }
+        sign_in["after"] = 0.into();
+        client.sign_out().now();
+        let reply = request(&mut client, sign_in);
+        assert!(reply["user"].is_string(), "{saved}: {reply}");
+        request(&mut client, scope(&dir, false));
+        request(&mut client, json!({"action":"history"}));
+        let reply = request(&mut client, json!({"action":"play","id":ID}));
+        let stream = &reply["stream"];
+        assert!(stream.is_null() || !opens(stream), "{saved}: {reply}");
+        request(&mut client, json!({"action":"logout"}));
+        assert_eq!(logouts(&calls.join().unwrap()), 1, "{saved}");
+    }
+}
+
+/// A new content policy came over the film that plays, and nobody knows yet whether it allows the film.
+/// That is still asked after the sign-out: otherwise the last place would be lost.
+#[test]
+fn the_last_place_is_saved_when_the_policy_has_to_look_at_the_film_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = json!({"Id":Uuid::from_u128(0xa1),"Name":"Films","Type":"CollectionFolder",
+        "CollectionType":"movies"});
+    let views = json!({"Items":[library]}).to_string().into_bytes();
+    let above = json!([library]).to_string().into_bytes();
+    let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+    replies.extend(film());
+    replies.extend([(200, views, ""), (200, page(), ""), (200, above, "")]);
+    replies.push((204, vec![], ""));
+    let (url, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let stream = &play["stream"];
+    request(&mut client, observe(stream, 3190.0, false));
+    // Another library is hidden from now on.
+    let mut narrower = scope(&dir, false);
+    narrower["show_adult"] = false.into();
+    narrower["private_libraries"] = json!([Uuid::from_u128(0xa2)]);
+    let reply = request(&mut client, narrower);
+    assert!(reply["error"].is_null(), "{reply}");
+    client.sign_out().now();
+    let said = request(&mut client, observe(stream, 3200.0, true));
+    assert_eq!(said, json!({"saved":true}));
+    assert!(is_kept(&dir, "3200"));
+    request(&mut client, json!({"action":"logout"}));
+    let calls = calls.join().unwrap();
+    assert!(calls[6].line.contains("/Ancestors"), "{}", calls[6].line);
+    assert_eq!(logouts(&calls), 1);
+}
+
 /// A sign-in that was asked for before the sign-out and had no turn until then is left too.
 #[test]
 fn a_sign_in_knows_what_it_was_asked_after() {
@@ -344,7 +421,7 @@ fn a_row_that_does_not_open_after_the_sign_out_keeps_what_its_place_needs() {
 }
 
 /// A phone browses with the same client. It is told of the sign-out, and does not end the account for the
-/// `logout` that is still to come.
+/// `logout` that is still to come. Nor is the server asked for it any more.
 #[test]
 fn a_phone_sees_nothing_after_the_sign_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -355,6 +432,7 @@ fn a_phone_sees_nothing_after_the_sign_out() {
     assert!(client.remote_libraries().is_ok());
     client.sign_out().now();
     assert!(client.remote_libraries().is_err());
+    assert!(client.remote_search("Sea").is_err());
     request(&mut client, json!({"action":"logout"}));
     assert_eq!(logouts(&calls.join().unwrap()), 1);
 }
