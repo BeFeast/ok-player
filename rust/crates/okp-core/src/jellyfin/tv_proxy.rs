@@ -2234,8 +2234,9 @@ mod tests {
             struct Copy {
                 count: usize,
                 began: Option<usize>,
-                /// The parts that this play session has a file of.
-                files: BTreeSet<usize>,
+                /// The parts that this play session has a file of, and where the copy began that
+                /// wrote it.
+                files: HashMap<usize, usize>,
                 /// The last one that was written.
                 newest: usize,
             }
@@ -2263,8 +2264,8 @@ mod tests {
                         return Err(Failure::Unavailable);
                     }
                     seen.lock().unwrap().push(part.to_string());
-                    let slow = once.lock().unwrap().slow.take_if(|it| it.0 == part);
-                    thread::sleep(slow.map_or(Duration::ZERO, |it| it.1));
+                    let delay = once.lock().unwrap().slow.take_if(|it| it.0 == part);
+                    thread::sleep(delay.map_or(Duration::ZERO, |it| it.1));
                     if once
                         .lock()
                         .unwrap()
@@ -2287,16 +2288,25 @@ mod tests {
                         return Err(Failure::Unavailable);
                     }
                     let is_first = copy.began.is_none();
-                    let goes_on = copy.files.contains(&part) || part <= copy.newest + 24;
+                    let real = |began: usize| {
+                        let real = tv_parts::cuts(&film_keys, began);
+                        data(format!("at {}", real[part - began]))
+                    };
+                    // What is there is given out, and the copy that runs goes on.
+                    if let Some(began) = copy.files.get(&part) {
+                        return Ok(real(*began));
+                    }
+                    let goes_on = part <= copy.newest + 24;
                     let ahead = copy.began.filter(|began| *began <= part && goes_on);
                     let began = ahead.unwrap_or(part);
-                    // The file is there, and that of the next one too: of the copy before.
-                    let is_half = !copy.files.contains(&part)
-                        && ahead.is_none()
-                        && copy.files.contains(&(part + 1));
+                    // The file of the next one is there: of the copy before.
+                    let is_half = ahead.is_none() && copy.files.contains_key(&(part + 1));
                     copy.began = Some(began);
-                    copy.files.extend(began..=part + 1);
-                    let before = ahead.map_or(0, |_| copy.newest);
+                    let before = ahead.map_or(part, |_| copy.newest);
+                    let is_slow = copy.count == 0;
+                    let written =
+                        (before.min(part)..=part + 1).filter(|at| !is_slow || *at <= reach);
+                    copy.files.extend(written.map(|at| (at, began)));
                     copy.newest = before.max(part + 1);
                     let count = copy.count;
                     let ended = |time| {
@@ -2319,8 +2329,7 @@ mod tests {
                     if is_half {
                         return Ok(data("at half of it".to_owned()));
                     }
-                    let real = tv_parts::cuts(&film_keys, began);
-                    Ok(data(format!("at {}", real[part - began])))
+                    Ok(real(began))
                 },
             );
             let first = Arc::clone(&serve);
@@ -2672,13 +2681,18 @@ mod tests {
         keys
     }
 
-    /// Only a new copy has to go all the way. A film that plays on asks for each part once.
-    #[test]
-    fn the_way_to_a_part_is_gone_once() {
+    /// The same for longer.
+    fn denser_keys() -> Vec<f64> {
         let mut keys = vec![0.0];
         keys.extend((2..=61).map(f64::from));
         keys.extend((61..90).map(|key| f64::from(key) + 0.5));
-        let film = Copying::start(keys, 0.0, 4, Duration::ZERO);
+        keys
+    }
+
+    /// Only a new copy has to go all the way. A film that plays on asks for each part once.
+    #[test]
+    fn the_way_to_a_part_is_gone_once() {
+        let film = Copying::start(denser_keys(), 0.0, 4, Duration::ZERO);
         assert!(film.plays(0) && film.plays(1) && film.plays(2));
         assert_eq!(film.asked(), ["0", "1", "2"]);
         assert!((50..55).all(|part| film.plays(part)));
@@ -2693,16 +2707,27 @@ mod tests {
     /// Nor is the time that the parts before it took.
     #[test]
     fn a_part_that_fails_after_a_slow_step_is_asked_for_again_too() {
-        let film = Copying::start(dense_keys(), 0.0, 99, Duration::ZERO);
+        let film = Copying::start(denser_keys(), 0.0, 4, Duration::ZERO);
         assert!(film.plays(0));
         film.asked();
         *film.odd.lock().unwrap() = Odd {
-            slow: Some((24, TRIES_LAST + Duration::from_millis(300))),
-            fails: Some(29),
+            slow: Some((48, TRIES_LAST + Duration::from_millis(300))),
+            fails: Some(50),
         };
         let session = &film._proxy.session;
-        assert!(session.read("/hls1/main/29.mp4?a=1", None).is_ok());
-        assert_eq!(film.asked(), ["24", "29", "24", "29"]);
+        assert!(session.read("/hls1/main/50.mp4?a=1", None).is_ok());
+        let way = ["0", "24", "48", "50"];
+        assert_eq!(film.asked(), [&["24", "anew"][..], &way, &way].concat());
+    }
+
+    /// What has come is given out again, and the copy goes on from where it is.
+    #[test]
+    fn a_look_back_at_what_has_come_moves_nothing() {
+        let mut keys: Vec<f64> = (0..=30).map(f64::from).collect();
+        keys.extend([32.0, 33.0, 33.5, 34.5]);
+        let film = Copying::start(keys, 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0) && film.plays(30) && film.plays(0));
+        assert!(film.plays(32) && film.plays(33));
     }
 
     #[test]
