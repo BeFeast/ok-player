@@ -375,15 +375,16 @@ final class TVSession {
             status = nil
         }
         if device.opensHome {
-            // Keep both the shelves and the library picker unavailable until the core has
-            // checked parent tags. A failed scan can be retried, never treated as an empty list.
+            // During the first scan the core has no answer. After a failure it verifies
+            // each offered item instead, keeping unverified titles out of every list.
+            let deadline = ContinuousClock.now + .seconds(15)
             status = "Checking libraries…"
             while current == epoch {
                 let reply = await send(["action": "folders"])
                 guard current == epoch else { return }
                 if reply.error != nil { _ = accept(reply, current); return }
-                if reply.folders == "ready", (reply.hiddenSet ?? 0) > 0 { break }
-                guard reply.folders == "loading", !Task.isCancelled else {
+                if reply.folders == "later" || (reply.folders == "ready" && (reply.hiddenSet ?? 0) > 0) { break }
+                guard reply.folders == "loading", !Task.isCancelled, ContinuousClock.now < deadline else {
                     status = nil
                     error = "Could not check library folders. Try again shortly."
                     return

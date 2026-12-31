@@ -1,5 +1,6 @@
 import SwiftUI
 
+@MainActor
 struct TVHome: View {
     let session: TVSession
     let connection: TVConnection
@@ -170,6 +171,18 @@ struct TVHome: View {
         return fields.joined(separator: "   ·   ")
     }
 
+    private struct FilmRows: Decodable { let items: [TVCard.Latest.Entry] }
+
+    private func enrich(_ card: TVCard) async {
+        guard let id = await artwork.choose(card.id), !Task.isCancelled,
+              let row = await connection.requestData(["action": "row", "id": id], as: FilmRows.self)?.items.first,
+              !Task.isCancelled, var shown = details, shown.id == card.id else { return }
+        shown.overview = row.overview
+        shown.duration = row.duration ?? shown.duration
+        if !continuing.contains(where: { $0.id == card.id }) { shown.position = row.position ?? shown.position }
+        details = shown
+    }
+
     private func film(_ card: TVCard) -> some View {
         VStack(alignment: .leading, spacing: 24) {
             Spacer()
@@ -194,6 +207,7 @@ struct TVHome: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background { backdrop(card) }
         .onAppear { focus = "play" }
+        .task(id: card.id) { await enrich(card) }
         .onPlayPauseCommand { play(card, resume: card.resume) }
     }
 
@@ -242,6 +256,13 @@ struct TVHome: View {
         let all = continuing + recent
         if let card = details, let fresh = all.first(where: { $0.id == card.id }) { details = fresh }
         selected = all.first { $0.id == selected?.id } ?? all.first
+        if let selected, !libraries {
+            let key = (continuing.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
+            if first || origin != nil {
+                origin = key
+                if details == nil { focus = key }
+            }
+        }
         if first && !libraries && details == nil { resetFocus(in: homeScope) }
     }
 }

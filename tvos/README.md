@@ -1,14 +1,15 @@
 # OK Player for Apple TV
 
 This development alpha uses the desktop player's Rust Jellyfin client. It checks
-the saved server and account, lists visible libraries in server order and opens
-the first page. Browse folders with the Siri Remote. **Load More** requests
-another page. **Refresh** renews library access.
+the saved server and account and checks folder visibility before showing Home.
+Move across **Continue Watching** and **Recently Added** with the Siri Remote.
+Select opens details. Play/Pause starts the highlighted video directly.
+**Libraries** opens the poster grid and the episodes of a season. **Load More**
+requests the next page. The account menu offers **Refresh** and **Sign Out**.
 
 ## Play a video
 
-Starting with 0.1.0 (3), select a movie, episode, home video or music video
-with a play symbol to open the full-screen player. Use the remote to pause,
+Choose **Play** or **Resume** on the details page to open the full-screen player. Use the remote to pause,
 resume or scrub. **Back** returns to the same folder. If the connection
 fails, choose **Try Again** or **Back to Library**. Opening a folder never
 starts playback.

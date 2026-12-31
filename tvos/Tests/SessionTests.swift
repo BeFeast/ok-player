@@ -22,7 +22,7 @@ final class SessionTests: XCTestCase {
     private let album = TVItem(id: "album", title: "Live", kind: "MusicAlbum", folder: true, collection: nil)
 
     @MainActor func testHomeWaitsForHiddenParentsAndDoesNotOpenAnUnfilteredPage() async {
-        for state in ["ready", "later"] {
+        for state in ["ready", "later", "unknown"] {
             var polls = 0
             let session = TVSession(store: MemoryStore(), address: "https://example.org",
                                     device: TVDevice(opensHome: true), waitForPoll: {}) { [self] request in
@@ -41,8 +41,8 @@ final class SessionTests: XCTestCase {
             }
             await session.pair()
             XCTAssertEqual(polls, 2)
-            XCTAssertEqual(session.libraries, state == "ready" ? [root] : [])
-            XCTAssertEqual(session.error == nil, state == "ready")
+            XCTAssertEqual(session.libraries, state == "unknown" ? [] : [root])
+            XCTAssertEqual(session.error == nil, state != "unknown")
         }
     }
 

@@ -204,40 +204,42 @@ struct LibraryScreen: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("Libraries · \(session.libraries.count)").font(.headline)
-                ScrollView {
-                    LazyVStack(spacing: 20) {
-                        ForEach(session.libraries) { library in
-                            Button {
-                                open([library], from: .library(library.id))
-                            } label: {
-                                HStack {
-                                    Image(systemName: symbol(library))
-                                        .frame(width: 46)
-                                    Text(library.title).lineLimit(1)
-                                    Spacer()
-                                    if library.id == session.path.first?.id {
-                                        Image(systemName: "checkmark")
+            if !episodes {
+                VStack(alignment: .leading, spacing: 22) {
+                    Text("Libraries · \(session.libraries.count)").font(.headline)
+                    ScrollView {
+                        LazyVStack(spacing: 20) {
+                            ForEach(session.libraries) { library in
+                                Button {
+                                    open([library], from: .library(library.id))
+                                } label: {
+                                    HStack {
+                                        Image(systemName: symbol(library))
+                                            .frame(width: 46)
+                                        Text(library.title).lineLimit(1)
+                                        Spacer()
+                                        if library.id == session.path.first?.id {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
+                                    .font(.callout)
+                                    .padding(.horizontal, 16)
+                                    .frame(maxWidth: .infinity, minHeight: 72)
+                                    .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
                                 }
-                                .font(.callout)
-                                .padding(.horizontal, 16)
-                                .frame(maxWidth: .infinity, minHeight: 72)
-                                .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
+                                .buttonStyle(.card)
+                                .focused($focus, equals: .library(library.id))
                             }
-                            .buttonStyle(.card)
-                            .focused($focus, equals: .library(library.id))
                         }
+                        .padding(12)
                     }
-                    .padding(12)
+                    Label(session.verifiedLAN ? "Verified LAN · HTTPS" :
+                            (session.address.lowercased().hasPrefix("http://") ? "Connected · HTTP" : "Connected · HTTPS"),
+                          systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(Color(.success)).font(.caption)
                 }
-                Label(session.verifiedLAN ? "Verified LAN · HTTPS" :
-                        (session.address.lowercased().hasPrefix("http://") ? "Connected · HTTP" : "Connected · HTTPS"),
-                      systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(Color(.success)).font(.caption)
+                .frame(width: 475)
             }
-            .frame(width: 475)
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     if session.path.count > 1 {
@@ -268,13 +270,30 @@ struct LibraryScreen: View {
                     Text(session.libraries.isEmpty ? "No visible libraries for this account." :
                             (session.nextOffset == nil ? "No visible items here." : "No visible items on this page."))
                 }
+                if episodes, let activeEpisode {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(activeEpisode.video?.series ?? "").font(.title2)
+                        Text(activeEpisode.title).font(.system(size: 60, weight: .bold)).lineLimit(1)
+                        Text(card(activeEpisode).subtitle ?? "").font(.headline)
+                    }
+                    .shadow(color: .black, radius: 6)
+                    .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
+                }
                 contents
                 if session.entries.contains(where: { $0.video != nil }) {
-                    Label("Select a video to play", systemImage: "play.circle")
+                    Label("Select for details   ·   Play/Pause to watch", systemImage: "play.circle")
                         .font(.caption).foregroundStyle(Color(.textMuted))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background {
+            if episodes, let activeEpisode {
+                TVPicture(artwork: artwork, id: activeEpisode.id, wide: true)
+                    .overlay(LinearGradient(colors: [.black.opacity(0.82), .black.opacity(0.22)],
+                                            startPoint: .leading, endPoint: .trailing))
+                    .padding(.horizontal, -100).padding(.bottom, -100)
+            }
         }
         .task {
             if session.path.isEmpty, let first = session.libraries.first {
@@ -339,7 +358,7 @@ struct LibraryScreen: View {
                                     Image(systemName: symbol(item)).font(.title)
                                     TVPicture(artwork: artwork, id: item.id)
                                 }
-                                .frame(height: episodes ? 196 : 354)
+                                .frame(height: episodes ? 272 : 354)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
                                 Text(item.title).font(.callout).lineLimit(1)
                                 if let subtitle = card(item).subtitle {
@@ -384,6 +403,11 @@ struct LibraryScreen: View {
             }
             .padding(18)
         }
+    }
+
+    private var activeEpisode: TVItem? {
+        if case let .row(id) = focus, let item = session.entries.first(where: { $0.id == id }) { return item }
+        return session.entries.first { $0.kind == "Episode" }
     }
 
     private var episodes: Bool { session.entries.contains { $0.kind == "Episode" } }
