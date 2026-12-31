@@ -1097,6 +1097,48 @@ fn the_wait_for_an_added_file_ends_with_what_comes_between() {
     }
 }
 
+/// The video has gone over to its copy, which waits for an added file. The delay from before the handoff comes
+/// back with that file, and the viewer has moved it meanwhile.
+#[test]
+fn a_delay_that_is_moved_during_a_handoff_is_not_put_back() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+
+    let dir = unique_temp_dir("okp-session-delay-handoff");
+    let path = dir.path().join("extra.srt");
+    fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let file = |on| vec![mpv_sub(1, "und", "subrip", true, path.to_str(), on)];
+    load_file(&session, &handle, "/media/test.mkv", file(true));
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(0.25));
+    handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+    lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+        expected_external_paths: vec![path.to_string_lossy().into_owned()],
+        subtitle_intent: SelectedTrackIntent::Off,
+        secondary_subtitle_intent: SelectedTrackIntent::Off,
+        subtitle_delay: 0.25,
+        strict: false,
+        deadline: Instant::now() + Duration::from_secs(5),
+    });
+    session.dispatch(&delay(1.25));
+    handle.publish(
+        |obs| {
+            obs.subtitle_delay = 1.25;
+            obs.tracks = file(true);
+        },
+        vec![],
+    );
+    assert!(wait_for(|| {
+        lock(&session.shared.state)
+            .pending_handoff_subtitles
+            .is_none()
+    }));
+    let mut delays = handle.forwarded();
+    delays.retain(|it| matches!(it, Command::SetSubtitleDelay { .. }));
+    assert_eq!(delays.last(), Some(&delay(1.25)));
+}
+
 #[test]
 fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     let dir = unique_temp_dir("okp-session-replay-off");

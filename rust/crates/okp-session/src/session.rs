@@ -4749,6 +4749,20 @@ impl State {
         )
     }
 
+    /// What a handoff brings over was noted when it began, and it gives that back once the copy has loaded and
+    /// its files are there. The viewer has moved the subtitle since.
+    fn handoff_remembers_delay(&mut self, seconds: f64) {
+        if let Some(handoff) = &mut self.pending_local_handoff {
+            handoff.preserved.subtitle_delay = seconds;
+        }
+        if let Some(commit) = &mut self.pending_commit_handoff {
+            commit.preserved.subtitle_delay = seconds;
+        }
+        if let Some(files) = &mut self.pending_handoff_subtitles {
+            files.subtitle_delay = seconds;
+        }
+    }
+
     fn abort_staging_cleanly(&mut self, engine: &dyn Engine) {
         if self.is_handoff_staging() {
             engine.abort_staged_handoff();
@@ -8924,6 +8938,9 @@ impl State {
                     if let Some(cached) = &mut self.cached_playback_state {
                         cached.speed = clamped;
                     }
+                }
+                if let Command::SetSubtitleDelay { seconds } = *command {
+                    self.handoff_remembers_delay(seconds);
                 }
                 if let Some(cached) = &mut self.cached_playback_state {
                     match &*command {
