@@ -410,7 +410,9 @@ extension PlayerApp {
             loads: settings.autoLoadExternal ? (playback.privateSession ? "not_now" : "yes") : "no",
             failed: jellyfinSubtitlePreloader.failed,
             film: film,
-            storedPending: jellyfinStoredSubtitles.isPending(playback, film: film),
+            // Without a store for the film nothing comes from it.
+            storedPending: jellyfinLibrary.subtitleEdition(listing) != nil
+                && jellyfinStoredSubtitles.isPending(playback, film: film),
             tracksOfPlayer: playback.tracks
         )
     }

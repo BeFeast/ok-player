@@ -678,9 +678,11 @@ final class JellyfinLibrary {
         return .film(JellyfinSubtitleMemory.digest(account: preferenceProfile, item: item, version: edition))
     }
 
-    /// The same film by its names, for the files that are kept for it.
+    /// The same film by its names, for the files that are kept for it. None while the files from before a
+    /// sign-out are still to be marked for removal: a new one would go with them.
     func subtitleEdition(_ listing: JellyfinSubtitleReply?) -> JellyfinStoredSubtitles.Edition? {
-        guard !privateSession, let preferenceProfile, let item = listing?.item, let edition = listing?.edition
+        guard !privateSession, let preferenceProfile, let item = listing?.item, let edition = listing?.edition,
+              sortStore?.leftProfiles.contains(preferenceProfile) != true
         else { return nil }
         return .init(account: preferenceProfile, item: item, edition: edition)
     }
