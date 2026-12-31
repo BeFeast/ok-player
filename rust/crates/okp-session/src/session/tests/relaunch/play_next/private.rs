@@ -222,8 +222,8 @@ fn assert_plays(session: &Session, engine: &FakeState, rows: &[String], said: &s
     );
 }
 
-/// "Film" waits at 77 s for a server that does not answer, and Play was pressed.
-fn asked_to_play() -> (Player, Session, Arc<FakeState>) {
+/// "Film" waits at 77 s for a server that does not answer.
+fn film_that_waits() -> (Player, Session, Arc<FakeState>) {
     let player = Player::new();
     let (session, engine) = plays_a_film(&player);
     mac_private(&player, &session, true);
@@ -231,6 +231,12 @@ fn asked_to_play() -> (Player, Session, Arc<FakeState>) {
     player.library.lock().unwrap().fails(503);
     assert!(wait_for(|| playlist(&session).waiting_at == Some(77)));
     assert!(!playlist(&session).play_asked);
+    (player, session, engine)
+}
+
+/// The same, and Play was pressed.
+fn asked_to_play() -> (Player, Session, Arc<FakeState>) {
+    let (player, session, engine) = film_that_waits();
     session.drain_events();
     session.dispatch(&Command::TogglePause {});
     assert!(playlist(&session).play_asked);
@@ -258,14 +264,11 @@ fn the_shell_is_told_that_play_was_asked_for_and_when_that_is_over() {
 /// #1913: the film does not start by itself once the viewer has turned to something else, or long after.
 #[test]
 fn a_press_of_play_is_forgotten_when_the_viewer_does_something_else_and_after_a_while() {
-    for what in ["paused", "closed", "late"] {
+    for what in ["paused", "late"] {
         let (player, session, engine) = asked_to_play();
         match what {
             "paused" => {
                 session.dispatch(&Command::SetPaused { paused: true });
-            }
-            "closed" => {
-                session.dispatch(&Command::Close {});
             }
             _ => {
                 lock(&session.shared.state)
@@ -285,6 +288,24 @@ fn a_press_of_play_is_forgotten_when_the_viewer_does_something_else_and_after_a_
             wait_for(|| session.snapshot().status == Status::Paused),
             "{what}"
         );
+    }
+}
+
+/// #1913: a close takes the film out of the way with or without a press of Play before it.
+#[test]
+fn a_close_after_a_press_of_play_leaves_nothing_that_opens_by_itself() {
+    for asked in [false, true] {
+        let (player, session, engine) = film_that_waits();
+        if asked {
+            session.dispatch(&Command::TogglePause {});
+        }
+        assert_eq!(playlist(&session).play_asked, asked);
+        let before = opens(&engine);
+        session.dispatch(&Command::Close {});
+        player.library.lock().unwrap().fails(0);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens(&engine), before, "asked: {asked}");
+        assert!(!playlist(&session).play_asked, "asked: {asked}");
     }
 }
 
