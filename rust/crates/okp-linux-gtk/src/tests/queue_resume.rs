@@ -200,6 +200,18 @@ fn private_local_queue_toggle_without_opening_never_interrupts_playback() {
             run.position() > before + 0.1
         });
     }
+    assert!(run.state.borrow().playlist.for_next_start().is_some());
+    assert!(
+        run.state
+            .borrow()
+            .playlist
+            .save_m3u(folder.root.path().join("public.m3u"))
+            .is_ok()
+    );
+    run.stop();
+    let next = folder.start();
+    next.until_loaded();
+    assert_eq!(next.items(), public);
 }
 
 #[test]
@@ -208,16 +220,57 @@ fn private_local_queue_discards_edits_in_place_and_can_be_saved() {
     let run = folder.playing();
     let public = run.items();
     let generation = run.state.borrow().source_generation;
-    run.private(true);
     {
         let mut state = run.state.borrow_mut();
-        state.playlist.remove_unavailable_source(&folder.item(2));
+        state
+            .playlist
+            .set_repeat(okp_core::playlist::RepeatMode::All);
+        state.playlist.set_shuffle(true);
+    }
+    let order = run
+        .state
+        .borrow()
+        .playlist
+        .list()
+        .shuffled_order()
+        .unwrap()
+        .to_vec();
+    run.private(true);
+    assert!(crate::playlist_ops::clear_playlist_queue(&run.state));
+    {
+        let mut state = run.state.borrow_mut();
+        state
+            .playlist
+            .set_repeat(okp_core::playlist::RepeatMode::Off);
+        state.playlist.set_shuffle(false);
+        state.playlist.queue(
+            vec![folder.item(4)],
+            okp_core::playlist::QueueInsertMode::PlayNext,
+            Some(&folder.item(1)),
+        );
     }
     run.private(false);
-    assert_eq!(run.state.borrow().source_generation, generation);
-    assert_eq!(run.items(), public);
-    assert!(!run.state.borrow().playlist.is_private());
-    assert!(run.state.borrow().playlist.for_next_start().is_some());
+    {
+        let state = run.state.borrow();
+        assert_eq!(state.source_generation, generation);
+        assert_eq!(state.playlist.list().items(), public);
+        assert_eq!(
+            state.playlist.list().repeat(),
+            okp_core::playlist::RepeatMode::All
+        );
+        assert_eq!(
+            state.playlist.list().shuffled_order(),
+            Some(order.as_slice())
+        );
+        assert!(!state.playlist.is_private());
+        assert!(state.playlist.for_next_start().is_some());
+        assert!(
+            state
+                .playlist
+                .save_m3u(folder.root.path().join("public.m3u"))
+                .is_ok()
+        );
+    }
     run.stop();
     let next = folder.start();
     next.until_loaded();
@@ -234,19 +287,98 @@ fn private_local_queue_keeps_its_public_place_until_playing_again() {
         run.private(true);
         seek_absolute(&run.state, 65.0);
         run.until("the private seek", |run| run.position() >= 65.0);
-        run.state.borrow().mpv.as_ref().unwrap().set_paused(true).unwrap();
+        run.state
+            .borrow()
+            .mpv
+            .as_ref()
+            .unwrap()
+            .set_paused(true)
+            .unwrap();
         run.until("paused", |run| run.playback().paused);
         run.private(false);
         if plays {
-            run.state.borrow().mpv.as_ref().unwrap().set_paused(false).unwrap();
-            run.until("public playback", |run| !run.playback().paused && run.position() > 66.0);
+            run.state
+                .borrow()
+                .mpv
+                .as_ref()
+                .unwrap()
+                .set_paused(false)
+                .unwrap();
+            run.until("public playback", |run| {
+                !run.playback().paused && run.position() > 66.0
+            });
         }
         run.stop();
         let next = folder.start();
         next.until_loaded();
-        next.until("resumed paused", |run| run.playback().paused && run.position() > 0.0);
-        let expected = if plays { 66.0..70.0 } else { 35.0..39.0 };
+        next.until("resumed paused", |run| {
+            run.playback().paused && run.position() > 0.0
+        });
+        // The decoder can land one audio sample before the requested seek.
+        let expected = if plays { 65.5..70.0 } else { 34.5..39.0 };
         assert!(expected.contains(&next.position()), "{}", next.position());
+    }
+}
+
+#[test]
+fn private_local_queue_auto_advance_returns_to_the_previous_row_paused() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    seek_absolute(&run.state, 25.0);
+    run.until("the public position", |run| run.position() >= 25.0);
+    run.private(true);
+    assert!(crate::playlist_ops::advance_playlist_on_eof(&run.state));
+    assert_eq!(run.index(), Some(2));
+    run.private(false);
+    run.until_loaded();
+    assert_eq!(run.index(), Some(1));
+    run.until("paused at the public position", |run| {
+        run.playback().paused && (24.5..29.0).contains(&run.position())
+    });
+}
+
+#[test]
+fn private_local_queue_only_loses_the_history_row_that_was_removed() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.private(true);
+    crate::queue_resume::forget_source(&mut run.state.borrow_mut(), &folder.item(4));
+    crate::queue_resume::forget_source(&mut run.state.borrow_mut(), &folder.item(2));
+    run.private(false);
+    assert_eq!(run.items(), vec![folder.item(0), folder.item(1)]);
+    assert_eq!(run.index(), Some(1));
+}
+
+#[test]
+fn private_local_queue_drops_only_the_album_started_by_the_guest_before_a_remote_tick() {
+    for guest_album in [false, true] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        if guest_album {
+            run.private(true);
+        }
+        run.play_a_song(&folder);
+        run.until_loaded();
+        if !guest_album {
+            run.private(true);
+        }
+        assert!(crate::music_lane::start_lane(
+            &run.state,
+            MediaLane::Video,
+            vec![folder.item(4)],
+            0,
+            0.0,
+        ));
+        run.until_loaded();
+        assert_eq!(
+            run.state.borrow().lanes.parked_lane(),
+            Some(MediaLane::Music)
+        );
+        run.private(false);
+        assert_eq!(
+            run.state.borrow().lanes.parked_lane(),
+            (!guest_album).then_some(MediaLane::Music)
+        );
     }
 }
 
@@ -2442,7 +2574,7 @@ fn a_folder_or_a_playlist_file_chosen_in_a_private_session_is_told_to_nobody_whe
 }
 
 #[test]
-fn what_follows_in_a_queue_that_a_private_session_played_is_told_to_nobody() {
+fn what_follows_a_private_queue_stays_private_and_a_returned_public_queue_plays_publicly() {
     for chosen_in_private in [true, false] {
         let folder = Folder::new();
         let run = folder.start();
@@ -2450,21 +2582,29 @@ fn what_follows_in_a_queue_that_a_private_session_played_is_told_to_nobody() {
         let rows = [0, 1, 2, 3].map(|index| folder.item(index)).to_vec();
         assert!(play_list(&run.state, rows));
         run.until_loaded();
-        // A public queue that was in front when the session began is no longer one either.
         run.session(!chosen_in_private);
         run.session(false);
         if chosen_in_private {
             run.is_told_to_nobody();
+        } else {
+            let state = run.state.borrow();
+            assert!(state.history.is_source_suppressed(&folder.item(0)));
+            assert!(!state.playlist.is_private());
         }
+        let check: fn(&Run) = if chosen_in_private {
+            Run::is_told_to_nobody
+        } else {
+            Run::is_public
+        };
         assert!(navigate_playlist(&run.state, 1));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
         assert!(advance_playlist_on_eof(&run.state));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
         assert!(jump_playlist_index(&run.state, 3));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
 
         assert!(play_list(&run.state, vec![folder.item(1), folder.item(2)]));
         run.until_loaded();

@@ -19,6 +19,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private readonly QueueResume _queueResume = new(AppFolder(Environment.SpecialFolder.ApplicationData), Log.Warn);
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _queueTimer;
     private readonly JellyfinQueueReturn _queueReturn;
+    private bool _queueSaveStarted;
+    private bool _queueSaveFinished;
     private bool _openingPage;  // OpenMedia opens the YouTube video that waited
     private bool _awaitingPlay; // the queue came back, and nothing has played since
 
@@ -50,7 +52,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     {
         if (entering)
         {
-            if (MediaActive && _currentPath is not null && !_history.IsFromPrivate(_currentPath))
+            if (MediaActive && _currentPath is not null)
                 _queueResume.HoldLocal(new FrontQueue(_playlist, _currentPath,
                     _history.KeptPlace ?? ((IQueueReturnPlayer)this).Place ?? _resume.Remembered, _autoAdvance, _lanes.Active),
                     App.Settings.Current.ResumePlayback);
@@ -91,6 +93,14 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _playlist = queue.Playlist;
         (_repeat, _shuffle, _autoAdvance) = (_playlist.Repeat, _playlist.Shuffle, queue.AutoAdvance);
         _queueReturn.CameBack(queue); // it may have Jellyfin titles further on
+        RebuildUpNext();
+    }
+
+    private void RestorePublicLocalQueue(ResumedQueue queue)
+    {
+        _playlist = queue.Playlist;
+        (_repeat, _shuffle, _autoAdvance) = (_playlist.Repeat, _playlist.Shuffle, queue.AutoAdvance);
+        _privateQueues.Opened();
         RebuildUpNext();
     }
 
@@ -247,7 +257,12 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private void ObserveReturnedTitle()
     {
         if (_resume is { Exact: null, Remembered: null })
+        {
+            // Use the queue's normalized path, as in the original snapshot.
+            if (!Vm.IsPaused && _playlist?.Current is { } row)
+                _queueResume.LocalPlayed(row, Vm.Position);
             _queueReturn.Plays(Vm.Position, Vm.Duration, keepsPlace: _youTubeVideo is not { CanResume: false });
+        }
     }
 
     Playlist? IQueueReturnPlayer.Queue => _playlist;
@@ -360,12 +375,15 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     private void SaveQueueForNextStart()
     {
+        if (_queueSaveStarted)
+            return;
+        _queueSaveStarted = true;
         try
         {
             // The place to start from holds until the file is there to be moved to it. libmpv can report a place a
             // little past the end.
             double? position = null;
-            if (_history.KeptPlace is { } kept)
+            if (!_queueResume.ContinuesLocal && _history.KeptPlace is { } kept)
                 position = kept; // what comes back starts from the place in the queue, not the one in History
             else if (_currentPath is { } page && IsYouTube(page))
                 position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.Position, Vm.Duration, _reachedEnd,
@@ -386,10 +404,26 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }
     }
 
+    internal System.Threading.Tasks.Task? PrivateTrashAtClose =>
+        _history.Private ? HistorySurface.ConfirmedTrash : null;
+
+    internal async System.Threading.Tasks.Task SaveQueueWhileTrashFinishes(System.Threading.Tasks.Task trash)
+    {
+        _queueTimer?.Stop();
+        SaveQueueForNextStart();
+        try { await trash.WaitAsync(QueueSaveLimit); }
+        catch (TimeoutException) { }
+        await System.Threading.Tasks.Task.Run(_queueResume.Finish);
+        _queueSaveFinished = true;
+    }
+
     private void FinishQueueSave()
     {
-        Log.Step("player shutdown: waiting for the queue");
-        _queueResume.Finish();
+        if (!_queueSaveFinished)
+        {
+            Log.Step("player shutdown: waiting for the queue");
+            _queueResume.Finish();
+        }
         _queueResume.Dispose();
     }
 }

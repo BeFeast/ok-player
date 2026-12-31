@@ -276,6 +276,9 @@ pub(crate) fn start_lane(
     if loaded {
         if lane == MediaLane::Video {
             state_mut.server_film.memory.breaks_off(); // a queue of its own
+        } else if state_mut.playlist.opened_private() {
+            let source = state_mut.source_generation;
+            state_mut.remote.keep_unnamed(source);
         }
         if outgoing.is_none() {
             state_mut.parked_choices = parked_choices; // still the same one

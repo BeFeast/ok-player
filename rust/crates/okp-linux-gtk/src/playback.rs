@@ -1277,6 +1277,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
         thumbnails::clear_local_posters(cache_dir);
         thumbnails::clear_media_pictures(cache_dir);
     }
+    state.queue_resume.discard_held();
     crate::queue_resume::forget_queues(state, |_| true);
     crate::queue_resume::forget_places(state);
     if state.playlist.looks_for().is_some() {

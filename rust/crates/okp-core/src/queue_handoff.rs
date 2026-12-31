@@ -41,7 +41,7 @@
 //!
 //! **An active local video** keeps playing across both switches. [`ShellQueueResume::hold_local`]
 //! keeps a public snapshot and, when enabled, a checkpoint for the next launch.
-//! [`ShellQueueResume::take_public_local`] returns it for a paused open only if the video
+//! [`ShellQueueResume::take_public_local`] returns the public list in place, or for a paused open if the video
 //! was closed or replaced in private, even by another occurrence of the same file.
 //!
 //! **A saved queue that nobody has seen yet** is a document in [`ShellQueueResume::unshown`], and
@@ -52,7 +52,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -167,7 +167,8 @@ pub struct ShellQueueResume {
     /// [`Self::discard_held`] drop it.
     held: bool,
     // Independent of the guest playlist, even when both point at the same file.
-    public_local: Option<ResumeQueue>,
+    public_local: Option<PublicLocalQueue>,
+    local_resume_place: Option<(PlaylistItem, f64, Option<f64>)>,
     local_displaced: bool,
     checkpoint: Option<Checkpoint>,
     /// The YouTube page that came back and has not played yet.
@@ -189,9 +190,20 @@ pub struct ShellQueueResume {
     has_quit: bool,
 }
 
+/// The exact public Up Next list, including rows not eligible for disk persistence.
+#[derive(Debug)]
+pub struct PublicLocalQueue {
+    pub playlist: Playlist,
+    pub position: f64,
+    pub reopen: bool,
+}
+
+type CheckpointPublication = (Mutex<Publication>, Condvar);
+
 #[derive(Debug)]
 struct Checkpoint {
-    state: Arc<Mutex<Publication>>,
+    state: Arc<CheckpointPublication>,
+    edits: Arc<Mutex<()>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -206,8 +218,10 @@ impl Checkpoint {
     // Serialize cancellation with the final rename only. A slow prepare or flush
     // never holds this lock and cannot put the document back after cancellation.
     fn cancel(self) -> Publication {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *state, Publication::Cancelled)
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *state, Publication::Cancelled);
+        self.state.1.notify_all();
+        previous
     }
 }
 
@@ -338,24 +352,25 @@ impl ShellQueueResume {
             || self.kept
             || self.aside
             || front.lane != MediaLane::Video
-            || self.is_private_place(source)
         {
             return false;
         }
-        let Some(queue) = self.capture(&FrontQueue {
-            resume_enabled: true,
-            position: front
-                .position
-                .or_else(|| self.place_of(source))
-                .or(Some(0.0)),
-            ..*front
-        }) else {
+        let Some(list) = front.playlist.filter(|list| list.current() == Some(source)) else {
             return false;
         };
+        let position = self
+            .local_resume_position(source)
+            .or_else(|| front.position.filter(|at| at.is_finite()))
+            .or_else(|| self.place_of(source))
+            .unwrap_or(0.0);
         if front.resume_enabled
             && self.pending.is_none()
             && self.unshown.is_empty()
             && let Some(profile) = self.profile.as_deref()
+            && let Some(queue) = self.capture(&FrontQueue {
+                position: Some(position),
+                ..*front
+            })
         {
             match Self::checkpoint(profile, &queue, sync) {
                 Ok(checkpoint) => self.checkpoint = Some(checkpoint),
@@ -363,7 +378,11 @@ impl ShellQueueResume {
             }
         }
         self.local_displaced = false;
-        self.public_local = Some(queue);
+        self.public_local = Some(PublicLocalQueue {
+            playlist: list.clone(),
+            position,
+            reopen: false,
+        });
         true
     }
 
@@ -375,9 +394,12 @@ impl ShellQueueResume {
         let slot = queue.slot();
         let folder = profile.to_owned();
         let copy = queue.clone();
-        let state = Arc::new(Mutex::new(Publication::Preparing {
-            quit_deadline: None,
-        }));
+        let state = Arc::new((
+            Mutex::new(Publication::Preparing {
+                quit_deadline: None,
+            }),
+            Condvar::new(),
+        ));
         let publication = Arc::clone(&state);
         let writer = thread::Builder::new()
             .name("queue-checkpoint".into())
@@ -392,7 +414,7 @@ impl ShellQueueResume {
                 )
                 .and_then(|prepared| {
                     let document = prepared.checkpoint_identity(slot)?;
-                    let mut state = publication.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut state = publication.0.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Publication::Preparing { quit_deadline } = *state
                         && quit_deadline.is_none_or(|end| Instant::now() < end)
                     {
@@ -401,12 +423,18 @@ impl ShellQueueResume {
                     }
                     Ok(())
                 });
+                let mut state = publication.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(*state, Publication::Preparing { .. }) {
+                    *state = Publication::Cancelled;
+                }
+                publication.1.notify_all();
                 if let Err(error) = result {
                     eprintln!("Could not checkpoint the queue: {}", error.kind());
                 }
             })?;
         Ok(Checkpoint {
             state,
+            edits: Arc::default(),
             writer: Some(writer),
         })
     }
@@ -424,12 +452,76 @@ impl ShellQueueResume {
     }
 
     /// Consume only this switch's checkpoint, never another player's replacement.
-    pub fn take_public_local(&mut self) -> Option<ResumeQueue> {
+    pub fn take_public_local(&mut self) -> Option<PublicLocalQueue> {
         if self.private_session || self.has_quit {
             return None;
         }
         self.drop_checkpoint();
-        self.public_local.take().filter(|_| self.local_displaced)
+        let mut queue = self.public_local.take()?;
+        queue.reopen = self.local_displaced;
+        if !queue.reopen
+            && let Some(row) = queue.playlist.current()
+        {
+            self.local_resume_place = Some((row.clone(), queue.position, None));
+        }
+        Some(queue)
+    }
+
+    /// The uninterrupted video keeps the pre-private place until public playback advances.
+    pub fn local_resume_position(&self, row: &PlaylistItem) -> Option<f64> {
+        self.local_resume_place
+            .as_ref()
+            .filter(|(source, _, _)| same_row(source, row))
+            .map(|(_, position, _)| *position)
+    }
+
+    /// The playhead at the end of the private session, for a shell that polls it.
+    pub fn local_playhead_at_return(&mut self, playhead: Option<f64>) {
+        if let Some((_, _, at_return)) = &mut self.local_resume_place {
+            *at_return = playhead;
+        }
+    }
+
+    /// The shell observed public playback of the uninterrupted video.
+    pub fn local_played(&mut self, row: &PlaylistItem, position: f64) {
+        if !self.private_session
+            && self
+                .local_resume_place
+                .as_ref()
+                .is_some_and(|(source, _, at_return)| {
+                    same_row(source, row) && Some(position) != *at_return
+                })
+        {
+            self.local_resume_place = None;
+        }
+    }
+
+    fn remove_public_local_file(&mut self, gone: &Path) -> bool {
+        let Some(queue) = &mut self.public_local else {
+            return false;
+        };
+        let matches = |row: &PlaylistItem| matches!(row, PlaylistItem::Local(path) if queue_resume::same_name(path, gone));
+        let index = queue.playlist.current_index();
+        if queue.playlist.remove_unavailable_matching(matches) == 0 {
+            return false;
+        }
+        if queue.playlist.is_empty() {
+            self.public_local = None;
+        } else if queue.playlist.current().is_none() {
+            queue
+                .playlist
+                .set_current_index(index.unwrap_or_default().min(queue.playlist.len() - 1));
+            queue.position = 0.0;
+            self.local_displaced = true;
+        }
+        true
+    }
+
+    /// Removing a local History entry edits only the public snapshot and its checkpoint.
+    pub fn forget_public_local_file(&mut self, gone: &Path) {
+        if self.remove_public_local_file(gone) {
+            self.edit_checkpoint(&[gone.to_owned()], 0);
+        }
     }
 
     fn drop_checkpoint(&mut self) {
@@ -472,7 +564,13 @@ impl ShellQueueResume {
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
         self.public_local = None;
+        self.local_resume_place = None;
         self.drop_checkpoint();
+        self.discard_held_waiting();
+    }
+
+    /// Discard only the queue that waited, independent of the active local snapshot.
+    pub fn discard_held_waiting(&mut self) {
         if std::mem::take(&mut self.held) && !self.has_quit {
             self.remove(WAITING);
         }
@@ -503,6 +601,7 @@ impl ShellQueueResume {
     /// stays on disk: only what [`Self::replaces`] it costs it, and that may have been in front only
     /// for a private session.
     pub fn leaves(&mut self) {
+        self.local_resume_place = None;
         self.local_displaced |= self.private_session && self.has_public_local();
         self.leave_unread();
         if self.page_opens {
@@ -567,14 +666,44 @@ impl ShellQueueResume {
         if self.pending.is_some() {
             self.gone.push(gone.to_owned());
         }
-        self.public_local = self
-            .public_local
-            .take()
-            .and_then(|queue| queue.without_file(gone));
+        self.forget_public_local_file(gone);
         self.remove_doomed(); // first: a document that is changed is another one
         let tries = if self.rows_left.is_empty() { 0 } else { TRIED };
         self.rows_left.push(gone.to_owned());
         self.take_rows_out(tries);
+    }
+
+    fn edit_checkpoint(&mut self, gone: &[PathBuf], tries: u32) {
+        let Some(checkpoint) = self.checkpoint.take() else {
+            return;
+        };
+        match checkpoint.cancel() {
+            Publication::Preparing { .. } => {
+                if let (Some(profile), Some(public)) = (&self.profile, &self.public_local)
+                    && let Some(queue) = ResumeQueue::capture(&public.playlist, public.position)
+                {
+                    self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
+                        .map_err(|error| {
+                            eprintln!("Could not checkpoint the queue: {}", error.kind())
+                        })
+                        .ok();
+                }
+            }
+            Publication::Published(document) => {
+                let left = document
+                    .without_checkpoint_files(gone, tries)
+                    .unwrap_or_else(|error| {
+                        eprintln!("Could not change the checkpoint: {}", error.kind());
+                        Some(document)
+                    });
+                self.checkpoint = left.map(|document| Checkpoint {
+                    state: Arc::new((Mutex::new(Publication::Published(document)), Condvar::new())),
+                    edits: Arc::default(),
+                    writer: None,
+                });
+            }
+            Publication::Cancelled => {}
+        }
     }
 
     /// Take the rows of all files in [`Self::rows_left`] out of the documents, each of which is
@@ -589,31 +718,6 @@ impl ShellQueueResume {
             eprintln!("Could not change the saved queue: {}", error.kind());
             done = false;
         };
-        if let Some(checkpoint) = self.checkpoint.take() {
-            match checkpoint.cancel() {
-                Publication::Preparing { .. } => {
-                    // The old copy includes a trashed file. Start again with the remaining rows.
-                    if let (Some(profile), Some(queue)) = (&self.profile, &self.public_local) {
-                        self.checkpoint = Self::checkpoint(profile, queue, std::fs::File::sync_all)
-                            .map_err(&mut refused)
-                            .ok();
-                    }
-                }
-                Publication::Published(document) => {
-                    let left = document
-                        .without_files(&gone, tries)
-                        .unwrap_or_else(|error| {
-                            refused(error);
-                            Some(document)
-                        });
-                    self.checkpoint = left.map(|document| Checkpoint {
-                        state: Arc::new(Mutex::new(Publication::Published(document))),
-                        writer: None,
-                    });
-                }
-                Publication::Cancelled => {}
-            }
-        }
         for document in std::mem::take(&mut self.unshown) {
             match document.without_files(&gone, tries) {
                 Ok(left) => self.unshown.extend(left),
@@ -966,6 +1070,7 @@ impl ShellQueueResume {
             let checkpoint = self.checkpoint.as_mut()?;
             let mut state = checkpoint
                 .state
+                .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Publication::Preparing { quit_deadline } = &mut *state {
@@ -1031,7 +1136,38 @@ impl ShellQueueResume {
 
     /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
     /// Returns what writes the queue anew, which takes as long as the disk does.
-    pub fn saved_without(&mut self, gone: &Path) -> Option<impl FnOnce() + Send + use<>> {
+    pub fn saved_without(&mut self, gone: &Path) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.has_quit && self.private_session && self.public_local.is_some() {
+            if !self.remove_public_local_file(gone) {
+                return None;
+            }
+            let checkpoint = self.checkpoint.as_ref()?;
+            let publication = Arc::clone(&checkpoint.state);
+            let edits = Arc::clone(&checkpoint.edits);
+            let gone = gone.to_owned();
+            return Some(Box::new(move || {
+                // A checkpoint can still be flushing at quit. Wait and edit it on this worker.
+                let _edit = lock(&edits);
+                let state = publication
+                    .1
+                    .wait_while(lock(&publication.0), |state| {
+                        matches!(state, Publication::Preparing { .. })
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Publication::Published(document) = &*state else {
+                    return;
+                };
+                let document = document.clone();
+                drop(state);
+                match document.without_checkpoint_files(&[gone], TRIED) {
+                    Ok(left) => {
+                        *lock(&publication.0) =
+                            left.map_or(Publication::Cancelled, Publication::Published)
+                    }
+                    Err(error) => eprintln!("Could not change the checkpoint: {}", error.kind()),
+                }
+            }));
+        }
         let source = PlaylistItem::Local(gone.to_owned());
         let saved = self.saved.as_mut()?;
         // What nobody has seen stayed on disk, and only its document says what is in it.
@@ -1053,7 +1189,7 @@ impl ShellQueueResume {
         let gone = saved.gone.clone();
         let stays = saved.stays;
         let taken_back = Arc::clone(&saved.taken_back);
-        Some(move || {
+        Some(Box::new(move || {
             if let Some(gone) = unseen {
                 let published = lock(&taken_back);
                 for slot in Slot::ALL.into_iter().filter(|_| !*published) {
@@ -1076,7 +1212,7 @@ impl ShellQueueResume {
                 drop_all(queue_resume::clear(&profile));
                 drop_waiting(&profile);
             }
-        })
+        }))
     }
 
     /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
@@ -1114,6 +1250,7 @@ impl ShellQueueResume {
         }
         let current = list.current()?;
         let place = self.place_of(current);
+        let position = self.local_resume_position(current).or(front.position);
         let mut again = self.wait_again(list, false);
         again.extend(list.items().iter().filter_map(|row| {
             let PlaylistItem::Url(url) = row else {
@@ -1136,10 +1273,10 @@ impl ShellQueueResume {
             Some(source) if !same_row(source, current) => None,
             // A live broadcast has no place, and a page that is still opening has none yet.
             Some(source) if is_youtube(source) => {
-                ResumeQueue::capture(&list, front.position.or(place).unwrap_or(0.0))
+                ResumeQueue::capture(&list, position.or(place).unwrap_or(0.0))
             }
-            Some(_) if !gone => ResumeQueue::capture(&list, front.position.or(place)?),
-            Some(_) => ResumeQueue::capture_waiting(&list, front.position.or(place)?),
+            Some(_) if !gone => ResumeQueue::capture(&list, position.or(place)?),
+            Some(_) => ResumeQueue::capture_waiting(&list, position.or(place)?),
             None => ResumeQueue::capture_waiting(&list, place?),
         };
         Some(queue?.in_lane(front.lane))
@@ -1176,7 +1313,7 @@ fn drop_waiting(profile: &Path) {
     }
 }
 
-fn lock(taken_back: &Mutex<bool>) -> MutexGuard<'_, bool> {
+fn lock<T>(taken_back: &Mutex<T>) -> MutexGuard<'_, T> {
     taken_back.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1606,7 +1743,7 @@ mod tests {
     }
 
     #[test]
-    fn private_local_queue_only_returns_when_displaced() {
+    fn private_local_queue_only_reopens_when_displaced() {
         let actions: [Option<Act>; 3] = [
             None,
             Some(ShellQueueResume::leaves),
@@ -1629,7 +1766,7 @@ mod tests {
             }
             side.set_private(false);
             assert_eq!(side.returns_local(), action.is_some());
-            assert_eq!(side.take_public_local().is_some(), action.is_some());
+            assert_eq!(side.take_public_local().unwrap().reopen, action.is_some());
             assert!(!side.has_public_local());
             assert!(!shelf.on_disk());
         }
@@ -1637,30 +1774,40 @@ mod tests {
 
     #[test]
     fn private_local_queue_late_trash_removes_only_the_file_after_quit() {
-        let shelf = shelf();
-        let mut side = ShellQueueResume::default();
-        side.launch(Some(shelf.profile.path()), true, false, true);
-        let rows = shelf.films.clone().map(PlaylistItem::Local);
-        let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
-        let (release, wait) = mpsc::channel();
-        let (started, blocked) = mpsc::channel();
-        let mut front = front_at(&list, 42.0);
-        assert!(side.hold_local_with_sync(&front, move |file| {
-            started.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            file.sync_all()
-        }));
-        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-        side.set_private(true);
-        front.private_session = true;
-        let writer = side.quit(&front, Duration::from_secs(10)).unwrap();
-        let start = Instant::now();
-        let edit = side.saved_without(&shelf.films[1]);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        release.send(()).unwrap();
-        edit.expect("the private checkpoint is also saved at quit")();
-        writer.join().unwrap();
-        assert_eq!(shelf.next(), ["a.mkv", "c.mkv"]);
+        for current_removed in [false, true] {
+            let shelf = shelf();
+            let mut side = ShellQueueResume::default();
+            side.launch(Some(shelf.profile.path()), true, false, true);
+            let rows = shelf.films.clone().map(PlaylistItem::Local);
+            let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            let (release, wait) = mpsc::channel();
+            let (started, blocked) = mpsc::channel();
+            let mut front = front_at(&list, 42.0);
+            assert!(side.hold_local_with_sync(&front, move |file| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                file.sync_all()
+            }));
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            side.set_private(true);
+            front.private_session = true;
+            let writer = side.quit(&front, Duration::from_secs(10)).unwrap();
+            let start = Instant::now();
+            let index = usize::from(!current_removed);
+            let edit = side.saved_without(&shelf.films[index]);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            release.send(()).unwrap();
+            edit.expect("the private checkpoint is also saved at quit")();
+            writer.join().unwrap();
+            assert_eq!(
+                shelf.next(),
+                [if current_removed {
+                    "two.mkv"
+                } else {
+                    "one.mkv"
+                }]
+            );
+        }
     }
 
     #[test]
@@ -1687,7 +1834,7 @@ mod tests {
             side.set_private(false);
             let public = side.take_public_local().unwrap();
             assert_eq!(public.position, 42.0);
-            assert_eq!(public.current_source(&[]), Some(rows[0].clone()));
+            assert_eq!(public.playlist.current().cloned(), Some(rows[0].clone()));
             assert!(side.take_public_local().is_none());
             let other = queue_resume::take(profile).unwrap().unwrap();
             assert_eq!(other.current_source(&[]), Some(rows[1].clone()));

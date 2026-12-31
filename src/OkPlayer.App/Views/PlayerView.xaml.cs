@@ -1771,9 +1771,11 @@ public sealed partial class PlayerView : UserControl
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
         YouTubeSignInPrivateChanged();
+        if (returning is { ContinuesLocal: true })
+            RestorePublicLocalQueue(returning);
         PlaylistsPrivateChanged();
         _library?.SetPrivate(_history.Private);
-        if (returning is not null)
+        if (returning is { ContinuesLocal: false })
             ShowSavedQueue(returning, fromPrivate: true);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }

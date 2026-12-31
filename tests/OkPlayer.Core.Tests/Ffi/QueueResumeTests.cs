@@ -108,9 +108,9 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(closed, player.ReturnsLocal);
         var back = player.PrivateChanged(false);
         Assert.False(player.ReturnsLocal);
-        Assert.Equal(closed, back is not null);
-        if (closed)
-            Assert.Equal(original.Items, back!.Playlist.Items);
+        Assert.NotNull(back);
+        Assert.Equal(!closed, back.ContinuesLocal);
+        Assert.Equal(original.Items, back.Playlist.Items);
         Assert.False(Saved);
     }
 
@@ -134,6 +134,25 @@ public sealed class QueueResumeTests : IDisposable
     }
 
     [Fact]
+    public void Private_local_up_next_edits_restore_public_rows_and_modes()
+    {
+        using var player = Start();
+        var front = Playlist.Restore(_files, 1, [1, 2, 0], RepeatMode.All);
+        Assert.True(player.HoldLocal(Playing(front) with { AutoAdvance = false }, resume: true));
+        player.PrivateChanged(true);
+        Assert.True(front.RemoveMedia(_files[0]));
+        front.Repeat = RepeatMode.Off;
+        front.Shuffle = false;
+        Assert.False(player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.Equal(_files, back.Playlist.Items);
+        Assert.Equal(RepeatMode.All, back.Playlist.Repeat);
+        Assert.Equal(new[] { 1, 2, 0 }, back.Playlist.ShuffledOrder);
+        Assert.False(back.AutoAdvance);
+    }
+
+    [Fact]
     public void Private_local_history_edits_only_remove_matching_rows()
     {
         using var player = Start();
@@ -146,6 +165,37 @@ public sealed class QueueResumeTests : IDisposable
         player.HistoryRemoved([_files[2]], original);
         player.Cancel();
         Assert.Equal(_files[..2], player.PrivateChanged(false)!.Playlist.Items);
+    }
+
+    [Theory]
+    [InlineData(false, 77.5)]
+    [InlineData(true, 101)]
+    public void Private_local_place_is_public_only_after_playing_again(bool plays, double expected)
+    {
+        var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        player.PrivateChanged(false);
+        if (plays)
+            player.LocalPlayed(_files[1], 101);
+        Quit(player, Playing(original) with { Position = 101 });
+        using var next = Start();
+        Assert.Equal(expected, Taken(next)!.Position);
+    }
+
+    [Fact]
+    public void Private_local_quit_checkpoint_loses_a_file_trashed_after_quit()
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        player.Quit(Playing(original), privateSession: true, resume: true, Limit);
+        player.FileLeft(_files[2]);
+        player.Finish();
+        using var next = Start();
+        Assert.Equal(_files[..2], Taken(next)!.Playlist.Items);
     }
 
     [Fact]

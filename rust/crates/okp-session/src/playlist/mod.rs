@@ -529,6 +529,8 @@ pub struct SessionPlaylist {
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
     private: bool,
+    /// The session that started this queue, independent of later edits and switches.
+    opened_private: bool,
     /// The private session was switched while an open was being read.
     guest_open: bool,
     /// The opening request and how many more candidates it can try if the
@@ -864,6 +866,7 @@ impl SessionPlaylist {
             folder_owed: None,
             guest: false,
             private: false,
+            opened_private: false,
             guest_open: false,
             initial_candidates: None,
             active: None,
@@ -1002,7 +1005,24 @@ impl SessionPlaylist {
     pub fn new_queue_opened(&mut self, private: bool) {
         let across = self.take_open_across_private();
         self.private = private || across;
+        self.opened_private = self.private;
         self.set_guest(self.private);
+    }
+
+    /// The queue was opened in a private session, rather than just being shown in one.
+    pub fn opened_private(&self) -> bool {
+        self.opened_private
+    }
+
+    /// Put back Up Next for a local title without changing the playing source.
+    pub fn restore_public_local(&mut self, list: Playlist) {
+        self.stop_reading();
+        self.waiting.clear();
+        self.list = list;
+        self.folder_owed = None;
+        self.guest_open = false;
+        self.new_queue_opened(false);
+        self.touch();
     }
 
     /// A public retry can reuse a guest's folder read, but cannot inherit
@@ -2354,6 +2374,7 @@ impl SessionPlaylist {
         self.waiting = self.play_next_films();
         self.guest = false;
         self.private = false;
+        self.opened_private = false;
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();
