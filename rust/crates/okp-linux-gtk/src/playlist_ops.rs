@@ -3030,12 +3030,16 @@ fn save_current_preferences_impl(
     let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
         return;
     };
-    let choice = playback_preferences_with_overrides(
+    let mut choice = playback_preferences_with_overrides(
         preferences,
         subtitle_delay_override,
         subtitle_scale_override,
         audio_delay_override,
     );
+    // The engine can still tell the delay of the subtitle that was on before.
+    if subtitle_delay_override.is_none() && crate::file_choices::has_film_of_server(&state) {
+        choice.subtitle_delay = None;
+    }
     // Written with the history's next save, as on macOS: a slider or a held key sends many.
     crate::file_choices::chose(&mut state, choice);
 }

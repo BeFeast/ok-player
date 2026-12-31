@@ -240,7 +240,7 @@ fn per_file(choices: &Preferences) -> Preferences {
 }
 
 /// A film of a server is open. It has rules of its own for its subtitles.
-fn has_film_of_server(state: &PlayerState) -> bool {
+pub(crate) fn has_film_of_server(state: &PlayerState) -> bool {
     let open = state.current_url.as_deref();
     open.is_some_and(okp_core::jellyfin::is_direct_play)
 }
@@ -848,11 +848,10 @@ fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
             SubtitleAction::Second(id) => mpv.select_secondary_subtitle(id).inspect(|()| {
                 state.choices.hand_picked.remembered_second(id, private);
             }),
-            // A film that loads once more has its own already.
-            SubtitleAction::Delay(_) if state.choices.file.chosen.subtitle_delay.is_some() => {
-                Ok(())
-            }
-            SubtitleAction::Delay(seconds) => mpv.set_subtitle_delay(seconds),
+            // The next step goes on from here, and so does a film that loads once more.
+            SubtitleAction::Delay(seconds) => mpv.set_subtitle_delay(seconds).inspect(|()| {
+                state.choices.file.chosen.subtitle_delay = Some(seconds);
+            }),
         };
         if let Err(error) = done {
             eprintln!("Failed to give the film its subtitles: {error}");
