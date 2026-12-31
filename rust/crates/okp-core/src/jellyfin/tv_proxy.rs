@@ -95,6 +95,16 @@ impl Proxy {
             .cloned()
             .ok_or(Failure::InvalidReply)?;
         let url = format!("http://{local}{master_name}");
+        let start = if start.is_finite() {
+            start.max(0.0)
+        } else {
+            0.0
+        };
+        let start = match &cuts {
+            Cuts::Here(parts) => parts.opening(start),
+            // The list of the server comes after the player was told where to open.
+            Cuts::Listed | Cuts::Unknown => start,
+        };
         let done = Arc::new(AtomicBool::new(false));
         let prime_cv = Arc::new(Condvar::new());
         let first_cv = Arc::new(Condvar::new());
@@ -108,11 +118,7 @@ impl Proxy {
             done: done.clone(),
             get: Mutex::new(Arc::new(get)),
             stop: Arc::clone(&stop),
-            start: if start.is_finite() {
-                start.max(0.0)
-            } else {
-                0.0
-            },
+            start,
             cuts,
             listed: OnceLock::new(),
             asking: Mutex::default(),
@@ -355,7 +361,8 @@ impl Routes {
             if let Some(length) = line.strip_prefix("#EXTINF:") {
                 end += length.split(',').next()?.parse::<f64>().ok()?;
             } else if !line.starts_with('#') {
-                if end > start {
+                // The lengths are rounded, and a part that ends right there is not read.
+                if end > start + 1e-4 {
                     let path = self.paths.get(line).filter(|_| index > 0)?;
                     return Some((line.to_owned(), path.clone()));
                 }
@@ -2966,6 +2973,25 @@ mod tests {
     fn a_film_whose_first_part_is_a_little_longer_asks_for_no_part_too_many() {
         let film = Copying::start(moved_keys(), 180.5, 99, Duration::ZERO);
         assert_eq!(film.asked(), ["35"]);
+    }
+
+    /// 180.0 s is the last picture of part 35. The film opens 5 ms later, at part 36.
+    #[test]
+    fn a_film_that_goes_on_right_before_a_part_opens_at_it() {
+        let film = Copying::start(moved_keys(), 180.0, 99, Duration::ZERO);
+        assert_eq!(film.asked(), ["35"]);
+        let master = load(&film.url, film.url.path(), "");
+        assert!(
+            master.contains("#EXT-X-START:TIME-OFFSET=180.005,"),
+            "{master}"
+        );
+        // A place that a viewer can tell apart stays.
+        let film = Copying::start(moved_keys(), 179.9, 99, Duration::ZERO);
+        let master = load(&film.url, film.url.path(), "");
+        assert!(
+            master.contains("#EXT-X-START:TIME-OFFSET=179.900,"),
+            "{master}"
+        );
     }
 
     /// No copy runs yet that the first part would have to wait for.
