@@ -767,10 +767,7 @@ fn delay_moved(state: &mut PlayerState, delay: f64) -> Option<Preferences> {
         .and_then(|(path, _)| path.to_str())
         .map(str::to_owned);
     let keep = with_shown(state, |shown| match &added {
-        Some(file) => {
-            delays.moved_for_added(file, delay, shown.private);
-            None
-        }
+        Some(file) => delays.moved_for_added(file, delay, shown),
         None => delays.moved(delay, shown),
     });
     state.choices.file.delays = Some(delays);

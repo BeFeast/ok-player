@@ -201,6 +201,10 @@ impl FileSubtitleDelays {
             }
             _ => leading.and_then(|id| shown.subtitle(id)),
         };
+        if leading.is_none() && shown.is_off {
+            // Off has not been looked at yet. What is moved from here on is not of the one before it.
+            self.on = Some((None, None));
+        }
         let subtitles = self.subtitles(shown);
         self.comes = None;
         self.given = delay;
@@ -214,9 +218,19 @@ impl FileSubtitleDelays {
     /// The same right after the viewer added `file`, which the engine still reads: it is the one that comes on
     /// next, and the one that is meant. Nobody reads the file for this, as its drive may not answer. When it does
     /// not come, the shell says so with `moved`.
-    pub fn moved_for_added(&mut self, file: &str, delay: f64, private: bool) {
+    pub fn moved_for_added(
+        &mut self,
+        file: &str,
+        delay: f64,
+        shown: &Shown,
+    ) -> Option<Preferences> {
+        // Added once more, it is on already, and nothing comes.
+        if shown.leading().is_some_and(|id| shown.has_file(id, file)) {
+            return self.moved(delay, shown);
+        }
         self.given = delay;
-        self.comes = Some((file.to_owned(), delay, private));
+        self.comes = Some((file.to_owned(), delay, shown.private));
+        None
     }
 
     /// The film has the same subtitles while the engine shows none for a moment. Without them those of one
@@ -614,7 +628,10 @@ mod tests {
             delays.look(&shown(&tracks, before, 0.0), false);
             // Its drive may not answer yet, so nobody reads it now. What counts is the text that comes.
             std::fs::write(file, "still being copied").unwrap();
-            delays.moved_for_added(file, 0.25, false);
+            assert_eq!(
+                delays.moved_for_added(file, 0.25, &shown(&tracks, before, 0.0)),
+                None
+            );
             std::fs::write(file, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
             // The engine has one delay for all, and nothing has to be asked of it when the file comes on.
             let with_file = vec![track(1, "eng", None), track(2, "und", Some(file))];
@@ -694,6 +711,16 @@ mod tests {
                 [1.0],
                 "looks: {looks}"
             );
+            // The copy shows its tracks, and Off holds. Then the viewer turns the other one on.
+            for on in [None, Some(2)] {
+                delays.look(&shown(&tracks, on, false, 3.0), true);
+            }
+            let has = |id| delays.delay_of(id, &shown(&tracks, Some(id), false, 0.0));
+            assert_eq!(
+                (has(1), has(2)),
+                (1.0, 3.0),
+                "it is of the next one that comes on"
+            );
         }
     }
 
@@ -738,11 +765,35 @@ mod tests {
         for private in [false, true] {
             let mut delays = FileSubtitleDelays::loaded(&Preferences::default(), &shown(1, 0.0));
             delays.look(&shown(1, 0.0), false);
-            delays.moved_for_added(file, 0.25, private);
+            let mut now = shown(1, 0.0);
+            now.private = private;
+            delays.moved_for_added(file, 0.25, &now);
             let answer = delays.look(&shown(2, 0.25), true);
             assert_eq!(answer.delay, None, "it is seen all the same");
             let kept = answer.keep.unwrap().subtitle_delays.unwrap();
             assert_eq!(kept.is_empty(), private);
         }
+    }
+
+    /// The viewer adds the file that is on already, and moves it before the engine has answered.
+    #[test]
+    fn a_delay_after_the_same_file_was_added_again_is_not_lost() {
+        let file = "/subtitles/extra.srt";
+        let tracks = vec![track(1, "eng", None), track(2, "und", Some(file))];
+        let shown = |first, delay| Shown {
+            film: None,
+            tracks: &tracks,
+            first: Some(first),
+            second: None,
+            is_off: false,
+            delay,
+            private: false,
+        };
+        let mut delays = FileSubtitleDelays::loaded(&Preferences::default(), &shown(2, 0.0));
+        delays.look(&shown(2, 0.0), true);
+        assert!(delays.moved_for_added(file, 0.25, &shown(2, 0.0)).is_some());
+        delays.look(&shown(2, 0.25), true);
+        delays.look(&shown(1, 0.25), true);
+        assert_eq!(delays.look(&shown(2, 0.0), true).delay, Some(0.25));
     }
 }

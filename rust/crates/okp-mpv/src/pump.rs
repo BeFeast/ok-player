@@ -1161,7 +1161,7 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 fn pump_loop(shared: &Arc<PumpShared>) {
     // Populate the snapshot once so observed reads return real data promptly.
     let mut imports = SubtitleImports::default();
-    recompute(shared, RecomputeFlags::all(), None, &imports);
+    let mut unsettled = !recompute(shared, RecomputeFlags::all(), None, &imports);
 
     // The playlist entry libmpv started most recently. Its `FileLoaded` can
     // arrive in a later pass than its `StartFile`.
@@ -1195,13 +1195,17 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         }
 
         let_go_at_last(shared);
-        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer, &mut imports);
+        let (lifecycle, mut flags) = drain_events(shared, started, loaded, renderer, &mut imports);
         started = lifecycle.started;
         loaded = lifecycle.loaded;
         renderer = lifecycle.renderer;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
-        recompute(shared, flags, loaded, &imports);
+        flags.tracks |= unsettled;
+        unsettled = !recompute(shared, flags, loaded, &imports);
+        if unsettled {
+            *lock(&shared.pending) = true; // no event needs to come for the next look
+        }
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
         }
@@ -1305,6 +1309,7 @@ fn is_still_open(shared: &PumpShared, duration: Option<f64>) -> bool {
     duration.is_some()
         && playback.duration == duration
         && reader.path() == lock(&shared.snapshot).location
+    settled
 }
 
 /// The file stands at its end: look at it once, and let it go.
@@ -2113,13 +2118,14 @@ fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
 
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
-/// when a change flagged them, so playback ticks stay lightweight.
+/// when a change flagged them, so playback ticks stay lightweight. False when the tracks
+/// are to be read again.
 fn recompute(
     shared: &Arc<PumpShared>,
     flags: RecomputeFlags,
     loaded: Option<i64>,
     imports: &SubtitleImports,
-) {
+) -> bool {
     let reader = shared.reader;
 
     // Read the `reset-on-next-file` options before `time-pos`/`duration`.
@@ -2175,6 +2181,7 @@ fn recompute(
         || reader.secondary_subtitle_id().unwrap_or_default(),
         read_tracks,
     );
+    let settled = subtitles.is_some() || !flags.tracks;
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
@@ -2213,7 +2220,7 @@ fn recompute(
         snapshot.audio_delay = audio_delay;
         snapshot.subtitle_scale = subtitle_scale;
         snapshot.speed = speed;
-        // Never one without the other: a change of either brings a look at both.
+        // Never one without the other.
         if let Some((second, tracks)) = subtitles {
             snapshot.secondary_subtitle_id = second;
             snapshot.tracks = tracks;
@@ -2493,7 +2500,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// would be written down for the wrong one (#1880).
 ///
 /// None leaves both as they were known: nothing has been said of the tracks (`told`), or the engine has changed
-/// them at every look. Each such change is still to be told, and brings the next look.
+/// them at every look, and then the pump looks again at once.
 fn of_one_moment<T>(
     told: bool,
     second: impl Fn() -> Option<i64>,
