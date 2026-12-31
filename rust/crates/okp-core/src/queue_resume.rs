@@ -1329,6 +1329,16 @@ impl PreparedSave {
         }
     }
 
+    /// Identify our file before publication, so a concurrent replacement can
+    /// neither be overwritten nor mistaken for our checkpoint during cleanup.
+    pub(crate) fn checkpoint_identity(&self, slot: Slot) -> io::Result<Unshown> {
+        Ok(Unshown {
+            path: self.path.clone(),
+            slot,
+            generation: Generation::of(&self.staged.as_file().metadata()?),
+        })
+    }
+
     /// Publish only when no newer document was saved in the meantime.
     pub fn commit_if_absent(self) -> io::Result<()> {
         self.staged

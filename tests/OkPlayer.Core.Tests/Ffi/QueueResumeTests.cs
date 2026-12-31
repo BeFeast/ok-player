@@ -72,7 +72,10 @@ public sealed class QueueResumeTests : IDisposable
         using var player = Start(resume: resume);
         var original = Queue();
         Assert.True(player.HoldLocal(Playing(original), resume));
-        Assert.Equal(resume, Saved);
+        if (resume)
+            Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        else
+            Assert.False(Saved);
         player.PrivateChanged(true);
         player.Cancel();
         player.QueueOpened(privateSession: true);
@@ -98,7 +101,7 @@ public sealed class QueueResumeTests : IDisposable
         var original = Queue();
         Assert.True(player.HoldLocal(Playing(original), resume: true));
         Assert.Null(player.PrivateChanged(true));
-        Assert.True(Saved);
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
         Assert.False(player.ReturnsLocal);
         if (closed)
             player.Cancel();
@@ -117,7 +120,7 @@ public sealed class QueueResumeTests : IDisposable
         using var player = Start();
         Assert.True(player.HoldLocal(Playing(Queue()), resume: true));
         player.PrivateChanged(true);
-        Assert.True(Saved);
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
         player.HistoryCleared();
         Assert.False(Saved);
         Assert.Null(player.PrivateChanged(false));

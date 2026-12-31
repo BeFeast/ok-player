@@ -554,6 +554,14 @@ mod tests {
         profile.join("queue-resume.json").exists()
     }
 
+    fn wait_for_checkpoint(profile: &Path) {
+        let deadline = Instant::now() + LIMIT;
+        while !saved(profile) {
+            assert!(Instant::now() < deadline, "checkpoint was never published");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn leave(profile: &Path) -> Value {
         let queue = queue(profile);
         Shell::start(profile, json!({"explicit": true})).quit(&queue, json!({}));
@@ -572,6 +580,9 @@ mod tests {
             let reply = shell.ask(json!({"op":"setPrivate", "private":private}));
             assert!(reply["queue"].is_null());
             assert!(reply["returnsLocal"].is_null());
+            if private {
+                wait_for_checkpoint(profile.path());
+            }
             assert_eq!(saved(profile.path()), private);
         }
     }
@@ -590,6 +601,7 @@ mod tests {
             guest["index"] = json!(1);
             shell.ask(json!({"op":"hold", "queue":guest, "position":99.0, "resume":true}));
             let reply = if crash {
+                wait_for_checkpoint(profile.path());
                 drop(shell);
                 Shell::start(profile.path(), json!({})).taken()
             } else {
@@ -610,7 +622,7 @@ mod tests {
             json!({"op":"hold", "queue":queue(profile.path()), "position":42.5, "resume":true}),
         );
         shell.ask(json!({"op":"setPrivate", "private":true}));
-        assert!(saved(profile.path()));
+        wait_for_checkpoint(profile.path());
         shell.ask(json!({"op":"discardHeld"}));
         assert!(!saved(profile.path()));
         assert!(shell.ask(json!({"op":"setPrivate", "private":false}))["queue"].is_null());

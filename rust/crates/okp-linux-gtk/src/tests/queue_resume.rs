@@ -191,7 +191,9 @@ fn private_local_queue_toggle_without_opening_never_interrupts_playback() {
         assert_eq!(run.state.borrow().source_generation, generation);
         assert_eq!(run.items(), public);
         assert_eq!(run.index(), Some(1));
-        assert_eq!(folder.document().exists(), private);
+        run.until("checkpoint follows private switch", |_| {
+            folder.document().exists() == private
+        });
         run.until("playback continues", |run| {
             assert!(!run.playback().paused);
             assert_eq!(run.state.borrow().source_generation, generation);
@@ -220,7 +222,7 @@ fn private_local_queue_cleared_in_history_does_not_return() {
     let folder = Folder::new();
     let run = folder.playing();
     run.private(true);
-    assert!(folder.document().exists());
+    run.until("public checkpoint", |_| folder.document().exists());
     crate::playback::clear_history_state(&mut run.state.borrow_mut()).unwrap();
     assert!(!folder.document().exists());
     run.private(false);
@@ -238,7 +240,7 @@ fn private_local_queue_returns_paused_after_guest_replacement() {
     let public = run.items();
     run.private(true);
     assert_eq!(run.items(), public);
-    assert!(folder.document().exists());
+    run.until("public checkpoint", |_| folder.document().exists());
     assert!(play_list(&run.state, vec![folder.item(3), folder.item(4)]));
     run.until_loaded();
     run.private(false);
