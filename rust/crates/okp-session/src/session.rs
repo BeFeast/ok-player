@@ -745,6 +745,7 @@ impl Session {
                 // a local file. Guest playback remains available on demand.
                 state.url_resolver.configure_guest_start(prewarm);
                 state.defer_server_secondary_subtitle = true;
+                state.relaunch.closes_on_private_switch = true;
             }
         }
         session.commands = Mutex::new(commands);

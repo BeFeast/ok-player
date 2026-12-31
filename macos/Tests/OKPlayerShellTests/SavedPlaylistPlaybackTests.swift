@@ -165,6 +165,40 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testPrivateSwitchReturnsToTheSameOccurrencePaused() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let config = SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path, configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path, hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null"),
+                         MpvOption(name: "pause", value: "yes")])
+        let client = try SessionClient(config: config)
+        defer { client.close() }
+        let a = try makeTrack("A", seconds: 120, in: root)
+        let b = try makeTrack("B", seconds: 90, in: root)
+        guard case .accepted = client.dispatch(.playlist(action: .openSaved(sources: [a, b, a, b], index: 2))) else {
+            return XCTFail("Could not open the second occurrence")
+        }
+        await expectPause(client, at: 0)
+        client.dispatch(.seek(seconds: 37, mode: .absolute, precision: .exact))
+        await expectPause(client, at: 37)
+        let before = try currentQueue(client)
+        XCTAssertEqual(before.currentIndex, 2)
+        XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: true))), .history(result: .done))
+        client.dispatch(.close)
+        XCTAssertTrue(try currentQueue(client).items.isEmpty)
+        XCTAssertTrue(client.store.playlist.items.isEmpty)
+        XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: false))), .history(result: .done))
+        await expectPause(client, at: 37)
+        XCTAssertEqual(client.store.snapshot.source, a)
+        XCTAssertEqual(try currentQueue(client), before)
+    }
+
+    @MainActor
     func testLeavingPrivateDoesNotSaveTheGuestQueueForRelaunch() async throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

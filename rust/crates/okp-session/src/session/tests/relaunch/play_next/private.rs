@@ -34,35 +34,133 @@ fn plays_a_film(player: &Player) -> (Session, Arc<FakeState>) {
     (session, engine)
 }
 
-/// The film closes with the library. Those behind it are in sight without a title, and wait again after
-/// the private session, also when the player quits in it.
+/// The Mac closes the current video on each switch, before the next user command.
+fn mac_private(player: &Player, session: &Session, enabled: bool) {
+    lock(&session.shared.state)
+        .relaunch
+        .closes_on_private_switch = true;
+    session.dispatch(&private(enabled));
+    if session.snapshot().source.is_some() && (enabled || playlist(session).guest) {
+        session.dispatch(&Command::Close {});
+    }
+    if enabled {
+        act(
+            session,
+            PlaylistAction::LibraryChanged {
+                change: LibraryChange::PrivateSession,
+            },
+        );
+    }
+    player.library.lock().unwrap().policy(enabled);
+}
+
+fn assert_back(session: &Session, engine: &FakeState, rows: &[String], index: usize) {
+    assert!(
+        wait_for(|| titles(session) == rows),
+        "{:?}",
+        titles(session)
+    );
+    let queue = playlist(session);
+    assert_eq!(queue.current_index, Some(index));
+    assert!(!queue.guest);
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    assert_eq!(
+        session.snapshot().source.as_ref(),
+        Some(&queue.items[index].source)
+    );
+    let last = engine
+        .forwarded()
+        .into_iter()
+        .rev()
+        .find(|cmd| matches!(cmd, Command::Open { .. }));
+    assert!(
+        matches!(
+            last,
+            Some(Command::Open {
+                resume_from: Some(77.0),
+                ..
+            })
+        ),
+        "{last:?}"
+    );
+    report_loaded(session, engine);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+}
+
 #[test]
 fn films_behind_a_film_that_closes_come_back_after_a_private_session() {
     for quits_in_it in [false, true] {
         let player = Player::new();
         let (session, engine) = plays_a_film(&player);
-        begins(&player, &session);
+        let rows = titles(&session);
+        assert_eq!(rows, ["Film", "Second"]);
+        mac_private(&player, &session, true);
         assert!(session.snapshot().source.is_none());
-        assert!(wait_for(|| playlist(&session).items.len() == 1));
-        assert_ne!(titles(&session), ["Second"]);
-        // What is opened there has none of them behind it.
+        assert!(playlist(&session).items.is_empty());
         player.opens_a_file(&session, &engine);
         assert_eq!(playlist(&session).items.len(), 1);
-        session.dispatch(&Command::Close {});
-        if quits_in_it {
+        if !quits_in_it {
+            mac_private(&player, &session, false);
+            assert_back(&session, &engine, &rows, 0);
+        }
+        quits(session);
+        player.library.lock().unwrap().policy(false);
+        let (session, engine) = player.starts(true);
+        assert_back(&session, &engine, &rows, 0);
+    }
+}
+
+#[test]
+fn private_switches_keep_the_middle_file_and_every_row_in_order() {
+    for mixed in [false, true] {
+        for quit in [false, true] {
+            let player = Player::new();
+            let (session, engine) = player.starts(true);
+            let files = fixture(player.root.path());
+            open_queue(&session, &engine, &files);
+            if mixed {
+                player.adds(&session, SECOND);
+            }
+            let rows = titles(&session);
+            for round in 0..2 {
+                mac_private(&player, &session, true);
+                assert!(playlist(&session).items.is_empty());
+                assert!(!waits(&session));
+                if quit || round == 1 {
+                    player.opens_a_file(&session, &engine);
+                    player.adds(&session, FILM);
+                    assert_eq!(playlist(&session).items.len(), 2);
+                    engine.publish(|state| state.playback.time_pos = Some(23.0), vec![]);
+                    assert!(wait_for(|| session.snapshot().time_pos == Some(23.0)));
+                    if quit {
+                        break;
+                    }
+                }
+                mac_private(&player, &session, false);
+                assert_back(&session, &engine, &rows, files.index);
+            }
             quits(session);
             player.library.lock().unwrap().policy(false);
-            let (session, _) = player.starts(true);
-            assert!(wait_for(|| titles(&session) == ["Second"]));
-            assert!(waits(&session));
-        } else {
-            ends(&player, &session);
-            assert!(wait_for(|| titles(&session) == ["Second"]));
-            assert!(waits(&session));
-            quits(session);
-            let (session, _) = player.starts(true);
-            assert!(wait_for(|| titles(&session) == ["Second"]));
+            let (session, engine) = player.starts(true);
+            assert_back(&session, &engine, &rows, files.index);
         }
+    }
+}
+
+#[test]
+fn a_queue_that_only_waited_stays_hidden_then_waits_again() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    for _ in 0..2 {
+        mac_private(&player, &session, true);
+        assert!(playlist(&session).items.is_empty());
+        assert!(!waits(&session));
+        mac_private(&player, &session, false);
+        assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+        assert!(waits(&session));
+        assert!(!opened(&engine));
     }
 }
 
@@ -114,10 +212,10 @@ fn films_of_the_last_start_come_back_after_a_private_session() {
     let (session, engine) = player.starts(true);
     assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
     report_loaded(&session, &engine);
-    begins(&player, &session);
-    ends(&player, &session);
-    assert!(wait_for(|| titles(&session) == ["Second"]));
-    assert!(waits(&session));
+    mac_private(&player, &session, true);
+    assert!(playlist(&session).items.is_empty());
+    mac_private(&player, &session, false);
+    assert_back(&session, &engine, &["Film".into(), "Second".into()], 0);
 }
 
 /// A file plays from before the private session until after it, with "Second" and, if `both`, "Film"

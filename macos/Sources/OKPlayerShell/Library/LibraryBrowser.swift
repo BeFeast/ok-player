@@ -119,7 +119,8 @@ extension PlayerApp {
         history.posters.setPrivate(guest)
         navigation.clear()
         jellyfinLibrary.selection = nil
-        if store.snapshot.source != nil { closeMedia() }
+        // On exit the public video may have reopened paused before this batch was drained.
+        if store.snapshot.source != nil, guest || store.playlist.guest == true { closeMedia() }
         MainActor.assumeIsolated { browse(.home) }
     }
 
