@@ -994,6 +994,12 @@ impl Jellyfin {
                         let ready = self.libraries.lists.take();
                         // `before` was looked at when these folders were hidden already.
                         let hides_shown = ready.hides_others && self.catalogue.hides_on_home();
+                        // Only what was given before: nobody hears of a title that came hidden.
+                        let hidden = if ready.hides_others {
+                            self.catalogue.hidden_rows()
+                        } else {
+                            Vec::new()
+                        };
                         for item in &ready.gone {
                             let id = item.simple().to_string();
                             self.catalogue.withdraw_title(&id);
@@ -1049,7 +1055,7 @@ impl Jellyfin {
                         }
                         if ready.hides_others {
                             reply["hiddenSet"] = visibility.folders().set().into();
-                            reply["hidden"] = self.catalogue.hidden_rows().into();
+                            reply["hidden"] = hidden.into();
                         }
                         if let Some((browse, films)) = ready.movies {
                             let took = match films {
