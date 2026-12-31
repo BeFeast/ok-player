@@ -9451,6 +9451,12 @@ impl State {
                 }
             }
         };
+        if !matches!(
+            result,
+            DispatchResult::Rejected { .. } | DispatchResult::Failed { .. }
+        ) {
+            self.wanted_again(action);
+        }
         if matches!(
             result,
             DispatchResult::NoOp {} | DispatchResult::Rejected { .. }
