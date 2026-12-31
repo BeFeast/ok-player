@@ -424,6 +424,11 @@ fn a_film_is_watched() {
                 still += step;
                 stops += usize::from(plays);
             }
+            if last.duration_since(begun).as_secs_f64() > most + 60.0 {
+                println!("WATCH gave up at {:.1} s", *place);
+                *place = f64::MAX; // a part never came
+                break;
+            }
             plays = is_here;
         }
     });
