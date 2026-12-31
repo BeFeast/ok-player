@@ -1710,12 +1710,7 @@ impl SessionPlaylist {
 
     /// Item navigation wraps independently of the automatic advance and repeat settings.
     pub fn step_index(&self, direction: isize) -> Option<usize> {
-        if direction == 1 {
-            self.list
-                .peek_next_wrapping_matching(|item| unavailable_reason(item).is_none())
-        } else {
-            self.list.peek_wrapping_index(direction)
-        }
+        self.list.playable_step_index(direction, true)
     }
 
     pub fn step(&self, direction: isize) -> Option<PlannedOpen> {

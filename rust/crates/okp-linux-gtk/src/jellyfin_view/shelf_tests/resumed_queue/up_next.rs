@@ -244,6 +244,44 @@ fn beta_1188_whole_adult_library_keeps_other_libraries_playable() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn beta_1188_removing_the_adult_label_restores_playback_after_relaunch() {
+    on_gtk_thread(|| {
+        const LATE_NIGHT: &str = "00000000000000000000000000000906";
+        let root = |id, title| json!({"Id":id,"Name":title,"Type":"CollectionFolder","CollectionType":"movies"});
+        let server = Server::start(vec![
+            film(FILM, "First"),
+            film(OTHER, "Second"),
+            film(EPISODE, "Third"),
+        ]);
+        server.change(OTHER, |item| item["ParentId"] = json!(LATE_NIGHT));
+        let unlabelled = vec![root(MOVIES, "Movies"), root(LATE_NIGHT, "Late Night")];
+        let mut labelled = unlabelled.clone();
+        labelled[1]["Tags"] = json!(["Adult"]);
+        *server.host.more_views.lock().unwrap() = labelled;
+        let films = SavedFilms::with_server(server);
+        let hidden = address_of(&films.rows[1]);
+        assert!(okp_core::jellyfin::is_unavailable_playlist_stream(&hidden));
+        films.player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        let document = films.player.document();
+        films.player.close();
+        assert!(document.exists());
+
+        *films.server.host.more_views.lock().unwrap() = unlabelled;
+        let player = Player::plain_start(films._folder.path());
+        player.shows_the_film();
+        player.sign_in(&films.server);
+        player.until("the public film is back", || player.paused_at(50.0));
+        let view = player.state.borrow().playlist.queue_view(None);
+        assert_eq!(view.rows.len(), 3);
+        assert_eq!(view.rows[1].title, "Second");
+        assert_eq!(view.rows[1].unavailable_reason, None);
+        assert!(navigate_playlist(&player.state, 1));
+        player.is_on_screen(&address_of(&player.up_next()[1]));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn beta_1188_next_button_opens_the_row_with_the_next_badge() {
     on_gtk_thread(|| {
         use okp_session::queue::QueueRowState;
