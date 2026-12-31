@@ -667,8 +667,8 @@ struct Attempt {
     /// [`Asking::restarts`] of that copy.
     restarts: usize,
     patience: Option<Duration>,
-    /// When its turn came.
-    asked: Arc<OnceLock<Instant>>,
+    /// When the server was asked last. Neither the line nor an earlier part counts.
+    asked: Arc<Mutex<Option<Instant>>>,
     /// It asks in its turn, and that lasts as long as this: an earlier part and the one that is
     /// wanted belong together.
     get: Arc<Get>,
@@ -844,7 +844,10 @@ impl Session {
                 let is_wanted = asking.wants_again(part) && !self.done.load(Ordering::Acquire);
                 let can_begin = self.anew.is_some() || !way.is_empty();
                 failed += 1;
-                let since = asked.get().map_or(Duration::ZERO, Instant::elapsed);
+                let since = asked
+                    .lock()
+                    .unwrap()
+                    .map_or(Duration::ZERO, |at| at.elapsed());
                 if failed < TRIES && can_begin && is_wanted && since < TRIES_LAST {
                     // It keeps its place. The server may not have begun yet, and the next one in
                     // line would begin the copy further on.
@@ -912,14 +915,14 @@ impl Session {
     fn in_line(&self, asking: &mut Asking, part: usize, far: usize) -> Attempt {
         asking.open.push(part);
         let (get, place) = (self.get(), Place::last(&asking.line));
-        let asked = Arc::new(OnceLock::new());
+        let asked = Arc::<Mutex<Option<Instant>>>::default();
         Attempt {
             restarts: asking.restarts,
             patience: asking.patience(part, far),
             asked: Arc::clone(&asked),
             get: Arc::new(move |path: &str, range: Option<&str>| {
                 place.wait();
-                asked.get_or_init(Instant::now);
+                *asked.lock().unwrap() = Some(Instant::now());
                 get(path, range)
             }),
         }
@@ -2185,6 +2188,16 @@ mod tests {
         log: Asked,
         /// So many of the next parts fail, before anything has begun.
         fails: Arc<AtomicUsize>,
+        odd: Arc<Mutex<Odd>>,
+    }
+
+    /// What happens once.
+    #[derive(Default)]
+    struct Odd {
+        /// This part takes so long.
+        slow: Option<(usize, Duration)>,
+        /// This one fails, before anything has begun.
+        fails: Option<usize>,
     }
 
     impl Copying {
@@ -2210,6 +2223,8 @@ mod tests {
             let film_keys = keys.clone();
             let fails = Arc::new(AtomicUsize::new(0));
             let failing = Arc::clone(&fails);
+            let odd = Arc::new(Mutex::new(Odd::default()));
+            let once = Arc::clone(&odd);
             // What the play session `session` answers.
             let serve = Arc::new(
                 move |session: usize, path: &str| -> Result<Response<ureq::Body>, Failure> {
@@ -2222,6 +2237,17 @@ mod tests {
                         return Err(Failure::Unavailable);
                     }
                     seen.lock().unwrap().push(part.to_string());
+                    let slow = once.lock().unwrap().slow.take_if(|it| it.0 == part);
+                    thread::sleep(slow.map_or(Duration::ZERO, |it| it.1));
+                    if once
+                        .lock()
+                        .unwrap()
+                        .fails
+                        .take_if(|it| *it == part)
+                        .is_some()
+                    {
+                        return Err(Failure::Unavailable);
+                    }
                     let one_less = |left: usize| left.checked_sub(1);
                     let (set, get) = (Ordering::AcqRel, Ordering::Acquire);
                     if failing.fetch_update(set, get, one_less).is_ok() {
@@ -2308,6 +2334,7 @@ mod tests {
                 keys,
                 log,
                 fails,
+                odd,
             }
         }
 
@@ -2610,12 +2637,31 @@ mod tests {
     }
 
     /// A key frame each second, and later one too many: ffmpeg counts right only from the beginning.
-    #[test]
-    fn an_earlier_part_that_is_far_away_is_left_in_steps() {
+    fn dense_keys() -> Vec<f64> {
         let mut keys = vec![0.0];
         keys.extend((2..=30).map(f64::from));
         keys.extend((30..60).map(|key| f64::from(key) + 0.5));
-        let film = Copying::start(keys, 0.0, 99, Duration::ZERO);
+        keys
+    }
+
+    /// Nor is the time that the parts before it took.
+    #[test]
+    fn a_part_that_fails_after_a_slow_step_is_asked_for_again_too() {
+        let film = Copying::start(dense_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        *film.odd.lock().unwrap() = Odd {
+            slow: Some((24, TRIES_LAST + Duration::from_millis(300))),
+            fails: Some(29),
+        };
+        let session = &film._proxy.session;
+        assert!(session.read("/hls1/main/29.mp4?a=1", None).is_ok());
+        assert_eq!(film.asked(), ["0", "24", "29", "0", "24", "29"]);
+    }
+
+    #[test]
+    fn an_earlier_part_that_is_far_away_is_left_in_steps() {
+        let film = Copying::start(dense_keys(), 0.0, 99, Duration::ZERO);
         assert!(film.plays(0));
         film.asked();
         assert!(film.plays(29) && film.plays(30));
@@ -2627,10 +2673,15 @@ mod tests {
     fn a_part_that_waited_long_for_its_turn_is_asked_for_again_too() {
         let slow = TRIES_LAST + Duration::from_millis(300);
         let film = Copying::start(even_keys(), 0.0, 99, slow);
+        let since = Instant::now();
         while film.log.lock().unwrap().is_empty() {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "nothing is asked for"
+            );
             thread::sleep(Duration::from_millis(5));
         }
-        film.fails.store(1, Ordering::Release);
+        film.odd.lock().unwrap().fails = Some(1);
         let session = &film._proxy.session;
         assert!(session.read("/hls1/main/1.mp4?a=1", None).is_ok());
         assert_eq!(film.asked(), ["0", "1", "1"]);
