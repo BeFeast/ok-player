@@ -146,7 +146,7 @@ private struct JellyfinSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            HistoryButton("root:" + item.id, action: choose) {
+            HistoryButton("root:" + item.id, owner: item, action: choose) {
                 HStack(spacing: 8) {
                     Image(systemName: item.symbol).frame(width: 17)
                         .foregroundStyle(current ? PaletteRole.link.swiftUI : PaletteRole.textMuted.swiftUI)

@@ -4,7 +4,21 @@ import XCTest
 /// Keep authorization and directory lookup in the real library. The decoder
 /// double lets each test choose when the serial worker acknowledges a command.
 final class JellyfinMusicSwitchTests: XCTestCase {
-    private final class Decoder: MusicDecoding {
+    private final class Decoder: MusicResuming {
+        var frozen: MusicSnapshot?
+        var failOpen = false
+        var stallOpen = false
+        var openingPolls = 0
+        private var opening: Int?
+        var returns: [(Int, Int, Double)] = []
+
+        func freeze() -> MusicFreeze { .reply(frozen) }
+
+        func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
+            opening = index
+            returns.append((index, count, position))
+        }
+
         var starts: [Int] = []
         var openingLevels: [Double] = []
         var stops = 0
@@ -22,10 +36,23 @@ final class JellyfinMusicSwitchTests: XCTestCase {
 
         func stop(_ completion: @escaping () -> Void) {
             stops += 1
+            opening = nil
             completion()
         }
 
         func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) {
+            if let index = opening {
+                openingPolls += 1
+                if stallOpen {
+                    reply(MusicSnapshot(index: index, next: nil, position: nil, paused: true,
+                                        failed: false, finished: false, codec: nil))
+                    return
+                }
+                opening = nil
+                reply(failOpen ? nil : MusicSnapshot(index: index, next: nil, position: returns.last?.2,
+                                                      paused: true, failed: false, finished: false, codec: "flac"))
+                return
+            }
             commands.append(command)
             replies.append(reply)
         }
@@ -77,6 +104,371 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         library.playMusic(album, from: songs[0])
         try decoder.allow("one")
         return library
+    }
+
+    @MainActor
+    func testPrivateMusicRestoresTheDecodersEditedOrderAndPositionTwice() throws {
+        try musicReturn(relaunch: false)
+    }
+
+    @MainActor
+    func testMusicReturnsAfterQuittingInPrivateWithFreshLibraryGrants() throws {
+        try musicReturn(relaunch: true)
+    }
+
+    @MainActor
+    func testClearHistoryDuringAlbumAuthorizationRejectsTheLateGrant() throws {
+        try musicReturn(relaunch: false, clear: true)
+    }
+
+    @MainActor
+    func testPrivateEntryPreservesTheLastEditedQueueWhileDecoderIsBusyForThreeSeconds() throws {
+        try musicReturn(relaunch: false, busy: true)
+    }
+
+    @MainActor
+    func testNormalQuitRestoresTheAlbumPaused() throws {
+        try musicReturn(relaunch: true, normalQuit: true)
+    }
+
+    @MainActor
+    func testPrivateReturnSkipsMissingPredecessorAndPreservesSongOrderAndPosition() throws {
+        try musicReturn(relaunch: false, missing: .predecessor)
+    }
+
+    @MainActor
+    func testNormalQuitMissingCurrentSongClearsResumeWithoutRequestingAnotherStream() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current)
+    }
+
+    @MainActor
+    func testAlbumRecoveryProblemSurvivesListRefreshAfterAlbumReply() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current)
+    }
+
+    @MainActor
+    func testAlbumRecoveryProblemAppearsWhenAlbumRepliesAfterListRefresh() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current, delayAlbumReply: true)
+    }
+
+    @MainActor
+    func testUserSearchClearsAlbumRecoveryProblem() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current, userSearch: true)
+    }
+
+    private enum MissingSong { case predecessor, current }
+
+    @MainActor
+    private func recoveryLibrary(_ client: SessionClient, folder: URL, ids: [String], decoder: Decoder,
+                                 profile: @escaping () -> String?, removedID: @escaping () -> String? = { nil },
+                                 replyToAlbum: @escaping (@escaping () -> Void) -> Void = { $0() },
+                                 onListRequest: @escaping () -> Void = {}) throws -> JellyfinLibrary {
+        let root = try node(ids[0], kind: "CollectionFolder")
+        let album = try node(ids[1], kind: "MusicAlbum")
+        let otherAlbum = try node(String(repeating: "6", count: 32), kind: "MusicAlbum")
+        let otherSong = try node(String(repeating: "7", count: 32), kind: "Audio")
+        let songs = try ids.dropFirst(2).map { try node($0, kind: "Audio") }
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(profile() == nil ? JellyfinReply(error: "Denied") : JellyfinReply(user: "Listener"))
+            case "visibility":
+                let guest = request["private_session"] as? Bool == true
+                reply(JellyfinReply(libraries: [root], viewing: !guest, playlistProfile: guest ? nil : profile()))
+            case "children":
+                switch request["parent"] as? String {
+                case root.id: reply(JellyfinReply(entries: [album, otherAlbum]))
+                case otherAlbum.id: reply(JellyfinReply(entries: [otherSong]))
+                default:
+                    let removed = removedID()
+                    let available = songs.filter { $0.id != removed }
+                    replyToAlbum { reply(JellyfinReply(entries: available)) }
+                }
+            case "resume", "search":
+                onListRequest()
+                reply(JellyfinReply(items: []))
+            case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.musicSession.decoder = decoder
+        library.connectMusicRecovery(client)
+        library.configureHistory(directory: folder)
+        library.username = "Listener"
+        return library
+    }
+
+    private enum RecoveryCase {
+        case openBeforeLogin, closeAndRelaunch, parkedVideo, expired, switched, failedFront, failedParked, timedOut
+    }
+
+    @MainActor
+    func testFilmBeforeSignInForgetsFrontAlbum() throws { try recover(.openBeforeLogin) }
+
+    @MainActor
+    func testFilmClosedBeforeRelaunchLeavesNoFrontAlbum() throws { try recover(.closeAndRelaunch) }
+
+    @MainActor
+    func testWaitingVideoAndParkedAlbumReturnTogether() throws { try recover(.parkedVideo) }
+
+    @MainActor
+    func testExpiredSignInAndFailedLoginKeepAlbumForSameProfile() throws { try recover(.expired) }
+
+    @MainActor
+    func testSuccessfulProfileSwitchDeletesAlbumBeforeReturningToFirstProfile() throws { try recover(.switched) }
+
+    @MainActor
+    func testFailedOpenPausedKeepsFrontAlbum() throws { try recover(.failedFront) }
+
+    @MainActor
+    func testFailedOpenPausedKeepsParkedAlbum() throws { try recover(.failedParked) }
+
+    @MainActor
+    func testUnreadyAlbumTimesOutWithoutLosingItsCheckpointOrBlockingAnotherStart() throws {
+        try recover(.timedOut)
+    }
+
+    @MainActor
+    private func recover(_ scenario: RecoveryCase) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                   dataDir: folder.appendingPathComponent("data").path, configDir: folder.path,
+                                   cacheDir: folder.appendingPathComponent("cache").path, hwdec: "no",
+                                   mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        let decoder = Decoder()
+        let ids = (1...5).map { String(repeating: String($0), count: 32) }
+        let first = String(repeating: "a", count: 64)
+        var profile: String? = first
+        let parked = scenario == .parkedVideo || scenario == .failedParked
+        let album = AlbumReturn(profile: first, path: Array(ids.prefix(2)), songs: Array(ids.suffix(3)),
+                                index: 1, position: 37, parked: parked, canReturn: false)
+        let file = folder.appendingPathComponent("album-resume.json")
+        try JSONEncoder().encode(album).write(to: file)
+        if scenario == .parkedVideo {
+            let video = #"{"version":2,"paths":[{"youtube_id":"SameVideo01"}],"index":0,"position":37,"playback":{"repeat":"off","auto_advance":true,"order":[]}}"#
+            try Data(video.utf8).write(to: folder.appendingPathComponent("queue-resume-youtube.json"))
+        }
+        var client = try SessionClient(config: config)
+        defer { client.close() }
+        func makeLibrary() throws -> JellyfinLibrary {
+            try recoveryLibrary(client, folder: folder, ids: ids, decoder: decoder, profile: { profile })
+        }
+        var library = try makeLibrary()
+        if scenario == .openBeforeLogin || scenario == .closeAndRelaunch {
+            library.leaveFrontAlbum()
+            if scenario == .closeAndRelaunch {
+                library.leaveFrontAlbum()
+                client.dispatch(.close)
+                client.dispatch(.closeForQuit())
+                client.close()
+                client = try SessionClient(config: config)
+                library = try makeLibrary()
+            }
+            library.connect(password: "fixture")
+            XCTAssertTrue(decoder.grants.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            return
+        }
+        if scenario == .parkedVideo {
+            client.dispatch(.restoreQueue)
+            let deadline = Date().addingTimeInterval(3)
+            while client.store.playlist.waiting == nil && Date() < deadline {
+                client.drainEvents()
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertNotNil(client.store.playlist.waiting)
+        }
+        library.connect(password: "fixture")
+        if scenario == .expired || scenario == .switched {
+            let grant = try XCTUnwrap(decoder.grants.first)
+            decoder.grants.removeFirst()
+            grant.1(JellyfinReply(error: "Unauthorized", expired: true))
+            XCTAssertNil(library.user)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            profile = nil
+            library.connect(password: "wrong")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            if scenario == .switched {
+                profile = String(repeating: "b", count: 64)
+                library.connect(password: "fixture")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            }
+            profile = first
+            library.connect(password: "fixture")
+            if scenario == .switched {
+                XCTAssertNil(library.pendingAlbum())
+                XCTAssertTrue(decoder.grants.isEmpty)
+                return
+            }
+        }
+        if parked {
+            library.leaveFrontAlbum()
+            library.dismiss()
+        }
+        decoder.failOpen = scenario == .failedFront || scenario == .failedParked
+        var expireOpen: (() -> Void)?
+        if scenario == .timedOut {
+            decoder.stallOpen = true
+            library.musicSession.scheduleOpenTimeout = { expireOpen = $0 }
+        }
+        try decoder.allow(ids[3])
+        XCTAssertEqual(decoder.returns.count, 1)
+        if scenario == .timedOut {
+            XCTAssertEqual(decoder.openingPolls, 1)
+            XCTAssertNil(library.musicTrack)
+            try XCTUnwrap(expireOpen)()
+            XCTAssertEqual(decoder.stops, 1)
+            XCTAssertNil(library.musicSession.playing)
+            XCTAssertEqual(library.pendingAlbum(), album)
+            XCTAssertEqual(try JSONDecoder().decode(AlbumReturn.self, from: Data(contentsOf: file)), album)
+
+            library.openLibrary(try XCTUnwrap(library.libraries.first))
+            let next = try XCTUnwrap(library.musicGrid?.entries.first { $0.id != ids[1] })
+            library.playMusic(next, from: nil)
+            try decoder.allow(String(repeating: "7", count: 32))
+            XCTAssertEqual(decoder.starts, [0])
+            XCTAssertEqual(library.musicAlbum?.id, next.id)
+
+            // Give the old retry time to run without issuing another state request.
+            let commands = decoder.commands.count
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            XCTAssertEqual(decoder.openingPolls, 1)
+            XCTAssertEqual(decoder.commands.count, commands)
+        } else if decoder.failOpen {
+            XCTAssertNil(library.musicTrack)
+            XCTAssertNil(library.parkedMusicTrack)
+            XCTAssertEqual(try JSONDecoder().decode(AlbumReturn.self, from: Data(contentsOf: file)), album)
+        } else {
+            if parked { library.leaveFrontAlbum() }
+            XCTAssertEqual((parked ? library.parkedMusicTrack : library.musicTrack)?.id, ids[3])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    @MainActor
+    private func musicReturn(relaunch: Bool, clear: Bool = false, busy: Bool = false,
+                             normalQuit: Bool = false, missing: MissingSong? = nil,
+                             delayAlbumReply: Bool = false, userSearch: Bool = false) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                   dataDir: folder.appendingPathComponent("data").path, configDir: folder.path,
+                                   cacheDir: folder.appendingPathComponent("cache").path, hwdec: "no",
+                                   mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        let decoder = Decoder()
+        let ids = (1...5).map { String(repeating: String($0), count: 32) }
+        let profile = String(repeating: "a", count: 64)
+        var removedID: String?
+        var pendingAlbumReply: (() -> Void)?
+        var listRequests = 0
+        func signedIn(_ client: SessionClient) throws -> JellyfinLibrary {
+            let library = try recoveryLibrary(client, folder: folder, ids: ids, decoder: decoder,
+                                              profile: { profile }, removedID: { removedID },
+                                              replyToAlbum: { answer in
+                if delayAlbumReply && removedID != nil {
+                    pendingAlbumReply = answer
+                } else {
+                    answer()
+                }
+            }, onListRequest: { listRequests += 1 })
+            library.connect(password: "fixture")
+            return library
+        }
+        var client = try SessionClient(config: config)
+        defer { client.close() }
+        var library = try signedIn(client)
+        library.openLibrary(try XCTUnwrap(library.libraries.first))
+        let album = try XCTUnwrap(library.musicGrid?.entries.first)
+        library.playMusic(album, from: nil)
+        try decoder.allow(ids[2])
+        XCTAssertEqual(library.musicTrack?.id, ids[2])
+        for round in 0..<2 {
+            // The worker advanced and edited the queue since the last UI poll.
+            decoder.frozen = MusicSnapshot(index: round == 0 ? 2 : 1, next: nil, position: 17.25,
+                                           paused: true, failed: false, finished: false, codec: "flac",
+                                           order: round == 0 ? [1, 2, 0] : [0, 1, 2])
+            if normalQuit {
+                XCTAssertTrue(library.parkMusic())
+            } else {
+                if busy && round == 0 {
+                    // The last poll acknowledged an edit and a track change before the stall.
+                    try decoder.answer(index: 2, time: 17.25, order: [1, 2, 0])
+                    let worker = DispatchQueue(label: "test.busy.album")
+                    let started = DispatchSemaphore(value: 0)
+                    worker.async {
+                        started.signal()
+                        Thread.sleep(forTimeInterval: 3)
+                    }
+                    XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
+                    library.musicSession.decoder = MusicDecoder(worker: worker)
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                client.dispatch(.history(action: .setPrivate(enabled: true)))
+                library.observePlayback(client.store.snapshot, privateSession: true)
+                if busy && round == 0 {
+                    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+                    library.musicSession.decoder = decoder
+                }
+                XCTAssertTrue(library.musicQueue.isEmpty)
+                XCTAssertNil(library.musicTrack)
+                XCTAssertNil(library.pendingAlbum())
+            }
+            if let missing { removedID = missing == .current ? ids[4] : ids[3] }
+            let listRequestsBeforeReturn = listRequests
+            if relaunch {
+                client.dispatch(.closeForQuit())
+                client.close()
+                client = try SessionClient(config: config)
+                library = try signedIn(client)
+            } else {
+                client.dispatch(.history(action: .setPrivate(enabled: false)))
+                library.observePlayback(client.store.snapshot, privateSession: false)
+            }
+            if missing == .current {
+                XCTAssertGreaterThan(listRequests, listRequestsBeforeReturn)
+                if delayAlbumReply {
+                    XCTAssertNil(library.problem)
+                    try XCTUnwrap(pendingAlbumReply)()
+                    pendingAlbumReply = nil
+                }
+                XCTAssertTrue(decoder.grants.isEmpty)
+                XCTAssertTrue(decoder.returns.isEmpty)
+                XCTAssertTrue(library.musicQueue.isEmpty)
+                XCTAssertNil(library.musicTrack)
+                XCTAssertNil(library.pendingAlbum())
+                XCTAssertEqual(library.problem, "The saved song is no longer available in this album.")
+                if userSearch {
+                    let listRequestsBeforeSearch = listRequests
+                    library.query = "another album"
+                    library.search()
+                    XCTAssertGreaterThan(listRequests, listRequestsBeforeSearch)
+                    XCTAssertEqual(library.searchTerm, "another album")
+                    XCTAssertNil(library.problem)
+                }
+                return
+            }
+            if clear {
+                client.dispatch(.history(action: .clear))
+                try decoder.allow(ids[4])
+                XCTAssertNil(library.musicTrack)
+                XCTAssertTrue(decoder.returns.isEmpty)
+                XCTAssertEqual(decoder.discarded.count, 1)
+                return
+            }
+            try decoder.allow(ids[4])
+            let expected = missing == .predecessor ? [ids[4], ids[2]] : [ids[3], ids[4], ids[2]]
+            XCTAssertEqual(library.musicQueue.map(\.id), expected)
+            XCTAssertEqual(library.musicTrack?.id, ids[4])
+            XCTAssertTrue(library.musicPaused)
+            XCTAssertEqual(library.musicPosition, 17.25)
+            XCTAssertEqual(decoder.returns.last?.0, missing == .predecessor ? 0 : 1)
+            XCTAssertEqual(decoder.returns.last?.1, expected.count)
+            XCTAssertEqual(decoder.returns.last?.2, 17.25)
+            XCTAssertNil(library.pendingAlbum())
+            if missing != nil { return }
+        }
     }
 
     /// #1762: the connection is lost in the middle of a song.

@@ -59,6 +59,70 @@ fn open(address: &str) -> (Jellyfin, String, DirectStream) {
     (client, uri, reader)
 }
 
+/// The same words on the page of the film and in the menu of the player.
+#[test]
+fn the_page_names_the_subtitles_as_the_player_does() {
+    let row = |index: i32, external: bool, more: Value| {
+        let mut row = json!({"Type":"Subtitle","Index":index,"IsExternal":external,
+            "Codec":"subrip","Language":"eng"});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let mut info: Value = serde_json::from_slice(&playback_info(VERSION)).unwrap();
+    info["MediaSources"][0]["MediaStreams"] = json!([
+        row(
+            0,
+            true,
+            json!({"Path":"/films/Secret (2020)/Secret (2020).en.srt"})
+        ),
+        row(1, true, json!({"IsHearingImpaired":true})),
+        row(2, true, json!({"IsForced":true})),
+        // Titles that are not for the viewer, and one that is.
+        row(
+            3,
+            true,
+            json!({"Path":"/films/Secret.srt","Title":"Secret"})
+        ),
+        row(4, true, json!({"Title":"/films/other.srt"})),
+        row(5, true, json!({"Title":"Commentary"})),
+        row(6, false, json!({"Codec":"PGSSUB"})),
+        row(7, false, json!({"Codec":"ass","Title":"English SDH"})),
+    ]);
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, info.to_string().into_bytes(), ""),
+        super::focus::page(json!([super::focus::film()])),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"details","id":ID}));
+    let rows = reply["versions"][0]["subtitles"].as_array().unwrap();
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|it| it["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "English · #0",
+            "English · SDH",
+            "English · Forced",
+            "English · #3",
+            "English · #4",
+            "English · Commentary",
+            "English · PGS",
+            "English · SDH · ASS",
+        ]
+    );
+    let streams = &info["MediaSources"][0]["MediaStreams"];
+    let listed = crate::jellyfin::subtitles::tracks(streams);
+    let names: Vec<_> = listed.iter().map(|track| track.name.as_str()).collect();
+    assert_eq!(names, labels[..6]);
+    calls.join().unwrap();
+}
+
 #[test]
 fn empty_track_lists_are_distinct_from_invalid_or_closed_sources() {
     let (address, calls) = serve_with_headers(vec![
@@ -95,9 +159,9 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
     let (address, calls) = serve_with_headers(responses);
     let (mut client, uri, _reader) = open(&address);
     let expected = listed(&json!([
-        {"index":0,"language":"heb"},
-        {"index":1,"language":"rus","forced":true},
-        {"index":7,"language":"und","hearingImpaired":true}
+        {"index":0,"language":"heb","name":"עברית"},
+        {"index":1,"language":"rus","name":"Русский · Forced","forced":true},
+        {"index":7,"language":"und","name":"Track 7 · SDH","hearingImpaired":true}
     ]));
     assert_eq!(subtitles(&uri, None).unwrap(), expected);
     for i in [-1, 2, 3, 4, 5, 6, 9, i32::MAX] {
@@ -146,7 +210,8 @@ fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
         text(SRT),
     ]);
     let (_client, uri, _reader) = open(&address);
-    let tracks = json!([{"index":0,"language":"eng"},{"index":1,"language":"jpn"}]);
+    let tracks = json!([{"index":0,"language":"eng","name":"English"},
+        {"index":1,"language":"jpn","name":"日本語"}]);
     assert_eq!(subtitles(&uri, None).unwrap(), listed(&tracks));
     use crate::jellyfin::subtitles::subtitle_as_written as as_written;
     assert_eq!(as_written(&uri, None).unwrap(), listed(&tracks));

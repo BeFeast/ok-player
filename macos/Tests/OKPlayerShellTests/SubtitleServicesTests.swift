@@ -442,7 +442,7 @@ extension SubtitleServicesTests {
         let queued = withObservationTracking { model.serverTrackStatus.inMenu } onChange: { reported.fulfill() }
         XCTAssertTrue(queued.isEmpty)
         snapshot.tracks = [Track(id: 4, kind: .subtitle, selected: false, external: true, default: false,
-                                 title: "Jellyfin", lang: "heb")]
+                                 title: "Jellyfin · עברית · SDH", lang: "heb")]
         store.replace(with: snapshot)
         await fulfillment(of: [reported], timeout: 1)
         XCTAssertEqual(model.serverTrackStatus.inMenu, [tracks[0]])

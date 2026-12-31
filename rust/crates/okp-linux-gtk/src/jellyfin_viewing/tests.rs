@@ -810,3 +810,65 @@ fn a_hung_request_cannot_cost_the_place_at_quit() {
         assert!(finished, "closing waited for the network");
     }
 }
+
+#[test]
+fn closing_or_opening_another_file_keeps_a_recent_seek() {
+    let server = Server::start();
+    for (action, next) in [("close", None), ("switch", Some("/films/other.mkv"))] {
+        for delay in [Duration::ZERO, Duration::from_millis(300)] {
+            for attempt in 1..=4 {
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::start(&server, folder.path(), false);
+                let (stream, _) = player.play(false);
+                player.poll(Some(&stream), 400.0, true, false);
+                player.poll(Some(&stream), 400.0, false, false);
+                let target = Playhead::from_clock(
+                    Some(1900.0),
+                    Some(7200.0),
+                    false,
+                    Some(okp_mpv::SeekUnderWay::since(Instant::now())),
+                );
+                player.on_loop(|| player.viewing.follow(Some(&stream), target, false));
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                player.on_loop(|| player.viewing.follow(next, None, false));
+                player.settle();
+                drop(player);
+                let actual = Player::start(&server, folder.path(), false).play(false).1;
+                assert_eq!(
+                    actual, 1900.0,
+                    "{action}, delay {delay:?}, attempt {attempt}"
+                );
+                eprintln!("{action}, delay {delay:?}, attempt {attempt}: resumed at {actual}s");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_seek_from_another_file_does_not_replace_the_saved_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 400.0, true, false);
+    player.poll(Some(&stream), 400.0, false, false);
+    let other_target = Playhead::from_clock(
+        Some(1900.0),
+        Some(7200.0),
+        false,
+        Some(okp_mpv::SeekUnderWay::since(Instant::now())),
+    );
+    player.on_loop(|| {
+        player
+            .viewing
+            .follow(Some("/films/other.mkv"), other_target, false);
+    });
+    player.settle();
+    drop(player);
+    assert_eq!(
+        Player::start(&server, folder.path(), false).play(false).1,
+        400.0
+    );
+}

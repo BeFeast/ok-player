@@ -529,6 +529,8 @@ pub struct SessionPlaylist {
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
     private: bool,
+    /// The session that started this queue, independent of later edits and switches.
+    opened_private: bool,
     /// The private session was switched while an open was being read.
     guest_open: bool,
     /// The opening request and how many more candidates it can try if the
@@ -794,10 +796,9 @@ impl SessionPlaylist {
         Some((first, kept))
     }
 
-    /// Show `queue` again. The play modes stay as the viewer has them now. `private`: only to look at,
-    /// and nothing of it goes into what the private session opens. Otherwise that session is over, and
-    /// the films that were added since come first.
-    pub(crate) fn put_back(&mut self, mut queue: KeptQueue, private: bool) {
+    /// Show `queue` again. With `restore_modes`, keep the saved play modes and shuffle order.
+    /// `private`: only to look at, and nothing of it goes into what the private session opens.
+    pub(crate) fn put_back(&mut self, mut queue: KeptQueue, private: bool, restore_modes: bool) {
         self.stop_reading();
         if !private {
             queue.add_first(self.films_to_keep());
@@ -834,11 +835,13 @@ impl SessionPlaylist {
         } else {
             self.added = queue.added;
         }
-        self.list.set_repeat(modes.0);
-        if self.list.shuffle() != modes.1 {
-            self.list.set_shuffle(modes.1);
+        if !restore_modes {
+            self.list.set_repeat(modes.0);
+            if self.list.shuffle() != modes.1 {
+                self.list.set_shuffle(modes.1);
+            }
+            self.list.set_auto_advance(modes.2);
         }
-        self.list.set_auto_advance(modes.2);
         self.touch();
     }
 
@@ -864,6 +867,7 @@ impl SessionPlaylist {
             folder_owed: None,
             guest: false,
             private: false,
+            opened_private: false,
             guest_open: false,
             initial_candidates: None,
             active: None,
@@ -1002,7 +1006,24 @@ impl SessionPlaylist {
     pub fn new_queue_opened(&mut self, private: bool) {
         let across = self.take_open_across_private();
         self.private = private || across;
+        self.opened_private = self.private;
         self.set_guest(self.private);
+    }
+
+    /// The queue was opened in a private session, rather than just being shown in one.
+    pub fn opened_private(&self) -> bool {
+        self.opened_private
+    }
+
+    /// Put back Up Next for a local title without changing the playing source.
+    pub fn restore_public_local(&mut self, list: Playlist) {
+        self.stop_reading();
+        self.waiting.clear();
+        self.list = list;
+        self.folder_owed = None;
+        self.guest_open = false;
+        self.new_queue_opened(false);
+        self.touch();
     }
 
     /// A public retry can reuse a guest's folder read, but cannot inherit
@@ -2232,7 +2253,7 @@ impl SessionPlaylist {
     }
 
     /// None of them is played any more.
-    pub(crate) fn forget_waiting(&mut self) {
+    pub fn forget_waiting(&mut self) {
         self.closed();
         self.forget_added();
     }
@@ -2354,6 +2375,7 @@ impl SessionPlaylist {
         self.waiting = self.play_next_films();
         self.guest = false;
         self.private = false;
+        self.opened_private = false;
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();

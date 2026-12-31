@@ -595,6 +595,10 @@ public sealed partial class HistoryView : UserControl
         ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
     }
 
+    private TaskCompletionSource? _confirmedTrash;
+
+    internal Task? ConfirmedTrash => _confirmedTrash?.Task;
+
     /// <summary>Ask, then move the file to the Recycle Bin and forget it. The steps are those of
     /// <see cref="HistoryTrash"/>.</summary>
     private async Task MoveToTrashAsync(HistoryRow row)
@@ -617,6 +621,8 @@ public sealed partial class HistoryView : UserControl
             TrashOutcome outcome = await trash.MoveAsync(row.Path, async () =>
             {
                 bool move = await ConfirmTrashAsync(row.Path);
+                if (move)
+                    _confirmedTrash = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 before = ShownRows().Select(shown => shown.Path).ToList();
                 return move;
             });
@@ -640,7 +646,12 @@ public sealed partial class HistoryView : UserControl
             Log.Exception("history: move to Trash", ex);
             ToastRequested?.Invoke(this, $"Something went wrong with “{name}”. Look for it in its folder and in the Recycle Bin");
         }
-        finally { _dialogOpen = false; }
+        finally
+        {
+            _confirmedTrash?.TrySetResult();
+            _confirmedTrash = null;
+            _dialogOpen = false;
+        }
     }
 
     private async Task<bool> ConfirmTrashAsync(string path)

@@ -34,11 +34,33 @@ extension MusicDecoding {
     func discard(_ stream: String) { stream.withCString { okp_music_discard($0) } }
 }
 
+enum MusicFreeze {
+    case reply(MusicSnapshot?)
+    case timedOut
+}
+
+protocol MusicResuming: MusicDecoding {
+    func freeze() -> MusicFreeze
+    func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double)
+}
+
+struct AlbumReturn: Codable, Equatable {
+    let profile: String
+    let path, songs: [String]
+    let index: Int
+    let position: Double
+    let parked, canReturn: Bool
+}
+
 /// The decoder has its own serial worker. Artwork and album requests may take
 /// seconds on a remote server and must never delay Pause or Seek.
-private final class MusicDecoder: MusicDecoding {
-    private let worker = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)
+final class MusicDecoder: MusicResuming {
+    private let worker: DispatchQueue
     private var handle: OpaquePointer?
+
+    init(worker: DispatchQueue = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)) {
+        self.worker = worker
+    }
 
     deinit { okp_music_free(handle) }
 
@@ -46,6 +68,26 @@ private final class MusicDecoder: MusicDecoding {
         worker.async { [self] in
             okp_music_free(handle)
             handle = stream.withCString { okp_music_new($0, UInt(index), UInt(count), silent, volume) }
+        }
+    }
+
+    func freeze() -> MusicFreeze {
+        // Serialize with pending edits, seeks and automatic advancement, ahead of stop.
+        var snapshot: MusicSnapshot?
+        let pause = DispatchWorkItem { [self] in
+            snapshot = execute(["op": "pause", "paused": true])
+        }
+        worker.async(execute: pause)
+        // Leave time for persistence and the session switch. Only read the result
+        // after completion. A late pause stays ahead of stop on the serial queue.
+        guard pause.wait(timeout: .now() + .milliseconds(350)) == .success else { return .timedOut }
+        return .reply(snapshot)
+    }
+
+    func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
+        worker.async { [self] in
+            okp_music_free(handle)
+            handle = stream.withCString { okp_music_open_paused($0, UInt(index), UInt(count), position, volume) }
         }
     }
 
@@ -108,6 +150,10 @@ final class JellyfinMusicSession {
     @ObservationIgnored var schedulePauseTimeout: (@escaping () -> Void) -> Void = { timeout in
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { timeout() }
     }
+    @ObservationIgnored var scheduleOpenTimeout: (@escaping () -> Void) -> Void = { timeout in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { timeout() }
+    }
+    @ObservationIgnored private var confirmingOpen = false
     @ObservationIgnored private var awaitingPause: (source: MediaSource, start: () -> Void)?
     @ObservationIgnored private var resumingSource: MediaSource?
     @ObservationIgnored var restorePlayer: () -> Void = {}
@@ -140,6 +186,7 @@ final class JellyfinMusicSession {
     /// Whatever was asked for before is of no interest any more, and so its answer ends nothing either.
     private func newGeneration() {
         generation &+= 1
+        confirmingOpen = false
         retrying = false
     }
 
@@ -213,6 +260,82 @@ final class JellyfinMusicSession {
             }
         } else {
             completion?()
+        }
+    }
+
+    func freeze(profile: String, path: [String]) -> AlbumReturn? {
+        guard track != nil || parkedTrack != nil, let playing, let decoder = decoder as? MusicResuming else { return nil }
+        let result = decoder.freeze()
+        if case .timedOut = result {
+            // The last acknowledged queue already reflects edits and removals.
+            let songs = queue
+            guard let current = track ?? parkedTrack,
+                  let index = songs.firstIndex(where: { $0 === current }) else { return nil }
+            return AlbumReturn(profile: profile, path: path, songs: songs.map(\.id),
+                               index: index, position: position, parked: parkedTrack != nil, canReturn: canReturn)
+        }
+        guard case .reply(let state?) = result, state.paused, !state.failed, !state.finished,
+              let order = state.order, let index = order.firstIndex(of: state.index),
+              order.allSatisfy({ playing.entries.indices.contains($0) }) else { return nil }
+        return AlbumReturn(profile: profile, path: path, songs: order.map { playing.entries[$0].id },
+                           index: index, position: state.position ?? 0, parked: parkedTrack != nil, canReturn: canReturn)
+    }
+
+    var recoveryTurn: Int { request }
+
+    func restore(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory, page: JellyfinDirectory,
+                 library: JellyfinLibrary, turn: Int) {
+        guard let decoder = decoder as? MusicResuming, request == turn, playing == nil, !loading,
+              page.entries.indices.contains(index) else { return }
+        let song = page.entries[index]
+        library.requestSong(root: grid, album: page.node, track: song) { [weak self, weak library] reply in
+            guard let self, let stream = reply.stream else { return }
+            guard let library, request == turn, playing == nil, !loading,
+                  library.pendingAlbum() == album else { discard(reply); return }
+            newGeneration()
+            // Reserve the decoder so stop() also cancels an open still on its worker.
+            playing = page
+            level = volume()
+            decoder.openPaused(stream, index: index, count: page.entries.count,
+                               position: album.position, volume: level)
+            let epoch = generation
+            confirmingOpen = true
+            // The deadline also covers a state request that never calls back.
+            scheduleOpenTimeout { [weak self] in
+                guard let self, generation == epoch, confirmingOpen else { return }
+                stop()
+            }
+            confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
+        }
+    }
+
+    /// loadfile is asynchronous. Even a parked track needs a state read before
+    /// it can consume the checkpoint, since it has no regular transport poll.
+    private func confirmOpen(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory,
+                             library: JellyfinLibrary, epoch: Int) {
+        decoder.send(["op": "state"]) { [weak self, weak library] state in
+            guard let self, let library, generation == epoch, let playing else { return }
+            guard let state, !state.failed, !state.finished, state.broken == nil,
+                  state.index == index, library.pendingAlbum() == album else {
+                stop()
+                return
+            }
+            guard state.paused, state.codec?.isEmpty == false else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak library] in
+                    guard let self, let library, generation == epoch else { return }
+                    confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
+                }
+                return
+            }
+            confirmingOpen = false
+            position = album.position
+            paused = true
+            root = grid
+            canReturn = album.canReturn
+            let song = playing.entries[index]
+            if album.parked { parkedTrack = song } else { track = song }
+            library.forgetAlbum()
+            if !album.parked { poll(library) }
         }
     }
 
@@ -480,6 +603,7 @@ final class JellyfinMusicSession {
             // failure. Record the album once, after the playback clock moves.
             if awaitingPlayback, !state.paused, let time = state.position, time.isFinite, time > 0 {
                 awaitingPlayback = false
+                if !library.privateSession { library.forgetAlbum() }
                 // Home reopens a recent album through its Music library only.
                 if library.homeAvailable, root.node.collection?.lowercased() == "music",
                    library.libraries.contains(where: { $0 === root.node }) {

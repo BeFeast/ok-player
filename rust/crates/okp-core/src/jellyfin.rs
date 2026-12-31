@@ -100,13 +100,17 @@ pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, Subti
 pub(crate) use subtitle_loader::SubtitleFile;
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
-pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
+pub use subtitle_loader::{
+    SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader, server_subtitle_name, server_subtitle_title,
+};
 pub use subtitle_memory::{
     Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing,
     Loads as SubtitleLoads, OpenTrack, Playing, Request as SubtitleRequest, SubtitleMemory,
     SubtitlePlayback,
 };
-pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitle_as_written, subtitles};
+pub use subtitles::{
+    has_subtitle_audio, page_subtitle_language, page_subtitle_title, subtitle_as_written, subtitles,
+};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 
 const PAGE_SIZE: usize = 36;

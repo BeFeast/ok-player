@@ -28,7 +28,7 @@ func historyStateText(_ entry: HistoryEntry) -> String {
     entry.state == .finished ? "✓ Finished" : entry.stateLabel
 }
 
-/// The YouTube video of the last launch, which waits for Play.
+/// The current queue entry waiting for Play.
 struct WaitingBar: View {
     static let height: CGFloat = 44
     let waiting: WaitingVideo
@@ -38,18 +38,20 @@ struct WaitingBar: View {
         HStack(spacing: 10) {
             Image(systemName: "play.rectangle").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text("You stopped in a YouTube video").font(.system(size: 13, weight: .medium))
+                Text(waiting.heading).font(.system(size: 13, weight: .medium))
                 Text(waiting.title).font(.caption).foregroundStyle(.secondary).help(waiting.title)
             }
             .lineLimit(1)
             Spacer(minLength: 8)
-            Text(waiting.clock).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if waiting.place > 0 {
+                Text(waiting.clock).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
             HistoryButton("waiting-play", action: play) {
                 Label("Play", systemImage: "play.fill").font(.system(size: 13, weight: .medium))
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
-            .accessibilityLabel("Play \(waiting.title) from \(waiting.clock)")
+            .accessibilityLabel(waiting.place > 0 ? "Play \(waiting.title) from \(waiting.clock)" : "Play \(waiting.title)")
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: 640)

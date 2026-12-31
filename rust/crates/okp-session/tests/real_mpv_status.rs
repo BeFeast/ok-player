@@ -7,8 +7,8 @@ mod common;
 use common::{engine_lock, headless_config, wait_for, write_media_fixture};
 use okp_session::Session;
 use okp_session::protocol::{
-    Command, Event, FailureAction, FailureKind, MediaSource, Query, QueryResult, SourceKind,
-    StatusSurface,
+    Command, Event, FailureAction, FailureKind, MediaSource, Query, QueryResult, SessionSnapshot,
+    SourceKind, Status, StatusSurface,
 };
 use okp_test_fixtures::unique_temp_dir;
 
@@ -116,4 +116,68 @@ fn a_volume_change_is_confirmed_with_a_notice() {
     assert_eq!(notices, vec!["Volume 40%".to_owned()]);
     drop(session);
     root.close().expect("fixture directory is removed");
+}
+
+/// Twenty seconds of grey, 64 by 36 pixels.
+fn write_video(path: &std::path::Path) {
+    let mut film = b"YUV4MPEG2 W64 H36 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..500 {
+        film.extend_from_slice(b"FRAME\n");
+        film.extend(std::iter::repeat_n(128_u8, 64 * 36 * 3 / 2));
+    }
+    std::fs::write(path, film).expect("the video fixture is written");
+}
+
+/// #1922: a shell shows the picture once the session says `presented`. The engine gets to its first frame
+/// also when the pause comes before that, so a film that is paused at once is not left without a picture.
+#[test]
+fn a_pause_before_the_first_frame_does_not_keep_the_picture_away() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-early-pause");
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    for round in 0..12 {
+        let film = root.path().join(format!("film-{round}.y4m"));
+        write_video(&film);
+        let film = film.to_string_lossy().into_owned();
+        // Paused from before the open, or as soon as the film has loaded in the place of the last one.
+        if round % 2 == 1 {
+            let _ = session.dispatch(&Command::SetPaused { paused: false });
+        }
+        open(&session, &film);
+        let is_open = |now: &SessionSnapshot| {
+            now.source.as_ref().is_some_and(|it| it.location == film)
+                && matches!(now.status, Status::Playing | Status::Paused)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let loaded = loop {
+            let now = session.snapshot();
+            if is_open(&now) {
+                break now;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: {now:?}"
+            );
+            std::thread::yield_now();
+        };
+        let _ = session.dispatch(&Command::SetPaused { paused: true });
+        if round % 2 == 0 {
+            assert_eq!(
+                loaded.status,
+                Status::Paused,
+                "round {round}: it was paused all the time"
+            );
+        }
+        assert!(
+            wait_for(|| {
+                let now = session.snapshot();
+                is_open(&now)
+                    && now.status == Status::Paused
+                    && now.video.is_some()
+                    && now.presented
+            }),
+            "round {round}: paused without a picture: {:?}",
+            session.snapshot()
+        );
+    }
 }

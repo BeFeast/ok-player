@@ -168,6 +168,11 @@ struct State {
     /// The engine's id for the current load, when it reports one. Events of an
     /// older load are about media the shell has already replaced.
     load: Option<i64>,
+    /// The highest id of a load that was given or reported, and what it was when this source was
+    /// opened. An open that first has to find its stream or check its copy has no load for a while, and
+    /// what comes with one of those ids then is still about the source before.
+    seen_load: Option<i64>,
+    replaced_load: Option<i64>,
     /// Tracks the current open asked for, selected once its file has loaded.
     /// `None` means explicitly turning that track kind off (companion `--sub no` / `--audio off`).
     pending_tracks: Vec<(TrackKind, Option<i64>)>,
@@ -218,6 +223,9 @@ struct State {
     /// The source generation whose own picture the engine shows. `FileLoaded` can
     /// come before that and still leave the previous video's frame to capture.
     presented_generation: Option<u64>,
+    /// The source whose picture is the last one the engine has shown. Another source, Close and a
+    /// switch of Private Session end it, so what is left is of the source that is open.
+    last_picture: Option<PlaylistItem>,
     chapter_frames: crate::chapter_frames::ChapterFrames,
     /// The subtitles that YouTube has for the open video, and what a shell was last told of them.
     captions: crate::youtube_captions::YoutubeCaptions,
@@ -745,6 +753,7 @@ impl Session {
                 // a local file. Guest playback remains available on demand.
                 state.url_resolver.configure_guest_start(prewarm);
                 state.defer_server_secondary_subtitle = true;
+                state.relaunch.closes_on_private_switch = true;
             }
         }
         session.commands = Mutex::new(commands);
@@ -957,6 +966,8 @@ impl Session {
                 audio_metadata: None,
                 audio,
                 load: None,
+                seen_load: None,
+                replaced_load: None,
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
                 playlist,
@@ -998,6 +1009,7 @@ impl Session {
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
                 presented_generation: None,
+                last_picture: None,
                 public_chapter_replay: None,
                 chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
                     frames_signal.notify()
@@ -1453,6 +1465,7 @@ impl Session {
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
+        let mut checkpoint = None;
         let page = state.page_to_play(command);
         let result = match command.route() {
             _ if page.is_some() => {
@@ -1523,6 +1536,12 @@ impl Session {
                 {
                     state.public_chapter_replay = state.current_public_replay();
                 }
+                if matches!(action, HistoryAction::SetPrivate { enabled } if *enabled != was_private)
+                    && state.relaunch.closes_on_private_switch
+                {
+                    // Account for an EOF or playhead sample already waiting in the engine.
+                    state.refresh(engine, Instant::now());
+                }
                 let place = state.page_place();
                 state.history_relaunch_boundary(action);
                 let result = match action {
@@ -1534,7 +1553,12 @@ impl Session {
                 state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
-                    state.page_waits_again();
+                    state.restore_after_private(engine);
+                    if let Some(playlist) = state.changed_playlist() {
+                        state.queue.set_playlist(playlist);
+                    }
+                } else if !was_private && private {
+                    checkpoint = state.private_checkpoint();
                 }
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
@@ -1546,6 +1570,7 @@ impl Session {
                     state.chapter_frames.discard_images();
                 }
                 if was_private != private {
+                    state.last_picture = None;
                     state.queue.push_once(Event::ChapterFramesChanged {});
                 }
                 state.sync_url_privacy_with_engine(engine);
@@ -1779,6 +1804,9 @@ impl Session {
         };
         let last = state.hand_picked.take_unsaved();
         drop(state);
+        if let Some(checkpoint) = checkpoint {
+            self.save_private_checkpoint(checkpoint);
+        }
         save_last_choice(&self.settings, last);
         self.shared.signal.notify();
         result
@@ -2566,6 +2594,7 @@ impl Session {
             SubtitleAction::PreloadJellyfin {
                 path,
                 language,
+                name,
                 source_generation,
                 kept,
                 location,
@@ -2602,7 +2631,11 @@ impl Session {
                 {
                     return rejected(RejectReason::InvalidArgument);
                 }
-                match engine.preload_jellyfin_subtitle(path, language) {
+                let name = name
+                    .as_deref()
+                    .filter(|name| name.len() <= 400 && !name.chars().any(char::is_control));
+                let title = okp_core::jellyfin::server_subtitle_title(name);
+                match engine.preload_jellyfin_subtitle(path, &title, language) {
                     Ok(()) => DispatchResult::Applied {},
                     Err(message) => DispatchResult::Subtitles {
                         result: SubtitleActionResult::Failed { message },
@@ -3357,6 +3390,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.finish_album_write();
         let karaoke = lock(&self.shared.state).quit(&*self.shared.engine);
         self.shared.running.store(false, Ordering::Release);
         self.shared.engine.set_listener(None);
@@ -3589,11 +3623,13 @@ impl State {
         let mut shown = self.tracks.shown_subtitles().into_iter();
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
+        let hold_playhead = self.place_before_private().is_some();
         let direction = &mut self.text_direction;
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                hold_playhead,
                 arriving: observation.arriving,
                 title: history_title,
             },
@@ -9010,6 +9046,9 @@ impl State {
             engine.abort_staged_handoff();
             engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
+            if self.last_picture != self.machine.machine().snapshot().source {
+                self.last_picture = None;
+            }
             self.subtitle_again = opens == Opens::Again || retries_server_film;
             self.round.opened();
             self.end_failure = None;
@@ -9518,6 +9557,9 @@ impl State {
         open: PlannedOpen,
         new_queue: bool,
     ) -> DispatchResult {
+        if !new_queue && !open.is_automatic() && self.keeps_waiting(open.item()) {
+            return self.goes_on_waiting();
+        }
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
             // As it is loaded: a row can name a start time, which History does not know it by.
@@ -9607,6 +9649,9 @@ impl State {
         if !matches!(outcome, CommandOutcome::Accepted { .. }) {
             return;
         }
+        if matches!(command, Command::Open { .. } | Command::Close {}) {
+            self.replaced_load = self.replaced_load.max(self.seen_load).max(self.load);
+        }
         match command {
             Command::Open {
                 source,
@@ -9641,6 +9686,15 @@ impl State {
             (Some(entry), Some(load)) => entry >= load,
             _ => true,
         }
+    }
+
+    /// Whether `entry` was there before this source was opened. While the stream of this source is
+    /// looked for, or its copy is checked, nothing of it is loaded, so every entry is from before: one
+    /// that a playlist file has expanded into can have an id that nobody has seen.
+    fn is_replaced_load(&self, entry: Option<i64>) -> bool {
+        let waits = self.load.is_none()
+            && (self.url_resolver.is_resolving() || self.pending_open_replay_verify.is_some());
+        entry.is_some() && (waits || entry <= self.replaced_load)
     }
 
     /// Select the tracks the open asked for, now that the file has loaded. A
@@ -10157,6 +10211,7 @@ impl State {
             event,
             playlist_entry_id: entry,
         } = event;
+        self.seen_load = self.seen_load.max(entry);
         match event {
             MpvEvent::FileLoaded { video_dimensions } => {
                 okp_core::open_trace::mark("mpv file-loaded");
@@ -10281,7 +10336,10 @@ impl State {
                     }
                     return false;
                 }
-                if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
+                if self.url_resolver.is_resolving()
+                    || !self.is_current_load(entry)
+                    || self.is_replaced_load(entry)
+                {
                     return false;
                 }
                 if let Some(guest) = &mut self.guest_start {
@@ -10574,8 +10632,9 @@ impl State {
             }
             MpvEvent::PlaybackRestart { .. } => {
                 okp_core::open_trace::mark("mpv playback-restart");
-                if self.is_current_load(entry) {
+                if self.is_current_load(entry) && !self.is_replaced_load(entry) {
                     self.presented_generation = Some(self.source_generation);
+                    self.last_picture = self.machine.machine().snapshot().source.clone();
                 }
                 if self.last_seek_at.is_some() {
                     self.last_seek_completed_at = Some(Instant::now());
@@ -10936,6 +10995,7 @@ impl State {
         };
         let idle = core.status == PlaybackStatus::Idle;
         let loaded = is_loaded(core.status);
+        let presented = self.presented_generation == Some(self.source_generation);
         SessionSnapshot {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
@@ -11000,6 +11060,13 @@ impl State {
                             .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
             seeking: loaded && observation.seeking,
+            presented: loaded && presented,
+            picture_kept: !presented
+                && matches!(
+                    core.status,
+                    PlaybackStatus::Opening | PlaybackStatus::Playing | PlaybackStatus::Paused
+                )
+                && self.last_picture.is_some(),
         }
     }
 }
@@ -11267,7 +11334,7 @@ mod tests {
         screenshots: Mutex<Vec<(bool, u64)>>,
         screenshot_refuse: Mutex<Option<String>>,
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
-        preloaded_subtitles: Mutex<Vec<(String, String)>>,
+        preloaded_subtitles: Mutex<Vec<(String, String, String)>>,
         /// What the engine answers when it is asked itself, and what happens before it does.
         subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -11570,8 +11637,14 @@ mod tests {
             Ok(())
         }
 
-        fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
-            lock(&self.0.preloaded_subtitles).push((path.to_owned(), language.to_owned()));
+        fn preload_jellyfin_subtitle(
+            &self,
+            path: &str,
+            title: &str,
+            language: &str,
+        ) -> Result<(), String> {
+            let file = (path.to_owned(), title.to_owned(), language.to_owned());
+            lock(&self.0.preloaded_subtitles).push(file);
             Ok(())
         }
 
@@ -14693,6 +14766,36 @@ exit 1"#,
                 |_| {},
                 vec![MpvEvent::ScreenshotRawReply { request_id, frame }],
             );
+        }
+
+        /// #1922: the next film has to find its stream or to check its copy first and has no load yet.
+        /// What the engine still says of the film before is no picture of the next one, and does not load it.
+        #[test]
+        fn late_events_of_the_film_before_do_not_count_for_an_open_that_has_no_load_yet() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(tmp.path(), "sleep 5");
+            let (session, engine) = session_with_cache(&tmp.path().join("cache"));
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            // Nothing is heard of the film before it is closed.
+            let _ = session.dispatch(&open("/media/red.mkv"));
+            let _ = session.dispatch(&Command::Close {});
+            let _ = session.dispatch(&open_url_cmd("https://vimeo.com/123457"));
+            assert_eq!(lock(&session.shared.state).load, None);
+            // The second one is an entry of a playlist file.
+            let restart = || MpvEvent::PlaybackRestart { path: None };
+            engine.publish_for_loads(|_| {}, vec![(restart(), Some(1)), (restart(), Some(2))]);
+            publish_and_settle(&engine, |_| {});
+            {
+                let mut state = lock(&session.shared.state);
+                assert_ne!(state.presented_generation, Some(state.source_generation));
+                assert!(state.last_picture.is_none());
+                // As while a copy on the disk is checked: nothing is resolved, and there is no load.
+                state.url_resolver.cancel();
+            }
+            engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(1))]);
+            publish_and_settle(&engine, |_| {});
+            assert_eq!(session.snapshot().status, Status::Opening);
         }
 
         #[test]
@@ -18418,7 +18521,8 @@ exit 1
                     ReplayCacheSourceState::PlayingCached
                 );
 
-                let recovery_entry = handle.loads.load(Ordering::SeqCst);
+                // This engine gives no ids for its loads, and those of its events only grow: 2 has failed.
+                let recovery_entry = 3;
                 handle.publish_for_loads(
                     |obs| {
                         obs.playback.duration = Some(120.0);
