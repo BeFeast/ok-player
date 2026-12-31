@@ -751,6 +751,20 @@ class AllocationRerunTests(unittest.TestCase):
         self.assertEqual(github.cancelled, [100], "an attempt that starts unseen must not keep a Mac busy")
         self.assertTrue(any(line.startswith("Cause: hosted runner allocation failure") for line in report), report)
 
+    def test_rerun_is_cancelled_only_if_the_previous_attempt_was_seen_again(self):
+        for readable in [False, True]:
+            with self.subTest(readable=readable):
+                github = self.Recovering(starts=False)
+                outage = bridge.BridgeError("network unavailable", transient=True)
+                replies = [outage] * 6
+                if readable:
+                    replies[2] = github._current()
+                with mock.patch.object(github, "run", side_effect=replies):
+                    passed, report, _, _ = run_bridge(github)
+                self.assertFalse(passed, report)
+                self.assertEqual(github.reruns, [100])
+                self.assertEqual(github.cancelled, [100] if readable else [])
+
     def test_a_rerun_needs_the_time_for_what_is_missing(self):
         # A refused shard needs a shard; a refused build needs the build and the shards.
         shard, build = "allocation_without_annotation", "allocation_with_capacity_annotation"
@@ -1493,30 +1507,51 @@ class DeadlineAndProgressTests(unittest.TestCase):
         self.assertTrue(any("wall-clock limit" in line for line in report), report)
         self.assertLess(clock.now, 84 * 60)
 
-    def test_transient_jobs_api_error_does_not_reset_stall_timer(self):
+    def test_stall_counts_only_intervals_with_readable_jobs(self):
+        for outage in ["jobs", "run"]:
+            with self.subTest(outage=outage):
+                clock = Clock()
+
+                class Interrupted(FakeGitHub):
+                    def run(self, run_id):
+                        if outage == "run" and 90 <= clock.now < 300:
+                            raise bridge.BridgeError("network unavailable", transient=True)
+                        return super().run(run_id)
+
+                    def jobs(self, run_id):
+                        if outage == "jobs" and 90 <= clock.now < 300:
+                            raise bridge.BridgeError("GitHub GET jobs answered 502")
+                        return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress"}]
+
+                github = Interrupted([("in_progress", None)])
+                subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep,
+                                        clock=clock, poll_seconds=30, max_backoff_seconds=30)
+                passed, report = subject.run(SHA, REF, 600, stall_timeout_seconds=120)
+                self.assertFalse(passed, report)
+                self.assertTrue(any("no job or step progress" in line for line in report), report)
+                # One minute observed before the gap, then another after recovery.
+                self.assertEqual(clock.now, 360)
+                self.assertEqual(github.cancelled, [100])
+
+    def test_unreadable_jobs_still_reach_the_original_wall_deadline(self):
         clock = Clock()
-
-        class FlakyJobsGitHub(FakeGitHub):
-            def __init__(self):
-                super().__init__([("in_progress", None)])
-                self.job_calls = 0
-
-            def jobs(self, run_id):
-                self.job_calls += 1
-                if self.job_calls % 2 == 0:
-                    raise bridge.BridgeError("GitHub GET jobs answered 502")
-                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
-                         "status": "in_progress", "conclusion": None, "runner_id": 10,
-                         "steps": [{"name": "Build app", "status": "in_progress", "conclusion": None}]}]
-
-        github, remote, lines = FlakyJobsGitHub(), FakeRemote(), []
-        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
-                                poll_seconds=30, start_timeout=300)
-        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
-                                     stall_timeout_seconds=35 * 60)
-        self.assertFalse(passed)
+        github = FakeGitHub([("queued", None)], start_after=4)
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None,
+                                sleep=clock.sleep, clock=clock, poll_seconds=30)
+        with mock.patch.object(github, "jobs", side_effect=bridge.BridgeError("offline", transient=True)):
+            passed, report = subject.run(SHA, REF, 180, stall_timeout_seconds=60)
+        self.assertFalse(passed, report)
+        self.assertTrue(any("wall-clock limit" in line for line in report), report)
+        self.assertEqual(clock.now, 180, "the initial search uses 30s of the budget")
         self.assertEqual(github.cancelled, [100])
-        self.assertLess(clock.now, 40 * 60)
+
+    def test_search_for_a_new_run_is_bounded_by_the_wall_deadline(self):
+        clock = Clock()
+        github = FakeGitHub([("queued", None)], start_after=100)
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep, clock=clock)
+        passed, report = subject.run(SHA, REF, 25)
+        self.assertFalse(passed, report)
+        self.assertEqual(clock.now, 25)
 
     def test_exact_revision_mismatch_in_run_or_artifact_is_rejected(self):
         wrong_sha = "b" * 40

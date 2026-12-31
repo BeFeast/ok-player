@@ -1008,15 +1008,15 @@ class Bridge:
         is_beta = _is_beta_ref(ref, sha) if beta is None else bool(beta)
         build_only_if_passed = not ref.startswith(SINGLE_REF_PREFIX)
         wall_clock = timeout_seconds if max_timeout_seconds is None else max_timeout_seconds
-        init_deadline = self.clock() + wall_clock
+        wall_deadline = self.clock() + wall_clock
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
             existing_runs = self._patiently(
                 lambda: self.github.runs(ref, sha), "existing runs",
-                deadline=init_deadline, allow_brief_refusal=False,
+                deadline=wall_deadline, allow_brief_refusal=False,
             )
             adopted, adopted_jobs = self._find_adoptable_run(
-                ref, sha, existing_runs, build_only=build_only_if_passed, deadline=init_deadline,
+                ref, sha, existing_runs, build_only=build_only_if_passed, deadline=wall_deadline,
             )
             adopted_run = adopted is not None
             fresh_fallback_used = False
@@ -1037,15 +1037,17 @@ class Bridge:
                     self.remote.delete(ref)
                 self.remote.push(sha, ref)
                 self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
-                run = self._wait_for_new_run(ref, sha, known)
+                run = self._wait_for_new_run(
+                    ref, sha, known,
+                    deadline=min(self.clock() + self.start_timeout, wall_deadline),
+                )
                 run_id = run["id"]
                 self.tell_guard(run_id=run_id)
                 self.out(f"GitHub run: {run['html_url']}")
                 report.append(f"GitHub run: {run['html_url']}")
                 self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
                 adopted_jobs = None
-            started, reruns = self.clock(), 0
-            wall_deadline = started + wall_clock
+            reruns = 0
             while True:
                 remaining_wall = max(0.0, wall_deadline - self.clock())
                 run, deadline_reason, jobs = self._wait_for_completion(
@@ -1204,6 +1206,7 @@ class Bridge:
         except BridgeError as error:
             # GitHub may have taken the request all the same, so look for the attempt.
             self.out(f"warning: the request to rerun the failed jobs failed: {error}")
+        seen, outage = False, None
         for _ in range(6):
             self.sleep(10)
             try:
@@ -1212,9 +1215,14 @@ class Bridge:
                 if not (is_transient_error(error) or is_briefly_tolerable_refusal(error)):
                     raise
                 self.out(f"warning: could not read the run: {error}")
+                if is_transient_error(error):
+                    outage = error
                 continue
+            seen = True
             if (fresh.get("run_attempt") or 1) > (run.get("run_attempt") or 1):
                 return fresh
+        if not seen and outage is not None:
+            raise outage  # Leave a possibly running attempt for the next bridge to adopt.
         self.out("warning: saw no new attempt of the failed jobs.")
         # One may still start unseen; nobody would read its result.
         self._cancel(run["id"])
@@ -1249,7 +1257,7 @@ class Bridge:
                 return max(fresh, key=lambda run: run["id"])
             if self.clock() >= deadline:
                 raise BridgeError(f"no {WORKFLOW_PATH} run started for {ref} at {head_label(sha)}")
-            self.sleep(10)
+            self.sleep(min(10, max(0.0, deadline - self.clock())))
 
     def _wait_for_completion(self, run, timeout_seconds, max_timeout_seconds=None,
                              stall_timeout_seconds=None):
@@ -1261,7 +1269,8 @@ class Bridge:
         start_time = self.clock()
         last_time = start_time
         active_elapsed = 0.0
-        last_progress_time = start_time
+        stall_elapsed = 0.0
+        jobs_readable = False
         last_fingerprint = None
         last_state = None
         last_summary = None
@@ -1299,7 +1308,10 @@ class Bridge:
                 fingerprint = (state, jobs_progress_fingerprint(jobs))
                 if last_fingerprint is None or fingerprint != last_fingerprint:
                     last_fingerprint = fingerprint
-                    last_progress_time = now
+                    stall_elapsed = 0.0
+                elif jobs_readable:
+                    # Only intervals with two readable endpoints demonstrate a stall.
+                    stall_elapsed += dt
                 summary = _jobs_status_summary(jobs)
                 if summary and summary != last_summary:
                     self.out(f"GitHub run {run['id']} jobs: {summary}")
@@ -1310,7 +1322,7 @@ class Bridge:
                     active_elapsed += dt
 
             total_elapsed = now - start_time
-            stall_elapsed = now - last_progress_time
+            jobs_readable = jobs is not None
             if total_elapsed >= max_timeout_seconds:
                 if outage_since is not None:
                     raise BridgeError(
@@ -1333,7 +1345,7 @@ class Bridge:
                 reason = (f"active execution limit reached "
                           f"({int(active_elapsed // 60)}m / {int(timeout_seconds // 60)}m)")
                 return run, reason, jobs
-            if outage_since is None and stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
+            if jobs_readable and stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
                 reason = (f"no job or step progress for "
                           f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
                 return run, reason, jobs
