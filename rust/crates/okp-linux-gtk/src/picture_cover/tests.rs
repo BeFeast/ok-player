@@ -92,10 +92,13 @@ impl Window {
         let (width, height) = (self.layers.width(), self.layers.height());
         let snapshot = gtk::Snapshot::new();
         paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
-        let texture = self
-            .window
-            .renderer()?
-            .render_texture(snapshot.to_node()?, None);
+        let node = snapshot.to_node()?;
+        // Not with the renderer of the window: with some drivers it keeps a buffer of the graphics card
+        // for every picture that is read, and these tests read thousands.
+        let renderer = gtk::gsk::CairoRenderer::new();
+        renderer.realize(self.window.surface().as_ref()).ok()?;
+        let texture = renderer.render_texture(node, None);
+        renderer.unrealize();
         let stride = texture.width() as usize * 4;
         let mut bytes = vec![0; stride * texture.height() as usize];
         texture.download(&mut bytes, stride);
