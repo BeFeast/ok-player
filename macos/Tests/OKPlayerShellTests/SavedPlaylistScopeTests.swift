@@ -321,6 +321,49 @@ final class SavedPlaylistScopeTests: XCTestCase {
         XCTAssertTrue(fixture.commands.isEmpty)
     }
 
+    @MainActor
+    func testSkippedVersionsNameOnlyCurrentlyVisibleFilmsWithAndWithoutOtherAdds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = fixture.app, model = app.browser.chrome.saved
+        app.jellyfinLibrary.setShowAdult(true)
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let first = SavedPlaylistEntry(label: "Local", source: .local(path: "/Videos/Local.mp4"))
+        _ = try await store.saveSnapshot(label: "Evening", entries: [first])
+        model.reload()
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+
+        let group = UUID(), multiple = UUID(), unavailable = UUID(), single = UUID()
+        let pick: (UUID, String, Bool) -> PlaylistVideoPick = {
+            PlaylistVideoPick(id: $0.uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                              title: $1, source: .jellyfin, severalVersions: $2)
+        }
+        let rows = [pick(group, "Stale group name", true), pick(multiple, "Stale title", false),
+                    pick(unavailable, "Hidden film", true)]
+        let groupEntry = SavedPlaylistEntry(label: "Grouped film", source: .jellyfin(profile: Fixture.adult, item: group, edition: "one"))
+        let singleEntry = SavedPlaylistEntry(label: "Single film", source: .jellyfin(profile: Fixture.adult, item: single, edition: "one"))
+        fixture.versionChoices = [JellyfinPlaylistVersionChoice(item: multiple, label: "Film with two cuts")]
+        let selection = model.jellyfinSelection
+        for includesSingle in [false, true] {
+            fixture.captured = includesSingle ? [groupEntry, singleEntry] : [groupEntry]
+            let all = includesSingle ? rows + [pick(single, "Single film", false)] : rows
+            selection.stop()
+            for row in all { selection.pick(row, through: false, in: all) }
+            model.addVideos(selection, selection.ordered(in: all), "Films", try XCTUnwrap(model.copies.first))
+            for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+            let notice = try XCTUnwrap(app.statusLayer.toast.text)
+            XCTAssertTrue(notice.contains("Grouped film"))
+            XCTAssertTrue(notice.contains("Film with two cuts"))
+            XCTAssertFalse(notice.contains("Hidden film"))
+            XCTAssertFalse(notice.contains("Stale"))
+            XCTAssertEqual(selection.picking, !includesSingle)
+            let saved = try await store.load()
+            XCTAssertEqual(saved.first?.content, .snapshot(entries: includesSingle ? [first, singleEntry] : [first]))
+        }
+        app.jellyfinLibrary.signOut()
+        XCTAssertNil(app.statusLayer.toast.text)
+    }
+
     /// Two files of one film are one card, and only the viewer chooses between them.
     @MainActor
     func testACardOfSeveralFilesIsNotAddedByItself() throws {
@@ -363,6 +406,7 @@ private final class Fixture {
     var visibilityRequests = 0
     var answers = true
     var captured: [SavedPlaylistEntry] = []
+    var versionChoices: [JellyfinPlaylistVersionChoice] = []
     var asked: [String] = []
     var beforeReply: (() -> Void)?
     static let adult = String(repeating: "ab", count: 32)
@@ -393,7 +437,7 @@ private final class Fixture {
             case "captureplaylist":
                 self?.asked = request["videos"] as? [String] ?? []
                 self?.beforeReply?()
-                reply(JellyfinReply(playlistEntries: self?.captured))
+                reply(JellyfinReply(playlistEntries: self?.captured, playlistVersionChoices: self?.versionChoices))
             default: reply(JellyfinReply(items: []))
             }
         }

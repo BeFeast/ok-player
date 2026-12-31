@@ -18,6 +18,7 @@ final class SavedPlaylistController {
     private var preview: Task<Void, Never>?
     private var action: Task<Void, Never>?
     weak var saveSheet: NSWindow?
+    private var versionNotice: String?
 
     func connect(_ app: PlayerApp, directory: URL) {
         self.app = app
@@ -97,6 +98,8 @@ final class SavedPlaylistController {
         action?.cancel()
         preview?.cancel()
         if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+        if let versionNotice, app.statusLayer.toast.text == versionNotice { app.statusLayer.toast.dismiss() }
+        versionNotice = nil
         model.clear()
         model.isPrivate = guest
         if presented && !guest { load() }
@@ -226,28 +229,90 @@ final class SavedPlaylistController {
                            save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
         run { [weak self] store in
             guard let self, let app else { return }
-            let videos = picks.filter { $0.isJellyfin && !$0.severalVersions }.map(\.id)
-            var entries = picks.compactMap { choice -> SavedPlaylistEntry? in
-                guard case .saved(let source) = choice.source else { return nil }
-                return SavedPlaylistEntry(label: choice.title, source: source)
-            }
+            let videos = picks.filter(\.isJellyfin).map(\.id)
+            var captures: [String: SavedPlaylistEntry] = [:]
+            var choices: [String: String] = [:]
             if !videos.isEmpty {
                 let reply = try await app.jellyfinLibrary.playlistRequest([
                     "action": "captureplaylist", "streams": [String](), "videos": videos,
                 ])
                 try Task.checkCancellation()
                 guard let captured = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
-                entries.append(contentsOf: captured)
+                for entry in captured {
+                    guard case .jellyfin(_, let id, _) = entry.source else { throw SavedPlaylistQueue.Failure.jellyfin }
+                    captures[Self.itemKey(id.uuidString)] = entry
+                }
+                for choice in reply.playlistVersionChoices ?? [] {
+                    choices[Self.itemKey(choice.item.uuidString)] = choice.label
+                }
             }
-            guard !entries.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
+            // A card may group separate server items. Use only current labels
+            // that the core returned, even for a group already known to the view.
+            var versions: [String] = []
+            let entries = picks.compactMap { row -> SavedPlaylistEntry? in
+                switch row.source {
+                case .saved(let source): return SavedPlaylistEntry(label: row.title, source: source)
+                case .jellyfin:
+                    let id = Self.itemKey(row.id)
+                    if let choice = choices[id] ?? (row.severalVersions ? captures[id]?.label : nil) {
+                        versions.append(choice)
+                        return nil
+                    }
+                    return row.severalVersions ? nil : captures[id]
+                }
+            }
+            if entries.isEmpty {
+                guard !versions.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
+                reportVersions(versions, summary: "No videos added.", otherSkipped: picks.count - versions.count)
+                return
+            }
             try await save(store, entries)
             try Task.checkCancellation()
             // A choice made meanwhile is the viewer's next one.
             if selection.revision == revision { selection.stop() }
+            let summary = "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
             let left = picks.count - entries.count
-            app.statusLayer.show(toast: "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
-                + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
+            if versions.isEmpty {
+                app.statusLayer.show(toast: summary + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
+            } else {
+                reportVersions(versions, summary: summary, otherSkipped: left - versions.count)
+            }
             try await refresh(store)
+        }
+    }
+
+    private static func itemKey(_ id: String) -> String {
+        id.lowercased().replacingOccurrences(of: "-", with: "")
+    }
+
+    private func reportVersions(_ titles: [String], summary: String, otherSkipped: Int) {
+        guard let app else { return }
+        let detail = "Skipped videos with more than one version."
+            + (otherSkipped > 0 ? " Other unavailable videos skipped: \(otherSkipped)." : "")
+        guard let window = app.window, window.attachedSheet == nil else {
+            let message = Toast.oneLine(([summary, detail] + titles).joined(separator: " "))
+            versionNotice = message
+            app.statusLayer.show(toast: message, dwell: Toast.sentenceDwell)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = summary
+        alert.informativeText = detail
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 360, height: min(200, max(64, CGFloat(titles.count) * 24)))
+        if let list = scroll.documentView as? NSTextView {
+            list.isEditable = false
+            list.font = .systemFont(ofSize: NSFont.systemFontSize)
+            list.string = titles.map(Toast.oneLine).joined(separator: "\n")
+            list.setAccessibilityLabel("Skipped videos")
+        }
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "OK")
+        let sheet = alert.window
+        saveSheet = sheet
+        alert.beginSheetModal(for: window) { [weak self, weak sheet] _ in
+            if self?.saveSheet === sheet { self?.saveSheet = nil }
         }
     }
 
