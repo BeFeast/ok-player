@@ -25,7 +25,7 @@
 use crate::history::Preferences;
 use crate::player::{TrackInfo, TrackKind};
 use crate::sound_kind::{self, SoundKind};
-use crate::subtitle_kind::SubtitleKind;
+use crate::subtitle_kind::{SubtitleKind, kind_of};
 use crate::subtitle_sidecars::Language;
 
 /// What belongs to one file, for `reset-on-next-file`. libmpv keeps these as options of the
@@ -246,6 +246,18 @@ impl SubtitleWish {
         }
     }
 
+    /// The languages in their order, as the rules for the files of a server take them. None after Off.
+    #[must_use]
+    pub fn languages(&self) -> Option<String> {
+        let last = match &self.last {
+            Some(LastSubtitle::Off) => return None,
+            Some(LastSubtitle::In(code)) => Some(code),
+            None => None,
+        };
+        let codes: Vec<_> = last.into_iter().chain(&self.languages).cloned().collect();
+        (!codes.is_empty()).then(|| codes.join(","))
+    }
+
     /// What a file with `tracks` gets. Without a track in one of the languages none that is inside
     /// the file comes on, whatever the file marks (#1770); one in a file of its own stays. `None`:
     /// nothing is to be done.
@@ -263,15 +275,14 @@ impl SubtitleWish {
                 own.and_then(Language::of_code)
                     .is_some_and(|own| own.tag() == wanted.tag())
             });
-            fits.min_by_key(|track| {
-                let kind = SubtitleKind {
-                    forced: track.forced,
-                    hearing_impaired: track.hearing_impaired,
-                };
-                (kind.rank(), !track.selected, track.id)
-            })
+            fits.min_by_key(|track| (rank(track), !track.selected, track.id))
         });
         if let Some(track) = best {
+            // A forced one has no dialogue, so a file beside the film that has it stays on.
+            let mut on = subtitles().filter(|track| track.selected && track.external);
+            if rank(track) == FORCED && on.any(|on| rank(on) < FORCED) {
+                return None;
+            }
             return Some(Some(track.id));
         }
         // Before the engine has chosen, only a file with nothing beside it is sure to get none.
@@ -281,6 +292,18 @@ impl SubtitleWish {
         };
         inside.then_some(None)
     }
+}
+
+const FORCED: u8 = 2;
+
+/// Of the tracks of one language the lowest goes first. A file beside the film has no flags, and its
+/// title is made from the marks in its name: `Russian (Forced)`.
+fn rank(track: &TrackInfo) -> u8 {
+    let flags = SubtitleKind {
+        forced: track.forced,
+        hearing_impaired: track.hearing_impaired,
+    };
+    kind_of(flags, track.title.as_deref()).rank()
 }
 
 /// How a file comes to be opened.
@@ -320,6 +343,8 @@ pub struct HandPickedTracks {
     wish: Option<SubtitleWish>,
     /// The settings do not have it yet.
     unsaved: bool,
+    /// The load of the open file says which subtitles it gets.
+    named: bool,
     /// The open file has its subtitles from `wish`.
     gave_last: bool,
 }
@@ -327,6 +352,7 @@ pub struct HandPickedTracks {
 impl HandPickedTracks {
     /// A file opens. `private`: in a private session, or in a queue of one.
     pub fn opening(&mut self, opens: Opens, private: bool) {
+        self.named = false;
         if opens == Opens::NewQueue || self.private && !private {
             let begun = self.begun && opens != Opens::NewQueue;
             *self = Self {
@@ -337,6 +363,20 @@ impl HandPickedTracks {
             self.open = None;
             (self.first, self.first_for_second) = (false, false);
         }
+    }
+
+    /// The file that opens is loaded with its first subtitles, or with none, by the choice that was
+    /// made for it already: on the page of a film, or when it was open before. Neither the last
+    /// choice nor the settings count for it then. After [`Self::opening`].
+    pub fn subtitles_are_named(&mut self) {
+        self.named = true;
+    }
+
+    /// The languages for the subtitles that the server of a film sends after it has loaded, first
+    /// the one that was chosen last. None after Off, and where nothing is known.
+    #[must_use]
+    pub fn languages(&self) -> Option<String> {
+        self.wish.as_ref()?.languages()
     }
 
     /// The file that was open is gone, and its queue stays.
@@ -366,11 +406,16 @@ impl HandPickedTracks {
 
     /// The viewer chose `track`, or turned the subtitles off. Not for a choice of a private session.
     pub fn chose(&mut self, track: Option<&TrackInfo>) {
-        if let Some(wish) = &mut self.wish
-            && let Some(last) = LastSubtitle::of(track)
-            && wish.last.as_ref() != Some(&last)
-        {
-            wish.last = Some(last);
+        let Some(wish) = &mut self.wish else {
+            return;
+        };
+        let last = LastSubtitle::of(track);
+        // Subtitles in a language that is not known are no language, and they are not Off.
+        if last.is_none() && wish.last != Some(LastSubtitle::Off) {
+            return;
+        }
+        if wish.last != last {
+            wish.last = last;
             self.unsaved = true;
         }
     }
@@ -400,7 +445,7 @@ impl HandPickedTracks {
             let wish = self
                 .wish
                 .as_ref()
-                .filter(|_| own.or(gets.subtitle).is_none());
+                .filter(|_| !self.named && own.or(gets.subtitle).is_none());
             let wish = wish.and_then(|wish| wish.in_file(tracks));
             self.gave_last = wish.is_some();
             gets.subtitle = gets.subtitle.or(wish);
@@ -690,6 +735,11 @@ mod tests {
         assert_eq!(tracks.take_unsaved().as_deref(), Some("off"));
         assert_eq!(opens(&tracks, &beside, None), Some(None));
         assert_eq!(opens(&tracks, &[], None), None, "nothing to turn off");
+        // So does one whose language is not known.
+        let mut unnamed = tracks.clone();
+        unnamed.chose(Some(&subtitle(4, "und", false, false)));
+        assert_eq!(unnamed.take_unsaved().as_deref(), Some(""));
+        assert_eq!(opens(&unnamed, &beside, None), None);
         // A file that is added ends that, but not one of a private session.
         tracks.subtitle_added(true);
         assert_eq!(opens(&tracks, &beside, None), Some(None));
@@ -731,6 +781,80 @@ mod tests {
         assert_eq!(gets(Some("fr"), Some("ru")), Some(Some(2)));
         assert_eq!(gets(Some("off"), Some("ru")), Some(None));
         assert_eq!(gets(Some("fr"), Some(" , ")), Some(None));
+    }
+
+    #[test]
+    fn what_the_load_names_stays_whatever_was_chosen_last() {
+        let film = [
+            subtitle(1, "eng", false, true),
+            subtitle(2, "rus", false, false),
+        ];
+        for last in [None, Some("ru"), Some("off")] {
+            let mut tracks = HandPickedTracks::default();
+            tracks.set_wish(SubtitleWish::new(last, None));
+            tracks.opening(Opens::NewQueue, false);
+            tracks.subtitles_are_named();
+            assert_eq!(tracks.clone().loaded(&film, None).subtitle, None);
+            assert!(!tracks.gave_last());
+            // The next film is not that one.
+            for opens in [Opens::NewQueue, Opens::InQueue] {
+                let mut next = tracks.clone();
+                next.opening(opens, false);
+                assert!(next.loaded(&film, None).subtitle.is_some(), "{last:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_the_files_beside_a_film_the_full_text_goes_first() {
+        let file = |id, title: &str, selected| TrackInfo {
+            title: Some(title.to_owned()),
+            ..in_its_own_file(subtitle(id, "rus", false, selected))
+        };
+        let wish = SubtitleWish::new(Some("ru"), None);
+        // As the engine has them: by their names, and the first one on.
+        for marked in ["Russian (Forced)", "Russian (SDH)"] {
+            let film = [file(1, marked, true), file(2, "Russian", false)];
+            assert_eq!(wish.in_file(&film), Some(Some(2)), "{marked}");
+            assert_eq!(wish.in_file(&film[..1]), Some(Some(1)), "{marked} alone");
+        }
+        let inside = subtitle(1, "rus", false, false);
+        let film = [inside, file(2, "Russian (Forced)", true)];
+        assert_eq!(wish.in_file(&film), Some(Some(1)), "the full one inside");
+    }
+
+    #[test]
+    fn a_forced_track_does_not_replace_the_text_beside_the_film() {
+        let wish = SubtitleWish::new(None, Some("ru"));
+        let beside = |lang, title: &str| TrackInfo {
+            title: Some(title.to_owned()),
+            ..in_its_own_file(subtitle(2, lang, false, true))
+        };
+        let film = |full: bool, beside| [subtitle(1, "rus", !full, false), beside];
+        for on in [beside("und", "Film.srt"), beside("eng", "English")] {
+            assert_eq!(wish.in_file(&film(false, on.clone())), None);
+            assert_eq!(wish.in_file(&film(true, on)), Some(Some(1)));
+        }
+        let forced = beside("eng", "English (Forced)");
+        assert_eq!(wish.in_file(&film(false, forced)), Some(Some(1)));
+    }
+
+    #[test]
+    fn the_server_is_told_the_last_choice_before_the_settings() {
+        let told = |last, languages| {
+            let mut tracks = HandPickedTracks::default();
+            tracks.set_wish(SubtitleWish::new(last, languages));
+            tracks.languages()
+        };
+        assert_eq!(
+            told(Some("he"), Some("ru,rus")).as_deref(),
+            Some("he,ru,rus")
+        );
+        assert_eq!(told(None, Some("ru")).as_deref(), Some("ru"));
+        assert_eq!(told(Some("he"), None).as_deref(), Some("he"));
+        assert_eq!(told(Some("off"), Some("ru")), None);
+        assert_eq!(told(None, None), None);
+        assert_eq!(HandPickedTracks::default().languages(), None);
     }
 
     /// #1770: the first film ever opened came with its forced subtitles, which show a few lines only.
