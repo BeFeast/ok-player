@@ -1299,7 +1299,12 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
 /// Who has to answer before the last choice of the viewer opens.
 fn what_is_waited_for(state: &PlayerState) -> Option<&'static str> {
     let library = state.library.upgrade();
-    if state.playlist.is_opening() {
+    if state.playlist.is_opening()
+        || state
+            .m3u_opening
+            .choice()
+            .is_some_and(|choice| !state.last_choice.has_later_than(choice))
+    {
         Some("the disk")
     } else if crate::queue_resume::title_on_its_way(state)
         || library.is_some_and(|library| library.has_a_choice_on_its_way())

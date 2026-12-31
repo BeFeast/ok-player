@@ -60,6 +60,7 @@ pub(crate) fn append_rows(
 }
 
 pub(crate) fn choose(state: &mut PlayerState, caption: &CaptionOffer) {
+    crate::playlist_ops::supersede_subtitle_import(state);
     let private = crate::file_choices::in_private(state);
     let captions = state.choices.youtube_captions_mut();
     captions.choose(&caption.language, caption.automatic, private);

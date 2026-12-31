@@ -347,16 +347,30 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// Where scan threads leave their results.
 pub(crate) type Inbox = Arc<Mutex<Vec<Finished>>>;
 
-/// A file that is looked for: through what, for which job, and its path.
-pub(crate) type Check = (Arc<dyn Filesystem>, u64, PathBuf);
+/// Single-file reads share the volume worker. A playlist is resolved just as in a drop.
+pub(crate) enum Check {
+    Remembered(Arc<dyn Filesystem>, u64, PathBuf),
+    Playlist(Arc<dyn Filesystem>, u64, PlaylistItem, Arc<AtomicBool>),
+}
 
 /// Look for a file, on the thread of its volume, and report as any job does. A disk that answers
 /// with an error has not said that the file is gone: the engine finds the reason.
-pub(crate) fn check((fs, job, file): &Check, inbox: &Inbox, notify: &Notify) {
-    let resolution = if fs.file_is_there(file) == Some(false) {
-        Resolution::Nothing
-    } else {
-        Resolution::Folder(file.clone())
+pub(crate) fn check(check: &Check, inbox: &Inbox, notify: &Notify) {
+    let (job, resolution) = match check {
+        Check::Remembered(fs, job, file) => {
+            let found = if fs.file_is_there(file) == Some(false) {
+                Resolution::Nothing
+            } else {
+                Resolution::Folder(file.clone())
+            };
+            (job, found)
+        }
+        Check::Playlist(fs, job, row, cancel) => {
+            let Ok(found) = resolve(&**fs, std::slice::from_ref(row), cancel) else {
+                return;
+            };
+            (job, found)
+        }
     };
     let outcome = Outcome::Resolved(resolution);
     inbox

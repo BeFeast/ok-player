@@ -390,6 +390,7 @@ pub(crate) fn pick_track(
     if picked {
         let mut state = state.borrow_mut();
         if slot == TrackSlot::Subtitle {
+            crate::playlist_ops::supersede_subtitle_import(&mut state);
             state.choices.file.youtube.forget(); // the later choice counts
         }
         let private = in_private(&state);
@@ -810,16 +811,23 @@ pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option
 }
 
 /// The viewer added a file of subtitles to the open file.
-pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path) {
-    let private = in_private(state);
-    state.choices.file.youtube.forget(); // the later choice counts
-    state.choices.hand_picked.subtitle_added(private);
-    state.choices.file.first_has_no_number();
+pub(crate) fn subtitle_added(
+    state: &mut PlayerState,
+    file: &Path,
+    private_request: bool,
+    select: bool,
+) {
+    let private = private_request || in_private(state);
     let of_file = &mut state.choices.file;
     of_file.private |= private;
     if !of_file.added.files.iter().any(|added| added == file) {
         of_file.added.files.push(file.to_owned());
     }
+    if !select {
+        return;
+    }
+    state.choices.hand_picked.subtitle_added(private);
+    of_file.first_has_no_number();
     of_file.added.first = Some(file.to_owned());
     if let Some(file) = file.to_str() {
         asked_for(state, SubtitleRequest::File(file.to_owned()));

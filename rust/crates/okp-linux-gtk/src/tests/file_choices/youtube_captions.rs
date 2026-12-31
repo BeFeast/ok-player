@@ -28,6 +28,11 @@ impl Player {
     fn has_caption(&self, what: &str) {
         self.until(what, || {
             poll(&self.state);
+            for event in self.mpv(Mpv::take_lifecycle_events) {
+                if let MpvEvent::CommandReply { request_id, error } = event {
+                    complete_subtitle_import(&mut self.state.borrow_mut(), request_id, error);
+                }
+            }
             self.title_on().as_deref() == Some("YouTube")
         });
     }
