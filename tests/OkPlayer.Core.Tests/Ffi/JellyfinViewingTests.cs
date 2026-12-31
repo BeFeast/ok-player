@@ -9,6 +9,7 @@ namespace OkPlayer.Core.Tests.Ffi;
 public sealed class JellyfinViewingTests : IDisposable
 {
     private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const string Library = "00000000000000000000000000000001";
     private const double Length = 7200;
     private const string Stopped = "/Sessions/Playing/Stopped";
     private static readonly byte[] File = new byte[1000];
@@ -54,7 +55,10 @@ public sealed class JellyfinViewingTests : IDisposable
             """),
         $"/UserItems/{Film}/UserData" => HttpAnswer.Json(UserData),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
-        var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
+        var target when target.Contains("Views") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
+        var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
+            $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
             $$"""{"Items":[{"Id":"{{Film}}","Name":"Night","Type":"Movie","RunTimeTicks":72000000000,"UserData":{{UserData}}}]}"""),
         _ => HttpAnswer.Json("", 404),

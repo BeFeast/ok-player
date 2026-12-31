@@ -58,6 +58,25 @@ class Fixture(hover.Fixture):
         elif uri.path == "/UserViews":
             self.rows({"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder", "CollectionType": "movies"},
                       {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"})
+        elif uri.path.endswith("/Ancestors"):
+            item = uri.path.rsplit("/", 2)[-2].replace("-", "").lower()
+            if item in (EPISODE, NEXT):
+                self.reply([
+                    {"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season", "IsFolder": True},
+                    {"Id": SHOW, "ParentId": SHOWS, "Name": "Midnight Line", "Type": "Series", "IsFolder": True},
+                    {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"},
+                ])
+            elif item == SEASON:
+                self.reply([
+                    {"Id": SHOW, "ParentId": SHOWS, "Name": "Midnight Line", "Type": "Series", "IsFolder": True},
+                    {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"},
+                ])
+            elif item == SHOW:
+                self.reply([{"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"}])
+            else:
+                self.reply([
+                    {"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder", "CollectionType": "movies"}
+                ])
         elif uri.path == "/Items" and parent == SHOW:
             self.rows({"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season"})
         elif uri.path == "/Items" and "ids" in params and "MediaSources" in params.get("fields", ""):

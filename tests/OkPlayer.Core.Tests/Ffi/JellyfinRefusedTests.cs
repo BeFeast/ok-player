@@ -68,6 +68,10 @@ public sealed class JellyfinRefusedTests : IDisposable
                 Row(Records, "Records", "CollectionFolder", ",\"CollectionType\":\"music\""),
                 Row(Films, "Films", "CollectionFolder", ",\"CollectionType\":\"movies\""),
                 Row(Attic, "Attic", "CollectionFolder", ",\"CollectionType\":\"movies\"")),
+            _ when target.EndsWith("/Ancestors", StringComparison.Ordinal) => HttpAnswer.Json(
+                target.Contains(Night, StringComparison.Ordinal)
+                    ? $"[{Row(Films, "Films", "CollectionFolder", ",\"CollectionType\":\"movies\"")}]"
+                    : $"[{Row(Album, "Dawn", "MusicAlbum", $",\"ParentId\":\"{Records}\"")},{Row(Records, "Records", "CollectionFolder", ",\"CollectionType\":\"music\"")}]"),
             _ when target.Contains("PlaybackInfo") => HttpAnswer.Json("{" + (target.Contains(Night) ? mkv : wav) + "}"),
             _ when target.StartsWith("/Audio/", StringComparison.Ordinal) => HttpAnswer.Part(call, Tone),
             _ when target.EndsWith("/UserData", StringComparison.Ordinal) => HttpAnswer.Json(
