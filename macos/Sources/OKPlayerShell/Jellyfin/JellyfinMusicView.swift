@@ -171,7 +171,7 @@ private struct MusicTile: View {
         let current = library.musicAlbum?.id == album.id && library.musicTrack != nil
         let active = current && !library.musicPaused
         let caption = [album.musicArtist, album.year.map { String($0) }].compactMap { $0 }.joined(separator: " · ")
-        HistoryButton("entry:" + album.id, action: { library.openAlbum(album) }) {
+        HistoryButton("entry:" + album.id, owner: album, action: { library.openAlbum(album) }) {
             VStack(alignment: .leading, spacing: 8) {
                 MusicArt(library: library, album: album)
                     .overlay {

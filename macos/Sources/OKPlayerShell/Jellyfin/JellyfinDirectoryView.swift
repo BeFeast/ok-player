@@ -397,7 +397,7 @@ private struct DirectoryCard: View {
     var body: some View {
         Group {
             if node.canOpenInDirectory {
-                HistoryButton("entry:" + node.id, action: {
+                HistoryButton("entry:" + node.id, owner: node, action: {
                     pick.activate {
                         if node.folder { library.openFolder(node) }
                         else if node.video != nil { library.selectVideo(node) }

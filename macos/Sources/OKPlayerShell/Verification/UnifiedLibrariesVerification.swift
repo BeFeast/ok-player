@@ -16,8 +16,13 @@ extension VerifyRun {
         var controls: [String: HistoryControl] = [:]
         library.directoryControls = { controls = $0 }
         defer { library.directoryControls = nil }
-        func activate(_ key: String) async throws {
-            try await wait("mounted library control " + key) { controls[key]?.activate != nil }
+        /// `node`: the control must already belong to this very node. After a reload the row of the node before
+        /// can still be there under the same id, and the library rightly refuses what it does.
+        func activate(_ key: String, of node: JellyfinNode? = nil) async throws {
+            try await wait("mounted library control " + key + (node == nil ? "" : " of the current node")) {
+                controls[key]?.activate != nil &&
+                    (node == nil || controls[key]?.owner == node.map(ObjectIdentifier.init))
+            }
             controls[key]?.activate?()
         }
         func roots(_ expected: [String]) async throws {
@@ -29,7 +34,7 @@ extension VerifyRun {
         func open(_ title: String, first: String) async throws -> JellyfinDirectory {
             let nodes = library.directory?.entries ?? library.libraries
             guard let node = nodes.first(where: { $0.title == title }) else { throw VerifyError("Missing " + title) }
-            try await activate((library.directory == nil ? "root:" : "entry:") + node.id)
+            try await activate((library.directory == nil ? "root:" : "entry:") + node.id, of: node)
             try await wait("open " + title) {
                 library.directory?.node === node && library.directory?.entries.first?.title == first
             }
@@ -142,7 +147,7 @@ extension VerifyRun {
         window.setContentSize(CGSize(width: 930, height: 650))
         let movies = try await open("Cinema", first: "Midnight")
         guard let film = movies.entries.first else { throw VerifyError("Missing scoped movie") }
-        try await activate("entry:" + film.id)
+        try await activate("entry:" + film.id, of: film)
         try await wait("a scoped movie opens its details without replacing the original reader") {
             library.selection?.id == film.id && library.details != nil && library.chosen != nil
         }
