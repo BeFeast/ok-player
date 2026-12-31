@@ -588,8 +588,11 @@ impl ShellQueueResume {
                 |row| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url)),
             ) > 0
         });
-        if jellyfin || mixed {
+        if (jellyfin || mixed) && self.checkpoint.is_some() {
+            // Cancel any in-flight write and remove the old document before publishing
+            // the remaining public rows.
             self.drop_checkpoint();
+            self.write_public_checkpoint();
         }
     }
 
@@ -739,19 +742,7 @@ impl ShellQueueResume {
             return;
         };
         match checkpoint.cancel() {
-            Publication::Preparing { .. } => {
-                let queue = self.public_jellyfin.clone().or_else(|| {
-                    let public = self.public_local.as_ref()?;
-                    ResumeQueue::capture(&public.playlist, public.position)
-                });
-                if let (Some(profile), Some(queue)) = (&self.profile, queue) {
-                    self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
-                        .map_err(|error| {
-                            eprintln!("Could not checkpoint the queue: {}", error.kind())
-                        })
-                        .ok();
-                }
-            }
+            Publication::Preparing { .. } => self.write_public_checkpoint(),
             Publication::Published(document) => {
                 let left = document
                     .without_checkpoint_files(gone, tries)
@@ -766,6 +757,18 @@ impl ShellQueueResume {
                 });
             }
             Publication::Cancelled => {}
+        }
+    }
+
+    fn write_public_checkpoint(&mut self) {
+        let queue = self.public_jellyfin.clone().or_else(|| {
+            let public = self.public_local.as_ref()?;
+            ResumeQueue::capture(&public.playlist, public.position)
+        });
+        if let (Some(profile), Some(queue)) = (&self.profile, queue) {
+            self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
+                .map_err(|error| eprintln!("Could not checkpoint the queue: {}", error.kind()))
+                .ok();
         }
     }
 
@@ -1803,6 +1806,120 @@ mod tests {
                 assert!(!shelf.on_disk());
             }
         }
+    }
+
+    fn sign_out_and_restart(resume_enabled: bool, preparing: bool) {
+        let shelf = shelf();
+        let profile = shelf.profile.path();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile), true, false, resume_enabled);
+        let rows = shelf.films.clone().map(PlaylistItem::Local);
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: "6f9619ff-8b86-4011-b42d-00c04fc964ff".parse().unwrap(),
+            edition: "edition-1".to_owned(),
+        };
+        let mut list = Playlist::from_items(
+            vec![
+                rows[0].clone(),
+                url(&reference.unavailable_row()),
+                rows[1].clone(),
+            ],
+            Some(&rows[1]),
+            false,
+        );
+        list.restore_shuffle(vec![2, 1, 0]);
+        let front = FrontQueue {
+            resume_enabled,
+            ..front_at(&list, 42.0)
+        };
+
+        let (release, wait) = mpsc::channel();
+        let (started, blocked) = mpsc::channel();
+        let old_writer = if preparing {
+            assert!(side.hold_local_with_sync(&front, move |file| {
+                started.send(()).unwrap();
+                wait.recv_timeout(WAIT).unwrap();
+                file.sync_all()
+            }));
+            blocked.recv_timeout(WAIT).unwrap();
+            side.checkpoint.as_mut().unwrap().writer.take()
+        } else {
+            assert!(side.hold_local(&front));
+            if let Some(checkpoint) = &mut side.checkpoint {
+                checkpoint.writer.take().unwrap().join().unwrap();
+                assert!(shelf.on_disk());
+                assert_eq!(queue_resume::all_unshown(profile).len(), 1);
+            }
+            None
+        };
+
+        side.set_private(true);
+        side.forget_jellyfin_checkpoint();
+        if let Some(writer) = old_writer {
+            release.send(()).unwrap();
+            writer.join().unwrap();
+        }
+        quit(
+            &mut side,
+            &FrontQueue {
+                private_session: true,
+                position: Some(99.0),
+                ..front
+            },
+        );
+        drop(side);
+
+        if !resume_enabled {
+            assert_eq!(std::fs::read_dir(profile).unwrap().count(), 0);
+        }
+        for file in std::fs::read_dir(profile).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let document = String::from_utf8_lossy(&bytes);
+            assert!(!document.contains("okpjellyfin"));
+            assert!(!document.contains("jellyfin"));
+        }
+
+        let mut restarted = ShellQueueResume::default();
+        restarted.launch(Some(profile), false, false, true);
+        restarted.player_ready();
+        let deadline = Instant::now() + WAIT;
+        let restored = loop {
+            if let Some(queue) = restarted.take() {
+                break Some(queue);
+            }
+            if !restarted.is_reading() {
+                break None;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        if resume_enabled {
+            let restored = restored.expect("the local queue resumes after private quit");
+            assert_eq!(restored.position, 42.0);
+            let mut list = Playlist::default();
+            assert!(restored.restore_rows(&mut list, Vec::new()));
+            assert_eq!(list.items(), rows);
+            assert_eq!(list.current_index(), Some(1));
+            assert_eq!(list.shuffled_order(), Some([1, 0].as_slice()));
+        } else {
+            assert!(restored.is_none());
+        }
+    }
+
+    #[test]
+    fn private_sign_out_restart_preserves_the_published_local_queue() {
+        sign_out_and_restart(true, false);
+    }
+
+    #[test]
+    fn private_sign_out_restart_preserves_the_local_queue_with_a_pending_write() {
+        sign_out_and_restart(true, true);
+    }
+
+    #[test]
+    fn private_sign_out_restart_leaves_no_file_when_resume_is_off() {
+        sign_out_and_restart(false, false);
     }
 
     #[test]
