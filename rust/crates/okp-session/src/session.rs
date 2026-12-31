@@ -1467,6 +1467,12 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let mut checkpoint = None;
         let page = state.page_to_play(command);
+        if matches!(
+            command,
+            Command::Close {} | Command::SetPaused { paused: true }
+        ) {
+            state.relaunch.forget_play_asked();
+        }
         let result = match command.route() {
             _ if page.is_some() => {
                 let place = page.unwrap_or_default();
@@ -5083,6 +5089,7 @@ impl State {
             subs_deadline,
             prepared_wake,
             scheduler_wake,
+            self.relaunch.play_asked_until(),
         ]
         .into_iter()
         .flatten()
