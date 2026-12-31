@@ -4820,6 +4820,12 @@ impl State {
         }
     }
 
+    /// The files that the viewer added during an earlier handoff are nothing to this one.
+    fn handoff_waits_for(&mut self, files: Option<PendingHandoffSubtitles>) {
+        self.handoff_files = Default::default();
+        self.pending_handoff_subtitles = files;
+    }
+
     /// The same for a file that is added now. It comes on by itself, unless the engine refuses it.
     fn handoff_remembers_file(&mut self, path: &str, request_id: u64) {
         let files = self.pending_handoff_subtitles.as_mut();
@@ -10361,7 +10367,7 @@ impl State {
             self.explicit_audio_off =
                 matches!(preserved.audio_intent, Some(SelectedTrackIntent::Off));
             self.suppress_history_geometry_once = true;
-            self.pending_handoff_subtitles = local_handoff::apply_preserved_after_rollback(
+            let files = local_handoff::apply_preserved_after_rollback(
                 engine,
                 observation,
                 &preserved,
@@ -10369,6 +10375,7 @@ impl State {
                 &mut self.pending_speed,
                 &mut self.video_transform,
             );
+            self.handoff_waits_for(files);
             self.replay_switch_actions_and_seeks(
                 engine,
                 preserved.position,
@@ -10644,7 +10651,7 @@ impl State {
                         pending_actions,
                     };
                     if let Some(subs) = pending_subs {
-                        self.pending_handoff_subtitles = Some(subs);
+                        self.handoff_waits_for(Some(subs));
                         self.pending_commit_handoff = Some(commit);
                     } else {
                         self.finish_local_handoff_commit(engine, observation, commit);

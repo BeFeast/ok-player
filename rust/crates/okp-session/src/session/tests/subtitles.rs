@@ -1161,7 +1161,7 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
         tracks
     };
     load_file(&session, &handle, "/media/test.mkv", tracks(false));
-    lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+    let handoff = || PendingHandoffSubtitles {
         expected_external_paths: vec![path.to_string_lossy().into_owned()],
         subtitle_intent: SelectedTrackIntent::Match(TrackDescriptor {
             id: 1,
@@ -1176,7 +1176,8 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
         subtitle_delay: 0.0,
         strict: false,
         deadline: Instant::now() + Duration::from_secs(30),
-    });
+    };
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
     let ids = ["/media/one.srt", "/media/two.srt"].map(|path| {
         let path = path.to_owned();
         let reply = session.dispatch(&Command::AddSubtitle { path });
@@ -1203,6 +1204,15 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
     let mut choices = handle.forwarded();
     choices.retain(|it| *it == primary_command(Some(1)));
     assert_eq!(choices.len(), 1, "{:?}", handle.forwarded());
+
+    // The next handoff does not wait for a file of this one, which never gets its answer.
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
+    let path = "/media/three.srt".to_owned();
+    session.dispatch(&Command::AddSubtitle { path });
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
+    handle.publish(|obs| obs.playback.volume = 43.0, vec![]);
+    assert!(wait_for(|| session.snapshot().volume == 43.0));
+    assert!(!waits(), "the file is of the handoff before");
 }
 
 /// The same with a choice: the subtitle from before the handoff does not come on again over it.
