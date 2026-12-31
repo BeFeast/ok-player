@@ -132,7 +132,8 @@ fn kept_copies(folder: &Path) -> Vec<String> {
     for film in films.into_iter().flatten().flatten() {
         for file in fs::read_dir(film.path()).into_iter().flatten().flatten() {
             let name = file.file_name().into_string().unwrap();
-            if name != ".open" {
+            // The lock of the film, and what is still being written, have a dot in front.
+            if !name.starts_with('.') {
                 kept.push(name);
             }
         }
