@@ -68,9 +68,14 @@ struct TVHome: View {
                     Text(metadata(card)).font(.callout).foregroundStyle(.white.opacity(0.88))
                     Text(card.title).font(.system(size: 84, weight: .bold))
                         .lineLimit(1).minimumScaleFactor(0.55)
-                    Label(card.resume ? "Resume" : "Play", systemImage: "play.fill")
-                        .font(.headline).padding(.vertical, 12).padding(.horizontal, 28)
-                        .foregroundStyle(.black).background(.white, in: Capsule())
+                    Button {
+                        play(card, resume: card.resume)
+                    } label: {
+                        Label(card.resume ? "Resume" : "Play", systemImage: "play.fill")
+                            .font(.headline)
+                    }
+                    .systemLabel()
+                    .onPlayPauseCommand { play(card, resume: card.resume) }
                 }
                 .frame(maxWidth: .infinity, minHeight: 245, alignment: .leading)
             }
@@ -145,7 +150,7 @@ struct TVHome: View {
     private func tile(_ card: TVCard, wide: Bool, focused: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             Color(white: 0.15)
-            Text(card.title).font(.headline).lineLimit(3).padding(22)
+            if !wide { Text(card.title).font(.headline).lineLimit(3).padding(22) }
             TVPicture(artwork: artwork, id: card.id, enabled: card.hasImage)
             if wide {
                 LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .center, endPoint: .bottom)
