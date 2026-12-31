@@ -326,3 +326,33 @@ fn a_1001st_subtitle_edition_evicts_the_oldest_closed_edition() {
 fn crossing_one_mib_evicts_the_oldest_closed_edition() {
     overflowing_index_evicts_the_oldest_closed_edition(true);
 }
+
+/// Nothing can go while the films of the store are all open. The choice holds in this player meanwhile, and
+/// is written with the next occasion once one of them is closed.
+#[test]
+fn a_choice_that_finds_the_store_full_is_not_lost() {
+    use super::super::subtitle_choices::{Pick, Place};
+
+    let mut profile = Profile::new();
+    let store = profile.choices.file.clone().unwrap();
+    let edition = film("open", "cut");
+    let (open, _) = profile.open(&edition);
+    profile.save(&open);
+    let mut entries = read_store(&store, None).unwrap();
+    let left = (1 << 20) - serde_json::to_vec(&entries).unwrap().len() - 20;
+    entries.get_mut(&edition.key()).unwrap()["unknown"] = "a".repeat(left).into();
+    persist_films(&store, &entries).unwrap();
+
+    let new = film("new", "cut").key();
+    let pick = |choices: &SubtitleChoices| choices.choice(&new).and_then(|it| it.pick);
+    profile.choices.keep_pick(Place::First, &new, Pick::Off, 0);
+    assert!(!read_store(&store, None).unwrap().contains_key(&new));
+    assert!(profile.choices.has_unsaved());
+    assert_eq!(pick(&profile.choices), Some(Pick::Off));
+
+    drop(open);
+    // As when a film goes, a private session begins or the player quits.
+    super::super::SubtitleMemory::new(std::mem::take(&mut profile.choices)).settle(None);
+    let restarted = SubtitleChoices::at(store);
+    assert_eq!(pick(&restarted), Some(Pick::Off));
+}
