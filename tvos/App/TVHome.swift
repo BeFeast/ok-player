@@ -188,9 +188,8 @@ struct TVHome: View {
             Spacer()
             Text(metadata(card)).font(.headline)
             Text(card.title).font(.system(size: 84, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
-            if let description = card.overview {
-                Text(description).lineLimit(3).frame(maxWidth: 960, alignment: .leading)
-            }
+            Text(card.overview ?? "").lineLimit(3, reservesSpace: true)
+                .frame(maxWidth: 960, alignment: .leading)
             if let problem { Text(problem).font(.callout) }
             HStack(spacing: 32) {
                 Button(card.resume ? "Resume" : "Play") { play(card, resume: card.resume) }
@@ -221,9 +220,14 @@ struct TVHome: View {
         opening = true
         let before = session.opens
         let wasDetail = details != nil
+        let policy = session.policies
+        let inLibrary = libraries
         Task {
             defer { opening = false }
-            let wanted = { session.opens == before && session.user != nil && (wasDetail ? details?.id == card.id : details == nil) }
+            let wanted = {
+                session.opens == before && session.user != nil && session.policies == policy &&
+                    inLibrary == libraries && (wasDetail ? details?.id == card.id : details == nil)
+            }
             guard let id = await artwork.choose(card.id) else {
                 if wanted() { problem = "This title is no longer available." }
                 return

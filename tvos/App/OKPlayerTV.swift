@@ -410,7 +410,9 @@ struct LibraryScreen: View {
         return session.entries.first { $0.kind == "Episode" }
     }
 
-    private var episodes: Bool { session.entries.contains { $0.kind == "Episode" } }
+    private var episodes: Bool {
+        !session.entries.isEmpty && session.entries.allSatisfy { !$0.folder && $0.kind == "Episode" }
+    }
 
     private func card(_ item: TVItem) -> TVCard {
         var caption = item.video?.year.map { String($0) }

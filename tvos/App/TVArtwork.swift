@@ -12,7 +12,11 @@ final class TVArtwork {
         cache.totalCostLimit = 48 * 1024 * 1024
     }
 
-    private struct Picture: Decodable { let jpeg: Data }
+    private struct Picture: Decodable {
+        struct Refusal: Decodable { let code: String }
+        let jpeg: Data?
+        let error: Refusal?
+    }
     private struct Background: Decodable { let images: [String: Data] }
     private struct Selection: Decodable { let item: String }
 
@@ -26,7 +30,7 @@ final class TVArtwork {
         if let hit = cache.object(forKey: key as NSString) { return hit }
         if let existing = requests[key] { return await existing.value }
         // A background must never wait for an entire shelf of posters.
-        while !wide && requests.count >= 2 {
+        while requests.count >= (wide ? 4 : 3) {
             do { try await Task.sleep(for: .milliseconds(40)) } catch { return nil }
             if let hit = cache.object(forKey: key as NSString) { return hit }
             if let existing = requests[key] { return await existing.value }
@@ -35,9 +39,16 @@ final class TVArtwork {
         let request = Task { () -> UIImage? in
             let bytes: Data?
             if wide {
-                guard let item = await choose(id), !Task.isCancelled else { return nil }
-                let reply = await connection.requestData(["action": "backdrop", "id": item], as: Background.self)
-                bytes = reply?.images[item]
+                guard let data = await connection.ask(library: ["backdrop": ["item": id]]),
+                      let picture = try? JSONDecoder().decode(Picture.self, from: data) else { return nil }
+                if picture.error?.code == "bad_request" {
+                    // Older cores know the image only through the ordered player queue.
+                    guard let item = await choose(id), !Task.isCancelled else { return nil }
+                    let reply = await connection.requestData(["action": "backdrop", "id": item], as: Background.self)
+                    bytes = reply?.images[item]
+                } else {
+                    bytes = picture.jpeg
+                }
             } else {
                 let path = "/v1/artwork?id=jellyfin." + id.replacingOccurrences(of: "-", with: "")
                 guard let data = await connection.ask(library: ["artwork": ["path": path]]) else { return nil }
