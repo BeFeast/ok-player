@@ -34,6 +34,7 @@ impl Selection {
 pub(super) struct PageSubtitle {
     pub(super) index: i32,
     pub(super) language: String,
+    name: String,
     pub(super) text: Arc<str>,
     pub(super) format: &'static str,
 }
@@ -44,6 +45,7 @@ impl PageSubtitle {
             path,
             index: self.index,
             language: self.language.clone(),
+            name: self.name.clone(),
         }
     }
 }
@@ -330,6 +332,7 @@ pub(super) fn resolve(
             let page = PageSubtitle {
                 index,
                 language,
+                name: track.name,
                 text: text.into(),
                 format,
             };

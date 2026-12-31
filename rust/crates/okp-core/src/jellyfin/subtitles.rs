@@ -58,6 +58,8 @@ pub(super) enum Chosen {
         path: String,
         index: i32,
         language: String,
+        #[serde(skip)]
+        name: String,
     },
     /// A track of the server that could not be read before the film opened. It may
     /// still come with the others.
@@ -313,15 +315,10 @@ pub fn page_subtitle_title(path: &str) -> String {
     let sources = sources();
     let mut open = sources.values().flatten();
     let name = open.find_map(|source| match &source.chosen {
-        Some(Chosen::File {
-            path: it, index, ..
-        }) if it == path => {
-            let mut tracks = source.tracks.iter();
-            tracks.find(|track| track.index == *index)
-        }
+        Some(Chosen::File { path: it, name, .. }) if it == path => Some(name.as_str()),
         _ => None,
     });
-    super::subtitle_loader::server_subtitle_title(name.map(|track| track.name.as_str()))
+    super::subtitle_loader::server_subtitle_title(name)
 }
 
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index
