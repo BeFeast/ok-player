@@ -34,9 +34,9 @@ struct OKPlayerTV: App {
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 34) {
-                header
+                header.zIndex(1)
                 if let warning = session.warning {
-                    Text(warning).font(.caption).foregroundStyle(Color(.warning))
+                    Text(warning).font(.caption).foregroundStyle(Color(.warning)).zIndex(1)
                 }
                 if showingRemote {
                     TVRemoteScreen(model: remote) { showingRemote = false }
@@ -292,7 +292,7 @@ struct LibraryScreen: View {
                 TVPicture(artwork: artwork, id: activeEpisode.id, wide: true)
                     .overlay(LinearGradient(colors: [.black.opacity(0.82), .black.opacity(0.22)],
                                             startPoint: .leading, endPoint: .trailing))
-                    .padding(.horizontal, -100).padding(.bottom, -100)
+                    .tvBackdrop()
             }
         }
         .task {

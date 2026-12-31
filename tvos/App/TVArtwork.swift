@@ -77,3 +77,13 @@ struct TVPicture: View {
         }
     }
 }
+
+extension View {
+    /// Extend the background behind the app header and the tvOS overscan margins.
+    func tvBackdrop() -> some View {
+        overlay(LinearGradient(colors: [.black.opacity(0.7), .clear, .clear, .clear],
+                               startPoint: .top, endPoint: .bottom))
+            .padding(.horizontal, -180).padding(.top, -300).padding(.bottom, -130)
+            .allowsHitTesting(false)
+    }
+}

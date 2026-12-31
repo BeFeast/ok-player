@@ -17,10 +17,12 @@ final class ShelfTests: XCTestCase {
     func testLatestUsesGroupedHomeAndDoesNotResumeAtTheEnd() throws {
         let reply = try JSONDecoder().decode(TVCard.Latest.self, from: Data(#"""
         {"items":[{"id":"other"}],"home":{"recent":[{"id":"a","title":"Arrival","series":"Space","season":1,"episode":2,
-        "duration":60,"position":60,"artwork":false}]}}
+        "seriesPoster":{"id":"show"},"duration":60,"position":60,"artwork":false}]}}
         """#.utf8))
         let card = try XCTUnwrap(reply.cards.first)
         XCTAssertEqual(card.subtitle, "Space · S1 E2")
+        XCTAssertEqual(card.posterID, "show")
+        XCTAssertEqual(card.id, "a")
         XCTAssertFalse(card.resume)
         XCTAssertFalse(card.hasImage)
     }

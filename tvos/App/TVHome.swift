@@ -66,7 +66,7 @@ struct TVHome: View {
             if let card = selected ?? continuing.first ?? recent.first {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(metadata(card)).font(.callout).foregroundStyle(.white.opacity(0.88))
-                    Text(card.title).font(.system(size: 84, weight: .bold))
+                    Text(card.title).font(.system(size: 92, weight: .bold))
                         .lineLimit(1).minimumScaleFactor(0.55)
                     Button {
                         play(card, resume: card.resume)
@@ -77,7 +77,8 @@ struct TVHome: View {
                     .systemLabel()
                     .onPlayPauseCommand { play(card, resume: card.resume) }
                 }
-                .frame(maxWidth: .infinity, minHeight: 245, alignment: .leading)
+                .padding(.top, 24)
+                .frame(maxWidth: .infinity, minHeight: 270, alignment: .leading)
             }
             if let problem {
                 HStack {
@@ -95,7 +96,7 @@ struct TVHome: View {
                     shelf("Recently Added", cards: recent, wide: false)
                 }
             }
-            .scrollClipDisabled()
+            .padding(.trailing, -180)
         }
         .focusScope(homeScope)
         .disabled(details != nil)
@@ -113,7 +114,7 @@ struct TVHome: View {
             LinearGradient(colors: [.black.opacity(0.88), .black.opacity(0.12)], startPoint: .leading, endPoint: .trailing)
             LinearGradient(colors: [.clear, .black.opacity(0.94)], startPoint: .top, endPoint: .bottom)
         }
-        .padding(.horizontal, -100).padding(.bottom, -100)
+        .tvBackdrop()
         .allowsHitTesting(false)
     }
 
@@ -131,6 +132,7 @@ struct TVHome: View {
                             tile(card, wide: wide, focused: focus == key)
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .focused($focus, equals: key)
                         .prefersDefaultFocus(card.id == cards.first?.id && (wide || continuing.isEmpty), in: homeScope)
                         .onChange(of: focus == key) { _, active in
@@ -140,9 +142,9 @@ struct TVHome: View {
                         .accessibilityLabel(card.title)
                     }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 18)
+                .padding(.leading, 34).padding(.trailing, 180).padding(.vertical, 24)
             }
-            .frame(height: wide ? 266 : 415)
+            .frame(height: wide ? 282 : 434)
             .focusSection()
         }
     }
@@ -151,7 +153,8 @@ struct TVHome: View {
         ZStack(alignment: .bottomLeading) {
             Color(white: 0.15)
             if !wide { Text(card.title).font(.headline).lineLimit(3).padding(22) }
-            TVPicture(artwork: artwork, id: card.id, enabled: card.hasImage)
+            TVPicture(artwork: artwork, id: wide ? card.id : card.posterID ?? card.id,
+                      enabled: card.hasImage || (!wide && card.posterID != nil))
             if wide {
                 LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .center, endPoint: .bottom)
                 Text(card.title).font(.headline).lineLimit(1).padding(22)
@@ -192,7 +195,7 @@ struct TVHome: View {
         VStack(alignment: .leading, spacing: 24) {
             Spacer()
             Text(metadata(card)).font(.headline)
-            Text(card.title).font(.system(size: 84, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
+            Text(card.title).font(.system(size: 92, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
             Text(card.overview ?? "").lineLimit(3, reservesSpace: true)
                 .frame(maxWidth: 960, alignment: .leading)
             if let problem { Text(problem).font(.callout) }

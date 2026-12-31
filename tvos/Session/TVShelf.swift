@@ -9,6 +9,7 @@ struct TVCard: Identifiable, Equatable {
     var duration: Double?
     var position: Double = 0
     var hasImage = true
+    var posterID: String?
 
     var progress: Double {
         guard let duration, duration > 0 else { return 0 }
@@ -43,6 +44,8 @@ struct TVCard: Identifiable, Equatable {
             let year, season, episode: Int?
             let series, overview: String?
             let duration, position: Double?
+            struct Poster: Decodable { let id: String }
+            let seriesPoster: Poster?
             let artwork: Bool?
         }
         let home: Home
@@ -53,7 +56,8 @@ struct TVCard: Identifiable, Equatable {
                     label = "\(series) · S\(s) E\(e)"
                 }
                 return TVCard(id: row.id, title: row.title, subtitle: label, overview: row.overview,
-                              duration: row.duration, position: row.position ?? 0, hasImage: row.artwork == true)
+                              duration: row.duration, position: row.position ?? 0, hasImage: row.artwork == true,
+                              posterID: row.seriesPoster?.id)
             }
         }
     }
