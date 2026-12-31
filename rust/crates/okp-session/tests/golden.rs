@@ -627,7 +627,7 @@ fn every_event_and_snapshot_change_matches_the_batch_fixture() {
         SnapshotChange::Presented { value: true },
     ];
     let names: BTreeSet<_> = changes.iter().map(change_name).collect();
-    assert_eq!(names.len(), 16, "the batch fixture lists every change once");
+    assert_eq!(names.len(), 17, "the batch fixture lists every change once");
 
     golden(
         "events-batch.json",
