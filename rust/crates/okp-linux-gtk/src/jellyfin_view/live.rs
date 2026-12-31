@@ -63,6 +63,7 @@ struct Behind {
     /// So many rows were on screen.
     enough: usize,
     hidings: u64,
+    opened: u64,
 }
 
 impl LibrarySurface {
@@ -73,10 +74,16 @@ impl LibrarySurface {
         news.on_change(|| {
             glib::idle_add_once(tell);
         });
+        news.rest(self.state.borrow().private_session);
         self.live.news.replace(news);
         self.live.seen.set(0);
         self.live.asked.set(false);
         self.live.page_waits.set(false);
+    }
+
+    /// While the viewer is private the server does not see this player listen.
+    pub(crate) fn private_switched(&self, private: bool) {
+        self.live.news.borrow().rest(private);
     }
 
     /// The network and the sleep of the computer end the connection without a word.
@@ -168,11 +175,17 @@ impl LibrarySurface {
         if reply["home"].is_object() {
             self.take_shelf(self.shelf_turn.get(), reply);
         }
+        // Other folders are hidden now, so an open search is asked for again.
+        let set = reply["hiddenSet"].as_u64();
+        let searches = set.is_some_and(|set| {
+            std::mem::replace(&mut self.model.borrow_mut().hidden_set, set) != set
+        });
         let list = |name: &str| reply[name].as_array().cloned().unwrap_or_default();
         let mut again = list("reread");
         let number = reply["news"].as_u64();
-        let on_screen = {
+        let (on_screen, renewed) = {
             let mut model = self.model.borrow_mut();
+            let covers = model.covers();
             let mut on_screen = false;
             for folder in &mut model.path {
                 if folder.since.is_some() {
@@ -185,6 +198,8 @@ impl LibrarySurface {
                     .iter()
                     .position(|folder| news["root"] == folder.root && news["parent"] == folder.id);
                 let Some(depth) = depth else { continue };
+                // The rows that are read right now can be older than this.
+                model.path[depth].stale |= model.path[depth].loading;
                 if patch(&mut model.path[depth], &news) {
                     on_screen |= depth + 1 == model.path.len();
                     // A search inside may have found what is gone.
@@ -196,8 +211,10 @@ impl LibrarySurface {
                     again.push(news);
                 }
             }
-            on_screen
+            let renewed = model.renew_covers(&covers);
+            (on_screen, renewed)
         };
+        self.fetch_artwork(renewed);
         if on_screen {
             self.render_grid();
         }
@@ -205,18 +222,53 @@ impl LibrarySurface {
         for folder in again {
             self.read_behind(&folder);
         }
+        if searches {
+            self.search_again();
+        }
+    }
+
+    /// Something changed in the folder while it was read.
+    pub(super) fn read_stale(&self, id: &str) {
+        let folder = {
+            let mut model = self.model.borrow_mut();
+            let mut path = model.path.iter_mut();
+            let stale = path.find(|open| open.id == id && open.stale && !open.loading);
+            let Some(open) = stale else { return };
+            open.stale = false;
+            json!({"root":open.root, "parent":open.id})
+        };
+        self.read_behind(&folder);
+    }
+
+    /// A folder could not be read again. The viewer may still have it open later.
+    fn read_later(&self, root: String, id: String, opened: u64) {
+        let me = self.me.borrow().clone();
+        glib::timeout_add_local_once(ASK_AGAIN, move || {
+            let Some(me) = me.upgrade() else { return };
+            let waits =
+                me.model.borrow().path.iter().any(|open| {
+                    open.opened == opened && open.since == Some(UNKNOWN) && !open.loading
+                });
+            if waits {
+                me.read_behind(&json!({"root":root, "parent":id}));
+            }
+        });
     }
 
     /// Read a folder from its start, and change the rows on screen only when all of them are there.
-    fn read_behind(&self, folder: &Value) {
+    pub(super) fn read_behind(&self, folder: &Value) {
         let behind = {
             let mut model = self.model.borrow_mut();
             let mut path = model.path.iter_mut();
-            let Some(open) = path.find(|open| {
-                folder["root"] == open.root && folder["parent"] == open.id && !open.loading
-            }) else {
+            let Some(open) =
+                path.find(|open| folder["root"] == open.root && folder["parent"] == open.id)
+            else {
                 return;
             };
+            if open.loading {
+                open.stale = true;
+                return;
+            }
             open.loading = true;
             Behind {
                 root: open.root.clone(),
@@ -225,6 +277,7 @@ impl LibrarySurface {
                 partial: Default::default(),
                 enough: open.entries.len(),
                 hidings: self.hidings.get(),
+                opened: open.opened,
             }
         };
         self.read_behind_from(behind, 0);
@@ -254,27 +307,35 @@ impl LibrarySurface {
                     return;
                 }
             }
-            let on_screen = {
+            let (on_screen, renewed) = {
                 let mut model = me.model.borrow_mut();
                 let depth = model
                     .path
                     .iter()
-                    .position(|open| open.root == behind.root && open.id == behind.id);
+                    .position(|open| open.opened == behind.opened);
                 let Some(depth) = depth else { return };
                 let on_screen = depth + 1 == model.path.len();
+                let covers = model.covers();
                 let open = &mut model.path[depth];
                 open.loading = false;
                 if failed {
-                    // The rows stay, and the next news have it read again.
-                    open.since = Some(u64::MAX);
+                    // The rows stay, and it is read again soon.
+                    (open.since, open.stale) = (Some(UNKNOWN), false);
+                    drop(model);
+                    me.show_loading();
+                    me.read_later(behind.root, behind.id, behind.opened);
                     return;
                 }
                 open.entries = behind.entries;
                 open.partial = behind.partial;
                 open.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 open.since = reply["news"].as_u64();
-                on_screen
+                let renewed = model.renew_covers(&covers);
+                (on_screen, renewed)
             };
+            me.fetch_artwork(renewed);
+            me.show_loading();
+            me.read_stale(&behind.id);
             if on_screen {
                 me.live.patching.set(true);
                 me.render_grid();

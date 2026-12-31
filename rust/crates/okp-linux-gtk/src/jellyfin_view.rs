@@ -13,6 +13,7 @@ use okp_core::jellyfin::{Jellyfin, SubtitleFilm, SubtitleListing};
 use okp_core::media_lanes::MediaLane;
 use serde_json::{Value, json};
 use std::rc::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Covers fetched per `artworks` request; the core rejects larger batches.
 const ARTWORK_BATCH: usize = 6;
@@ -372,6 +373,12 @@ struct ChosenVideo {
     folder: Vec<String>,
 }
 
+/// The rows of a folder are right for no number: it could not be read again.
+const UNKNOWN: u64 = u64::MAX;
+/// A list that failed is asked for again after so long.
+const ASK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+static NEXT_OPENING: AtomicU64 = AtomicU64::new(0);
+
 /// One step of the folder path. The first step is the library root.
 #[derive(Clone, Debug)]
 struct Folder {
@@ -392,6 +399,10 @@ struct Folder {
     filter: String,
     /// The number of the news that these rows are right for, when the client follows them.
     since: Option<u64>,
+    /// Which opening of a folder this is. What was asked for an earlier one does not fit.
+    opened: u64,
+    /// Something changed while it was read, so it is read once more.
+    stale: bool,
 }
 
 /// The rows on screen. With an active local filter a later page can insert matches between them when
@@ -767,6 +778,54 @@ impl Model {
         self.artwork_queue.retain(|id| !gone.contains(id));
         self.still_queue.retain(|id| !gone.contains(id));
         self.requested_art.retain(|id| !gone.contains(id));
+    }
+
+    /// The pictures of the titles that are listed, as the server names them.
+    fn covers(&self) -> HashMap<String, HashSet<String>> {
+        let shelves = [
+            &self.shelves.continuing,
+            &self.shelves.recent,
+            &self.shelves.films,
+        ];
+        let folders = self.path.iter().map(|folder| &folder.entries);
+        let mut covers: HashMap<_, HashSet<_>> = HashMap::new();
+        for row in shelves.into_iter().chain(folders).flatten() {
+            for title in [row, &row["video"], &row["seriesPoster"]] {
+                if let Some(id) = title["id"].as_str() {
+                    let tag = title["artworkTag"].as_str().unwrap_or_default();
+                    covers
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(tag.to_owned());
+                }
+            }
+        }
+        covers
+    }
+
+    /// A title that was listed has another picture now, or its first one: it takes the place of the
+    /// old one, or of a frame that was made meanwhile. Gives what is to be asked for.
+    fn renew_covers(&mut self, before: &HashMap<String, HashSet<String>>) -> Vec<String> {
+        let is_new = |(id, tags): &(String, HashSet<String>)| {
+            let known = before.get(id);
+            known.is_some_and(|known| {
+                tags.iter()
+                    .any(|tag| !tag.is_empty() && !known.contains(tag))
+            })
+        };
+        let renewed: Vec<_> = self
+            .covers()
+            .into_iter()
+            .filter(is_new)
+            .map(|(id, _)| id)
+            .collect();
+        for id in &renewed {
+            self.textures.remove(id);
+            self.requested_art.remove(id);
+        }
+        self.artwork_queue.retain(|id| !renewed.contains(id));
+        self.still_queue.retain(|id| !renewed.contains(id));
+        renewed
     }
 
     fn filtering_pages(&self) -> bool {
@@ -2738,6 +2797,8 @@ impl LibrarySurface {
             loading: false,
             filter: String::new(),
             since: None,
+            opened: NEXT_OPENING.fetch_add(1, Ordering::Relaxed),
+            stale: false,
         }];
         self.show_filter("");
         self.render_collections();
@@ -2848,29 +2909,36 @@ impl LibrarySurface {
                     if me.content.visible_child_name().as_deref() == Some("browse") {
                         me.set_notice(Some(error));
                     }
-                    return;
+                } else {
+                    me.take_shelf(turn, &reply);
                 }
-                me.take_shelf(turn, &reply);
-                me.films_again(turn, &reply);
+                if shelf == ShelfReply::Recent {
+                    me.recent_again(turn, &reply);
+                }
             });
         }
     }
 
-    /// The server did not list its newest films. Those that are shown stay, and it is asked again.
-    fn films_again(&self, turn: u64, reply: &Value) {
-        if reply["filmsMissing"] != true {
+    /// The server did not list its newest titles, or a part of them. Those that are shown stay, and it
+    /// is asked again.
+    fn recent_again(&self, turn: u64, reply: &Value) {
+        let failed = reply["error"].is_string() && reply["expired"] != true;
+        if !failed && reply["filmsMissing"] != true {
             return;
         }
         let me = self.me.borrow().clone();
-        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+        glib::timeout_add_local_once(ASK_AGAIN, move || {
             let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) else {
                 return;
             };
             me.send(ShelfReply::Recent.request(), move |me, reply| {
-                if reply["error"].is_null() && me.shelf_turn.get() == turn {
-                    me.take_shelf(turn, &reply);
-                    me.films_again(turn, &reply);
+                if me.shelf_turn.get() != turn {
+                    return;
                 }
+                if reply["error"].is_null() {
+                    me.take_shelf(turn, &reply);
+                }
+                me.recent_again(turn, &reply);
             });
         });
     }
@@ -2953,12 +3021,14 @@ impl LibrarySurface {
         if self.shelf_turn.get() != turn {
             return;
         }
-        {
+        let renewed = {
             let mut model = self.model.borrow_mut();
-            let before = model.listed();
+            let (before, covers) = (model.listed(), model.covers());
             model.shelves.take_reply(reply);
             model.forget_covers(before);
-        }
+            model.renew_covers(&covers)
+        };
+        self.fetch_artwork(renewed);
         self.shelves_changed();
     }
 
@@ -3040,8 +3110,17 @@ impl LibrarySurface {
             if retry.is_some() && !folder.partial.contains_key(&offset) {
                 return;
             }
-            if retry.is_none() && offset > 0 && !self.may_read_page() {
-                return;
+            if retry.is_none() && offset > 0 {
+                if folder.since == Some(UNKNOWN) {
+                    // The client goes on elsewhere than these rows end.
+                    let again = json!({"root":folder.root, "parent":folder.id});
+                    drop(model);
+                    self.read_behind(&again);
+                    return;
+                }
+                if !self.may_read_page() {
+                    return;
+                }
             }
             let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
@@ -3136,6 +3215,7 @@ impl LibrarySurface {
                 me.render_grid();
                 return;
             }
+            me.read_stale(&id);
             if !on_screen {
                 return;
             }
@@ -3296,6 +3376,8 @@ impl LibrarySurface {
             loading: false,
             filter: String::new(),
             since: None,
+            opened: NEXT_OPENING.fetch_add(1, Ordering::Relaxed),
+            stale: false,
         };
         self.epoch.set(self.epoch.get() + 1);
         let text = self.toolbar.filter.text().to_string();
@@ -6148,6 +6230,8 @@ mod tests {
             loading: false,
             filter: String::new(),
             since: None,
+            opened: NEXT_OPENING.fetch_add(1, Ordering::Relaxed),
+            stale: false,
         });
         assert!(model.filtering_pages());
         assert!(model.wanted_search().is_none());
@@ -6178,6 +6262,8 @@ mod tests {
             loading: true,
             filter: String::new(),
             since: None,
+            opened: NEXT_OPENING.fetch_add(1, Ordering::Relaxed),
+            stale: false,
         });
         assert!(model.wanted_search().is_none());
         model.path[0].next = None;

@@ -1239,6 +1239,10 @@ pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
         }
     }
     set_replay_cache_private_session(state, enabled);
+    let library = state.borrow().library.upgrade();
+    if let Some(library) = library {
+        library.private_switched(enabled);
+    }
     if enabled {
         let mut state = state.borrow_mut();
         // The place of a video that waited is not History's.
