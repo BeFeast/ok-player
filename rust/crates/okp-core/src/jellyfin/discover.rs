@@ -532,44 +532,28 @@ impl Catalogue {
             .filter(|node| node["artwork"] == true)
             .cloned()
             .collect();
-        self.append_retry(
-            Shelf::Children(root, parent, offset),
-            covers,
-            HashMap::new(),
-            true,
-        )
-    }
-
-    pub(super) fn append_retry(
-        &mut self,
-        shelf: Shelf,
-        rows: Vec<Value>,
-        identities: HashMap<String, MovieIdentity>,
-        complete: bool,
-    ) -> Result<(), Failure> {
-        if rows.is_empty() {
+        if covers.is_empty() {
             return Ok(());
         }
-        let bytes = serde_json::to_vec(&rows)
+        let bytes = serde_json::to_vec(&covers)
             .map_err(|_| Failure::InvalidReply)?
             .len();
         if bytes + self.pages.values().map(|page| page.bytes).sum::<usize>() > MAX_METADATA_BYTES {
             return Err(Failure::InvalidReply);
         }
         self.generation += 1;
-        let page = self.pages.entry(shelf).or_insert_with(|| Page {
-            generation: self.generation,
-            rows: Vec::new(),
-            identities: HashMap::new(),
-            bytes: 0,
-            complete,
-        });
+        let page = self
+            .pages
+            .entry(Shelf::Children(root, parent, offset))
+            .or_insert_with(|| Page {
+                generation: self.generation,
+                rows: Vec::new(),
+                identities: HashMap::new(),
+                bytes: 0,
+                complete: true,
+            });
         page.bytes += bytes;
-        page.rows.extend(rows);
-        page.identities.extend(identities);
-        if matches!(shelf, Shelf::Music(r,p,_,_) if r != p) {
-            page.rows.sort_by_key(super::libraries::track_order);
-        }
+        page.rows.extend(covers);
         Ok(())
     }
 

@@ -588,6 +588,89 @@ impl Visibility {
         Ok(())
     }
 
+    /// While the folder scan is unavailable, try a sibling if the first title
+    /// cannot vouch for its directory. Never let that proof admit the refused title.
+    pub(super) fn verify_children<'a>(
+        &self,
+        server: &Server,
+        rows: impl Iterator<Item = &'a Value>,
+    ) -> Result<HashSet<Uuid>, Failure> {
+        if self.restricted() && self.physical.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut groups = HashMap::<Place, Vec<(Uuid, &Value)>>::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let item = id(row)?;
+            if !seen.insert(item) {
+                continue;
+            }
+            let place = if self.restricted() {
+                Place::Title(item)
+            } else {
+                Place::of(row).ok_or(Failure::InvalidReply)?
+            };
+            groups.entry(place).or_default().push((item, row));
+        }
+        let groups: HashMap<_, _> = groups
+            .into_values()
+            .map(|items| (items[0].0, items))
+            .collect();
+        let first: Vec<_> = groups.keys().copied().collect();
+        let missing = std::sync::Mutex::new(HashSet::new());
+        Self::probe_parallel(
+            &first,
+            || self.folders.waiting(),
+            |head, stopped| {
+                for &(item, row) in &groups[&head] {
+                    if stopped.load(Ordering::Acquire) || !self.folders.waiting() {
+                        break;
+                    }
+                    let cached = self
+                        .cached_ancestry(item, row, 0)
+                        .filter(|_| !self.ancestry_unchecked(item));
+                    let open = if let Some(open) = cached {
+                        open
+                    } else {
+                        if turn_is_over() {
+                            return Err(Failure::Unavailable);
+                        }
+                        if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        match server
+                            .ancestors(item)
+                            .and_then(|reply| self.record_ancestry(item, row, 0, &reply, false))
+                        {
+                            Ok(open) => open,
+                            Err(
+                                Failure::AncestryRefused
+                                | Failure::NotListed
+                                | Failure::InvalidReply,
+                            ) => {
+                                self.mark_unchecked(item);
+                                missing
+                                    .lock()
+                                    .map_err(|_| Failure::Unavailable)?
+                                    .insert(item);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if open && self.permits_found(row) {
+                        self.folders.prove(item);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if turn_is_over() {
+            return Err(Failure::Unavailable);
+        }
+        missing.into_inner().map_err(|_| Failure::Unavailable)
+    }
+
     /// A search looks into every folder, also into one that browsing hides, and its rows do not say
     /// so. Learn what is above them, once for each folder. Ask [`Self::permits_found`] then.
     pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {

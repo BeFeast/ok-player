@@ -128,10 +128,7 @@ impl Listed {
     }
 }
 
-struct PendingPage {
-    music: bool,
-    complete: bool,
-    unchecked: HashMap<Uuid, u32>,
+struct PendingSets {
     sort: Option<Sort>,
     bytes: usize,
     // Projected metadata only. No listing or artwork grant until a member is proved.
@@ -140,7 +137,7 @@ struct PendingPage {
 
 #[derive(Default)]
 pub(super) struct Libraries {
-    pending: HashMap<(Uuid, Uuid, u32), PendingPage>,
+    pending: HashMap<(Uuid, Uuid, u32), PendingSets>,
     folders: HashMap<(Uuid, Uuid), Folder>,
     /// The folders that each folder lists, all under the library that comes first.
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
@@ -672,7 +669,6 @@ impl Libraries {
     pub(super) fn refuse(&mut self, parent: Uuid, policy: &Visibility) {
         policy.forget_root(parent);
         for page in self.pending.values_mut() {
-            page.unchecked.remove(&parent);
             page.nodes.retain(|(id, _)| *id != parent);
         }
         if self.folders.contains_key(&(parent, parent)) {
@@ -902,6 +898,7 @@ impl Libraries {
                     grants.push(*id);
                     let mut node = node.clone();
                     proof.cover(&mut node);
+                    visibility.folders().prove(*id);
                     entries.push(node);
                 }
                 Some(SetCheck::Empty) => {}
@@ -975,34 +972,16 @@ impl Libraries {
         } else {
             sort
         };
-        let page_key = (root, parent, offset);
-        let mut indices = HashMap::new();
-        let mut complete = false;
         if retry {
-            if reader != Reader::Viewer || !visibility.not_denied(parent) {
+            if reader != Reader::Viewer || music || !visibility.not_denied(parent) {
                 return Err(Failure::InvalidRequest);
             }
-            let pending = self
-                .pending
-                .get(&page_key)
-                .filter(|page| page.sort == sort && page.music == music)
-                .ok_or(Failure::InvalidRequest)?;
-            if pending.unchecked.is_empty() && !music {
-                return self.retry_sets(server, visibility, catalogue, page_key, sort);
-            }
-            complete = pending.complete;
-            indices.clone_from(&pending.unchecked);
-            for (id, node) in &pending.nodes {
-                indices.insert(
-                    *id,
-                    node["folderIndex"].as_u64().ok_or(Failure::InvalidReply)? as u32,
-                );
-            }
+            return self.retry_sets(server, visibility, catalogue, (root, parent, offset), sort);
         }
         // A page continues only the cursor issued for the same order. A reply
         // for an order the shell has since replaced cannot extend its list.
         if !visibility.not_denied(parent)
-            || (!retry && offset != 0 && Some((offset, music, sort)) != scope.next[reader as usize])
+            || (offset != 0 && Some((offset, music, sort)) != scope.next[reader as usize])
             || (music && !scope.music)
             || (reader == Reader::Albums && !music)
             // The other reader has begun the list anew, and is not here yet.
@@ -1050,7 +1029,7 @@ impl Libraries {
             query.extend([("sortBy", by), ("sortOrder", order)]);
         }
         let page = server.get("/Items", &query);
-        let mut page = match page {
+        let page = match page {
             Err(Failure::Denied) => {
                 // Retire the grants even if a later request reaches the core before the shell has
                 // removed the now-inaccessible rows. The other folders were not refused.
@@ -1063,37 +1042,7 @@ impl Libraries {
             self.shut.remove(&root);
             visibility.retry_absent();
         }
-        // Assign retry positions in the same order that the viewer sees, even
-        // if a server ignored the requested disc and track sort.
-        if songs
-            && let Some(rows) = page["Items"]
-                .as_array_mut()
-                .filter(|rows| rows.len() <= PAGE_SIZE)
-        {
-            rows.sort_by_key(|row| {
-                let number = |key: &str| row[key].as_u64().and_then(|n| u32::try_from(n).ok());
-                (
-                    number("ParentIndexNumber").unwrap_or(1),
-                    number("IndexNumber").unwrap_or(0),
-                )
-            });
-        }
         let (rows, end, next) = page_rows(&page, offset)?;
-        // A retry cannot introduce a new title or reissue an existing grant.
-        let selected;
-        let rows = if retry {
-            selected = rows
-                .iter()
-                .filter(|row| id(row).is_some_and(|item| indices.contains_key(&item)))
-                .cloned()
-                .collect::<Vec<_>>();
-            selected.as_slice()
-        } else {
-            complete = next.is_none();
-            rows
-        };
-        let position =
-            |item: Uuid, i: usize| indices.get(&item).copied().unwrap_or(offset + i as u32);
         // A CollectionFolder exposes the children of one or more storage
         // directories. Their display ParentId can be the physical directory,
         // not the user view. A different known library is never such an alias.
@@ -1139,54 +1088,33 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
-        // Jellyfin can flatten several storage directories into a single library.
-        // A listed child can therefore have an ancestor we never navigated through.
-        // Prove this page individually while the initial folder index is unavailable.
         let folders = visibility.folders();
-        let mut unchecked = HashMap::new();
+        let virtual_list =
+            |row: &Value| matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist"));
+        let mut unchecked = HashSet::new();
         if folders.waiting() {
+            let start = std::time::Instant::now();
             folders.wait_in_flight(server, std::time::Duration::from_secs(2));
-        }
-        if folders.waiting() {
-            // Never probe a UserView as its own child. Collection membership is
-            // checked separately below. One page has at most PAGE_SIZE titles.
-            let pending: Vec<_> = rows
-                .iter()
-                .filter(|row| {
+            if folders.waiting() {
+                let pending = rows.iter().filter(|row| {
                     in_scope(row)
                         && visibility.permits_child(row)
-                        && row["Type"] != "BoxSet"
+                        && !virtual_list(row)
                         && id(row).is_some_and(|child| child != parent && child != root)
-                })
-                .cloned()
-                .collect();
-            // A transport failure stops the page without advancing the cursor.
-            // An individual refusal only omits that title and is retried on refresh.
-            match visibility.prepare_found(server, &pending) {
-                Err(Failure::Unavailable | Failure::RateLimited) if folders.waiting() => {
-                    return Err(Failure::FoldersUnavailable);
-                }
-                Err(Failure::Unavailable | Failure::RateLimited) | Ok(()) => {}
-                Err(error) => return Err(error),
-            }
-            for row in &pending {
-                let Some(child) = id(row) else { continue };
-                if !folders.waiting() {
-                    break;
-                }
-                match visibility.cached_ancestry(child, row, 0) {
-                    Some(true) if visibility.permits_found(row) => folders.prove(child),
-                    None => {
-                        if let Some(index) = rows.iter().position(|row| id(row) == Some(child)) {
-                            unchecked.insert(child, position(child, index));
-                        }
+                });
+                let left = std::time::Duration::from_secs(5).saturating_sub(start.elapsed());
+                match super::in_turn(left, || visibility.verify_children(server, pending)) {
+                    Ok(missing) => unchecked = missing,
+                    Err(Failure::Unavailable | Failure::RateLimited) if folders.waiting() => {
+                        return Err(Failure::FoldersUnavailable);
                     }
-                    _ => {}
+                    Err(Failure::Unavailable | Failure::RateLimited) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
         let hidden =
-            |row: &Value| !(row["Type"] == "BoxSet" && folders.waiting()) && folders.hides_row(row);
+            |row: &Value| !(virtual_list(row) && folders.waiting()) && folders.hides_row(row);
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_members = !visibility.shows_all();
         let mut requested = HashSet::new();
@@ -1206,7 +1134,7 @@ impl Libraries {
         let mut missing = Vec::new();
         let needs_proof = |row: &Value| {
             visibility.restricted()
-                && row["Type"] != "BoxSet"
+                && !virtual_list(row)
                 && (scope.virtual_parent
                     || row["LocationType"] == "Virtual"
                     || display_parent(row) != Some(parent))
@@ -1220,6 +1148,7 @@ impl Libraries {
             rows.iter().filter(|row| {
                 in_scope(row)
                     && needs_proof(row)
+                    && !id(row).is_some_and(|child| unchecked.contains(&child))
                     && id(row).is_some_and(|child| child != parent && child != root)
             }),
         )?;
@@ -1235,7 +1164,7 @@ impl Libraries {
             && scope.virtual_parent
             && !visibility.restricted()
             && !visibility.shows_all();
-        if gathers {
+        if gathers && !folders.waiting() {
             visibility.prepare_found(server, rows)?;
         }
         let mut entries = Vec::new();
@@ -1251,8 +1180,8 @@ impl Libraries {
                 || child == root
                 || !visibility.permits_child(row)
                 || hidden(row)
-                || unchecked.contains_key(&child)
-                || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
+                || unchecked.contains(&child)
+                || (gathers && !virtual_list(row) && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility
@@ -1269,8 +1198,8 @@ impl Libraries {
             let Some(mut node) = entry(row, is_folder) else {
                 continue;
             };
-            if reader == Reader::Viewer {
-                node["folderIndex"] = position(child, index).into();
+            if !music && reader == Reader::Viewer {
+                node["folderIndex"] = (offset + index as u32).into();
             }
             if is_folder {
                 super::posters::project_artwork(row, &mut node);
@@ -1282,6 +1211,7 @@ impl Libraries {
                     && let Some(proof) = sets.get(&child)
                 {
                     proof.cover(&mut node);
+                    folders.prove(child);
                 }
                 if let Some(&count) = counts.get(&child) {
                     node["itemCount"] = count.into();
@@ -1338,21 +1268,14 @@ impl Libraries {
             }
             entries.push(node);
         }
-        let incomplete = !missing.is_empty() || !unchecked.is_empty();
-        let pending_bytes = if reader == Reader::Viewer && incomplete {
-            let bytes = serde_json::to_vec(&(&missing, &unchecked))
+        let pending_bytes = if reader == Reader::Viewer && !music && !missing.is_empty() {
+            let bytes = serde_json::to_vec(&missing)
                 .map_err(|_| Failure::InvalidReply)?
                 .len();
             let retained: usize = self
                 .pending
                 .iter()
-                .filter(|(k, _)| {
-                    if retry {
-                        **k != page_key
-                    } else {
-                        offset != 0 || (k.0, k.1) != key
-                    }
-                })
+                .filter(|((r, p, _), _)| offset != 0 || (*r, *p) != key)
                 .map(|(_, page)| page.bytes)
                 .sum();
             if bytes + retained > discover::MAX_METADATA_BYTES {
@@ -1365,29 +1288,10 @@ impl Libraries {
         if self.folders.len() + grants.len() > MAX_FOLDERS {
             return Err(Failure::InvalidReply);
         }
-        if retry {
-            if music {
-                catalogue.append_retry(
-                    Shelf::Music(root, parent, reader, offset),
-                    entries.clone(),
-                    HashMap::new(),
-                    complete,
-                )?;
-            } else {
-                catalogue.append_retry(
-                    Shelf::Children(root, parent, offset),
-                    catalogue_rows,
-                    page_identities,
-                    true,
-                )?;
-                catalogue.append_retry(
-                    Shelf::Tracks(root, parent, offset),
-                    tracks,
-                    HashMap::new(),
-                    complete,
-                )?;
-            }
-        } else if music {
+        if songs {
+            entries.sort_by_key(track_order);
+        }
+        if music {
             // The songs of an album are one list, whoever reads them.
             let reader = if albums { reader } else { Reader::Viewer };
             catalogue.update(
@@ -1412,11 +1316,7 @@ impl Libraries {
             let listings = self.inside.entry(key).or_default();
             let listed = listings.entry(Listing::Read(reader, music)).or_default();
             let inside = grants.iter().map(|((_, child), _)| *child);
-            if retry {
-                listed.now.extend(inside);
-            } else {
-                listed.read(offset, end, next.is_none(), inside);
-            }
+            listed.read(offset, end, next.is_none(), inside);
         }
         for (key, grant) in grants {
             self.folders
@@ -1428,56 +1328,45 @@ impl Libraries {
                 })
                 .or_insert(grant);
         }
-        let next = if retry {
-            scope.next[reader as usize].map(|cursor| cursor.0)
+        let mut places = scope.next;
+        places[reader as usize] = next.map(|n| (n, music, sort));
+        let read = if !songs {
+            scope.songs
+        } else if offset == 0 {
+            end
         } else {
-            let mut places = scope.next;
-            places[reader as usize] = next.map(|n| (n, music, sort));
-            let read = if !songs {
-                scope.songs
-            } else if offset == 0 {
-                end
-            } else {
-                end.max(scope.songs)
-            };
-            self.folders.insert(
-                key,
-                Folder {
-                    next: places,
-                    songs: read,
-                    ..scope
-                },
-            );
-            next
+            end.max(scope.songs)
         };
+        self.folders.insert(
+            key,
+            Folder {
+                next: places,
+                songs: read,
+                ..scope
+            },
+        );
         let mut reply =
             json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
         describe_missing(&mut reply, missing.len());
-        if !unchecked.is_empty() && missing.is_empty() {
-            reply["missing"] = Failure::AncestryRefused.message().into();
+        if !unchecked.is_empty() {
+            reply["missing"] =
+                "Some items could not be checked. Reload this folder to try again.".into();
+            reply["reloadFolder"] = true.into();
         }
-        if reader == Reader::Viewer {
-            if retry {
-                self.pending.remove(&page_key);
-            } else if offset == 0 {
+        if reader == Reader::Viewer && !music {
+            if offset == 0 {
                 self.pending.retain(|&(r, p, _), _| (r, p) != key);
             }
-            if incomplete {
+            if !missing.is_empty() {
                 self.pending.insert(
                     (root, parent, offset),
-                    PendingPage {
-                        music,
-                        complete,
-                        unchecked,
+                    PendingSets {
                         sort,
                         nodes: missing,
                         bytes: pending_bytes,
                     },
                 );
             }
-        }
-        if retry {
-            return Ok(reply);
         }
         if scope.gathered && !music {
             reply["filterLocally"] = true.into();

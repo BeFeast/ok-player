@@ -1631,7 +1631,7 @@ fn flattened_library_keeps_proven_neighbours_of_refused_titles() {
 }
 
 #[test]
-fn retry_adds_only_missing_films_without_replacing_later_pages() {
+fn reload_restarts_the_partial_film_list_at_the_first_page() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
     fake.world.folders.lock().unwrap().clear();
@@ -1655,27 +1655,17 @@ fn retry_adds_only_missing_films_without_replacing_later_pages() {
     let second = request(&mut client, list.clone());
     assert_eq!(second["nextOffset"], 72);
     list["offset"] = 0.into();
-    list["retry"] = true.into();
-    let still_missing = request(&mut client, list.clone());
-    assert!(still_missing["missing"].is_string(), "{still_missing}");
-    assert_eq!(still_missing["entries"], json!([]));
+    assert_eq!(first["reloadFolder"], true);
     fake.world.films.lock().unwrap()[2]["AncestorFailure"] = Value::Null;
-    let retry = request(&mut client, list.clone());
-    assert_eq!(ids(&retry["entries"]), [0x702], "{retry}");
-    assert_eq!(retry["entries"][0]["folderIndex"], 2);
-    assert_eq!(retry["nextOffset"], 72);
+    let retry = request(&mut client, list);
+    assert_eq!(ids(&retry["entries"]), (0x700..0x724).collect::<Vec<_>>());
+    assert_eq!(retry["nextOffset"], 36);
     assert!(retry["missing"].is_null());
-    for n in [0x700, 0x702, 0x730] {
-        assert!(has_cover(&mut client, n));
-    }
-    assert!(request(&mut client, list.clone())["error"].is_string());
-    list["retry"] = false.into();
-    list["offset"] = 72.into();
-    assert_eq!(ids(&request(&mut client, list)["entries"]).len(), 3);
+    assert!(has_cover(&mut client, 0x702));
 }
 
 #[test]
-fn retry_recovers_only_the_missing_music_album() {
+fn reload_recovers_the_missing_music_album() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
     // Siblings share an ancestry proof. Give each album its own storage folder.
@@ -1687,16 +1677,16 @@ fn retry_recovers_only_the_missing_music_album() {
         .collect();
     let mut client = fake.client(&dir);
     settled(&mut client);
-    let mut list =
+    let list =
         json!({"action":"children","root":hex(0xa3),"parent":hex(0xa3),"offset":0,"music":true});
     let page = request(&mut client, list.clone());
     assert_eq!(ids(&page["entries"]), [0x600], "{page}");
     assert!(page["missing"].is_string());
     fake.world.folders.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
-    list["retry"] = true.into();
+    assert_eq!(page["reloadFolder"], true);
     let retry = request(&mut client, list);
-    assert_eq!(ids(&retry["entries"]), [0x601], "{retry}");
-    assert_eq!(retry["entries"][0]["folderIndex"], 1);
+    assert_eq!(ids(&retry["entries"]), [0x600, 0x601], "{retry}");
+    assert!(retry["entries"][0]["folderIndex"].is_null());
     assert!(retry["missing"].is_null());
 }
 
@@ -1752,7 +1742,7 @@ fn collection_uses_a_visible_movie_without_granting_the_movie() {
 }
 
 #[test]
-fn retry_inserts_a_track_in_disc_order_even_when_the_server_does_not_sort() {
+fn reload_keeps_disc_order_even_when_the_server_does_not_sort() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
     let album = 0x600;
@@ -1780,13 +1770,14 @@ fn retry_inserts_a_track_in_disc_order_even_when_the_server_does_not_sort() {
     assert_eq!(page["entries"].as_array().unwrap().len(), 2, "{page}");
     assert_eq!(page["entries"][0]["id"], hex(0x702));
     assert_eq!(page["entries"][1]["id"], hex(0x700));
-    assert_eq!(page["entries"][0]["folderIndex"], 0);
-    assert_eq!(page["entries"][1]["folderIndex"], 2);
+    assert!(page["entries"][0]["folderIndex"].is_null());
     fake.world.films.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
-    list["retry"] = true.into();
+    assert_eq!(page["reloadFolder"], true);
     let retry = request(&mut client, list);
-    assert_eq!(ids(&retry["entries"]), [0x701], "{retry}");
-    assert_eq!(retry["entries"][0]["folderIndex"], 1);
+    assert_eq!(retry["entries"][0]["id"], hex(0x702));
+    assert_eq!(retry["entries"][1]["id"], hex(0x701));
+    assert_eq!(retry["entries"][2]["id"], hex(0x700));
+    assert!(retry["entries"][0]["folderIndex"].is_null());
 }
 
 fn unavailable_library(fake: &Fake, count: u128, same_parent: bool) {
@@ -1883,4 +1874,27 @@ fn unavailable_library_has_one_deadline_for_all_ancestor_requests() {
         36
     );
     assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x700))), 1);
+}
+
+#[test]
+fn unavailable_library_checks_playlist_members_instead_of_the_virtual_container() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let mut films = vec![
+        json!({"Id":hex(0x500),"Name":"Playlist","Type":"Playlist","ParentId":hex(FILMS_DISK),"AncestorFailure":500}),
+        film(0x501, DEEP),
+        film(0x502, TRIPS),
+    ];
+    for row in &mut films[1..] {
+        row["InSet"] = hex(0x500).into();
+    }
+    *fake.world.films.lock().unwrap() = films;
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    assert!(ids(&request(&mut client, first_page())["entries"]).contains(&0x500));
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x500))), 0);
+    let mut list = first_page();
+    list["parent"] = hex(0x500).into();
+    let page = request(&mut client, list);
+    assert_eq!(ids(&page["entries"]), [0x502], "{page}");
 }
