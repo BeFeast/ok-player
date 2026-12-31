@@ -234,25 +234,31 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
     }
 }
 
-/// Index of the line that should be highlighted at `position_seconds`: the last line whose
-/// timestamp is ≤ the position. Returns `None` before the first line (or for an empty list).
+// An absolute+exact seek can land one audio sample early (22.7 µs at 44.1 kHz).
+const HIGHLIGHT_TOLERANCE_SECONDS: f64 = 0.001;
+
+/// Index of the last line whose timestamp is at most 1 ms ahead of the position.
+/// Returns `None` before that window, for negative positions, or for an empty list.
 /// Assumes `lines` is ascending by time (as [`parse`] produces for a synced sheet). Pure and
 /// allocation-free so it can run on every `time-pos` tick.
 pub fn active_index(lines: &[LrcLine], position_seconds: f64) -> Option<usize> {
+    if position_seconds < 0.0 {
+        return None;
+    }
     lines
-        .partition_point(|line| line.time_seconds <= position_seconds)
+        .partition_point(|line| line.time_seconds <= position_seconds + HIGHLIGHT_TOLERANCE_SECONDS)
         .checked_sub(1)
 }
 
 /// Index of the active word at `position_seconds` within a line's enhanced word timings: the last
-/// word whose timestamp is ≤ the position. Returns `None` when `words` is empty, `position_seconds`
-/// is not finite, or playback has not reached the first word yet.
+/// word whose timestamp is at most 1 ms ahead of the position. Returns `None` for
+/// negative or non-finite positions, or before the first word's window.
 pub fn active_word_index(words: &[LrcWord], position_seconds: f64) -> Option<usize> {
-    if words.is_empty() || !position_seconds.is_finite() {
+    if !position_seconds.is_finite() || position_seconds < 0.0 {
         return None;
     }
     words
-        .partition_point(|word| word.time_seconds <= position_seconds)
+        .partition_point(|word| word.time_seconds <= position_seconds + HIGHLIGHT_TOLERANCE_SECONDS)
         .checked_sub(1)
 }
 
@@ -283,9 +289,22 @@ pub fn two_line_loop_bounds(
 /// Stage alone uses the first sung word as a possible earlier seek target.
 #[must_use]
 pub fn stage_index(lines: &[LrcLine], position_seconds: f64) -> Option<usize> {
-    lines
-        .partition_point(|line| line.stage_time_seconds <= position_seconds)
-        .checked_sub(1)
+    if position_seconds < 0.0 {
+        return None;
+    }
+    let next = lines.partition_point(|line| line.stage_time_seconds <= position_seconds);
+    let current = next.checked_sub(1);
+    // A shifted Stage start can be only 1 ms after the previous one.
+    // Keep the previous line reachable at its own seek point.
+    if let Some(line) = lines.get(next) {
+        let lead = line.stage_time_seconds - position_seconds;
+        if lead <= HIGHLIGHT_TOLERANCE_SECONDS
+            && current.is_none_or(|index| lead < position_seconds - lines[index].stage_time_seconds)
+        {
+            return Some(next);
+        }
+    }
+    current
 }
 
 /// Project the current highlight and imminent transitions for a synced sheet. A short,
@@ -307,7 +326,9 @@ pub fn stage_cues(document: &LrcDocument, position_seconds: f64) -> Vec<StageCue
         let word = line_index.and_then(|i| {
             let line = &lines[i];
             let time = |marker: &WordMarker| (marker.time_seconds + line.marker_shift).max(0.0);
-            let end = line.markers.partition_point(|marker| time(marker) <= at);
+            let end = line
+                .markers
+                .partition_point(|marker| time(marker) <= at + HIGHLIGHT_TOLERANCE_SECONDS);
             if let Some(marker) = line.markers.get(end) {
                 next = next.min(time(marker));
             }
@@ -773,6 +794,8 @@ mod tests {
         assert_seconds(doc.lines[0].time_seconds, 1.3);
         assert_seconds(doc.lines[0].stage_time_seconds, 1.0);
         assert_eq!(stage_index(&doc.lines, 3.0), Some(1));
+        let just_before_stage_start = doc.lines[2].stage_time_seconds - 1.0 / 44_100.0;
+        assert_eq!(stage_index(&doc.lines, just_before_stage_start), Some(2));
         assert_eq!(stage_index(&doc.lines, 3.05), Some(2));
         assert_eq!(active_index(&doc.lines, 3.05), Some(1));
         assert_seconds(doc.lines[3].stage_time_seconds, 9.0);
@@ -870,6 +893,57 @@ mod tests {
         for (position, expected) in cases {
             assert_eq!(active_index(&sheet(), position), expected, "at {position}");
         }
+    }
+
+    #[test]
+    fn active_index_tolerates_one_sample_of_seek_rounding_on_all_18_lines() {
+        let lrc: String = (1..=18)
+            .map(|second| format!("[00:{second:02}]Line {second}\n"))
+            .collect();
+        let lines = parse(Some(&lrc)).lines;
+        assert_eq!(lines.len(), 18);
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(
+                active_index(&lines, line.time_seconds - 1.0 / 44_100.0),
+                Some(index)
+            );
+            assert_eq!(
+                active_index(&lines, line.time_seconds - 0.002),
+                index.checked_sub(1)
+            );
+        }
+    }
+
+    #[test]
+    fn active_index_selects_the_last_eligible_line_for_close_or_equal_times() {
+        let mut lines = parse(Some("[00:01]First\n[00:02]Second\n[00:03]Third")).lines;
+        lines[1].time_seconds = 1.0005;
+        lines[2].time_seconds = lines[1].time_seconds;
+        assert_eq!(active_index(&lines, 1.0), Some(2));
+    }
+
+    #[test]
+    fn active_lyrics_stay_inactive_at_negative_positions() {
+        let doc = parse(Some("[00:00]<00:00>First <00:01>word"));
+        assert_eq!(active_index(&doc.lines, -0.0005), None);
+        assert_eq!(active_word_index(&doc.lines[0].words, -0.0005), None);
+        assert_eq!(stage_index(&doc.lines, -0.0005), None);
+    }
+
+    #[test]
+    fn first_karaoke_word_tolerates_one_sample_of_seek_rounding() {
+        let doc = parse(Some("[00:01]<00:01>First <00:02>word"));
+        let position = 1.0 - 1.0 / 44_100.0;
+        assert_eq!(active_word_index(&doc.lines[0].words, position), Some(0));
+        let cues = stage_cues(&doc, position);
+        assert_eq!(cues[0].line_index, Some(0));
+        assert_eq!(
+            cues[0].word,
+            Some(WordRange {
+                location: 0,
+                length: 5
+            })
+        );
     }
 
     #[test]
