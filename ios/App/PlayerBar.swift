@@ -4,7 +4,7 @@ import SwiftUI
 /// The bar above the tabs: what plays, and the button that leads to the choice of players.
 struct PlayerBar: View {
     @Environment(AppModel.self) private var model
-    /// Not on Home, which has the choice itself.
+    /// Not on the first page of Home, which has the choice itself.
     var namesPlayer = true
 
     private var playing: (NowPlayingItem, PlayerState)? {
