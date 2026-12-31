@@ -893,6 +893,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_jellyfin_sign_out_returns_the_local_rows_and_place() {
+        let profile = tempfile::tempdir().unwrap();
+        let shell = Shell::start(profile.path(), json!({"explicit":true}));
+        let mut list = queue(profile.path());
+        let local = list["items"].clone();
+        list["items"][1] = json!(waiting_row("a"));
+        list["items"][3] = json!(FILM);
+        let held = shell.ask(json!({"op":"hold","queue":list,"position":35.0}));
+        assert_eq!(held["heldLocal"], true);
+        shell.ask(json!({"op":"setPrivate","private":true}));
+        shell.ask(json!({"op":"signOut"}));
+        let back = shell.ask(json!({"op":"setPrivate","private":false}));
+        assert_eq!(back["queue"]["items"], json!([local[0], local[2]]));
+        assert_eq!(back["queue"]["index"], 1);
+        assert_eq!(back["queue"]["order"], json!([1, 0]));
+        assert_eq!(back["position"], 35.0);
+        assert_eq!(back["continuesLocal"], true);
+    }
+
     const FILM: &str = "okpjellyfin://1/Jellyfin.mkv";
 
     #[test]

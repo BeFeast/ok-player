@@ -676,6 +676,56 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, player.Answered(["okpjellyfin://2/fresh"], back.Playlist)!.Start);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Private_Jellyfin_eof_returns_at_the_public_place_with_a_fresh_grant(bool lastRow)
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        LeaveInJellyfin();
+        using var player = Start();
+        var waiting = Taken(player)!.Playlist;
+        Assert.Single(player.JellyfinRows(waiting, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], waiting));
+        player.Cancel();
+        var list = new Playlist(lastRow ? [_files[0], stream] : [stream, _files[0]], stream, sort: false);
+        Assert.True(player.HoldLocal(new FrontQueue(list, stream, 35, AutoAdvance: lastRow), resume: false));
+        player.PrivateChanged(true);
+
+        player.NaturalEnd(stream, MediaLane.Video);
+        Assert.True(player.ReturnsLocal);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.False(back.ContinuesLocal);
+        Assert.True(back.Waits);
+        Assert.Equal(list.CurrentIndex, back.Playlist.CurrentIndex);
+        Assert.Equal(lastRow, back.AutoAdvance);
+        Assert.NotEqual(stream, back.Playlist.Current);
+        Assert.Single(player.JellyfinRows(back.Playlist, new string('a', 64), []));
+        Assert.Equal(35.0, player.Answered(["okpjellyfin://2/fresh"], back.Playlist)!.Start);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_Jellyfin_sign_out_preserves_the_local_queue(bool displaced)
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        using var player = Start();
+        var list = Playlist.Restore([_files[0], stream, _files[1], _files[2]], 2, [2, 1, 3, 0], RepeatMode.All);
+        Assert.True(player.HoldLocal(Playing(list), resume: false));
+        player.PrivateChanged(true);
+        if (displaced)
+            player.Cancel();
+
+        player.JellyfinSignedOut(new MediaLanes(), path => path, _ => false);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.Equal(_files, back.Playlist.Items);
+        Assert.Equal(new[] { 1, 2, 0 }, back.Playlist.ShuffledOrder);
+        Assert.Equal(1, back.Playlist.CurrentIndex);
+        Assert.Equal(77.5, back.Position);
+        Assert.Equal(!displaced, back.ContinuesLocal);
+    }
+
     [Fact]
     public void A_queue_that_still_waits_is_kept_again_also_over_a_private_session()
     {
