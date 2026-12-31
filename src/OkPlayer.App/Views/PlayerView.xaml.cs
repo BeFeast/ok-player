@@ -1753,10 +1753,11 @@ public sealed partial class PlayerView : UserControl
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
+        CloseForPrivateSwitch(PrivateModeToggle.IsChecked);
         _history.Private = _filmTracks.Private = PrivateModeToggle.IsChecked;
         MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
-        _queueReturn.PrivateChanged(_history.Private);
+        var returning = _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
         if (_history.Private) // what only waited is put away as it was, and comes back so
@@ -1772,6 +1773,8 @@ public sealed partial class PlayerView : UserControl
         YouTubeSignInPrivateChanged();
         PlaylistsPrivateChanged();
         _library?.SetPrivate(_history.Private);
+        if (returning is not null)
+            ShowSavedQueue(returning, fromPrivate: true);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 

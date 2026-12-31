@@ -46,16 +46,42 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _queueTimer.Start();
     }
 
-    private void ShowSavedQueue(ResumedQueue queue)
+    private bool _privateOverLocal;
+
+    private void CloseForPrivateSwitch(bool entering)
+    {
+        if (entering)
+        {
+            _privateOverLocal = MediaActive && _currentPath is not null && !_history.IsFromPrivate(_currentPath)
+                && _queueResume.HoldLocal(new FrontQueue(_playlist, _currentPath,
+                    _history.KeptPlace ?? ((IQueueReturnPlayer)this).Place ?? _resume.Remembered, _autoAdvance, _lanes.Active),
+                    App.Settings.Current.ResumePlayback);
+        }
+        if (!_privateOverLocal)
+            return;
+        // Stop pending choices as well, before changing who owns the next open.
+        Choose();
+        _queueReturn.Leave(parks: false);
+        if (_currentPath is not null || MediaActive)
+            Unload();
+        if (!entering)
+        {
+            _privateOverLocal = false;
+            _lanes.DropGuest();
+        }
+    }
+
+    private void ShowSavedQueue(ResumedQueue queue, bool fromPrivate = false)
     {
         if (queue.Playlist.Current is not { } current || MediaActive || _history.Private
-            || !App.Settings.Current.ResumePlayback)
+            || (!fromPrivate && !App.Settings.Current.ResumePlayback))
             return;
         if (queue.Waits)
         {
             ShowWaitingQueue(queue, current);
             return;
         }
+        _awaitingPlay = false; // OpenMedia would end a previous restore pause
         Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
         OpenMedia(current, fromStart: true, queue.Lane); // from the place in the queue, not the one in History
         if (_currentPath != current)

@@ -1201,15 +1201,19 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
 
 /// Switch the private session. Returns whether it is on now.
 pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
-    let mut state = state.borrow_mut();
-    let enabled = !state.private_session;
-    set_private_session(&mut state, enabled);
+    let enabled = !state.borrow().private_session;
+    crate::queue_resume::close_for_private_switch(state, enabled);
+    set_private_session(&mut state.borrow_mut(), enabled);
+    set_replay_cache_private_session(state, enabled);
     if enabled {
+        let mut state = state.borrow_mut();
         // The place of a video that waited is not History's.
         if !crate::queue_resume::page_opening(&state) {
             state.pending_resume = None;
         }
         state.pending_preferences = None;
+    } else {
+        crate::queue_resume::reopen_after_private(state);
     }
     enabled
 }
@@ -1217,7 +1221,6 @@ pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
 pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let enabled = switch_private_session(state);
 
-    set_replay_cache_private_session(state, enabled);
     if !enabled {
         let library = state.borrow().library.upgrade();
         if let Some(library) = library {

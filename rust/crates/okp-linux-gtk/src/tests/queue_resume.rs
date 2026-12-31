@@ -180,6 +180,48 @@ impl Folder {
 }
 
 #[test]
+fn private_local_queue_cleared_in_history_does_not_return() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.private(true);
+    assert!(folder.document().exists());
+    crate::playback::clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    assert!(!folder.document().exists());
+    run.private(false);
+    run.stays_empty();
+    run.stop();
+    assert!(!folder.document().exists());
+}
+
+#[test]
+fn private_local_queue_returns_paused_after_guest_replacement() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    seek_absolute(&run.state, 35.0);
+    run.until("public position", |run| run.position() > 35.0);
+    let public = run.items();
+    run.private(true);
+    assert!(run.items().is_empty());
+    assert!(folder.document().exists());
+    assert!(play_list(&run.state, vec![folder.item(3), folder.item(4)]));
+    run.until_loaded();
+    run.private(false);
+    run.until_loaded();
+    assert_eq!(run.items(), public);
+    assert_eq!(run.index(), Some(1));
+    run.until("paused at the public position", |run| {
+        run.playback().paused && (34.5..40.0).contains(&run.position())
+    });
+    assert!(!folder.document().exists());
+    assert!(!run.state.borrow().playlist.is_private());
+    run.stop();
+    let next = folder.start();
+    next.until_loaded();
+    assert_eq!(next.items(), public);
+    assert_eq!(next.index(), Some(1));
+}
+
+#[test]
 fn a_new_start_brings_back_the_edited_queue_paused_and_play_goes_on_from_there() {
     let folder = Folder::new();
     let run = folder.start();
@@ -2322,21 +2364,30 @@ fn what_follows_in_a_queue_that_a_private_session_played_is_told_to_nobody() {
         let rows = [0, 1, 2, 3].map(|index| folder.item(index)).to_vec();
         assert!(play_list(&run.state, rows));
         run.until_loaded();
-        // A public queue that was in front when the session began is no longer one either.
+        // An active public queue closes before the switch and returns unchanged.
         run.session(!chosen_in_private);
         run.session(false);
-        if chosen_in_private {
-            run.is_told_to_nobody();
+        let check = |run: &Run| {
+            if chosen_in_private {
+                run.is_told_to_nobody();
+            } else {
+                run.is_public();
+            }
+        };
+        run.until_loaded();
+        if !chosen_in_private {
+            set_playback_paused(&run.state, false);
         }
+        check(&run);
         assert!(navigate_playlist(&run.state, 1));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
         assert!(advance_playlist_on_eof(&run.state));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
         assert!(jump_playlist_index(&run.state, 3));
         run.until_loaded();
-        run.is_told_to_nobody();
+        check(&run);
 
         assert!(play_list(&run.state, vec![folder.item(1), folder.item(2)]));
         run.until_loaded();
@@ -2800,6 +2851,9 @@ fn a_folder_that_a_private_session_chose_and_the_viewer_gave_up_leaves_no_mark_b
         assert!(play_list(&run.state, vec![folder.item(0)]));
         run.until_loaded();
         run.private(true);
+        // Play Next requires media. The public video is now closed and out of sight.
+        assert!(play_list(&run.state, vec![folder.item(1)]));
+        run.until_loaded();
         choose(&run, &films);
         // Behind the folder, as it is still being read.
         assert_eq!(
@@ -2808,6 +2862,8 @@ fn a_folder_that_a_private_session_chose_and_the_viewer_gave_up_leaves_no_mark_b
         );
         assert!(run.state.borrow().playlist.is_opening());
         run.private(false);
+        assert!(!run.state.borrow().playlist.is_opening());
+        assert_eq!(run.items(), vec![folder.item(0)]);
 
         instead(&run, &folder, &films);
         run.until_loaded();

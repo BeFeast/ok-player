@@ -44,7 +44,7 @@ public sealed record FrontQueue(
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
 /// (<c>okp_core::queue_handoff</c>); this passes it the shell's queue and knows whether that queue may come back.
 /// Without a usable core nothing is kept and nothing comes back. Call it from one thread. Only
-/// <see cref="Finish"/> waits.
+/// <see cref="Finish"/> and <see cref="HoldLocal"/> wait.
 /// </summary>
 /// <param name="configDirectory">The absolute directory of the settings and the history.</param>
 /// <param name="log">Told once why the core cannot be used.</param>
@@ -184,7 +184,12 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>The saved queue, once, when it has been read and the player is ready.</summary>
     public ResumedQueue? Take()
     {
-        if (!Reading || Ask(new TakeResumedQueue()) is not { Queue: { } queue } reply)
+        return Reading ? Restore(Ask(new TakeResumedQueue())) : null;
+    }
+
+    private ResumedQueue? Restore(QueueResumeReply? reply)
+    {
+        if (reply?.Queue is not { } queue)
             return null;
         (_withheld, _guest) = (false, false);
         return new ResumedQueue(
@@ -308,16 +313,32 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _guest |= switches != PrivateSwitches;
     }
 
+    /// <summary>Freeze a public video before closing it. Only an acknowledged copy allows the shell
+    /// to unload the original, including when an older core is installed.</summary>
+    public bool HoldLocal(FrontQueue front, bool resume)
+    {
+        if (_private || _guest || _withheld || _across || PutAway is not null
+            || front.Lane != MediaLane.Video || front.Source is not { } path
+            || path.Contains("://", StringComparison.Ordinal) || Document(front) is not { } queue)
+            return false;
+        double? position = front.Position is { } at && double.IsFinite(at) ? at : null;
+        return Ask(new HoldQueue(queue, position, resume))?.HeldLocal == true;
+    }
+
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
     /// <param name="waiting">When it begins, a copy of the queue that only waits, in front or under a song. Nothing of it was
     /// played: it is put away whole.</param>
-    public void PrivateChanged(bool privateSession, ParkedLane? waiting = null)
+    public ResumedQueue? PrivateChanged(bool privateSession, ParkedLane? waiting = null)
     {
         PrivateSwitches++;
         if (privateSession)
             Hold(waiting);
         (_private, _withheld, _guest) = (privateSession, true, true);
-        Ask(new SetQueuePrivate(privateSession));
+        var reply = Ask(new SetQueuePrivate(privateSession));
+        if (privateSession || reply?.Queue is null)
+            return null;
+        (_holds, _across) = (false, false);
+        return Restore(reply);
     }
 
     /// <summary>The viewer cleared History.</summary>
@@ -509,7 +530,8 @@ internal sealed record PagePlays : QueueResumeRequest;
 
 internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
 
-internal sealed record HoldQueue : QueueResumeRequest;
+internal sealed record HoldQueue(QueueDocument? Queue = null, double? Position = null, bool Resume = false)
+    : QueueResumeRequest;
 
 internal sealed record GiveQueueBack(string Row, double Position, bool Parked) : QueueResumeRequest;
 
@@ -537,7 +559,7 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
     IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
-    bool WaitsForPlay = false);
+    bool WaitsForPlay = false, bool HeldLocal = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

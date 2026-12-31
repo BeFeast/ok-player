@@ -64,6 +64,43 @@ public sealed class QueueResumeTests : IDisposable
         return null;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_private_replacement_returns_the_public_queue_even_without_disk_resume(bool resume)
+    {
+        using var player = Start(resume: resume);
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume));
+        Assert.Equal(resume, Saved);
+        player.Cancel();
+        player.PrivateChanged(true);
+        player.QueueOpened(privateSession: true);
+        var guest = new Playlist([_files[2]], _files[2], sort: false);
+        Assert.False(player.HoldLocal(Playing(guest), resume));
+        player.Cancel();
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.Equal(original.Items, back.Playlist.Items);
+        Assert.Equal(1, back.Playlist.CurrentIndex);
+        Assert.Equal(77.5, back.Position);
+        Assert.False(player.Guest);
+        Assert.False(player.Withheld);
+        Assert.False(Saved);
+    }
+
+    [Fact]
+    public void Clear_history_in_private_drops_the_public_copy_and_checkpoint()
+    {
+        using var player = Start();
+        Assert.True(player.HoldLocal(Playing(Queue()), resume: true));
+        player.PrivateChanged(true);
+        Assert.True(Saved);
+        player.HistoryCleared();
+        Assert.False(Saved);
+        Assert.Null(player.PrivateChanged(false));
+    }
+
     [Fact]
     public void The_next_start_has_the_same_queue_entry_order_and_place_once()
     {

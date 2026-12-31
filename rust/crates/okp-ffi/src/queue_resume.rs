@@ -104,7 +104,12 @@ enum Request {
     PagePlays,
     SetAside,
     DiscardKept,
-    Hold,
+    Hold {
+        queue: Option<Queue>,
+        position: Option<f64>,
+        #[serde(default)]
+        resume: bool,
+    },
     GiveBack {
         row: String,
         position: f64,
@@ -146,6 +151,8 @@ enum Request {
 
 #[derive(Default, Serialize)]
 struct Reply {
+    #[serde(rename = "heldLocal", skip_serializing_if = "std::ops::Not::not")]
+    held_local: bool,
     queue: Option<Queue>,
     position: f64,
     /// A saved queue may still come back.
@@ -219,7 +226,26 @@ impl State {
             Request::PagePlays => shell.page_plays(),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
-            Request::Hold => shell.hold(),
+            Request::Hold {
+                queue,
+                position,
+                resume,
+            } => {
+                if let Some(queue) = queue {
+                    let lane = queue.lane;
+                    let list = queue.into_list();
+                    reply.held_local = shell.hold_local(&FrontQueue {
+                        playlist: Some(&list),
+                        lane,
+                        source: list.current(),
+                        position,
+                        private_session: false,
+                        resume_enabled: resume,
+                    });
+                } else {
+                    shell.hold();
+                }
+            }
             Request::GiveBack {
                 row,
                 position,
@@ -227,7 +253,13 @@ impl State {
             } => shell.give_back(item(row), position, parked),
             Request::LetGo => shell.let_go(),
             Request::DiscardHeld => shell.discard_held(),
-            Request::SetPrivate { private } => shell.set_private(private),
+            Request::SetPrivate { private } => {
+                shell.set_private(private);
+                if let Some(queue) = shell.take_public_local() {
+                    reply.position = queue.position;
+                    reply.queue = restored(queue).map(|(queue, _)| queue);
+                }
+            }
             Request::Restoring { row, position } => shell.restoring(item(row), position),
             Request::Rows {
                 queue,
@@ -369,9 +401,11 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `discardUnread`: History was cleared or something was removed from it.
 /// - `discardKept`: the same, and the queue that waits for its account holds it.
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
-///   back, and what waits stays on disk.
+///   back, and what waits stays on disk. On exit the reply may carry a local queue to reopen paused.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   and until `giveBack` neither `leaves` nor `pagePlays` drops the document.
+///   or supplies an active local `queue`, `position` and `resume` for a bounded checkpoint.
+///   With `heldLocal` the shell closes the source on both switches. For a waiting queue,
+///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
 ///   was: that item waits, `parked` under a song or in front.
 /// - `letGo`: instead, something else was opened outside of a private session.
@@ -382,9 +416,9 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   not loaded yet.
 /// - `finish`: wait for that thread, at most until the grace period is over.
 ///
-/// Only `finish` waits, so the other steps may run on the UI thread. The reply is
+/// Only `finish` and a local checkpoint wait, so the other steps may run on the UI thread. The reply is
 /// `{"queue", "position", "reading", "waits"}`: `queue` is null except after a
-/// successful `take`, and `reading` says that asking again is worth it. A queue is
+/// successful `take` or return from private playback, and `reading` says that asking again is worth it. A queue is
 /// `items` (paths or addresses), `index`, `repeat` (`off`, `one`, `all`),
 /// `autoAdvance`, `order` (the play order when shuffled, otherwise empty) and, only
 /// when it is `music`, `lane`. A row that waits for its account is an
@@ -521,6 +555,46 @@ mod tests {
         Shell::start(profile, json!({"explicit": true})).quit(&queue, json!({}));
         assert!(saved(profile));
         queue
+    }
+
+    #[test]
+    fn private_local_queue_returns_or_recovers_only_the_public_occurrence() {
+        for crash in [false, true] {
+            let profile = tempfile::tempdir().unwrap();
+            let public = queue(profile.path());
+            let shell = Shell::start(profile.path(), json!({}));
+            shell.ask(json!({"op":"hold", "queue": public, "position":42.5, "resume":true}));
+            shell.ask(json!({"op":"setPrivate", "private":true}));
+            shell.ask(json!({"op":"leaves"}));
+            shell.ask(json!({"op":"replaces"}));
+            let mut guest = public.clone();
+            guest["index"] = json!(1);
+            shell.ask(json!({"op":"hold", "queue":guest, "position":99.0, "resume":true}));
+            let reply = if crash {
+                drop(shell);
+                Shell::start(profile.path(), json!({})).taken()
+            } else {
+                shell.ask(json!({"op":"setPrivate", "private":false}))
+            };
+            assert_eq!(reply["queue"], public);
+            assert_eq!(reply["position"], 42.5);
+            assert_eq!(reply["waits"], false);
+            assert!(!saved(profile.path()));
+        }
+    }
+
+    #[test]
+    fn private_local_queue_checkpoint_is_removed_with_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let shell = Shell::start(profile.path(), json!({}));
+        shell.ask(
+            json!({"op":"hold", "queue":queue(profile.path()), "position":42.5, "resume":true}),
+        );
+        shell.ask(json!({"op":"setPrivate", "private":true}));
+        assert!(saved(profile.path()));
+        shell.ask(json!({"op":"discardHeld"}));
+        assert!(!saved(profile.path()));
+        assert!(shell.ask(json!({"op":"setPrivate", "private":false}))["queue"].is_null());
     }
 
     #[test]

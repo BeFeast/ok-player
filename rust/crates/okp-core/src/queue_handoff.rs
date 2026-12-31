@@ -39,6 +39,10 @@
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).
 //!
+//! **An active local video** closes at both switches. [`ShellQueueResume::hold_local`]
+//! keeps a public snapshot and, when enabled, a checkpoint for the next launch.
+//! [`ShellQueueResume::take_public_local`] returns that snapshot once for a paused open.
+//!
 //! **A saved queue that nobody has seen yet** is a document in [`ShellQueueResume::unshown`], and
 //! nothing else says so. [`Unshown`] has the rule.
 //!
@@ -161,6 +165,9 @@ pub struct ShellQueueResume {
     /// It is, and a private session has put its queue away: only [`Self::let_go`] and
     /// [`Self::discard_held`] drop it.
     held: bool,
+    // Independent of the guest playlist, even when both point at the same file.
+    public_local: Option<ResumeQueue>,
+    checkpoint: Option<Unshown>,
     /// The YouTube page that came back and has not played yet.
     page: Option<PlaylistItem>,
     /// The shell opens it now, which cancels nothing: it may fail.
@@ -285,6 +292,96 @@ impl ShellQueueResume {
         self.held |= std::mem::take(&mut self.kept) | std::mem::take(&mut self.aside);
     }
 
+    /// Before the shell closes an active public video, freeze its queue. The in-memory
+    /// return works even with resume disabled or a disk that does not answer.
+    pub fn hold_local(&mut self, front: &FrontQueue<'_>) -> bool {
+        let Some(source @ PlaylistItem::Local(_)) = front.source else {
+            return false;
+        };
+        if self.private_session
+            || front.private_session
+            || self.has_quit
+            || self.public_local.is_some()
+            || self.held
+            || self.kept
+            || self.aside
+            || front.lane != MediaLane::Video
+            || self.is_private_place(source)
+        {
+            return false;
+        }
+        let Some(queue) = self.capture(&FrontQueue {
+            resume_enabled: true,
+            position: front
+                .position
+                .or_else(|| self.place_of(source))
+                .or(Some(0.0)),
+            ..*front
+        }) else {
+            return false;
+        };
+        if front.resume_enabled
+            && self.pending.is_none()
+            && self.unshown.is_empty()
+            && let Some(profile) = self.profile.as_deref()
+        {
+            match Self::checkpoint(profile, &queue) {
+                Ok(document) => self.checkpoint = document,
+                Err(error) => eprintln!("Could not checkpoint the queue: {}", error.kind()),
+            }
+        }
+        self.public_local = Some(queue);
+        true
+    }
+
+    // Only the caller publishes. A worker that finishes after the timeout drops its
+    // prepared file and cannot undo a return or a Clear History.
+    fn checkpoint(profile: &Path, queue: &ResumeQueue) -> std::io::Result<Option<Unshown>> {
+        let slot = queue.slot();
+        let folder = profile.to_owned();
+        let copy = queue.clone();
+        let grace = Duration::from_millis(1500);
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new()
+            .name("queue-checkpoint".into())
+            .spawn(move || {
+                let _ = send.send(queue_resume::prepare_within(
+                    &folder,
+                    slot,
+                    &copy,
+                    grace / 2,
+                ));
+            })?;
+        let prepared = receive
+            .recv_timeout(grace)
+            .map_err(std::io::Error::other)??;
+        prepared.commit()?;
+        Ok(queue_resume::at_its_place(profile, slot))
+    }
+
+    /// The shell must retire guest playback before reopening the public row paused.
+    #[must_use]
+    pub fn has_public_local(&self) -> bool {
+        self.public_local.is_some()
+    }
+
+    /// Consume only this switch's checkpoint, never another player's replacement.
+    pub fn take_public_local(&mut self) -> Option<ResumeQueue> {
+        if self.private_session || self.has_quit {
+            return None;
+        }
+        self.drop_checkpoint();
+        self.public_local.take()
+    }
+
+    fn drop_checkpoint(&mut self) {
+        if let Some(document) = self.checkpoint.take()
+            && Self::refuses(&document, 0)
+        {
+            self.doomed.push(document);
+        }
+    }
+
     /// Whether a document is held that [`Self::give_back`] has not taken back.
     #[must_use]
     pub fn is_holding(&self) -> bool {
@@ -315,6 +412,8 @@ impl ShellQueueResume {
 
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
+        self.public_local = None;
+        self.drop_checkpoint();
         if std::mem::take(&mut self.held) && !self.has_quit {
             self.remove(WAITING);
         }
@@ -407,6 +506,10 @@ impl ShellQueueResume {
         if self.pending.is_some() {
             self.gone.push(gone.to_owned());
         }
+        self.public_local = self
+            .public_local
+            .take()
+            .and_then(|queue| queue.without_file(gone));
         self.remove_doomed(); // first: a document that is changed is another one
         let tries = if self.rows_left.is_empty() { 0 } else { TRIED };
         self.rows_left.push(gone.to_owned());
@@ -425,6 +528,14 @@ impl ShellQueueResume {
             eprintln!("Could not change the saved queue: {}", error.kind());
             done = false;
         };
+        if let Some(document) = self.checkpoint.take() {
+            self.checkpoint = document
+                .without_files(&gone, tries)
+                .unwrap_or_else(|error| {
+                    refused(error);
+                    Some(document)
+                });
+        }
         for document in std::mem::take(&mut self.unshown) {
             match document.without_files(&gone, tries) {
                 Ok(left) => self.unshown.extend(left),
@@ -769,6 +880,9 @@ impl ShellQueueResume {
                 taken_back: Arc::default(),
             })
         };
+        if self.public_local.is_some() && !front.resume_enabled {
+            self.discard_held();
+        }
         if front.private_session {
             self.saved = unread.then(|| stays(None)).flatten();
             return None;
@@ -1344,6 +1458,33 @@ mod tests {
         side.set_private(true);
     };
     const PUBLIC: Act = |side| side.set_private(false);
+
+    #[test]
+    fn private_local_queue_keeps_a_newer_document_and_respects_resume_off() {
+        for resume_enabled in [false, true] {
+            let shelf = shelf();
+            let profile = shelf.profile.path();
+            let mut side = ShellQueueResume::default();
+            side.launch(Some(profile), true, false, resume_enabled);
+            let rows = shelf.films.clone().map(PlaylistItem::Local);
+            let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            assert!(side.hold_local(&FrontQueue {
+                resume_enabled,
+                ..front_at(&list, 42.0)
+            }));
+            side.set_private(true);
+            assert_eq!(shelf.on_disk(), resume_enabled);
+            assert!(side.take_public_local().is_none());
+            shelf.save(); // another window closed
+            side.set_private(false);
+            let public = side.take_public_local().unwrap();
+            assert_eq!(public.position, 42.0);
+            assert_eq!(public.current_source(&[]), Some(rows[0].clone()));
+            assert!(side.take_public_local().is_none());
+            let other = queue_resume::take(profile).unwrap().unwrap();
+            assert_eq!(other.current_source(&[]), Some(rows[1].clone()));
+        }
+    }
 
     #[test]
     fn a_queue_that_nobody_has_seen_stays_until_something_replaces_or_forgets_it() {

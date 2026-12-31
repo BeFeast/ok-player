@@ -2232,7 +2232,7 @@ impl SessionPlaylist {
     }
 
     /// None of them is played any more.
-    pub(crate) fn forget_waiting(&mut self) {
+    pub fn forget_waiting(&mut self) {
         self.closed();
         self.forget_added();
     }
