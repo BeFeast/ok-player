@@ -17,7 +17,7 @@ extension PlayerApp {
             remote.accountReplaced()
             let selection = browser.chrome.saved.youTubeSelection
             selection.stop()
-            MainActor.assumeIsolated { browser.playlists.youTubeAccountReplaced(selection) }
+            MainActor.assumeIsolated { self.browser.playlists.youTubeAccountReplaced(selection) }
             model?.accountReplaced()
         }
         browser.chrome.youTube = model
