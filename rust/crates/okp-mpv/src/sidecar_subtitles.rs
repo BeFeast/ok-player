@@ -55,6 +55,10 @@ pub(crate) fn handle_hook(
 ) {
     if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
         let _held = Held(reader, hook.id);
+        if event.reply_userdata == crate::player::jellyfin::LOAD_HOOK {
+            crate::player::jellyfin::prepare_load(reader);
+            return;
+        }
         let subtitles = event.reply_userdata & SUBTITLES != 0 && auto_load_subtitles;
         let audio = event.reply_userdata & AUDIO != 0;
         let offered = if subtitles || audio {

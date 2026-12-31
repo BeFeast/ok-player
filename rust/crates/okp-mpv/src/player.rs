@@ -3,9 +3,9 @@ use std::ffi::{CStr, CString, NulError};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use crate::subtitle_layout::{LayoutRecord, SubtitlePlace};
 
 mod album;
 pub use album::{AlbumPlayer, AlbumState};
-mod jellyfin;
+pub(crate) mod jellyfin;
 mod poster;
 mod upright;
 mod youtube;
@@ -1558,6 +1558,7 @@ pub struct Mpv {
     render_context_native_wayland_display: Option<NativeWaylandDisplay>,
     wayland_dmabuf_target: Option<WaylandDmabufTarget>,
     pump: Option<EventPump>,
+    jellyfin_load_hook: OnceLock<()>,
     answer_patience: Duration,
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
@@ -1752,6 +1753,7 @@ impl Mpv {
             render_context_native_wayland_display: None,
             wayland_dmabuf_target: None,
             pump: None,
+            jellyfin_load_hook: OnceLock::new(),
             answer_patience: ANSWER_PATIENCE,
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
@@ -2634,6 +2636,13 @@ impl Mpv {
             .map(|_| ())
     }
 
+    fn prepare_jellyfin_load(&self, target: &str) {
+        if self.pump.is_some() && okp_core::jellyfin::is_saved_playlist_stream(target) {
+            self.jellyfin_load_hook
+                .get_or_init(|| jellyfin::register_load_hook(self.handle));
+        }
+    }
+
     /// Replace the current media with `target` (a local path or a URL), with
     /// file-local `options`: libmpv applies them to this entry only and restores
     /// them when it ends, so a start position cannot leak into the next load.
@@ -2646,6 +2655,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.prepare_jellyfin_load(target);
         self.subtitle_layout.loads(target);
         self.loads_with(options, false)?;
         let args = load_command_args(target, options, self.loadfile_has_index);
@@ -2663,6 +2673,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.prepare_jellyfin_load(target);
         self.subtitle_layout.loads(target);
         self.loads_with(options, true)?;
         let args = load_command_args(target, options, self.loadfile_has_index);

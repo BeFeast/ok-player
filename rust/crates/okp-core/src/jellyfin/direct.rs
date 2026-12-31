@@ -142,8 +142,15 @@ pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
         .unwrap_or_default()
 }
 
-/// How the engine opens `location`. `start`: where the shell wants it to begin.
+/// Load options on the engine's pre-load worker. A pending page choice may
+/// require a Jellyfin request before the decoder can use it.
 pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, String)> {
+    saved::retry_row_tracks(location);
+    cached_load_options(location, start)
+}
+
+/// How the shell opens `location` at `start`, using only the options already available.
+pub fn cached_load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, String)> {
     let mut options = if pending().contains_key(location) {
         initial_tracks(location)
     } else {
@@ -157,7 +164,7 @@ pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, St
     options
 }
 
-/// Whether [`load_options`] says which subtitles `location` begins with, or that it has none: they
+/// Whether [`cached_load_options`] says which subtitles `location` begins with, or that it has none: they
 /// were chosen on the page of the film, or were on when it was open before. To be asked before it.
 #[must_use]
 pub fn names_subtitles(location: &str) -> bool {
