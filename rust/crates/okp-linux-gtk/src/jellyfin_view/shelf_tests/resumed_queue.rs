@@ -4266,6 +4266,75 @@ fn private_jellyfin_sign_out_returns_the_local_queue() {
     });
 }
 
+fn sign_out_from_playing_film(shuffled: bool) {
+    on_gtk_thread(move || {
+        use okp_core::playlist::{Playlist, RepeatMode};
+
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let stream = PlaylistItem::Url(player.open(FILM));
+        player.until("the Jellyfin film is playing at its public place", || {
+            player.playback().time_pos.is_some_and(|time| time > 60.2)
+        });
+        let local = ["first.wav", "second.wav"].map(|name| {
+            let path = folder.path().join(name);
+            fs::write(&path, wav(5)).unwrap();
+            PlaylistItem::Local(path)
+        });
+        let mut list = Playlist::from_items(
+            vec![local[0].clone(), stream.clone(), local[1].clone()],
+            Some(&stream),
+            false,
+        );
+        if shuffled {
+            list.restore_shuffle(vec![0, 2, 1]);
+        }
+        list.set_repeat(RepeatMode::One);
+        {
+            let mut state = player.state.borrow_mut();
+            state.playlist.restore_public_local(list);
+            state.media_load_state = network_media::MediaLoadState::Playing;
+        }
+        assert!(crate::playback::switch_private_session(&player.state));
+        assert!(player.state.borrow().queue_resume.has_public_local());
+        player.library.sign_out();
+        player.settle();
+        assert!(!crate::playback::switch_private_session(&player.state));
+
+        player.until("the next local row is loaded and paused at zero", || {
+            let state = player.state.borrow();
+            let list = state.playlist.list();
+            list.items() == local
+                && list.current_index() == Some(usize::from(!shuffled))
+                && state.mpv.as_ref().is_some_and(|mpv| {
+                    let playback = mpv.observed_playback_state();
+                    playback.paused && playback.time_pos.is_some_and(|time| time.abs() < 0.1)
+                })
+        });
+        let state = player.state.borrow();
+        assert_eq!(
+            state.playlist.list().shuffled_order(),
+            shuffled.then_some([0, 1].as_slice())
+        );
+        assert_eq!(state.playlist.list().repeat(), RepeatMode::One);
+        assert!(!player.document().exists());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_sign_out_from_playing_film_returns_paused_in_linear_order() {
+    sign_out_from_playing_film(false);
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_sign_out_from_playing_film_returns_paused_in_shuffle_order() {
+    sign_out_from_playing_film(true);
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn private_jellyfin_playback_seek_and_quit_send_no_places_with_sync_enabled() {

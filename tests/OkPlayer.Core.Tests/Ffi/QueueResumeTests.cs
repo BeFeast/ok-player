@@ -624,8 +624,10 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, answer.Start);
     }
 
-    [Fact]
-    public void Changing_accounts_in_private_discards_the_first_accounts_checkpoint()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Signing_out_in_private_only_retires_the_jellyfin_rows(bool shuffled)
     {
         const string stream = "okpjellyfin://1/Jellyfin.mkv";
         LeaveInJellyfin();
@@ -636,13 +638,21 @@ public sealed class QueueResumeTests : IDisposable
         Assert.NotNull(player.Answered([stream], list));
         Assert.True(list.Rename(row, stream));
         player.Cancel(); // The authorized row opened.
+        list = Playlist.Restore(list.Items, 1, shuffled ? [0, 2, 1] : [], RepeatMode.One);
         Assert.True(player.HoldLocal(Playing(list), resume: true));
         Assert.True(SpinWait.SpinUntil(() => File.Exists(Waiting), Limit));
         player.PrivateChanged(true);
-        player.Cancel();
-        Assert.True(player.ReturnsLocal);
         player.JellyfinSignedOut(new MediaLanes(), path => path, _ => false);
-        Assert.Null(player.PrivateChanged(false));
+        Assert.True(player.ReturnsLocal);
+        Assert.False(File.Exists(Waiting));
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.Equal(new[] { _files[0], _files[2] }, back.Playlist.Items);
+        Assert.Equal(shuffled ? 0 : 1, back.Playlist.CurrentIndex);
+        Assert.Equal(shuffled ? new[] { 0, 1 } : Array.Empty<int>(), back.Playlist.ShuffledOrder);
+        Assert.Equal(RepeatMode.One, back.Playlist.Repeat);
+        Assert.Equal(0.0, back.Position);
+        Assert.False(back.ContinuesLocal);
+        Assert.False(back.Waits);
         Assert.Empty(player.JellyfinRows(list, new string('b', 64), []));
         player.Finish();
         Assert.False(File.Exists(Waiting));

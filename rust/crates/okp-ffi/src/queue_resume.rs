@@ -861,21 +861,39 @@ mod tests {
                 let mut list = queue(profile.path());
                 list["lane"] = json!(lane);
                 list["items"][2] = json!(waiting_row("a"));
+                if sign_out {
+                    list["items"] = json!([waiting_row("a")]);
+                    list["index"] = json!(0);
+                    list["order"] = json!([]);
+                }
+                let index = list["index"].as_u64().unwrap() as usize;
                 assert_eq!(sources(&shell, &list, "a").as_array().unwrap().len(), 1);
                 shell.ask(json!({"op":"answered","queue":list,"streams":[FILM]}));
-                list["items"][2] = json!(FILM);
+                list["items"][index] = json!(FILM);
                 let held =
                     shell.ask(json!({"op":"hold","queue":list,"position":35.0,"resume":true}));
                 assert_eq!(held["heldLocal"], true);
                 shell.ask(json!({"op":"setPrivate","private":true}));
                 shell.ask(json!({"op":"leaves"}));
                 if sign_out {
-                    shell.ask(json!({"op":"signOut"}));
+                    let deadline = Instant::now() + LIMIT;
+                    while !waiting_document(profile.path()).exists() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "Jellyfin checkpoint was never published"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    let signed_out = shell.ask(json!({"op":"signOut"}));
+                    assert!(signed_out.get("returnsLocal").is_none());
+                    assert!(!waiting_document(profile.path()).exists());
                 }
                 let reply = shell.ask(json!({"op":"setPrivate","private":false}));
                 assert!(!waiting_document(profile.path()).exists());
                 if sign_out {
                     assert!(reply["queue"].is_null());
+                    assert!(!saved(profile.path()));
+                    assert!(Shell::start(profile.path(), json!({})).taken()["queue"].is_null());
                     continue;
                 }
                 assert_eq!(reply["waits"], true);
@@ -911,6 +929,46 @@ mod tests {
         assert_eq!(back["queue"]["order"], json!([1, 0]));
         assert_eq!(back["position"], 35.0);
         assert_eq!(back["continuesLocal"], true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_returns_a_paused_successor() {
+        for (order, index, remaining_order) in [
+            (json!([]), 1, json!([])),
+            (json!([0, 2, 1]), 0, json!([0, 1])),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            let shell = Shell::start(profile.path(), json!({"explicit":true}));
+            let mut list = queue(profile.path());
+            let local = json!([list["items"][0], list["items"][3]]);
+            list["items"] = json!([local[0], waiting_row("a"), local[1]]);
+            list["index"] = json!(1);
+            list["order"] = order;
+            assert_eq!(sources(&shell, &list, "a").as_array().unwrap().len(), 1);
+            shell.ask(json!({"op":"answered","queue":list,"streams":[FILM]}));
+            list["items"][1] = json!(FILM);
+            let held = shell.ask(json!({"op":"hold","queue":list,"position":35.0,"resume":false}));
+            assert_eq!(held["heldLocal"], true);
+            shell.ask(json!({"op":"setPrivate","private":true}));
+            let signed_out = shell.ask(json!({"op":"signOut"}));
+            assert_eq!(signed_out["returnsLocal"], true);
+            let back = shell.ask(json!({"op":"setPrivate","private":false}));
+            assert_eq!(back["queue"]["items"], local);
+            assert_eq!(back["queue"]["index"], index);
+            assert_eq!(back["queue"]["order"], remaining_order);
+            assert_eq!(back["queue"]["repeat"], "all");
+            assert_eq!(back["queue"]["autoAdvance"], false);
+            assert_eq!(back["position"], 0.0);
+            // Without continuesLocal the shell opens the successor paused.
+            assert!(back.get("continuesLocal").is_none());
+            assert_eq!(back["waits"], false);
+            assert!(fs::read_dir(profile.path()).unwrap().all(|file| {
+                file.unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "mkv")
+            }));
+        }
     }
 
     const FILM: &str = "okpjellyfin://1/Jellyfin.mkv";

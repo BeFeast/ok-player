@@ -570,7 +570,7 @@ impl ShellQueueResume {
         }
     }
 
-    /// Return a displaced Jellyfin queue for a fresh set of playback grants.
+    /// Return a displaced queue that played Jellyfin, with fresh grants needed for any Jellyfin rows.
     pub fn take_public_jellyfin(&mut self) -> Option<ResumeQueue> {
         if self.private_session || self.has_quit {
             return None;
@@ -582,13 +582,27 @@ impl ShellQueueResume {
 
     /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
     pub fn forget_jellyfin_checkpoint(&mut self) {
-        let jellyfin = self.public_jellyfin.take().is_some();
-        let mixed = self.public_local.as_mut().is_some_and(|queue| {
-            queue.playlist.remove_unavailable_matching(
-                |row| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url)),
-            ) > 0
-        });
-        if (jellyfin || mixed) && self.checkpoint.is_some() {
+        let is_jellyfin = |row: &PlaylistItem| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url));
+        let jellyfin = self
+            .public_jellyfin
+            .take_if(|queue| queue.current_is_jellyfin());
+        let withdrew_current = jellyfin.is_some();
+        if let Some(queue) = jellyfin {
+            let lane = queue.lane();
+            let streams = queue.unavailable_jellyfin_rows();
+            let mut list = Playlist::default();
+            if queue.restore_rows(&mut list, streams) {
+                list.withdraw_matching(is_jellyfin, |_| true);
+                self.public_jellyfin =
+                    ResumeQueue::capture_for_play(&list, 0.0).map(|queue| queue.in_lane(lane));
+                self.displaced |= self.public_jellyfin.is_some();
+            }
+        }
+        let mixed = self
+            .public_local
+            .as_mut()
+            .is_some_and(|queue| queue.playlist.remove_unavailable_matching(is_jellyfin) > 0);
+        if (withdrew_current || mixed) && self.checkpoint.is_some() {
             // Cancel any in-flight write and remove the old document before publishing
             // the remaining public rows.
             self.drop_checkpoint();
@@ -1808,7 +1822,12 @@ mod tests {
         }
     }
 
-    fn sign_out_and_restart(resume_enabled: bool, preparing: bool) {
+    fn sign_out_and_restart(
+        resume_enabled: bool,
+        preparing: bool,
+        playing_film: bool,
+        shuffled: bool,
+    ) {
         let shelf = shelf();
         let profile = shelf.profile.path();
         let mut side = ShellQueueResume::default();
@@ -1819,16 +1838,38 @@ mod tests {
             item: "6f9619ff-8b86-4011-b42d-00c04fc964ff".parse().unwrap(),
             edition: "edition-1".to_owned(),
         };
+        let film = "okpjellyfin://1/Jellyfin.mkv";
+        let waiting = url(&reference.unavailable_row());
+        let stream = url(film);
+        if playing_film {
+            let waiting_list = Playlist::from_items(vec![waiting.clone()], Some(&waiting), false);
+            let asked = side.jellyfin_rows_since(&waiting_list, Some(&reference.profile), &[]);
+            side.answered(&asked, vec![film.to_owned()], &waiting_list)
+                .unwrap();
+        }
         let mut list = Playlist::from_items(
             vec![
                 rows[0].clone(),
-                url(&reference.unavailable_row()),
+                if playing_film {
+                    stream.clone()
+                } else {
+                    waiting
+                },
                 rows[1].clone(),
             ],
-            Some(&rows[1]),
+            Some(if playing_film { &stream } else { &rows[1] }),
             false,
         );
-        list.restore_shuffle(vec![2, 1, 0]);
+        if shuffled {
+            // The film is last in playback order, so withdraw must wrap to A.
+            list.restore_shuffle(if playing_film {
+                vec![0, 2, 1]
+            } else {
+                vec![2, 1, 0]
+            });
+        }
+        list.set_repeat(crate::playlist::RepeatMode::One);
+
         let front = FrontQueue {
             resume_enabled,
             ..front_at(&list, 42.0)
@@ -1859,6 +1900,20 @@ mod tests {
         if let Some(writer) = old_writer {
             release.send(()).unwrap();
             writer.join().unwrap();
+        }
+        if !resume_enabled && playing_film {
+            assert_eq!(std::fs::read_dir(profile).unwrap().count(), 0);
+            side.set_private(false);
+            assert!(side.returns_local(), "the successor must reopen");
+            let queue = side.take_public_jellyfin().unwrap();
+            assert_eq!(queue.position, 0.0);
+            let mut list = Playlist::default();
+            assert!(queue.restore(&mut list));
+            assert_eq!(list.items(), rows);
+            assert_eq!(list.current_index(), Some(usize::from(!shuffled)));
+            assert_eq!(list.shuffled_order(), shuffled.then_some([0, 1].as_slice()));
+            assert_eq!(list.repeat(), crate::playlist::RepeatMode::One);
+            return;
         }
         quit(
             &mut side,
@@ -1896,12 +1951,17 @@ mod tests {
         };
         if resume_enabled {
             let restored = restored.expect("the local queue resumes after private quit");
-            assert_eq!(restored.position, 42.0);
+            assert_eq!(restored.position, if playing_film { 0.0 } else { 42.0 });
             let mut list = Playlist::default();
             assert!(restored.restore_rows(&mut list, Vec::new()));
             assert_eq!(list.items(), rows);
-            assert_eq!(list.current_index(), Some(1));
-            assert_eq!(list.shuffled_order(), Some([1, 0].as_slice()));
+            assert_eq!(list.repeat(), crate::playlist::RepeatMode::One);
+            assert_eq!(
+                list.current_index(),
+                Some(usize::from(!playing_film || !shuffled))
+            );
+            let order = if playing_film { [0, 1] } else { [1, 0] };
+            assert_eq!(list.shuffled_order(), shuffled.then_some(order.as_slice()));
         } else {
             assert!(restored.is_none());
         }
@@ -1909,17 +1969,47 @@ mod tests {
 
     #[test]
     fn private_sign_out_restart_preserves_the_published_local_queue() {
-        sign_out_and_restart(true, false);
+        sign_out_and_restart(true, false, false, true);
     }
 
     #[test]
     fn private_sign_out_restart_preserves_the_local_queue_with_a_pending_write() {
-        sign_out_and_restart(true, true);
+        sign_out_and_restart(true, true, false, true);
     }
 
     #[test]
     fn private_sign_out_restart_leaves_no_file_when_resume_is_off() {
-        sign_out_and_restart(false, false);
+        sign_out_and_restart(false, false, false, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_published_linear() {
+        sign_out_and_restart(true, false, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_published_shuffled() {
+        sign_out_and_restart(true, false, true, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_preparing_linear() {
+        sign_out_and_restart(true, true, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_preparing_shuffled() {
+        sign_out_and_restart(true, true, true, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_resume_off_linear() {
+        sign_out_and_restart(false, false, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_resume_off_shuffled() {
+        sign_out_and_restart(false, false, true, true);
     }
 
     #[test]
