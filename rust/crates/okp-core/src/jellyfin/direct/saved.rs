@@ -1206,7 +1206,7 @@ pub(in crate::jellyfin) fn follow(
     };
     let info = server.playback_info(ticket.pin.item)?;
     // Meanwhile the decoder may have heard that the account does not get the film any more.
-    if ticket.asked_again && film(server, stream).is_none() {
+    if server.stopped() && film(server, stream).is_none() {
         return Err(Failure::NotListed);
     }
     follow_edition(
@@ -1222,7 +1222,7 @@ pub(in crate::jellyfin) fn follow(
 /// The server refuses the row while it is asked for something else.
 #[cfg(test)]
 pub(in crate::jellyfin) fn refuse(stream: &str) {
-    registry().get_mut(stream).unwrap().asked_again = false;
+    registry().get_mut(stream).unwrap().withdraw();
 }
 
 /// Keep the places of `stream`, which is this edition of the item that `info` tells the files of.
@@ -1268,6 +1268,9 @@ pub(super) fn open(location: &str) -> Option<Pending> {
     {
         if refuses(&error) {
             entry.asked_again = false;
+            if !entry.lives() {
+                entry.withdraw(); // a row that had not been open before, too
+            }
         }
         if entry.held || !entry.lives() {
             return None;

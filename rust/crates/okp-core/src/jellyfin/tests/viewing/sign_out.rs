@@ -577,3 +577,51 @@ fn signs_out_while_a_row_is_asked_for_again(refusal: Refusal) {
     assert!(!direct::saved::can_follow(&account, &rows[0]));
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);
 }
+
+/// The same for a row that is opened for the first time: only the files of the film are asked for then.
+#[test]
+fn a_row_that_the_server_refuses_during_the_sign_out_keeps_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = sources["MediaSources"].clone();
+    let listed = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+    replies.extend(film());
+    replies.extend([(200, listed, ""), (404, vec![], ""), (204, vec![], "")]);
+    let server = silent(replies, "/PlaybackInfo", 2);
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let pin = direct::resume_pin(play["stream"].as_str().unwrap()).unwrap();
+    let film = crate::queue_resume::JellyfinRef {
+        profile: pin.0,
+        item: pin.1,
+        edition: pin.2,
+    };
+    let rows = client
+        .authorize_resume_pins(std::slice::from_ref(&film))
+        .unwrap();
+    let row = json!(rows[0]);
+    let first = {
+        let row = row.clone();
+        thread::spawn(move || opens(&row))
+    };
+    server.asked.recv_timeout(SERVER_WAIT).unwrap();
+    let Session::Ready(account) = &client.session else {
+        panic!("signed out");
+    };
+    let account = Arc::clone(account);
+    client.sign_out().now();
+    assert!(direct::saved::can_follow(&account, &rows[0]));
+    server.go.send(()).unwrap();
+    assert!(!first.join().unwrap());
+    assert!(!direct::saved::can_follow(&account, &rows[0]));
+    request(&mut client, observe(&row, 3190.0, false));
+    request(&mut client, observe(&row, 3200.0, true));
+    assert!(!is_kept(&dir, "3200"));
+    request(&mut client, json!({"action":"logout"}));
+    assert_eq!(logouts(&server.calls.join().unwrap()), 1);
+}
