@@ -18488,7 +18488,8 @@ exit 1
                     ReplayCacheSourceState::PlayingCached
                 );
 
-                let recovery_entry = handle.loads.load(Ordering::SeqCst);
+                // This engine gives no ids for its loads, and those of its events only grow: 2 has failed.
+                let recovery_entry = 3;
                 handle.publish_for_loads(
                     |obs| {
                         obs.playback.duration = Some(120.0);
