@@ -1333,6 +1333,8 @@ mod tests {
                 secondary_subtitle_enabled: Some(true),
                 secondary_subtitle_track_id: Some(4),
                 subtitle_delay: Some(0.25),
+                subtitle_delay_of: Some("e:0:eng:0".to_owned()),
+                subtitle_delays: Some([("e:0:eng:0".to_owned(), 0.25)].into()),
                 subtitle_scale: Some(1.2),
                 audio_delay: Some(-0.12),
                 speed: Some(1.5),
@@ -1370,7 +1372,8 @@ mod tests {
                     "audio_enabled": true, "audio_track_id": 2,
                     "subtitle_enabled": true, "subtitle_track_id": 3,
                     "secondary_subtitle_enabled": true, "secondary_subtitle_track_id": 4,
-                    "subtitle_delay": 0.25, "subtitle_scale": 1.2, "audio_delay": -0.12,
+                    "subtitle_delay": 0.25, "subtitle_delay_of": "e:0:eng:0",
+                    "subtitle_delays": {"e:0:eng:0": 0.25}, "subtitle_scale": 1.2, "audio_delay": -0.12,
                     "speed": 1.5, "volume": 80.0,
                     "video_geometry": {
                         "aspect": "auto", "zoom": 1.5, "pan_x": 0.0, "pan_y": 0.0,
