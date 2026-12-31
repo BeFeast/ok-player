@@ -248,10 +248,18 @@ final class JellyfinSessionTests: XCTestCase {
         full.signOut()
         XCTAssertNotNil(full.sessionNotice)
         XCTAssertEqual(JellyfinSortStore(defaults: defaults).leftProfiles, ["carla"])
+
+        // She signs in again, and the disk is still full. A file that is kept now would be removed with the old ones.
+        let again = library("carla")
+        signIn(again)
+        let listing = JellyfinSubtitleReply(tracks: [], item: "film", edition: "edition")
+        XCTAssertEqual(left, ["carla", "carla"], "tried again")
+        XCTAssertNil(again.subtitleEdition(listing))
         removes = true
         library("nobody").removeLeftAccounts()
-        XCTAssertEqual(left, ["carla", "carla"])
+        XCTAssertEqual(left, ["carla", "carla", "carla"])
         XCTAssertEqual(JellyfinSortStore(defaults: defaults).leftProfiles, [])
+        XCTAssertNotNil(again.subtitleEdition(listing))
     }
 
     func testLockedStoreAndOfflineServerRetainGrantButRevocationForgetsIt() {
