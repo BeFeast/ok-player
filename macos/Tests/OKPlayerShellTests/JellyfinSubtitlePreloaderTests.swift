@@ -9,7 +9,7 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         let source = "okpjellyfin://first/movie.mkv"
         let tracks = [JellyfinSubtitleTrack(index: 1, language: "rus"),
                       JellyfinSubtitleTrack(index: 2, language: "und"),
-                      JellyfinSubtitleTrack(index: 3, language: "heb")]
+                      JellyfinSubtitleTrack(index: 3, language: "heb", name: "עברית · SDH")]
         var requests: [Int32] = []
         let loader = JellyfinSubtitlePreloader { location, index in
             XCTAssertEqual(location, source)
@@ -30,7 +30,7 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         let paths = try [Int32(1), 3].map { try XCTUnwrap(files.file(for: $0, at: source)?.url.path) }
         XCTAssertEqual(commands, [
             .subtitles(action: .preloadJellyfin(path: paths[0], language: "rus", sourceGeneration: 12, location: source)),
-            .subtitles(action: .preloadJellyfin(path: paths[1], language: "heb", sourceGeneration: 12, location: source))
+            .subtitles(action: .preloadJellyfin(path: paths[1], language: "heb", name: "עברית · SDH", sourceGeneration: 12, location: source))
         ])
         let bytes = try SessionJSON.makeEncoder().encode(CommandEnvelope(command: commands[0]))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? NSDictionary)
@@ -57,7 +57,7 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         let loader = JellyfinSubtitlePreloader { _, index in replies[index] }
         var paths: [String] = []
         loader.start(source, generation: 1, files: files) { command in
-            if case .subtitles(.preloadJellyfin(let path, _, _, _, _)) = command { paths.append(path) }
+            if case .subtitles(.preloadJellyfin(let path, _, _, _, _, _)) = command { paths.append(path) }
             return true
         }
         await loader.pending?.value

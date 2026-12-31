@@ -2522,6 +2522,60 @@ fn startup_folder_check_that_never_arrives_finishes_within_5s_and_opens_films_cl
 }
 
 #[test]
+fn late_first_folder_list_refreshes_unchecked_saved_queue_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let videos = many(&server, 100);
+    server.mark_folder(Uuid::from_u128(0x5000 + 99), true);
+    server.set_folder_list_mode(FolderListMode::Hang);
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let deadline = Instant::now() + SERVER_WAIT;
+    while server.world.folder_list_requests.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "folder list was never requested");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let refs: Vec<_> = videos
+        .iter()
+        .map(|&item| crate::queue_resume::JellyfinRef {
+            profile: profile.clone(),
+            item,
+            edition: "cut".to_owned(),
+        })
+        .collect();
+    let rows = client.authorize_resume_pins(&refs).unwrap();
+    assert_eq!(direct_play_title(&rows[98]), None);
+    assert_eq!(direct_play_title(&rows[99]), None);
+    assert_eq!(unavailable_reason(&rows[98]), "Jellyfin check unavailable");
+
+    server.set_folder_list_mode(FolderListMode::Normal);
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 1);
+
+    let deadline = Instant::now() + SERVER_WAIT;
+    while direct_play_title(&rows[98]).is_none() && Instant::now() < deadline {
+        assert_eq!(direct_play_title(&rows[99]), None);
+        assert_eq!(unavailable_title(&rows[99]), None);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(direct_play_title(&rows[98]).as_deref(), Some("Film 98"));
+    assert_eq!(direct_play_title(&rows[99]), None);
+    assert_eq!(unavailable_title(&rows[99]), None);
+    assert_eq!(unavailable_reason(&rows[99]), "Jellyfin item unavailable");
+    assert!(DirectStream::open(&rows[99]).is_none());
+}
+
+#[test]
 fn recapture_and_unavailable_title_never_leak_titles_hidden_after_prepare() {
     let dir = tempfile::tempdir().unwrap();
     let server = SavedFolderServer::start();

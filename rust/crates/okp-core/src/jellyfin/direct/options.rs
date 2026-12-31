@@ -34,6 +34,7 @@ impl Selection {
 pub(super) struct PageSubtitle {
     pub(super) index: i32,
     pub(super) language: String,
+    name: String,
     pub(super) text: Arc<str>,
     pub(super) format: &'static str,
 }
@@ -44,6 +45,7 @@ impl PageSubtitle {
             path,
             index: self.index,
             language: self.language.clone(),
+            name: self.name.clone(),
         }
     }
 }
@@ -70,6 +72,7 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
     let streams = &source["MediaStreams"];
     let audio = audio::choices(streams);
     let subs = subtitles::tracks(streams);
+    let names = subtitles::names(streams);
     let mut result = vec![];
     for row in streams
         .as_array()
@@ -89,6 +92,14 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
                 subs.iter().any(|s| s.index == index)
             })
         {
+            continue;
+        }
+        if kind == "Subtitle"
+            && let Some((name, format)) = names.get(&index)
+        {
+            // The words of the menus of the player.
+            let label = format.map_or_else(|| name.clone(), |format| format!("{name} · {format}"));
+            result.push(json!({"index":index,"label":label,"external":external}));
             continue;
         }
         let mut parts = vec![
@@ -321,6 +332,7 @@ pub(super) fn resolve(
             let page = PageSubtitle {
                 index,
                 language,
+                name: track.name,
                 text: text.into(),
                 format,
             };

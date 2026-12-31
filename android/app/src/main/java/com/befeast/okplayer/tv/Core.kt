@@ -15,25 +15,9 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
-
-/** The core's Jellyfin client. One request at a time, never on the main thread. */
-class JellyfinClient {
-    internal val handle = Native.jellyfinNew()
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val worker = Dispatchers.IO.limitedParallelism(1)
-
-    suspend fun send(request: JSONObject): Reply = withContext(worker) {
-        Native.jellyfinRequest(handle, request.toString().encodeToByteArray())
-            ?.let { Reply.parse(it.decodeToString()) } ?: Reply.unreadable
-    }
-}
 
 /** The shared server, for the life of the process. */
 class NativeRemoteServer(directory: File, name: String, client: JellyfinClient) : RemoteServer {

@@ -5,6 +5,8 @@ import Observation
 struct JellyfinSubtitleTrack: Codable, Equatable, Identifiable, Sendable {
     let index: Int32
     let language: String
+    /// What the core calls it in every list: `English · SDH`.
+    var name: String? = nil
     var forced: Bool? = nil
     var hearingImpaired: Bool? = nil
     var id: Int32 { index }
@@ -14,6 +16,7 @@ struct JellyfinSubtitleTrack: Codable, Equatable, Identifiable, Sendable {
     var rank: Int { forced == true ? 2 : hearingImpaired == true ? 1 : 0 }
 
     var label: String {
+        if let name { return name }
         switch language {
         case "und": return "Track \(index)"
         case "ru", "rus": return "Русский"
@@ -109,11 +112,13 @@ final class JellyfinSubtitleFile: Sendable {
     /// The server's number of the track; negative for a track that is not the server's.
     let index: Int32
     let language: String
+    let name: String?
 
     private init(url: URL, track: JellyfinSubtitleTrack) {
         self.url = url
         index = track.index
         language = track.language
+        name = track.name
     }
 
     private static func create(_ text: String, type: String, for track: JellyfinSubtitleTrack, name: String?) -> JellyfinSubtitleFile? {

@@ -18,6 +18,7 @@ mod libraries;
 mod matroska;
 mod mp4;
 pub mod mpv_stream;
+mod picture;
 mod posters;
 mod queue;
 pub(crate) mod remote;
@@ -100,13 +101,17 @@ pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, Subti
 pub(crate) use subtitle_loader::SubtitleFile;
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
-pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
+pub use subtitle_loader::{
+    SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader, server_subtitle_name, server_subtitle_title,
+};
 pub use subtitle_memory::{
     Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing,
     Loads as SubtitleLoads, OpenTrack, Playing, Request as SubtitleRequest, SubtitleMemory,
     SubtitlePlayback,
 };
-pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitle_as_written, subtitles};
+pub use subtitles::{
+    has_subtitle_audio, page_subtitle_language, page_subtitle_title, subtitle_as_written, subtitles,
+};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 
 const PAGE_SIZE: usize = 36;
@@ -651,7 +656,14 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let (action, ask, after) = match Action::read(request) {
+        self.answer_request(Action::read(request))
+    }
+
+    fn answer_request(
+        &mut self,
+        parsed: Result<(Action, Option<u64>, Option<u64>), Failure>,
+    ) -> Value {
+        let (action, ask, after) = match parsed {
             Ok((action, ask, after)) => (Ok(action), ask, after),
             Err(error) => (Err(error), None, None),
         };

@@ -191,6 +191,13 @@ public sealed class MediaLanes
         parked.Guest |= privateSession;
     }
 
+    /// <summary>A guest lane must not be offered alongside a returning public queue.</summary>
+    public void DropGuest()
+    {
+        if (Parked is { Private: true })
+            Parked = null;
+    }
+
     /// <summary>The viewer removed files from History.</summary>
     public void HistoryRemoved(IReadOnlyCollection<string> paths)
     {

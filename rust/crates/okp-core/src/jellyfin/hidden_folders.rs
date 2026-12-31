@@ -67,10 +67,18 @@ pub(super) enum Progress {
 struct Asking(Option<Arc<HiddenFolders>>);
 
 impl Asking {
-    fn learned(mut self, hidden: HashSet<Uuid>) {
+    fn learned(mut self, server: &Arc<Server>, hidden: HashSet<Uuid>) {
         if let Some(folders) = self.0.take() {
-            folders.state().learned(hidden);
+            let first = {
+                let mut state = folders.state();
+                let first = state.set == 0;
+                state.learned(hidden);
+                first
+            };
             folders.settled.notify_all();
+            if first {
+                super::direct::saved::refresh_folder_titles(server, &folders);
+            }
         }
     }
 }
@@ -141,7 +149,7 @@ impl HiddenFolders {
             .spawn(move || {
                 let hidden = asking.0.as_ref().map(|folders| read(&server, folders));
                 if let Some(Ok(hidden)) = hidden {
-                    asking.learned(hidden);
+                    asking.learned(&server, hidden);
                 }
             });
     }
@@ -184,7 +192,7 @@ impl HiddenFolders {
 
     /// The phone retries by requesting the same page. Finish the check in that
     /// request's bounded turn so a successful retry can return the page itself.
-    pub(super) fn retry_in_turn(self: &Arc<Self>, server: &Server) -> Result<(), Failure> {
+    pub(super) fn retry_in_turn(self: &Arc<Self>, server: &Arc<Server>) -> Result<(), Failure> {
         {
             let mut state = self.state();
             if state.asks || state.failures == 0 || state.set != 0 {
@@ -194,7 +202,7 @@ impl HiddenFolders {
         }
         let asking = Asking(Some(Arc::clone(self)));
         match read(server, self) {
-            Ok(hidden) => asking.learned(hidden),
+            Ok(hidden) => asking.learned(server, hidden),
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
             Err(_) => {}
         }
@@ -228,7 +236,7 @@ impl HiddenFolders {
     /// whether a previously hidden folder, season or series still hides a saved row.
     pub(super) fn refresh_in_turn(
         self: &Arc<Self>,
-        server: &Server,
+        server: &Arc<Server>,
         timeout: Duration,
     ) -> Result<(), Failure> {
         let already_asking = {
@@ -249,7 +257,7 @@ impl HiddenFolders {
         }
         let asking = Asking(Some(Arc::clone(self)));
         match read(server, self) {
-            Ok(hidden) => asking.learned(hidden),
+            Ok(hidden) => asking.learned(server, hidden),
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
             Err(_) => {}
         }

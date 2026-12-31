@@ -739,11 +739,11 @@ impl RawReader {
             import = Some(id);
             title = Some(label.to_owned());
         }
-        let language = if let Some(language) = file
-            .as_deref()
-            .and_then(okp_core::jellyfin::page_subtitle_language)
-        {
-            title = Some("Jellyfin".to_owned());
+        let page_subtitle = file.as_deref().and_then(|path| {
+            okp_core::jellyfin::page_subtitle_language(path).map(|language| (path, language))
+        });
+        let language = if let Some((path, language)) = page_subtitle {
+            title = Some(okp_core::jellyfin::page_subtitle_title(path));
             Some(language.to_owned())
         } else {
             self.get_string(&format!("{prefix}/lang"))?
@@ -2820,8 +2820,13 @@ impl Mpv {
 
     /// Add a subtitle file of the server that the film is from. Unlike a file the viewer adds, it
     /// neither turns subtitles on nor replaces the one that is on.
-    pub fn add_server_subtitle(&self, path: &str, language: &str) -> Result<(), MpvError> {
-        let title = okp_core::jellyfin::SUBTITLE_TITLE;
+    /// `title`: of [`okp_core::jellyfin::server_subtitle_title`].
+    pub fn add_server_subtitle(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+    ) -> Result<(), MpvError> {
         self.command_async_with_userdata(&["sub-add", path, "auto", title, language], 0)
     }
 
@@ -6758,6 +6763,85 @@ mod tests {
         let started = Instant::now();
         drop(mpv);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn paused_exact_seeks_highlight_all_18_lyric_lines() {
+        if !enter_real_mpv_case(
+            "paused-lyric-seeks",
+            "player::tests::paused_exact_seeks_highlight_all_18_lyric_lines",
+        ) {
+            return;
+        }
+        let dir = unique_temp_dir("okp-mpv-paused-lyrics");
+        let audio = dir.path().join("lyrics.mp3");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=30",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "64k",
+                    "-fflags",
+                    "+bitexact",
+                ])
+                .arg(&audio)
+                .status()
+                .expect("ffmpeg is required for this test")
+                .success()
+        );
+
+        // Use the same timestamps and sample rate as the lyrics-sidecar verifier.
+        let lrc = "[00:00.20]01\n[00:01]02\n[00:02]03\n[00:03]04\n[00:04]05\n\
+                   [00:05]06\n[00:06]07\n[00:07]08\n[00:08]\n[00:09]10\n\
+                   [00:10.50]11\n[00:12]12\n[00:13.50]13\n[00:15]14\n\
+                   [00:16.50]15\n[00:18]16\n[00:20]17\n[00:22]18";
+        let lines = okp_core::lrc::parse(Some(lrc)).lines;
+        assert_eq!(lines.len(), 18);
+
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&audio).unwrap();
+        let reader = mpv.reader();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.get_double("time-pos").ok().flatten().is_none() {
+            assert!(Instant::now() < deadline, "audio did not load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reader.get_flag("pause").unwrap(), Some(true));
+
+        let mut mismatches = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let target = line.time_seconds;
+            mpv.command(&["seek", &target.to_string(), "absolute+exact"])
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let position = loop {
+                if let Some(at) = reader.get_double("time-pos").ok().flatten()
+                    && (at - target).abs() < 0.001
+                    && reader.get_flag("seeking").unwrap() == Some(false)
+                {
+                    break at;
+                }
+                assert!(Instant::now() < deadline, "seek to {target} did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let active = okp_core::lrc::active_index(&lines, position);
+            if active != Some(index) {
+                mismatches.push((index, target, position, active));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "(row, target, time-pos, active): {mismatches:?}"
+        );
     }
 
     /// The server's file goes to libmpv as it is, so what a damaged cue does there matters.

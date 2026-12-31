@@ -303,12 +303,7 @@ fn movie_page_is_read_only_scoped_and_revalidates_track_choices() {
             .unwrap()
             .contains("Forced")
     );
-    assert!(
-        v["subtitles"][1]["label"]
-            .as_str()
-            .unwrap()
-            .contains("External")
-    );
+    assert_eq!(v["subtitles"][1]["label"], "Track 5");
     let play = json!({"action":"play","id":ID,"version":EDITION,"selection":{
         "revision":v["revision"],"audio":3,"subtitle":-1
     }});

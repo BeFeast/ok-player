@@ -67,10 +67,16 @@ final class StatusOverlay: NSView {
     var upcomingDetails = UpcomingStream.Details()
     private var knownVideo: String?
     var now: () -> Date = { Date() }
-    var asksYouTube = true
+    /// Seconds that also pass while the Mac sleeps.
+    var uptime: () -> TimeInterval = { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+    /// Reads what YouTube says of the video. A test answers in its place.
+    var lookUp: ((UpcomingStream, @escaping (UpcomingStream.Details) -> Void) -> Void)?
     private var upcomingTask: Task<Void, Never>?
     private var upcomingTimer: Timer?
-    private var nextTry = Date.distantPast
+    /// Times of `uptime`: a clock that is set does not move them.
+    private var nextTry: TimeInterval = 0
+    private var nextLook: TimeInterval = 0
+    private var looks = 0
     let poster = NSImageView()
     private var openPageButton: NSButton?
     let buttonRow = NSStackView()
@@ -87,6 +93,8 @@ final class StatusOverlay: NSView {
         buildCard()
         progressPanel.isHidden = true
         cardPanel.isHidden = true
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(macWoke),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
@@ -267,20 +275,38 @@ final class StatusOverlay: NSView {
             knownVideo = upcoming.video
             upcomingDetails = .init()
             poster.image = nil
-            nextTry = .distantPast
+            (nextTry, nextLook, looks) = (uptime() + Self.blindPause, 0, 0)
         }
         titleLabel.stringValue = upcoming.heading
         messageLabel.stringValue = upcoming.text(upcomingDetails, now: now())
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.upcomingTick() }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            self.upcomingTick()
+        }
         upcomingTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        guard asksYouTube else { return }
+        look()
+    }
+
+    /// Between tries of a video whose start is not known.
+    private static let blindPause: TimeInterval = 600
+
+    /// Ask YouTube for the title, the channel and the start. Without a start it is asked again, after
+    /// 15 s first and then after longer and longer pauses.
+    private func look() {
+        guard let upcoming else { return }
+        looks += 1
+        nextLook = uptime() + min(600, 15 * pow(2, Double(min(looks, 8) - 1)))
+        upcomingTask?.cancel()
+        if let lookUp {
+            lookUp(upcoming) { [weak self] in self?.found($0, of: upcoming) }
+            return
+        }
         let session = thumbnailSession
         upcomingTask = Task { @MainActor [weak self] in
             let details = await upcoming.details(session)
             guard !Task.isCancelled, let self, self.upcoming == upcoming else { return }
-            if details.start != nil || self.upcomingDetails.start == nil { self.upcomingDetails = details }
-            self.messageLabel.stringValue = upcoming.text(self.upcomingDetails, now: self.now())
+            self.found(details, of: upcoming)
             if self.poster.image != nil { return }
             for size in ["maxresdefault", "mqdefault"] {
                 let url = URL(string: "https://i.ytimg.com/vi/\(upcoming.video)/\(size).jpg")!
@@ -294,15 +320,35 @@ final class StatusOverlay: NSView {
         }
     }
 
+    /// An answer that lacks something does not take away what is known.
+    private func found(_ details: UpcomingStream.Details, of video: UpcomingStream) {
+        guard upcoming == video else { return }
+        if upcomingDetails.start == nil, details.start != nil { nextTry = 0 }
+        upcomingDetails = .init(title: details.title ?? upcomingDetails.title,
+                                channel: details.channel ?? upcomingDetails.channel,
+                                start: details.start ?? upcomingDetails.start)
+        messageLabel.stringValue = video.text(upcomingDetails, now: now())
+    }
+
     func upcomingTick() {
-        guard let upcoming, let start = upcomingDetails.start, case .failure(let card) = display else { return }
-        let now = self.now()
+        guard let upcoming, case .failure(let card) = display else { return }
+        let (now, uptime) = (self.now(), self.uptime())
         let text = upcoming.text(upcomingDetails, now: now)
         if messageLabel.stringValue != text { messageLabel.stringValue = text }
-        // YouTube can be late. It is asked once a minute from the scheduled time on.
-        guard now >= start, now >= nextTry, isCurrentFailure(card) else { return }
-        nextTry = now.addingTimeInterval(60)
+        if upcomingDetails.start == nil, uptime >= nextLook { look() }
+        // YouTube can be late. It is asked once a minute from the scheduled time on, and now and then
+        // when that is not known.
+        let start = upcomingDetails.start
+        guard start.map({ now >= $0 }) ?? true, uptime >= nextTry, isCurrentFailure(card) else { return }
+        nextTry = uptime + (start == nil ? Self.blindPause : 60)
         onAction?(.retry, card)
+    }
+
+    @objc private func macWoke() {
+        guard upcoming != nil else { return }
+        if upcomingDetails.start != nil { nextTry = 0 }
+        nextLook = 0
+        upcomingTick()
     }
 
     @objc private func openPage() {

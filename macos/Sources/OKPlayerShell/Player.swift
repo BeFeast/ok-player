@@ -817,7 +817,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A file or folder named `name` is opening: the status layer shows it loading,
     /// in the Welcome view's and the Open prompt's place.
     func showOpening(_ name: String) {
-        if jellyfinLibrary.parkedMusicTrack == nil { jellyfinLibrary.musicSession.stop() }
+        jellyfinLibrary.leaveFrontAlbum()
         MainActor.assumeIsolated { _ = dismissFocus() }
         navigation.opening()
         leaveBrowser(keepingSelection: false)
@@ -1189,10 +1189,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
-        // The session keeps the queue of the film under an album. The album has a decoder of its
-        // own and does not come back: the next launch says so.
+        // Save the independent album before its decoder stops, beside any paused video.
         if usesQueueResume {
-            MusicAtQuit.note(playing: jellyfinLibrary.musicIsOpen, privateSession: client?.store.privateSession ?? true)
+            let saved = jellyfinLibrary.parkMusic()
+            MusicAtQuit.note(playing: !saved && jellyfinLibrary.musicIsOpen, privateSession: client?.store.privateSession ?? true)
             client?.dispatch(.closeForQuit())
         } else {
             MainActor.assumeIsolated { jellyfinSubtitleMemory.settle { jellyfinPlaying(asksPlayer: true) } }
@@ -1252,7 +1252,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func closeMedia() {
-        jellyfinLibrary.musicSession.stop()
+        jellyfinLibrary.leaveFrontAlbum()
         client?.dispatch(.close)
     }
 

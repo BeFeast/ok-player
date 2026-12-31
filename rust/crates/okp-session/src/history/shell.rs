@@ -137,6 +137,45 @@ impl ShellHistory {
             .act(&HistoryAction::SetPrivate { enabled }, &mut self.queue);
     }
 
+    /// Mark the public local video that can resume history if it keeps playing in place.
+    pub fn prepare_private_local(&mut self, source: &PlaylistItem) -> bool {
+        let history = &mut self.history;
+        let Some(current) = history.current.as_mut().filter(|current| {
+            &current.source == source
+                && matches!(source, PlaylistItem::Local(_))
+                && !current.passed_private
+                && history.store.records(source)
+        }) else {
+            return false;
+        };
+        current.resume_public_history = true;
+        true
+    }
+
+    /// Resume recording for the same open, starting with the next public playhead sample.
+    pub fn resume_public_local(&mut self, playhead: Option<f64>) -> bool {
+        let history = &mut self.history;
+        if history.private_session {
+            return false;
+        }
+        let Some(current) = &mut history.current else {
+            return false;
+        };
+        if !std::mem::take(&mut current.resume_public_history)
+            || history.store.marks(&current.source).removed
+        {
+            return false;
+        }
+        history.store.queue_reached(&current.source);
+        current.passed_private = false;
+        current.sample = None;
+        current.target = None;
+        current.ended = false;
+        current.private_exit_playhead = Some(playhead);
+        current.preview = super::PreviewGuard::new(None);
+        true
+    }
+
     /// Whether opens start at the remembered position (the Resume playback
     /// setting).
     pub fn set_resume_enabled(&mut self, enabled: bool) {
@@ -285,6 +324,11 @@ impl ShellHistory {
         self.history.record_choice(choice, Instant::now());
     }
 
+    /// Remember the engine's current choices as a comparison point without recording them.
+    pub fn keep_choice_baseline(&mut self, choices: Preferences) {
+        self.observed_choices = Some(choices);
+    }
+
     /// Record the choices the engine shows for the loaded media (its tracks,
     /// delays, speed) when they changed since the last look, so that a shell
     /// that looks every few seconds remembers them without a write each time.
@@ -297,8 +341,16 @@ impl ShellHistory {
         if !self.follows_loaded() || self.observed_choices.as_ref() == Some(&choices) {
             return;
         }
-        self.observed_choices = Some(choices.clone());
-        self.choose(choices);
+        let mut changed = choices.clone();
+        if let Some(previous) = self.observed_choices.replace(choices) {
+            if previous.speed == changed.speed {
+                changed.speed = None;
+            }
+            if previous.subtitle_scale == changed.subtitle_scale {
+                changed.subtitle_scale = None;
+            }
+        }
+        self.choose(changed);
     }
 
     /// Save the progress of the media the history follows now (the shell is
@@ -474,6 +526,9 @@ impl ShellHistory {
 
     /// Remove the bookmark nearest `time` and wait for the write.
     pub fn remove_bookmark(&mut self, source: &PlaylistItem, time: f64) -> io::Result<bool> {
+        if self.history.private_session {
+            return Ok(false);
+        }
         let result =
             self.write_through(|store, write| store.remove_bookmark_with(source, time, write));
         if matches!(result, Ok(true)) {
@@ -1012,6 +1067,123 @@ mod tests {
             assert!(history.remove_source(&other, false).unwrap());
         });
         assert_eq!(after_removing_another, (true, true));
+    }
+
+    #[test]
+    fn a_public_local_open_resumes_history_only_after_public_playback() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        open(&mut history, &movie);
+        history.refresh(playing(37.0));
+        let track = |id| Preferences {
+            audio_enabled: Some(true),
+            audio_track_id: Some(id),
+            ..Preferences::default()
+        };
+        let saved_track = |history: &ShellHistory| {
+            history
+                .store()
+                .playback_preferences_for_source(&movie)
+                .and_then(|choices| choices.audio_track_id)
+        };
+        history.choose(track(2));
+        assert!(history.prepare_private_local(&movie));
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(37.0)
+        );
+
+        history.set_private(true);
+        history.refresh(playing(70.0));
+        history.choose(track(9));
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(37.0)
+        );
+        let empty = history.refresh(EngineReport {
+            status: PlaybackStatus::Ended,
+            end_reason: Some(EndReason::Eof),
+            ..EngineReport::default()
+        });
+        assert_eq!(empty.finished, Some(None));
+
+        history.set_private(false);
+        assert!(history.resume_public_local(Some(70.0)));
+        assert_eq!(saved_track(&history), Some(2));
+        history.choose(track(4));
+        assert_eq!(saved_track(&history), Some(4));
+        assert!(!history.store().is_source_suppressed(&movie));
+        history.refresh(EngineReport {
+            status: PlaybackStatus::Paused,
+            ..playing(70.0)
+        });
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(37.0)
+        );
+        assert_eq!(
+            history.add_bookmark(&movie, 70.0, None, false).unwrap(),
+            HistoryWriteResult::Changed
+        );
+        history.refresh(playing(72.0));
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(72.0)
+        );
+        let finished = history.refresh(EngineReport {
+            status: PlaybackStatus::Ended,
+            end_reason: Some(EndReason::Eof),
+            ..EngineReport::default()
+        });
+        assert!(finished.finished.flatten().is_some());
+    }
+
+    #[test]
+    fn a_public_local_open_can_resume_history_while_waiting_for_play() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        record(&mut history, &movie, 37.0);
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::Automatic);
+        history.restored_item_loads();
+        history.refresh(EngineReport {
+            status: PlaybackStatus::Paused,
+            ..loaded()
+        });
+        assert!(history.prepare_private_local(&movie));
+        history.set_private(true);
+        history.set_private(false);
+        assert!(history.resume_public_local(Some(37.0)));
+        assert!(history.awaiting_play());
+        assert!(!history.store().is_source_suppressed(&movie));
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(37.0)
+        );
+    }
+
+    #[test]
+    fn private_local_history_does_not_release_a_guest_or_a_removed_open() {
+        let movie = local("/media/movie.mkv");
+        for guest in [true, false] {
+            let mut history = ShellHistory::in_memory();
+            if !guest {
+                record(&mut history, &movie, 37.0);
+            }
+            history.set_private(guest);
+            open(&mut history, &movie);
+            assert_eq!(history.prepare_private_local(&movie), !guest);
+            history.set_private(true);
+            if !guest {
+                assert!(history.remove_source(&movie, true).unwrap());
+            }
+            history.set_private(false);
+            assert!(!history.resume_public_local(Some(37.0)));
+            assert!(history.store().is_source_suppressed(&movie));
+        }
     }
 
     #[test]

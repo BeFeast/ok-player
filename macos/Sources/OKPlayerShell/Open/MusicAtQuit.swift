@@ -1,7 +1,6 @@
 import Foundation
 
-/// Whether an album was open at the last quit. Its queue is not kept, and the next plain launch
-/// says so once. Nothing of the album itself is written down.
+/// One notice when an open album could not be saved at quit.
 enum MusicAtQuit {
     static let key = "musicOpenAtQuit"
     static let text = "Your music did not come back. Play it again from Jellyfin."
