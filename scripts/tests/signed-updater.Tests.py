@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real signed updater and atomic AppImage pointer on Linux."""
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import resource
@@ -259,7 +260,8 @@ int main(int count, char **arguments) {
 
     def assert_untouched(self, helper, *, within=5):
         status = helper.wait(timeout=within)
-        self.assertEqual(status, 0, helper.stderr.read())
+        helper.said = helper.stderr.read()
+        self.assertEqual(status, 0, helper.said)
         self.assertEqual(self.stages(), [])
         self.assertEqual(self.target.readlink(), self.previous)
 
@@ -286,6 +288,27 @@ int main(int count, char **arguments) {
         while any(Path(f"/proc/{pid}").exists() for pid in processes) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual([pid for pid in processes if Path(f"/proc/{pid}").exists()], [])
+
+    @contextmanager
+    def telling_of(self, helper):
+        """When this fails, it says what `helper` has said, and how that and what it has started are."""
+        began = time.monotonic()
+        try:
+            yield
+        except Exception as error:
+            starts = self.starts()
+            said = [f"after {time.monotonic() - began:.1f} s, load {os.getloadavg()[0]:.1f}", f"starts: {starts}",
+                    f"folder: {sorted(path.name for path in self.work.iterdir())}"]
+            for pid in {helper.pid, *(pid for line in starts for pid in line)}:
+                try:
+                    said.append(f"/proc/{pid}/stat: {Path(f'/proc/{pid}/stat').read_text().strip()}")
+                except OSError as gone:
+                    said.append(f"/proc/{pid}: {gone.strerror}")
+            said.append(f"helper: {helper.poll()}")
+            if helper.returncode is None:
+                helper.kill()
+            said.append(f"its stderr: {getattr(helper, 'said', None) or helper.stderr.read()!r}")
+            raise AssertionError("\n".join([f"{type(error).__name__}: {error}", *said])) from error
 
     def assert_candidate(self, build, link=None):
         """`build` has gone in, and the link stays where it was until that has opened."""
@@ -626,13 +649,14 @@ class SignedAppImage(Fixture):
                                   env=self.first_start(OKP_TEST_BUSY="1"),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: helper.poll() is None and helper.kill())
-        deadline = time.monotonic() + 20
-        while not any(len(line) == 2 for line in self.starts()) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        processes = self.starts()[0]
-        helper.stdin.close()
-        self.assert_untouched(helper, within=5)
-        self.assert_gone(processes)
+        with self.telling_of(helper):
+            deadline = time.monotonic() + 20
+            while not any(len(line) == 2 for line in self.starts()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            processes = self.starts()[0]
+            helper.stdin.close()
+            self.assert_untouched(helper, within=5)
+            self.assert_gone(processes)
         # That says nothing of the build: it is neither lost nor counted.
         self.assertFalse((self.work / "update-verdicts").exists())
         (self.feed / release["key"]).unlink()
