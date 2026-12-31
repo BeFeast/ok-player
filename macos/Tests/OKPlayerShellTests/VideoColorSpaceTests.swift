@@ -84,7 +84,9 @@ final class VideoColorSpaceTests: XCTestCase {
             drain(video)
         }
         func isAsked() -> Bool { video.videoLayer.pacer.with { $0.frameDue || $0.drawInFlight } }
-        for _ in 0..<20 {
+        // Ten, for no window shows this view: after 16 draws that nobody takes, AppKit calls `draw` no more. In
+        // the app the picture came back from every hidden or covered window that was tried, also after 30 s.
+        for _ in 0..<10 {
             draw()
             XCTAssertFalse(video.isSeen)
             XCTAssertTrue(isAsked())
