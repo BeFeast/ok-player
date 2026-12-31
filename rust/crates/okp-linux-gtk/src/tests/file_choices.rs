@@ -106,6 +106,8 @@ impl Player {
                 "never happened: {what}: {:?}",
                 self.shown()
             );
+            // As the window does with every poll.
+            crate::file_choices::follow_delays(&mut self.state.borrow_mut());
             thread::sleep(Duration::from_millis(5));
         }
     }
