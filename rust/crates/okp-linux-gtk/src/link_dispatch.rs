@@ -1439,6 +1439,71 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_playlist_launch_keeps_what_was_added_during_its_read() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        let old = player.clip("old", "old.mkv");
+        let film = player.clip("films", "film.mkv");
+        let extra = player.clip("other", "extra.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        load_media_path(&player.state, old);
+        settle_playlist(&player.state);
+        player.forward(&[list.to_str().unwrap()]);
+        let queued =
+            queue_playlist_items(&player.state, vec![local(&extra)], QueueInsertMode::Append);
+        assert_eq!(queued, QueueOutcome::Queued(1));
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.current_file().as_ref() == Some(&film) && player.delivery.borrow().is_idle()
+        });
+        assert_eq!(player.playlist(), [local(&film), local(&extra)]);
+        assert!(player.delivery.borrow().is_idle());
+    }
+
+    #[test]
+    fn a_playlist_behind_a_private_link_stays_private_when_read_later() {
+        main_context!(context);
+        let probe = GatedProbe::new(false);
+        let player = Player::running(probe);
+        let target = player.clip("private", "target.mkv");
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        set_private_session(&mut player.state.borrow_mut(), true);
+        player.forward_link(&path_link("open", &target, ""));
+        player.forward(&[list.to_str().unwrap()]);
+        set_private_session(&mut player.state.borrow_mut(), false);
+        probe.open();
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.current_file().as_ref() == Some(&film) && player.delivery.borrow().is_idle()
+        });
+        assert_eq!(player.current_file(), Some(film.clone()));
+        let state = player.state.borrow();
+        assert!(state.playlist.is_private());
+        assert!(state.history.is_source_suppressed(&local(&film)));
+        assert!(names_nothing(&state));
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn close_in_an_empty_window_cancels_a_playlist_read() {
+        crate::tests::on_gtk_thread(|| {
+            main_context!(context);
+            let player = Player::running(GatedProbe::new(true));
+            let film = player.clip("films", "film.mkv");
+            let list = player.root.path().join("list.m3u");
+            fs::write(&list, film.to_str().unwrap()).unwrap();
+            player.forward(&[list.to_str().unwrap()]);
+            let toast = StatusToast::new();
+            assert!(crate::playback::close_current_media(&player.state, &toast));
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), None);
+        });
+    }
+
     /// #1664: a film of the library, whose server has not answered, or a folder that is being read.
     #[test]
     fn a_launch_that_opens_nothing_gives_up_nothing_that_was_chosen() {

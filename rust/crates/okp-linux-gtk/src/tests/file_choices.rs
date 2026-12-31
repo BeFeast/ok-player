@@ -552,6 +552,45 @@ fn adding_a_subtitle_file_reports_completion_through_the_engine_events() {
     }));
 }
 
+impl Player {
+    fn wait_for_imports(&self, count: usize) {
+        let mut done = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done < count {
+            poll_playlist(&self.state);
+            for event in self.mpv(Mpv::take_lifecycle_events) {
+                if let MpvEvent::CommandReply { request_id, error } = event
+                    && let Some(ok) =
+                        complete_subtitle_import(&mut self.state.borrow_mut(), request_id, error)
+                {
+                    assert!(ok);
+                    done += 1;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.engine_has_answered();
+    }
+}
+
+#[test]
+fn a_missing_playlist_still_adds_subtitles_to_the_open_film() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.root.path().join("launch.srt");
+    fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nLaunch\n\n").unwrap();
+    let launch = LaunchArgs {
+        playlists: vec![player.root.path().join("gone.m3u")],
+        subtitles: vec![file],
+        ..LaunchArgs::default()
+    };
+    assert!(apply_launch_args(&player.state, &launch));
+    player.wait_for_imports(1);
+    assert_eq!(player.shown().first, Some(3));
+    assert_eq!(player.number_of("launch.srt"), Some(3));
+}
+
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
 const OTHER: &str = "https://www.youtube.com/watch?v=fixture1805";
 

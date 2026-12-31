@@ -73,7 +73,7 @@ use okp_session::lyrics::{
 use okp_session::media_info::{MediaInfoInput, MediaInfoSheet, SheetSection, TrackGroup, TrackRow};
 use okp_session::open_paths::{Folders, LocalOpenPlan, OpenFormats, plan_local};
 use okp_session::playlist::{
-    Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
+    Background, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
 use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSource, SourceKind};
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};

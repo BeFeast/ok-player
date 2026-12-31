@@ -721,7 +721,13 @@ pub(crate) fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
 /// session playlist decides, the shell loads. Returns whether an open was played, and the toast
 /// to show when a chooser or drop open found nothing playable.
 pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
-    let opened_m3u = poll_m3u_open(state);
+    let delivered = state
+        .borrow()
+        .m3u_opening
+        .pending
+        .as_ref()
+        .is_some_and(|open| open.in_delivery);
+    let opened_m3u = !delivered && poll_m3u_open(state);
     let ended = current_history_source(&state.borrow());
     let steps = state.borrow_mut().playlist.poll(ended.as_ref());
     let mut outcome = PlaylistPoll {
@@ -2060,34 +2066,35 @@ pub(crate) fn load_m3u_playlist(
     true
 }
 
-type PlaylistRead = Result<okp_session::playlist::SavedPlaylist, M3uReadError>;
-
+/// A possible replacement resolves independently. A missing or empty playlist
+/// must leave the visible queue and even an earlier folder read alone.
+#[derive(Default)]
 pub(crate) struct M3uOpening {
-    disk: okp_session::history::disk::DiskQuestions<PathBuf, PlaylistRead>,
+    reader: SessionPlaylist,
     pending: Option<M3uOpen>,
 }
 
 struct M3uOpen {
-    key: String,
     choice: Choice,
+    in_delivery: bool,
+    private: bool,
     private_switches: u64,
     directives: Option<LaunchDirectives>,
     subtitles: Vec<PathBuf>,
     toast: Option<Rc<StatusToast>>,
 }
 
-impl Default for M3uOpening {
-    fn default() -> Self {
-        Self {
-            disk: okp_session::history::disk::DiskQuestions::new(|path: &PathBuf| {
-                okp_session::playlist::read_titled_m3u(path)
-            }),
-            pending: None,
-        }
+impl M3uOpening {
+    pub(crate) fn choice(&self) -> Option<Choice> {
+        self.pending.as_ref().map(|open| open.choice)
+    }
+
+    fn cancel(&mut self) {
+        self.reader.stop_opening();
+        self.pending = None;
     }
 }
 
-/// Read the document on its volume's worker. A later choice wins over a disk that answers late.
 pub(crate) fn read_m3u_for_open(
     state: &Rc<RefCell<PlayerState>>,
     path: PathBuf,
@@ -2095,64 +2102,99 @@ pub(crate) fn read_m3u_for_open(
     subtitles: Vec<PathBuf>,
     toast: Option<Rc<StatusToast>>,
 ) {
-    let choice = choose(state);
-    let key = PlaylistItem::Local(path.clone()).history_key();
     let mut state = state.borrow_mut();
-    let private_switches = state.private_switches;
-    let opening = &mut state.m3u_opening;
-    opening.disk.retain(|_| false);
-    opening.disk.ask([(key.clone(), Some(path.clone()), path)]);
-    opening.pending = Some(M3uOpen {
-        key,
+    let choice = state
+        .carries_out
+        .unwrap_or_else(|| state.last_choice.arrives());
+    let pending = M3uOpen {
         choice,
-        private_switches,
+        in_delivery: false,
+        private: state.private_session || state.opening_from_private,
+        private_switches: state.private_switches,
         directives,
         subtitles,
         toast,
+    };
+    let opening = &mut state.m3u_opening;
+    opening
+        .reader
+        .open(&[PlaylistItem::Local(path)], Vec::new());
+    opening.pending = Some(pending);
+}
+
+/// The launch queue must not release a subsequent request until the read has
+/// been applied or abandoned. Only this callback may apply a delivered read:
+/// the window poll must not race a deadline that has just retired its ticket.
+pub(crate) fn wait_for_m3u_launch(
+    state: &Rc<RefCell<PlayerState>>,
+    delivery: &LaunchDeliveryGate,
+    ticket: launch_args::LaunchTicket,
+) {
+    let choice = state.borrow_mut().m3u_opening.pending.as_mut().map(|open| {
+        open.in_delivery = true;
+        open.choice
+    });
+    let state = Rc::downgrade(state);
+    let delivery = Rc::clone(delivery);
+    glib::timeout_add_local(Duration::from_millis(10), move || {
+        let Some(state) = state.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let current = || state.borrow().m3u_opening.choice() == choice;
+        if !delivery.borrow().is_in_flight(ticket) || state.borrow().mpv.is_none() {
+            if current() {
+                state.borrow_mut().m3u_opening.cancel();
+            }
+        } else if current() {
+            poll_m3u_open(&state);
+            if current() {
+                return glib::ControlFlow::Continue;
+            }
+        }
+        finish_launch_request(&delivery, &state, ticket);
+        glib::ControlFlow::Break
     });
 }
 
 fn poll_m3u_open(state: &Rc<RefCell<PlayerState>>) -> bool {
-    let (open, result) = {
+    let (open, step) = {
         let state = &mut *state.borrow_mut();
         let opening = &mut state.m3u_opening;
-        let Some(pending) = opening.pending.as_ref() else {
+        let Some(choice) = opening.choice() else {
             return false;
         };
-        if !state.last_choice.is_last(pending.choice)
-            || state.private_switches != pending.private_switches
-        {
-            opening.disk.retain(|_| false);
-            opening.pending = None;
+        if state.last_choice.has_later_than(choice) {
+            opening.cancel();
             return false;
         }
-        let awaiting = opening.disk.awaits(&pending.key);
-        let result = opening.disk.take().pop().map(|(_, result)| result);
-        let result = match result {
-            Some(result) => result,
-            None if awaiting => return false,
-            None => Err(M3uReadError::ReadFailed),
-        };
-        (opening.pending.take().unwrap(), result)
+        let step = opening.reader.poll_replacement(state.playlist.list()).pop();
+        if opening.reader.is_opening() {
+            return false;
+        }
+        (opening.pending.take().unwrap(), step)
     };
     let mut played = false;
-    let message = match result {
-        Ok(playlist) => {
-            let count = playlist.items.len();
-            state.borrow_mut().next_launch_directives = open.directives;
-            played = opens_as(state, open.choice, || play_saved(state, playlist));
-            if played {
-                apply_launch_subtitles(state, &open.subtitles);
-                format!("Playlist opened: {count} item{}", plural_s(count))
-            } else {
-                state.borrow_mut().next_launch_directives = None;
-                "Could not open playlist media".to_owned()
-            }
+    let message = if let Some(Background::Open(plan)) = step {
+        let over = {
+            let state = state.borrow();
+            (open.private || open.private_switches != state.private_switches)
+                && !state.private_session
+        };
+        state.borrow_mut().next_launch_directives = open.directives;
+        played = opens_as(state, open.choice, || {
+            opens_late_after(state, over, || play_planned(state, plan))
+        });
+        state.borrow_mut().next_launch_directives = None;
+        if played {
+            let count = state.borrow().playlist.list().len();
+            format!("Playlist opened: {count} item{}", plural_s(count))
+        } else {
+            "Could not open playlist media".to_owned()
         }
-        Err(M3uReadError::NotPlaylist) => "Choose an M3U playlist".to_owned(),
-        Err(M3uReadError::ReadFailed) => "Could not read playlist".to_owned(),
-        Err(M3uReadError::Empty) => "Playlist has no playable media".to_owned(),
+    } else {
+        "Could not read playlist or no playable media".to_owned()
     };
+    apply_launch_subtitles(state, &open.subtitles);
     if let Some(toast) = open.toast {
         toast.show(&message);
     }
@@ -2164,7 +2206,7 @@ pub(crate) fn load_m3u_playlist_silent(state: &Rc<RefCell<PlayerState>>, path: &
     okp_session::playlist::read_titled_m3u(path).is_ok_and(|playlist| play_saved(state, playlist))
 }
 
-/// Play a saved copy as Up Next, keeping the names its URL entries were saved with.
+#[cfg(test)]
 fn play_saved(
     state: &Rc<RefCell<PlayerState>>,
     playlist: okp_session::playlist::SavedPlaylist,
@@ -2235,6 +2277,15 @@ pub(crate) fn queue_playlist_items(
         QueueOutcome::AlreadyQueued => Some(0),
         _ => None,
     };
+    if added.is_some()
+        && state.m3u_opening.choice().is_some()
+        && let Some(current) = &current
+    {
+        state
+            .m3u_opening
+            .reader
+            .queued_during_open(asked.clone(), current);
+    }
     if let (Some(added), Some(library)) = (added, state.library.upgrade()) {
         library.remember_queued(&state, &asked, added, mode);
     }
@@ -4187,27 +4238,64 @@ mod folder_up_next_tests {
     }
 
     #[test]
-    fn a_late_playlist_does_not_replace_a_newer_choice() {
-        use okp_session::history::disk::DiskQuestions;
-        use std::sync::mpsc::channel;
+    fn a_late_m3u_keeps_extinf_titles_and_its_private_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queue.m3u");
+        std::fs::write(
+            &path,
+            "#EXTM3U\nfilm.mkv\n#EXTINF:-1,Second\nhttps://example.org/second.mp4\n",
+        )
+        .unwrap();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        set_private_session(&mut state.borrow_mut(), true);
+        let launch = LaunchArgs {
+            playlists: vec![path],
+            ..LaunchArgs::default()
+        };
+        assert!(apply_launch_args(&state, &launch));
+        assert!(state.borrow().current_file.is_none());
+        set_private_session(&mut state.borrow_mut(), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !poll_playlist(&state).played {
+            assert!(Instant::now() < deadline, "the private list never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let state = state.borrow();
+        assert!(state.playlist.is_private());
+        let second = &state.playlist.list().items()[1];
+        assert_eq!(
+            state.playlist.entry_title(second).as_deref(),
+            Some("Second")
+        );
+    }
 
+    #[test]
+    fn a_missing_m3u_still_delivers_launch_subtitles() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let launch = LaunchArgs {
+            playlists: vec![root.path().join("missing.m3u")],
+            subtitles: vec![root.path().join("film.srt")],
+            ..LaunchArgs::default()
+        };
+        assert!(apply_launch_args(&state, &launch));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.borrow().pending_subtitles.is_empty() && Instant::now() < deadline {
+            poll_playlist(&state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.borrow().pending_subtitles, launch.subtitles);
+    }
+
+    #[test]
+    fn a_late_playlist_does_not_replace_a_newer_choice() {
         let root = tempfile::tempdir().unwrap();
         let list = root.path().join("queue.m3u");
         std::fs::write(&list, "#EXTM3U\nfilm.mkv\n").unwrap();
-        let (release, reply) = channel();
-        let reply = Mutex::new(reply);
-        let (reading, began) = channel();
+        let reader = HeldReader::new(&list);
         let state = Rc::new(RefCell::new(PlayerState {
             m3u_opening: M3uOpening {
-                disk: DiskQuestions::new(move |path: &PathBuf| {
-                    reading.send(()).unwrap();
-                    reply
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
-                    okp_session::playlist::read_titled_m3u(path)
-                }),
+                reader: SessionPlaylist::with_reader(Arc::new(|| {}), reader.clone()),
                 pending: None,
             },
             ..PlayerState::default()
@@ -4217,18 +4305,16 @@ mod folder_up_next_tests {
             ..LaunchArgs::default()
         };
         assert!(apply_launch_args(&state, &launch));
-        began.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_until_entered(&reader, 1);
         assert!(!poll_playlist(&state).played);
         let other = root.path().join("other.mkv");
         load_media_path(&state, other.clone());
-        release.send(()).unwrap();
-        assert!(
-            state
-                .borrow()
-                .m3u_opening
-                .disk
-                .settle(Duration::from_secs(10))
-        );
+        reader.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.borrow().m3u_opening.choice().is_some() {
+            assert!(Instant::now() < deadline);
+            assert!(!poll_playlist(&state).played);
+        }
         assert!(!poll_playlist(&state).played);
         assert_eq!(
             current_history_source(&state.borrow()),
@@ -4286,6 +4372,14 @@ mod folder_up_next_tests {
         }
 
         fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            if path == self.held {
+                *self.entered.lock().unwrap() += 1;
+                let released = self.released.lock().unwrap();
+                let _ = self
+                    .wake
+                    .wait_timeout_while(released, Duration::from_secs(10), |done| !*done)
+                    .unwrap();
+            }
             std::fs::read_to_string(path)
         }
     }

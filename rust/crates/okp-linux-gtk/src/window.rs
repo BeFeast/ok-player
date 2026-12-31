@@ -2046,6 +2046,10 @@ fn apply_launch_request(
     match request {
         LaunchRequest::Args(launch_args) => {
             apply_launch_args(state, &launch_args);
+            if launch_args.items.is_empty() && !launch_args.playlists.is_empty() {
+                wait_for_m3u_launch(state, delivery, ticket);
+                return LaunchApply::Pending;
+            }
             if !launch_args.explicit {
                 state.borrow_mut().queue_resume.player_ready();
             }

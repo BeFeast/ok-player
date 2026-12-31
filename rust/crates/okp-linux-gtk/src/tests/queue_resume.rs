@@ -454,7 +454,18 @@ fn a_film_left_for_the_next_one_in_a_playlist_file_keeps_its_place_after_a_new_s
     fs::create_dir(&lists).unwrap();
     let list = lists.join("films.m3u");
     fs::write(&list, "../media/track-0.wav\n../media/track-1.wav\n").unwrap();
-    let run = Run::start(folder.root.path(), &[&list]);
+    let run = {
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let run = Run::start(folder.root.path(), &[&list]);
+        assert!(!run.delivery.borrow().is_idle());
+        run_main_context_until(&context, || run.delivery.borrow().is_idle());
+        assert!(run.delivery.borrow().is_idle());
+        run
+    };
     run.until_loaded();
     seek_absolute(&run.state, 77.0);
     run.until("the first one plays past 77 s", |run| run.position() > 77.0);
