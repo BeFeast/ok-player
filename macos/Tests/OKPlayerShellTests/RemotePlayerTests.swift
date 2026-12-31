@@ -396,9 +396,10 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             }
             library.subtitleIndex = choice
             if next {
+                library.playNext = { [app] in app?.queueNext(fromLibrary: $0) }
                 library.queueNext(film)
-                try await wait("it is queued: \(library.problem ?? "")") { !library.queued.isEmpty }
-                library.playQueued(ready: { [app] in _ = app?.play($0, resumeFrom: $1) }, unavailable: { XCTFail("not queued") })
+                try await wait("it is queued: \(library.problem ?? "")") { library.isUpNext(film) }
+                client.dispatch(.playlist(action: .next))
             } else {
                 library.play(film, fromStart: true) { [app] in _ = app?.play($0, resumeFrom: $1) }
             }

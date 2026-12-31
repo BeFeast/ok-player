@@ -4334,3 +4334,51 @@ fn a_press_over_a_refused_link_after_the_end_pauses_nothing_that_follows() {
     run.plays_on(true);
     run.stop();
 }
+
+#[test]
+fn a_forgotten_video_in_an_unseen_queue_does_not_come_back_after_an_empty_launch() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    deliver_launch_request(
+        &run.delivery,
+        &run.state,
+        LaunchRequest::Open(PlaylistItem::Local(folder.root.path().join("notes.txt"))),
+    );
+    assert!(folder.page_document().exists());
+    forget_source(
+        &mut run.state.borrow_mut(),
+        &PlaylistItem::Url(PAGE.to_owned()),
+    );
+    run.stop();
+    assert!(!folder.page_document().exists());
+    folder.start().stays_empty();
+}
+
+#[test]
+fn an_unseen_queue_outlives_two_immediate_refusals_in_private() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    let run = folder.start();
+    run.state
+        .borrow_mut()
+        .url_resolver
+        .configure(okp_core::url_resolver::UrlResolverMode::Missing, None, None)
+        .unwrap();
+    run.private(true);
+    load_media_url(&run.state, PAGE.to_owned());
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    clear_loaded_media_state(&run.state); // dismiss the first failure card
+    load_media_url(&run.state, PAGE.to_owned());
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    run.private(false);
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    run.stop();
+    assert!(folder.document().exists());
+    let next = folder.start();
+    next.until_loaded();
+    assert_eq!(
+        next.items(),
+        [folder.item(0), folder.item(1), folder.item(2)]
+    );
+}

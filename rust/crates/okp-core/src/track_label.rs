@@ -6,6 +6,7 @@
 //! port can share verbatim.
 
 use crate::subtitle_format::{self, SubtitlePresetFormat};
+use crate::youtube_captions;
 
 /// The primary name shown for a track: its title, else its language code, else
 /// a `Track {id}` placeholder. Blank or whitespace-only values count as absent.
@@ -115,6 +116,12 @@ pub fn subtitle_track_label(
         let kind = format.label().filter(|_| styled);
         let kind = kind.map(|kind| format!(" · {kind}")).unwrap_or_default();
         return format!("{name} · Jellyfin{kind}");
+    }
+    if external
+        && let Some(title @ (youtube_captions::TITLE | youtube_captions::AUTOMATIC_TITLE)) = title
+        && let Some(lang) = lang
+    {
+        return youtube_captions::label(lang, title);
     }
     let mut parts = vec![primary_track_name(id, title, lang)];
     // Releases often title their tracks by variant only (`Full`, `Forced`,

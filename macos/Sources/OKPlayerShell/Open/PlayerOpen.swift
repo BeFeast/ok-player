@@ -171,6 +171,7 @@ extension PlayerApp {
         let held = receivedOpenEvent || !openRouter.held.isEmpty || handoffRouter.pendingCount > 0
         let args = HandoffRouter.extractLaunchArgs(from: arguments)
         usesQueueResume = normalProfile
+        let musicWasOpen = normalProfile && MusicAtQuit.take()
         if normalProfile && (held || !args.isEmpty) {
             _ = lifecycle.dispatch(.discardQueueResume)
         }
@@ -187,6 +188,10 @@ extension PlayerApp {
             }
         } else if normalProfile {
             _ = lifecycle.dispatch(.restoreQueue)
+            // A failed update or damaged settings, said just now, are more important.
+            if musicWasOpen, statusLayer.toast.text == nil {
+                statusLayer.show(toast: MusicAtQuit.text, dwell: Toast.sentenceDwell)
+            }
         }
     }
 

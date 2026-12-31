@@ -417,17 +417,37 @@ final class UpNextPanelTests: XCTestCase {
         XCTAssertEqual(dispatched, [])
     }
 
-    func testAScrollOverThePanelScrollsItsListNotTheVolume() {
+    func testAScrollOverThePanelIsLeftToTheList() throws {
+        let decoded = try GoldenFixtures.decode(QueryReply.self, "transport/query-reply-transport.json")
+        guard case .transport(let transport) = decoded.result else { return XCTFail("not a transport reply") }
         let controls = TransportOverlay(hideTimer: ManualHideTimer())
         controls.frame = video.frame
         window.contentView?.addSubview(controls, positioned: .below, relativeTo: panel)
+        defer { controls.removeFromSuperview() }
         controls.focusReturn = video
-        XCTAssertFalse(controls.takesScroll(at: NSPoint(x: panel.frame.midX, y: panel.frame.midY)))
-        XCTAssertTrue(controls.takesScroll(at: NSPoint(x: 200, y: 300)), "over the video it changes the volume")
+        controls.query = { _ in transport }
+        controls.dispatch = { [unowned self] command in self.dispatched.append(command) }
+        controls.sessionChanged(SessionSnapshot(status: .playing))
+        window.layoutIfNeeded()
+
+        let primaryScreen = try XCTUnwrap(NSScreen.screens.first)
+        func scroll(at point: NSPoint) throws -> Bool {
+            let screenPoint = window.convertPoint(toScreen: point)
+            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                               wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0))
+            wheel.location = CGPoint(x: screenPoint.x, y: primaryScreen.frame.maxY - screenPoint.y)
+            return controls.handleWindowInput(try XCTUnwrap(NSEvent(cgEvent: wheel)))
+        }
+
+        let panelPoint = panel.convert(NSPoint(x: panel.bounds.midX, y: panel.bounds.midY), to: nil)
+        XCTAssertFalse(try scroll(at: panelPoint))
+        XCTAssertEqual(dispatched, [])
+        XCTAssertTrue(try scroll(at: NSPoint(x: 200, y: 300)), "over the video it changes the volume")
+        XCTAssertEqual(dispatched, [.nudgeVolume(delta: 1)])
         panel.isHidden = true
-        XCTAssertTrue(controls.takesScroll(at: NSPoint(x: panel.frame.midX, y: panel.frame.midY)),
+        XCTAssertTrue(try scroll(at: panelPoint),
                       "a hidden panel leaves the scroll to the volume")
-        controls.removeFromSuperview()
+        XCTAssertEqual(dispatched, [.nudgeVolume(delta: 1), .nudgeVolume(delta: 1)])
     }
 
     func testFooterModeButtonsAndSaveM3uDispatchExpectedPlaylistActions() {
