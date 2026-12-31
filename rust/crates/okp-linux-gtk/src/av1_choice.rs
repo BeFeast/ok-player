@@ -242,7 +242,14 @@ pub(crate) fn leaves(player: &mut PlayerState, hwdec: Option<&str>) -> bool {
     }
     eprintln!("AV1 is decoded by the processor here. YouTube goes on in H.264.");
     player.av1_by_itself = Some(false);
+    // The engine can tell this before it has come to the place where the video was to begin.
+    let position = player
+        .mpv
+        .as_ref()
+        .and_then(|mpv| mpv.observed_playback_state().time_pos)
+        .filter(|position| *position > 1.0);
+    let from = position.or_else(|| player.av1.of(Some(&page))?.from);
     refuse(player, &page);
-    crate::playlist_ops::reopen_url_for_retry(player, page);
+    crate::playlist_ops::reopen_url_from(player, page, from);
     true
 }

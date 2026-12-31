@@ -6,6 +6,7 @@ use okp_core::url_resolver::{Av1Video, ResolvedUrlStream, UrlResolverMode, parse
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture0797";
 const OTHER: &str = "https://www.youtube.com/watch?v=fixture0798";
+const PLACE: &str = "https://www.youtube.com/watch?v=fixture0799";
 
 /// The player's own tools, up to date, so that no open waits for a download. yt-dlp finds
 /// nothing: the stream comes from the guest resolver of the test.
@@ -184,6 +185,24 @@ fn av1_that_the_processor_has_to_decode_gives_way_to_h264() {
         assert_eq!(plays(&state), ("h264", None));
         route_open_url_text(&state, OTHER.to_owned());
         assert_eq!(plays(&state).0, "h264", "this computer cannot");
+
+        // A link to a place in the video still begins there.
+        state.borrow_mut().av1_by_itself = Some(true);
+        route_open_url_text(&state, format!("{PLACE}&t=90"));
+        assert_eq!(plays(&state).0, "av1");
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        assert!(polls(Some("no"), 20));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let from = loop {
+            if let Some(completion) = state.borrow_mut().url_resolver.poll() {
+                break completion.resume_from;
+            }
+            assert!(Instant::now() < deadline, "the page was not resolved");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(from, Some(90.0));
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "h264");
 
         // Whoever asks for it has it all the same.
         toggle(&state, &StatusToast::new());
