@@ -1401,6 +1401,9 @@ fn server_of_films(
                     "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"})
             } else if first.contains("/PlaybackInfo") {
                 json!({"MediaSources":sources(&asked[0].0)})
+            } else if first.contains("/Ancestors") {
+                json!([{"Id":"0000000000000000000000000000f00d","Name":"Library",
+                    "Type":"CollectionFolder"}])
             } else {
                 let items: Vec<_> = asked
                     .iter()

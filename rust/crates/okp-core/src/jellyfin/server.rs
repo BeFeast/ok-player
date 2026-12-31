@@ -587,6 +587,28 @@ impl Server {
         Ok(())
     }
 
+    /// Fetch `/Items/{item}/Ancestors` for a batch check: HTTP 500 concerns only
+    /// that title, while 502..=599, 429, timeouts and connection errors report an outage.
+    pub(super) fn probe_ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
+    }
+
     /// Trickplay uses the signed-in origin and a short timeout. Fetch the JPEG
     /// directly: Jellyfin's image playlist puts the credential in each URL.
     pub(super) fn preview_bytes(

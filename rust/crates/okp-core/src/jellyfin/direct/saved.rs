@@ -3,11 +3,11 @@
 //! decoder request, even after a pause, seek to another row, or repeat.
 use super::*;
 use crate::jellyfin::viewing::{PlaceOf, Places};
-use crate::jellyfin::{Jellyfin, field, posters};
+use crate::jellyfin::{Jellyfin, Visibility, field, in_turn, posters, turn_left};
 use crate::playlist_library::{PlaylistEntry, PlaylistSource};
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const PAGE: usize = 64;
 const MAX_ENTRIES: usize = 10_000;
@@ -63,10 +63,70 @@ pub(in crate::jellyfin) struct Album {
     tracks: Vec<Uuid>,
 }
 
+#[derive(Default)]
+struct CheckedRows {
+    rows: HashMap<Uuid, Value>,
+    unchecked: HashMap<Uuid, Value>,
+    verified_sets: HashMap<Uuid, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckMode {
+    RowOnly,
+    Cached,
+    Fresh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupKey {
+    Folder(Uuid),
+    Item(Uuid),
+}
+
+fn non_nil_uuid(row: &Value, key: &str) -> Option<Uuid> {
+    row[key]
+        .as_str()
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .filter(|id| !id.is_nil())
+}
+
+fn is_video_row(row: &Value) -> bool {
+    matches!(
+        row["Type"].as_str(),
+        Some("Movie" | "Episode" | "Video" | "MusicVideo")
+    )
+}
+
+fn group_key(policy: &Visibility, id: Uuid, row: &Value) -> GroupKey {
+    if !policy.restricted()
+        && let Some(parent) = non_nil_uuid(row, "ParentId")
+    {
+        GroupKey::Folder(parent)
+    } else {
+        GroupKey::Item(id)
+    }
+}
+
 /// The IDs in a saved file are untrusted. Use the same authenticated batched
-/// lookup and membership policy as History. Never follow a server-provided URL.
-pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
-    rows_of(server, ids, Refused::Fails)
+/// lookup and folder visibility policy as browsing and lookup. Never follow a server-provided URL.
+pub(super) fn visible_rows(
+    server: &Arc<Server>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Value>, Failure> {
+    let checked = checked_rows(server, ids, Refused::Fails, CheckMode::Cached)?;
+    if !checked.unchecked.is_empty() {
+        return Err(Failure::FoldersUnavailable);
+    }
+    Ok(checked.rows)
+}
+
+fn visible_row_fresh(server: &Arc<Server>, item: Uuid) -> Result<Option<(Value, u64)>, Failure> {
+    let mut checked = checked_rows(server, &[item], Refused::Fails, CheckMode::Fresh)?;
+    if checked.unchecked.contains_key(&item) {
+        return Err(Failure::FoldersUnavailable);
+    }
+    let verified_set = checked.verified_sets.remove(&item).unwrap_or(0);
+    Ok(checked.rows.remove(&item).map(|row| (row, verified_set)))
 }
 
 /// What becomes of the question when the content filter refuses one of its titles.
@@ -78,11 +138,276 @@ enum Refused {
     LeftOut,
 }
 
-fn rows_of(
-    server: &Server,
+const SAVED_FIELDS: &str = "MediaSources,Genres,Tags,CustomRating,ParentId,SeasonId,SeriesId";
+
+fn checked_rows(
+    server: &Arc<Server>,
     ids: &[Uuid],
     refused: Refused,
-) -> Result<HashMap<Uuid, Value>, Failure> {
+    mode: CheckMode,
+) -> Result<CheckedRows, Failure> {
+    let policy = server.visibility()?;
+    policy.retry_absent();
+    let folders = policy.folders();
+    if mode != CheckMode::RowOnly
+        && !policy.shows_all()
+        && !policy.restricted()
+        && (folders.set() > 0 || folders.waiting())
+    {
+        folders.start(server);
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let mut seen_rows = HashSet::new();
+    let mut candidates = Vec::new();
+    for chunk in ids.chunks(PAGE) {
+        let keys = chunk
+            .iter()
+            .map(|id| id.simple().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let reply = server.get(
+            "/Items",
+            &[
+                ("ids", &keys),
+                ("enableUserData", "false"),
+                ("fields", SAVED_FIELDS),
+                ("collapseBoxSetItems", "false"),
+                ("limit", &PAGE.to_string()),
+            ],
+        )?;
+        let rows = reply["Items"]
+            .as_array()
+            .filter(|rows| rows.len() <= PAGE)
+            .ok_or(Failure::InvalidReply)?
+            .clone();
+        for mut row in rows {
+            let id = Uuid::parse_str(field(&row, "Id")?).map_err(|_| Failure::InvalidReply)?;
+            if !chunk.contains(&id) || row["IsFolder"] == true {
+                return Err(Failure::Denied);
+            }
+            if !seen_rows.insert(id) {
+                return Err(Failure::InvalidReply);
+            }
+            if !policy.eligible(&row) {
+                // Explicit local content filters on the row itself still reject a forged playlist,
+                // while a row whose ParentId is a closed/private library is hidden individually.
+                if refused == Refused::Fails && policy.refuses_row_itself(&row) {
+                    return Err(Failure::Denied);
+                }
+                continue;
+            }
+            folders.place(&row);
+            if mode != CheckMode::Fresh
+                && !policy.shows_all()
+                && !folders.waiting()
+                && (folders.hides_row(&row) || folders.hides(&id.simple().to_string()))
+            {
+                continue;
+            }
+            if !policy.permits_poster(&row) {
+                row["ImageTags"] = Value::Null;
+                row["BackdropImageTags"] = Value::Null;
+            }
+            candidates.push((id, row));
+        }
+    }
+    if policy.shows_all() || mode == CheckMode::RowOnly {
+        let set = folders.set();
+        let mut checked = CheckedRows::default();
+        for (id, row) in candidates {
+            checked.verified_sets.insert(id, set);
+            checked.rows.insert(id, row);
+        }
+        return Ok(checked);
+    }
+    if policy.restricted() && !policy.has_physical_roots() {
+        return Ok(CheckedRows::default());
+    }
+
+    let limit = server.patience.min(Visibility::ANCESTOR_TURN);
+    let resolve_in_turn = || -> Result<CheckedRows, Failure> {
+        if mode == CheckMode::Fresh
+            && !policy.restricted()
+            && !folders.waiting()
+            && candidates
+                .iter()
+                .any(|(id, row)| folders.hides_row(row) || folders.hides(&id.simple().to_string()))
+        {
+            let wait_budget = turn_left().unwrap_or(limit) / 2;
+            folders.refresh_in_turn(server, wait_budget)?;
+        } else if mode == CheckMode::Cached
+            && !policy.restricted()
+            && folders.set() == 0
+            && policy.has_physical_roots()
+            && candidates.len() > Visibility::ANCESTOR_PROBES
+        {
+            folders.start(server);
+            let wait_budget = turn_left().unwrap_or(limit) / 2;
+            folders.wait_in_flight(server, wait_budget);
+        }
+
+        let set = folders.set();
+        let folders_ready = !policy.restricted() && !folders.waiting() && set > 0;
+        let mut checked = CheckedRows::default();
+        let mut group_order = Vec::new();
+        let mut groups: HashMap<GroupKey, Vec<(Uuid, Value)>> = HashMap::new();
+        for (id, row) in candidates {
+            if !folders.waiting()
+                && (folders.hides_row(&row) || folders.hides(&id.simple().to_string()))
+            {
+                continue;
+            }
+            if mode != CheckMode::Fresh {
+                if folders_ready && is_video_row(&row) && non_nil_uuid(&row, "ParentId").is_some() {
+                    checked.verified_sets.insert(id, set);
+                    checked.rows.insert(id, row);
+                    continue;
+                }
+                if let Some(open) = policy.cached_ancestry(id, &row, set) {
+                    if open {
+                        checked.verified_sets.insert(id, set);
+                        checked.rows.insert(id, row);
+                    }
+                    continue;
+                }
+            }
+            let key = group_key(&policy, id, &row);
+            groups
+                .entry(key)
+                .or_insert_with(|| {
+                    group_order.push(key);
+                    Vec::new()
+                })
+                .push((id, row));
+        }
+        if group_order.is_empty() {
+            return Ok(checked);
+        }
+
+        let active_len = group_order.len().min(Visibility::ANCESTOR_PROBES);
+        for key in &group_order[active_len..] {
+            if let Some(members) = groups.remove(key) {
+                checked.unchecked.extend(members);
+            }
+        }
+        let mut first_ids = Vec::with_capacity(active_len);
+        let mut group_by_first = HashMap::with_capacity(active_len);
+        for key in &group_order[..active_len] {
+            if let Some(members) = groups.remove(key) {
+                let first = members[0].0;
+                first_ids.push(first);
+                group_by_first.insert(first, (*key, members));
+            }
+        }
+
+        let overwrite = mode == CheckMode::Fresh;
+        let probes_left = AtomicUsize::new(Visibility::ANCESTOR_PROBES);
+        let folder_verdicts: Mutex<HashMap<GroupKey, bool>> = Mutex::new(HashMap::new());
+        let absent_items: Mutex<HashSet<Uuid>> = Mutex::new(HashSet::new());
+        let check = |first: Uuid, stopped: &AtomicBool| -> Result<(), Failure> {
+            let (key, members) = &group_by_first[&first];
+            for (item, row) in members {
+                if stopped.load(Ordering::Acquire) {
+                    return Err(Failure::Unavailable);
+                }
+                if server.closed() || !Arc::ptr_eq(&policy, &server.visibility()?) {
+                    return Err(Failure::InvalidRequest);
+                }
+                let claimed = probes_left
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok();
+                if !claimed {
+                    break;
+                }
+                match server.probe_ancestors(*item) {
+                    Ok(reply) => match policy.record_ancestry(*item, row, set, &reply, overwrite) {
+                        Ok(open) => {
+                            folder_verdicts
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(*key, open);
+                            break;
+                        }
+                        Err(Failure::InvalidReply) => continue,
+                        Err(error) => return Err(error),
+                    },
+                    Err(Failure::NotListed) => {
+                        policy.record_absent_item(*item);
+                        absent_items
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(*item);
+                        continue;
+                    }
+                    Err(
+                        error @ (Failure::Expired
+                        | Failure::AccountClosed
+                        | Failure::InvalidRequest
+                        | Failure::Unavailable
+                        | Failure::RateLimited
+                        | Failure::Redirect),
+                    ) => return Err(error),
+                    Err(_) => continue,
+                }
+            }
+            Ok(())
+        };
+        let outcome = if first_ids.len() <= 4 {
+            let stopped = AtomicBool::new(false);
+            first_ids
+                .iter()
+                .try_for_each(|&first| check(first, &stopped))
+        } else {
+            Visibility::probe_parallel(&first_ids, || true, check)
+        };
+        if let Err(error @ (Failure::Expired | Failure::AccountClosed | Failure::InvalidRequest)) =
+            outcome
+        {
+            return Err(error);
+        }
+        let folder_verdicts = folder_verdicts
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let absent_items = absent_items
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        for first in first_ids {
+            let Some((key, members)) = group_by_first.remove(&first) else {
+                continue;
+            };
+            let verdict = folder_verdicts.get(&key).copied();
+            for (id, row) in members {
+                if !folders.waiting()
+                    && (folders.hides_row(&row) || folders.hides(&id.simple().to_string()))
+                {
+                    continue;
+                }
+                if absent_items.contains(&id) {
+                    continue;
+                }
+                match verdict {
+                    Some(true) => {
+                        checked.verified_sets.insert(id, set);
+                        checked.rows.insert(id, row);
+                    }
+                    Some(false) => {}
+                    None => {
+                        checked.unchecked.insert(id, row);
+                    }
+                }
+            }
+        }
+        Ok(checked)
+    };
+    match turn_left() {
+        Some(_) => resolve_in_turn(),
+        None => in_turn(limit, resolve_in_turn),
+    }
+}
+
+fn album_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
     let policy = server.visibility()?;
     policy.retry_absent();
     let mut seen = HashSet::new();
@@ -99,7 +424,7 @@ fn rows_of(
             &[
                 ("ids", &keys),
                 ("enableUserData", "false"),
-                ("fields", "MediaSources,Genres,Tags,CustomRating"),
+                ("fields", SAVED_FIELDS),
                 ("collapseBoxSetItems", "false"),
                 ("limit", &PAGE.to_string()),
             ],
@@ -109,16 +434,14 @@ fn rows_of(
             .filter(|rows| rows.len() <= PAGE)
             .ok_or(Failure::InvalidReply)?
             .clone();
-        policy.prepare(server, &rows)?;
+        policy.prepare_found(server, &rows)?;
         for mut row in rows.drain(..) {
             let id = Uuid::parse_str(field(&row, "Id")?).map_err(|_| Failure::InvalidReply)?;
             if !chunk.contains(&id) || row["IsFolder"] == true {
                 return Err(Failure::Denied);
             }
-            if !policy.permits(&row) {
-                // A closed library hides this occurrence, never the other pins.
-                // Explicit local content filters still reject a forged playlist.
-                if refused == Refused::Fails && !policy.eligible(&row) {
+            if !policy.permits_found(&row) {
+                if !policy.eligible(&row) {
                     return Err(Failure::Denied);
                 }
                 continue;
@@ -135,30 +458,39 @@ fn rows_of(
     Ok(result)
 }
 
-/// [`visible_rows`] without the titles that the server has no more. A closed one reads the same.
+/// [`checked_rows`] without the titles that the server has no more. A closed one reads the same.
 fn listed_rows(
-    server: &Server,
+    server: &Arc<Server>,
     ids: &[Uuid],
     refused: Refused,
-) -> Result<HashMap<Uuid, Value>, Failure> {
-    let mut rows = rows_of(server, ids, refused).map_err(|error| match error {
-        Failure::Denied => Failure::NotListed,
-        other => other,
-    })?;
+) -> Result<CheckedRows, Failure> {
+    let mut checked =
+        checked_rows(server, ids, refused, CheckMode::Cached).map_err(|error| match error {
+            Failure::Denied => Failure::NotListed,
+            other => other,
+        })?;
     let missing = server
         .visibility()?
-        .confirm_titles(server, rows.keys().copied())?;
-    rows.retain(|id, _| !missing.contains(id));
-    Ok(rows)
+        .confirm_titles(server, checked.rows.keys().copied())?;
+    checked.rows.retain(|id, _| !missing.contains(id));
+    checked.verified_sets.retain(|id, _| !missing.contains(id));
+    Ok(checked)
 }
 
 /// Whether the content policy in force lets the account see `item`.
-pub(in crate::jellyfin) fn allows(server: &Server, item: Uuid) -> Result<bool, Failure> {
-    match visible_rows(server, &[item]) {
-        Ok(rows) => Ok(rows.contains_key(&item)),
-        Err(Failure::Denied) => Ok(false),
-        Err(error) => Err(error),
+pub(in crate::jellyfin) fn allows(server: &Arc<Server>, item: Uuid) -> Result<bool, Failure> {
+    let policy = server.visibility()?;
+    let folders = policy.folders();
+    let mode = if policy.restricted() || folders.waiting() || folders.hides_some() {
+        CheckMode::Cached
+    } else {
+        CheckMode::RowOnly
+    };
+    let checked = checked_rows(server, &[item], Refused::LeftOut, mode)?;
+    if checked.unchecked.contains_key(&item) {
+        return Err(Failure::Unavailable);
     }
+    Ok(checked.rows.contains_key(&item))
 }
 
 fn versions(row: &Value) -> Result<&[Value], Failure> {
@@ -210,7 +542,7 @@ pub(in crate::jellyfin) fn capture(
         if !album.tracks.iter().all(|id| allowed.contains(id)) {
             return Err(Failure::InvalidRequest);
         }
-        let rows = visible_rows(server, &album.tracks)?;
+        let rows = album_rows(server, &album.tracks)?;
         for item in album.tracks {
             let row = rows.get(&item).ok_or(Failure::Unavailable)?;
             let [original] = versions(row)? else {
@@ -226,21 +558,27 @@ pub(in crate::jellyfin) fn capture(
         if streams.len() + client.queue.entries().len() > MAX_ENTRIES {
             return Err(Failure::InvalidRequest);
         }
+        let hidden_id = |id: &str| {
+            !policy.shows_all() && !policy.folders().waiting() && policy.folders().hides(id)
+        };
         for location in streams {
             let pin = client
                 .handoff
                 .as_ref()
                 .filter(|active| active.0 == location)
-                .and_then(|active| active.1.clone())
+                .map(|(_, pin)| {
+                    let mut pin = pin.clone();
+                    if hidden_id(&pin.item.simple().to_string()) {
+                        pin.title.clear();
+                    }
+                    pin
+                })
                 .or_else(|| {
                     let ticket =
                         ticket(&location).filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))?;
-                    let mut pin = ticket.pin;
-                    if ticket.state == State::Unavailable {
-                        // On the screen it stays. Nobody has proved that it may go to the disk.
-                        pin.title.clear();
-                    }
-                    Some(pin)
+                    // On the screen an unproved or newly hidden title says nothing that may go to disk.
+                    let title = ticket.visible_title(false).unwrap_or("");
+                    Some(Pin::new(ticket.pin.item, &ticket.pin.edition, title))
                 });
             let pin = match pin {
                 Some(pin) => pin,
@@ -250,8 +588,12 @@ pub(in crate::jellyfin) fn capture(
         }
         for entry in client.queue.entries() {
             let item = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
-            entries
-                .push(Pin::new(item, &entry.version, field(&entry.row, "title")?).entry(profile)?);
+            let title = if hidden_id(&item.simple().to_string()) {
+                ""
+            } else {
+                field(&entry.row, "title")?
+            };
+            entries.push(Pin::new(item, &entry.version, title).entry(profile)?);
         }
     }
     Ok(json!({"playlistEntries":entries}))
@@ -273,20 +615,24 @@ pub(in crate::jellyfin) fn capture_videos(
     if !(1..=MAX_ENTRIES).contains(&videos.len()) {
         return Err(Failure::InvalidRequest);
     }
-    let rows = visible_rows(server, &videos)?;
+    let checked = checked_rows(server, &videos, Refused::Fails, CheckMode::Cached)?;
     let mut entries = Vec::new();
     let mut version_choices = Vec::new();
     for item in videos {
-        let Some(row) = rows.get(&item) else { continue };
-        if !matches!(
-            row["Type"].as_str(),
-            Some("Movie" | "Episode" | "Video" | "MusicVideo")
-        ) {
+        let (row, verified) = if let Some(row) = checked.rows.get(&item) {
+            (row, true)
+        } else if let Some(row) = checked.unchecked.get(&item) {
+            (row, false)
+        } else {
+            continue;
+        };
+        if !is_video_row(row) {
             continue;
         }
         let Ok(files) = versions(row) else { continue };
         let [original] = files else {
-            if files.len() > 1
+            if verified
+                && files.len() > 1
                 && let Ok(title) = field(row, "Name")
             {
                 version_choices.push(json!({"item":item,"label":title}));
@@ -299,7 +645,8 @@ pub(in crate::jellyfin) fn capture_videos(
         // The same check as when the playlist opens, so that one title which
         // cannot play never closes the whole playlist.
         if let Ok(Some(video)) = resolve(Some(row), edition) {
-            entries.push(Pin::new(item, edition, video.title).entry(profile)?);
+            let title = if verified { video.title } else { "" };
+            entries.push(Pin::new(item, edition, title).entry(profile)?);
         }
     }
     Ok(json!({"playlistEntries":entries,"playlistVersionChoices":version_choices}))
@@ -318,6 +665,8 @@ enum OpenError {
     Missing,
     /// The server did not answer, or had no time. It says nothing about the title.
     Away,
+    /// The folders above the row could not be checked right now.
+    Unchecked,
 }
 
 #[derive(Clone)]
@@ -346,6 +695,8 @@ struct Ticket {
     changes: (u64, u64),
     /// Goes up with each policy. An open that began before does not write over what came since.
     policies: u64,
+    /// The `HiddenFolders` set generation in force when this row was verified.
+    verified_set: u64,
     /// The client that gave it out.
     client: Weak<()>,
     server: Weak<Server>,
@@ -524,18 +875,24 @@ pub fn saved_account_closed(location: &str) -> bool {
 pub fn unavailable_reason(location: &str) -> &'static str {
     match ticket(location).and_then(|entry| entry.open_error) {
         Some(OpenError::Away) => "Jellyfin server unavailable",
+        Some(OpenError::Unchecked) => "Jellyfin check unavailable",
         _ => "Jellyfin item unavailable",
     }
 }
 
-/// The card of a row whose server is away. Kept apart from [`saved_open_failure`]: nobody has
-/// refused the title, so the queue does not go on past it.
+/// The card of a row whose server is away or whose folders could not be checked. Kept apart from
+/// [`saved_open_failure`]: nobody has refused the title, so the queue does not go on past it.
 pub fn server_unavailable(
     location: &str,
 ) -> Option<crate::playback_failure::PlaybackFailureDiagnostic> {
-    let away = matches!(ticket(location)?.open_error, Some(OpenError::Away));
-    let message = "The Jellyfin server is unavailable. You can retry or choose another.";
-    away.then(|| crate::playback_failure::PlaybackFailureDiagnostic {
+    let message = match ticket(location)?.open_error? {
+        OpenError::Away => "The Jellyfin server is unavailable. You can retry or choose another.",
+        OpenError::Unchecked => {
+            "Could not check this Jellyfin title. You can retry or choose another."
+        }
+        OpenError::Closed | OpenError::Missing => return None,
+    };
+    Some(crate::playback_failure::PlaybackFailureDiagnostic {
         message: message.into(),
         ..crate::playback_failure::PlaybackFailureDiagnostic::application(message)
     })
@@ -553,7 +910,7 @@ pub fn saved_open_failure(
         Some(ticket) => match ticket.open_error? {
             OpenError::Closed => Failure::AccountClosed.message(),
             OpenError::Missing => Failure::NotListed.message(),
-            OpenError::Away => return None,
+            OpenError::Away | OpenError::Unchecked => return None,
         },
         None if super::music::song(location).is_some_and(|song| song.account_closed) => {
             Failure::AccountClosed.message()
@@ -567,10 +924,23 @@ pub fn saved_open_failure(
     })
 }
 
+fn hidden_by_folders(server: &Server, item: Uuid) -> bool {
+    server.visibility().is_ok_and(|policy| {
+        !policy.shows_all()
+            && !policy.folders().waiting()
+            && policy.folders().hides(&item.simple().to_string())
+    })
+}
+
+fn hidden_since(entry: &Ticket) -> bool {
+    entry
+        .server
+        .upgrade()
+        .is_some_and(|server| hidden_by_folders(&server, entry.pin.item))
+}
+
 pub(super) fn title(location: &str) -> Option<String> {
-    ticket(location)
-        .filter(|entry| entry.state != State::Unavailable)
-        .map(|entry| entry.pin.title)
+    ticket(location).and_then(|entry| entry.visible_title(false).map(str::to_owned))
 }
 
 /// Who has the place in the film of a saved row. Also of one that did not open: the server may have
@@ -584,8 +954,7 @@ pub(in crate::jellyfin) fn place_of(location: &str) -> Option<PlaceOf> {
 pub fn unavailable_title(location: &str) -> Option<String> {
     ticket(location)
         .filter(|entry| entry.state == State::Unavailable)
-        .map(|entry| entry.pin.title)
-        .filter(|title| !title.is_empty())
+        .and_then(|entry| entry.visible_title(true).map(str::to_owned))
 }
 
 /// None for a row of a private session too, which has no profile: nothing of it is written down.
@@ -695,14 +1064,15 @@ struct Batch {
 }
 
 impl Batch {
-    /// A row for each pin, and how many of them are discs. What `rows` does not list has a row that
-    /// opens nothing.
+    /// A row for each pin, and how many of them are discs. What `checked.rows` does not list has a
+    /// row that opens nothing.
     fn of(
         server: &Arc<Server>,
         owner: &Owner<'_>,
-        rows: &HashMap<Uuid, Value>,
+        checked: &CheckedRows,
         pins: Vec<(Uuid, &String)>,
     ) -> Result<(Self, usize), Failure> {
+        let rows = &checked.rows;
         let mut batch = Self {
             id: Uuid::new_v4(),
             scope: Arc::new(()),
@@ -711,18 +1081,28 @@ impl Batch {
         let mut artwork = HashMap::new();
         let mut discs = 0;
         for (item, edition) in pins {
-            let found = match resolve(rows.get(&item), edition) {
-                // Automatic advance skips a disc; the other rows still play.
-                Err(Failure::DiscImage) => {
-                    discs += 1;
-                    None
+            let hidden_now = hidden_by_folders(server, item);
+            let found = if hidden_now {
+                None
+            } else {
+                match resolve(rows.get(&item), edition) {
+                    // Automatic advance skips a disc; the other rows still play.
+                    Err(Failure::DiscImage) => {
+                        discs += 1;
+                        None
+                    }
+                    other => other?,
                 }
-                other => other?,
             };
             let (title, music, suffix, state) = match found {
                 Some(m) => (m.title, m.music, m.suffix, State::Ready),
                 None => ("", false, "Unavailable".to_owned(), State::Unavailable),
             };
+            let open_error = (state == State::Unavailable
+                && !hidden_now
+                && checked.unchecked.contains_key(&item))
+            .then_some(OpenError::Unchecked);
+            let verified_set = checked.verified_sets.get(&item).copied().unwrap_or(0);
             let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
             let ticket = Ticket {
                 profile: owner.profile.to_owned(),
@@ -738,7 +1118,7 @@ impl Batch {
                 music,
                 state,
                 asked_again: false,
-                open_error: None,
+                open_error,
                 place: if state == State::Ready && !music {
                     rows.get(&item)
                         .and_then(|row| same_file(row, edition))
@@ -753,6 +1133,7 @@ impl Batch {
                 held: false,
                 changes: (0, 0),
                 policies: 0,
+                verified_set,
                 client: owner.client.clone(),
                 server: Arc::downgrade(server),
                 scope: Arc::downgrade(&batch.scope),
@@ -841,13 +1222,16 @@ impl Playlists {
         item: Uuid,
         (version, selection): (Option<String>, Option<options::Selection>),
     ) -> Result<Value, Failure> {
-        let rows = listed_rows(server, &[item], Refused::Fails)?;
+        let checked = listed_rows(server, &[item], Refused::Fails)?;
+        if checked.unchecked.contains_key(&item) {
+            return Err(Failure::FoldersUnavailable);
+        }
         let edition = match version {
             Some(version) => version,
             None => field(&options::only_edition(server, item)?, "id")?.to_owned(),
         };
-        let video = resolve(rows.get(&item), &edition)?;
-        if rows.is_empty() {
+        let video = resolve(checked.rows.get(&item), &edition)?;
+        if checked.rows.is_empty() {
             return Err(Failure::NotListed);
         }
         if video.is_none_or(|video| video.music) {
@@ -869,7 +1253,7 @@ impl Playlists {
             places: profile.map(|_| places),
             client: Arc::downgrade(&self.client.0),
         };
-        let (batch, _) = Batch::of(server, &owner, &rows, vec![(item, &edition)])?;
+        let (batch, _) = Batch::of(server, &owner, &checked, vec![(item, &edition)])?;
         let stream = batch.streams[0].clone();
         if let Some(ticket) = registry().get_mut(&stream) {
             ticket.chosen = chosen;
@@ -913,7 +1297,7 @@ impl Playlists {
         if items.is_empty() {
             return Ok(());
         }
-        let (rows, away) = allowed_rows(server, &items)?;
+        let (checked, away) = allowed_rows(server, &items)?;
         for entry in self.client.added(&mut registry()) {
             if entry.changes.0 != entry.changes.1 {
                 continue; // the viewer has changed the rules once more, and the next policy looks at it
@@ -923,18 +1307,30 @@ impl Playlists {
             entry.profile = profile.unwrap_or_default().to_owned();
             entry.open_error = None;
             let item = entry.pin.item;
-            let row = rows.get(&item);
+            let hidden_now = hidden_by_folders(server, item);
+            let row = if hidden_now {
+                None
+            } else {
+                checked.rows.get(&item)
+            };
             if let Ok(Some(found)) = resolve(row, &entry.pin.edition)
                 && !found.music
             {
                 entry.pin = Pin::new(item, &entry.pin.edition, found.title);
                 entry.artwork = video_artwork(row);
+                entry.verified_set = checked.verified_sets.get(&item).copied().unwrap_or(0);
                 entry.state = State::Ready;
                 continue;
             }
             entry.withdraw();
             entry.pin.title.clear();
-            entry.open_error = away.contains(&item).then_some(OpenError::Away);
+            entry.open_error = if away.contains(&item) {
+                Some(OpenError::Away)
+            } else if !hidden_now && checked.unchecked.contains_key(&item) {
+                Some(OpenError::Unchecked)
+            } else {
+                None
+            };
         }
         self.choose_wanted();
         Ok(())
@@ -983,12 +1379,12 @@ impl Playlists {
             pins.push((*item, edition));
         }
         let ids = pins.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let rows = if one_by_one {
-            let (rows, away) = allowed_rows(server, &ids)?;
+        let checked = if one_by_one {
+            let (checked, away) = allowed_rows(server, &ids)?;
             if !away.is_empty() {
                 return Err(Failure::Unavailable); // asked again once the server is there
             }
-            rows
+            checked
         } else {
             listed_rows(server, &ids, Refused::Fails)?
         };
@@ -998,7 +1394,7 @@ impl Playlists {
             places: Some(places),
             client: Arc::downgrade(&self.client.0),
         };
-        let (batch, discs) = Batch::of(server, &owner, &rows, pins)?;
+        let (batch, discs) = Batch::of(server, &owner, &checked, pins)?;
         if discs == sources.len() {
             return Err(Failure::DiscImage);
         }
@@ -1022,12 +1418,34 @@ impl Playlists {
         if !(2..=MAX_FOLDER).contains(&videos.len()) || !videos.contains(&chosen) {
             return Err(Failure::InvalidRequest);
         }
-        let rows = visible_rows(server, videos)?;
+        let mut checked = checked_rows(server, videos, Refused::Fails, CheckMode::Cached)?;
+        if checked.unchecked.contains_key(&chosen) {
+            let mut chosen_checked =
+                checked_rows(server, &[chosen], Refused::Fails, CheckMode::Cached)?;
+            if let Some(row) = chosen_checked.rows.remove(&chosen) {
+                checked.unchecked.remove(&chosen);
+                if let Some(set) = chosen_checked.verified_sets.remove(&chosen) {
+                    checked.verified_sets.insert(chosen, set);
+                }
+                checked.rows.insert(chosen, row);
+            } else if !chosen_checked.unchecked.contains_key(&chosen) {
+                checked.unchecked.remove(&chosen);
+            }
+        }
+        if checked.unchecked.contains_key(&chosen) {
+            return Err(Failure::FoldersUnavailable);
+        }
+        if !checked.rows.contains_key(&chosen) {
+            return Err(Failure::NotListed);
+        }
         let mut seen = HashSet::new();
         let mut index = None;
         let mut sources = Vec::new();
         for item in videos.iter().copied().filter(|item| seen.insert(*item)) {
-            let row = rows.get(&item);
+            let row = checked
+                .rows
+                .get(&item)
+                .or_else(|| checked.unchecked.get(&item));
             let plays = |edition: &str| matches!(resolve(row, edition), Ok(Some(m)) if !m.music);
             let edition = if item == chosen {
                 Some(chosen_edition.as_str()).filter(|edition| plays(edition))
@@ -1076,6 +1494,7 @@ impl Playlists {
             || item != entry.pin.item
             || entry.music
             || entry.state == State::Unavailable
+            || hidden_since(&entry)
         {
             return None;
         }
@@ -1115,20 +1534,26 @@ impl Playlists {
 /// [`listed_rows`] of what the policy allows, and the titles that the server said nothing about. One
 /// that is hidden does not hide the others.
 fn allowed_rows(
-    server: &Server,
+    server: &Arc<Server>,
     items: &[Uuid],
-) -> Result<(HashMap<Uuid, Value>, HashSet<Uuid>), Failure> {
-    let mut rows = HashMap::new();
+) -> Result<(CheckedRows, HashSet<Uuid>), Failure> {
+    let mut checked = CheckedRows::default();
     let mut away = HashSet::new();
     // The half that a title with a broken answer stands in is asked for again in halves.
     let mut owed = vec![items];
     while let Some(asked) = owed.pop() {
         match listed_rows(server, asked, Refused::LeftOut) {
-            Ok(found) => rows.extend(found),
+            Ok(found) => {
+                checked.rows.extend(found.rows);
+                checked.unchecked.extend(found.unchecked);
+                checked.verified_sets.extend(found.verified_sets);
+            }
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
             Err(Failure::Unavailable | Failure::RateLimited) => {
                 // Each of the others would wait as long for nothing.
-                away.extend(items.iter().filter(|item| !rows.contains_key(item)));
+                away.extend(items.iter().filter(|item| {
+                    !checked.rows.contains_key(item) && !checked.unchecked.contains_key(item)
+                }));
                 break;
             }
             Err(_) if asked.len() > 1 => {
@@ -1138,7 +1563,7 @@ fn allowed_rows(
             Err(_) => {}
         }
     }
-    Ok((rows, away))
+    Ok((checked, away))
 }
 
 impl Ticket {
@@ -1153,6 +1578,14 @@ impl Ticket {
     fn is_known(&self) -> bool {
         let server = self.server.upgrade();
         self.scope.strong_count() > 0 && server.is_some_and(|server| !server.closed())
+    }
+
+    fn visible_title(&self, allow_unavailable: bool) -> Option<&str> {
+        if (!allow_unavailable && self.state == State::Unavailable) || hidden_since(self) {
+            return None;
+        }
+        let title = self.pin.title.as_str();
+        (!title.is_empty()).then_some(title)
     }
 
     /// The tracks of the page, whether the server has told their addresses or not.
@@ -1280,11 +1713,12 @@ pub(super) fn open(location: &str) -> Option<Pending> {
             Failure::AccountClosed => Some(OpenError::Closed),
             _ => {
                 entry.withdraw();
-                if !says_nothing_of_access(&error) {
+                if !says_nothing_of_access(&error) || hidden_since(entry) {
                     entry.pin.title.clear();
                 }
                 match error {
                     Failure::NotListed => Some(OpenError::Missing),
+                    Failure::FoldersUnavailable => Some(OpenError::Unchecked),
                     Failure::Unavailable | Failure::RateLimited => Some(OpenError::Away),
                     _ => None,
                 }
@@ -1321,7 +1755,13 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
     let mut ticket = ticket(location).ok_or(Failure::InvalidRequest)?;
     let server = ticket.server.upgrade().ok_or(Failure::Expired)?;
     ticket.open_error = None;
-    if ticket.state != State::Ready {
+    let generation_changed = server
+        .visibility()
+        .is_ok_and(|policy| !policy.shows_all() && policy.folders().set() != ticket.verified_set);
+    if ticket.state == State::Ready && hidden_since(&ticket) {
+        return Err(Failure::NotListed);
+    }
+    if ticket.state != State::Ready || generation_changed {
         // The placeholder grants no access. Even after a successful retry,
         // prove membership and the exact edition again on the next open.
         if ticket.state == State::Restored {
@@ -1336,18 +1776,27 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
             entry.asked_again = opened && !ticket.music;
         }
         let item = ticket.pin.item;
-        let rows = visible_rows(&server, &[item])?;
-        let row = rows.get(&item).ok_or(Failure::NotListed)?;
-        let found = resolve(Some(row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
+        let (row, verified_set) = if ticket.state == State::Ready {
+            let mut checked = checked_rows(&server, &[item], Refused::Fails, CheckMode::Cached)?;
+            if checked.unchecked.contains_key(&item) {
+                return Err(Failure::FoldersUnavailable);
+            }
+            let set = checked.verified_sets.remove(&item).unwrap_or(0);
+            (checked.rows.remove(&item).ok_or(Failure::NotListed)?, set)
+        } else {
+            visible_row_fresh(&server, item)?.ok_or(Failure::NotListed)?
+        };
+        let found = resolve(Some(&row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
             return Err(Failure::InvalidRequest);
         }
         ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
         ticket.music = found.music;
+        ticket.verified_set = verified_set;
         ticket.artwork = if found.music {
             None
         } else {
-            video_artwork(rows.get(&item))
+            video_artwork(Some(&row))
         };
     }
     let pin = &ticket.pin;
@@ -1384,6 +1833,9 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
             entry.audio.clone_from(&chosen.audio);
         }
         entry.initial.chosen.clone_from(&chosen.initial.chosen);
+    }
+    if hidden_since(&ticket) {
+        return Err(Failure::NotListed);
     }
     {
         let mut map = registry();
