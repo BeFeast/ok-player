@@ -680,6 +680,15 @@ impl EventPump {
             onset: Mutex::new(OnsetTrace::default()),
         });
 
+        // FileLoaded and VideoReconfig carry no dimensions. Keep the tracks alive
+        // until the pump has read those events, even if a short video has already
+        // finished. After teardown a retained frame could just be album art.
+        // Zero requests no sidecar work: handle_hook only continues the hook.
+        let result = unsafe { ffi::mpv_hook_add(handle.as_ptr(), 0, c"on_unload".as_ptr(), 0) };
+        if result < 0 {
+            eprintln!("[okp-mpv] could not register unload hook ({result})");
+        }
+
         let listener: Weak<PumpShared> = Arc::downgrade(&shared);
         ffmpeg_log::listen(listener);
         for (name, format) in OBSERVED_PROPERTIES {
@@ -1500,8 +1509,6 @@ fn drain_events(
                     .ok()
                     .flatten();
                 lifecycle.renderer.now = shared.reader.size_on_screen();
-                // Asked for after the size: a file can be so short that a read before it costs the
-                // size, and with it the answer whether a picture was seen.
                 let location = shared.reader.path();
                 {
                     let mut snapshot = lock(&shared.snapshot);

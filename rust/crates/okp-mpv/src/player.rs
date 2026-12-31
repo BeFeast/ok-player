@@ -7097,11 +7097,9 @@ mod tests {
         root.close().unwrap();
     }
 
-    /// The reason libmpv ends `media` for when no audio output can be opened.
-    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
-        let root = unique_temp_dir("okp-mpv-no-audio-output");
+    fn without_audio_output(root: &Path, options: &[(&str, &Path)]) -> Mpv {
         // Writing below a directory that does not exist is an audio output that cannot open.
-        let unwritable = root.path().join("missing").join("out.wav");
+        let unwritable = root.join("missing").join("out.wav");
         let mut settings = vec![
             ("vo".to_owned(), "null".to_owned()),
             ("ao".to_owned(), "pcm".to_owned()),
@@ -7116,7 +7114,13 @@ mod tests {
                 .iter()
                 .map(|(name, path)| ((*name).to_owned(), path.to_string_lossy().into_owned())),
         );
-        let mut mpv = Mpv::new_with_options("no", &settings).expect("libmpv");
+        Mpv::new_with_options("no", &settings).expect("libmpv")
+    }
+
+    /// The reason libmpv ends `media` for when no audio output can be opened.
+    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
+        let root = unique_temp_dir("okp-mpv-no-audio-output");
+        let mut mpv = without_audio_output(root.path(), options);
         mpv.start_event_pump_without_audio_devices();
         mpv.load_file(media).expect("fixture should load");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -7129,6 +7133,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the fixture never ended");
+    }
+
+    #[test]
+    fn a_short_video_keeps_its_picture_until_the_pump_can_read_it() {
+        if !enter_real_mpv_case(
+            "late-picture",
+            "player::tests::a_short_video_keeps_its_picture_until_the_pump_can_read_it",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-late-picture");
+        let clip = root.path().join("clip.y4m");
+        let song = root.path().join("song.wav");
+        let mut video = b"YUV4MPEG2 W32 H24 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [32, 96, 160, 224] {
+            video.extend(b"FRAME\n");
+            video.extend([luma; 32 * 24]);
+            video.extend([128; 32 * 12]);
+        }
+        fs::write(&clip, video).unwrap();
+        write_silent_wav(&song);
+        let mut mpv = without_audio_output(root.path(), &[("audio-files", &song)]);
+        // Keep the real pump's hooks but take over its queue before loading. Defer every
+        // dimension read until libmpv has finished playing, regardless of thread timing.
+        mpv.start_event_pump_without_audio_devices();
+        if let Some(worker) = mpv.pump.take().unwrap().shutdown() {
+            worker.join().unwrap();
+        }
+        mpv.load_file(&clip).unwrap();
+        let mut restarted = false;
+        let mut picture = None;
+        let reason = loop {
+            // This is now the only reader. libmpv owns the event until the next wait.
+            let event = unsafe { &*ffi::mpv_wait_event(mpv.handle.as_ptr(), -1.0) };
+            match event.event_id {
+                ffi::MPV_EVENT_PLAYBACK_RESTART => restarted = true,
+                ffi::MPV_EVENT_HOOK => {
+                    if restarted {
+                        picture = mpv.reader().video_dimensions(None).unwrap();
+                    }
+                    crate::sidecar_subtitles::handle_hook(
+                        &mpv.reader(),
+                        event,
+                        false,
+                        &mpv.subtitle_layout,
+                    );
+                }
+                ffi::MPV_EVENT_END_FILE => {
+                    let end = unsafe { &*event.data.cast::<ffi::mpv_event_end_file>() };
+                    break end_file_reason(end.reason, end.error);
+                }
+                ffi::MPV_EVENT_SHUTDOWN => panic!("engine shut down during playback"),
+                _ => {}
+            }
+        };
+        assert!(restarted);
+        assert_eq!(
+            played_end_reason(reason, picture.is_some()),
+            EndFileReason::Eof
+        );
+        assert_eq!(
+            picture,
+            Some(VideoDimensions {
+                width: 32,
+                height: 24
+            })
+        );
     }
 
     #[test]
