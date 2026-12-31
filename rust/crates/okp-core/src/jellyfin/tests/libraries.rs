@@ -2363,3 +2363,119 @@ fn failed_set_members_are_reported_for_retry() {
     assert!(reply["missing"].is_string(), "{reply}");
     calls.join().unwrap();
 }
+
+fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected: f64) {
+    use std::time::{Duration, Instant};
+
+    let item = Uuid::from_u128(2).simple().to_string();
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|id| json!({"Id":id,"Protocol":"File","SupportsTranscoding":true}))
+        .collect();
+    let silent = stamp.is_none();
+    let lookup = format!("/UserItems/{item}/UserData");
+    let (origin, calls) = serve_with_writer(
+        [
+            body(LOGIN),
+            page(vec![root(1, "Films", "movies")]),
+            page(vec![child(1, 2, "Film", "Movie")]),
+            body(&json!({"MediaSources":sources}).to_string()),
+            stamp.map_or_else(|| (200, vec![]), |data| body(&data.to_string())),
+            (204, vec![]),
+        ]
+        .into_iter()
+        .map(|(status, bytes)| (status, bytes, ""))
+        .collect(),
+        {
+            let lookup = lookup.clone();
+            move |request| {
+                if silent && request.line.contains(&lookup) {
+                    std::thread::sleep(Duration::from_millis(2800));
+                }
+            }
+        },
+        |stream, body| {
+            let _ = stream.write_all(body);
+        },
+    );
+    let mut client = Jellyfin::default();
+    login(&mut client, &origin);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let asked = Instant::now();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":item,"start":19.0,"phoneResume":phone}),
+    );
+    let elapsed = asked.elapsed();
+    assert!(reply["stream"].is_string(), "{reply}");
+    if silent {
+        assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
+    }
+    assert_eq!(reply["start"], expected, "{reply}");
+    request(&mut client, json!({"action":"tvstop"}));
+    let calls = calls.join().unwrap();
+    assert!(calls[4].line.contains(&lookup), "{}", calls[4].line);
+}
+
+#[test]
+fn phone_tv_resumes_at_fresh_server_position_for_its_edition() {
+    let item = Uuid::from_u128(2).simple().to_string();
+    for (sources, data) in [
+        (vec!["cut"], json!({})),
+        (vec!["cut", "other"], json!({"MediaSourceId":"cut"})),
+    ] {
+        let mut stamp = data;
+        stamp["ItemId"] = json!(item);
+        stamp["PlaybackPositionTicks"] = json!(480_000_000);
+        phone_tv_start(
+            &sources,
+            json!({"position":19.0,"edition":"cut"}),
+            Some(stamp),
+            48.0,
+        );
+    }
+}
+
+#[test]
+fn phone_tv_starts_at_zero_when_server_cannot_place_this_edition() {
+    let item = Uuid::from_u128(2).simple().to_string();
+    for (sources, stamp) in [
+        (
+            vec!["cut"],
+            json!({"ItemId":item,"PlaybackPositionTicks":480_000_000,"MediaSourceId":"other"}),
+        ),
+        (
+            vec!["cut", "other"],
+            json!({"ItemId":item,"PlaybackPositionTicks":480_000_000}),
+        ),
+        (vec!["cut"], json!({"ItemId":item})),
+        (
+            vec!["cut"],
+            json!({"ItemId":Uuid::from_u128(3),"PlaybackPositionTicks":480_000_000}),
+        ),
+        (
+            vec!["cut"],
+            json!({"ItemId":item,"PlaybackPositionTicks":480_000_000,"Played":true}),
+        ),
+    ] {
+        phone_tv_start(
+            &sources,
+            json!({"position":19.0,"edition":"cut"}),
+            Some(stamp),
+            0.0,
+        );
+    }
+}
+
+#[test]
+fn phone_tv_timeout_uses_only_a_position_tagged_with_its_edition() {
+    for (phone, expected) in [
+        (json!({"position":19.0,"edition":"cut"}), 19.0),
+        (json!({"position":19.0,"edition":"other"}), 0.0),
+        (json!({"position":19.0}), 0.0),
+    ] {
+        phone_tv_start(&["cut", "other"], phone, None, expected);
+    }
+}
