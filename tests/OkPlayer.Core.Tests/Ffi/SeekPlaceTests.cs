@@ -50,22 +50,96 @@ public sealed class SeekPlaceTests
         Assert.Equal(478, _place.Played);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Neither_a_false_end_nor_a_broken_connection_confirms_a_seek(bool end)
+    [Fact]
+    public void A_false_end_does_not_confirm_a_seek()
     {
         _place.Asked(1, 480);
         _place.Rejected(1, true);
-        if (!end)
-            _place.Diagnostic("http: transfer failed");
-        Assert.False(_place.Observe(480, false, end, restart: true));
+        Assert.False(_place.Observe(480, false, true, restart: true));
         Assert.Equal(42, _place.Leaving);
         Assert.False(_place.Observe(480.1, false, false));
         Assert.Equal(42, _place.Played);
         _place.Observe(480.2, false, false);
         Assert.True(_place.Observe(480.3, false, false));
         Assert.Equal(480.3, _place.Played);
+    }
+
+    [Fact]
+    public void The_first_settled_picture_after_a_seek_is_the_place_on_exit_even_during_a_stall()
+    {
+        _place.Asked(1, 480);
+        _place.Rejected(1, true);
+        _place.Diagnostic("http: transfer failed");
+        _clock.Milliseconds = 5000;
+        Assert.False(_place.Observe(480, true, false, restart: true));
+        Assert.Equal(42, _place.Leaving);
+        Assert.True(_place.Observe(479.5, false, false));
+        _clock.Milliseconds = 20000;
+        Assert.Equal(479.5, _place.Leaving);
+        Assert.Equal(42, _place.Played);
+        _place.Observe(479.6, false, false);
+        Assert.True(_place.Observe(479.7, false, false));
+        Assert.Equal(479.7, _place.Played);
+    }
+
+    [Fact]
+    public void A_second_unanswered_seek_keeps_the_first_settled_picture()
+    {
+        _place.Diagnostic("http: Will reconnect");
+        _place.Asked(1, 300);
+        _place.Rejected(1, true);
+        Assert.True(_place.Observe(299.5, false, false, restart: true));
+        _place.Asked(2, 500);
+        _place.Rejected(2, true);
+        _place.Observe(500, true, false);
+        _clock.Milliseconds = 5000;
+        Assert.Equal(299.5, _place.Leaving);
+    }
+
+    [Theory]
+    [InlineData(0, -1)]
+    [InlineData(600, -1)]
+    [InlineData(600, 0)]
+    [InlineData(600, 1000000)]
+    public void An_early_eof_never_completes_the_film_or_advances_the_queue(double duration, long size)
+    {
+        _place.Observe(240, false, false, duration: duration);
+        Assert.False(_place.Observe(600, false, true));
+        Assert.False(_place.Ended(duration, 300000, size));
+        Assert.Equal(240, _place.Leaving);
+    }
+
+    [Theory]
+    [InlineData(250)]
+    [InlineData(600)]
+    public void The_engine_searching_for_a_last_picture_cannot_hide_an_unread_tail(double target)
+    {
+        _place.Observe(240, false, false, duration: 600, read: 300000, size: 1000000);
+        _place.Diagnostic("http: transfer failed");
+        Assert.False(_place.Ended(600));
+        _place.Asked(1, target);
+        Assert.False(_place.Observe(600, false, false, restart: true));
+        _place.Rejected(1, true);
+        Assert.False(_place.Observe(600, true, false));
+        Assert.False(_place.Observe(600, false, true));
+        Assert.False(_place.Ended(600, -1, 0));
+        Assert.Equal(240, _place.Leaving);
+    }
+
+    [Fact]
+    public void A_subtitle_jump_after_a_short_read_can_play_on_and_finish()
+    {
+        _place.Observe(240, false, false, duration: 600);
+        _place.Diagnostic("http: transfer failed");
+        Assert.False(_place.Ended(600, 300000, 1000000));
+        Assert.False(_place.Observe(220, false, false));
+        Assert.False(_place.Observe(220.1, false, false));
+        Assert.Equal(240, _place.Leaving);
+        Assert.True(_place.Observe(220.2, false, false));
+        Assert.Equal(220.2, _place.Leaving);
+        foreach (double at in new[] { 599.6, 599.7, 599.8 })
+            _place.Observe(at, false, false);
+        Assert.True(_place.Ended(600, 999999, 1000000));
     }
 
     [Theory]

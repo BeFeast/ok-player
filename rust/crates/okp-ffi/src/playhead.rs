@@ -189,6 +189,7 @@ mod tests {
             let handle = unsafe { okp_playhead_new(location.as_ptr()) };
             assert!(!handle.is_null());
             let mut at = 0.0;
+            let mut duration = 600.0;
             for (i, &event) in events.iter().enumerate() {
                 let send = |kind, position| {
                     let (read, size) = match event {
@@ -199,18 +200,27 @@ mod tests {
                         millis: (i as u64 + 1) * 100,
                         kind,
                         position,
-                        duration: 600.0,
+                        duration,
                         id: 1,
                         accepted: 1,
                         restart: 1,
                         read,
                         size,
                         paused: u8::from(matches!(event, WebEvent::Paused(_))),
+                        seeking: u8::from(matches!(event, WebEvent::Seeking(_))),
+                        eof: u8::from(matches!(event, WebEvent::EofClock(_))),
                         ..OkpClockEvent::default()
                     };
                     unsafe { okp_playhead_event(handle, input, message.as_ptr()) }
                 };
                 match event {
+                    WebEvent::Live => duration = 0.0,
+                    WebEvent::Ask(to) => {
+                        send(1, to);
+                    }
+                    WebEvent::Accept => {
+                        send(2, at);
+                    }
                     WebEvent::Reconnect => {
                         send(4, at);
                     }
@@ -218,7 +228,10 @@ mod tests {
                         send(1, to);
                         send(2, to);
                     }
-                    WebEvent::Position(pos) | WebEvent::Paused(pos) => {
+                    WebEvent::Position(pos)
+                    | WebEvent::Paused(pos)
+                    | WebEvent::Seeking(pos)
+                    | WebEvent::EofClock(pos) => {
                         at = pos;
                         send(3, at);
                     }
@@ -235,7 +248,7 @@ mod tests {
                             differences.push((name, event));
                         }
                     }
-                    WebEvent::End(real) => {
+                    WebEvent::End(real) | WebEvent::HeldEnd { held: real, .. } => {
                         if (send(5, at).ended != 0) != real {
                             differences.push((name, event));
                         }

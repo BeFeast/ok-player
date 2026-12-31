@@ -73,6 +73,16 @@ pub const CASES: &[(&str, &[Event])] = &[
 /// itself. Byte counts are the last ones seen before the file is unloaded.
 #[derive(Clone, Copy, Debug)]
 pub enum WebEvent {
+    Live,
+    Ask(f64),
+    Accept,
+    Seeking(f64),
+    EofClock(f64),
+    /// END_FILE after unload and eof-reached with keep-open have different evidence.
+    HeldEnd {
+        unloaded: bool,
+        held: bool,
+    },
     Position(f64),
     Reconnect,
     Seek(f64),
@@ -89,6 +99,136 @@ pub mod web {
     use super::WebEvent::{self, *};
 
     pub const CASES: &[(&str, &[WebEvent])] = &[
+        (
+            "unsized-mid-film",
+            &[
+                Position(240.0),
+                Reconnect,
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Leave(240.0),
+            ],
+        ),
+        (
+            "silent-mid-film",
+            &[
+                Position(240.0),
+                Bytes(300000, 1000000),
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Leave(240.0),
+            ],
+        ),
+        (
+            "live",
+            &[
+                Live,
+                Position(240.0),
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Leave(240.0),
+            ],
+        ),
+        (
+            "retry-without-a-picture",
+            &[
+                Position(240.0),
+                Reconnect,
+                Bytes(300000, 1000000),
+                End(false),
+                Ask(250.0),
+                Position(600.0),
+                Accept,
+                Seeking(600.0),
+                EofClock(600.0),
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Played(240.0),
+            ],
+        ),
+        (
+            "queued-end-then-left",
+            &[
+                Position(599.8),
+                Seek(590.0),
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Played(599.8),
+            ],
+        ),
+        (
+            "resume-after-short-read",
+            &[
+                Position(240.0),
+                Reconnect,
+                Bytes(300000, 1000000),
+                End(false),
+                Position(220.0),
+                Position(220.1),
+                Played(240.0),
+                Position(220.2),
+                Played(220.2),
+                Position(599.6),
+                Position(599.7),
+                Position(599.8),
+                Bytes(999999, 1000000),
+                End(true),
+            ],
+        ),
+        (
+            "leave-after-first-picture",
+            &[
+                Position(240.0),
+                Reconnect,
+                Seek(300.0),
+                Position(299.5),
+                Played(240.0),
+                Leave(299.5),
+            ],
+        ),
+        (
+            "raw-clock-cannot-clear-the-cut",
+            &[
+                Position(240.0),
+                Reconnect,
+                Bytes(300000, 1000000),
+                Ask(600.0),
+                Position(600.0),
+                Accept,
+                Seeking(600.0),
+                EofClock(600.0),
+                HeldEnd {
+                    unloaded: true,
+                    held: false,
+                },
+                Played(240.0),
+            ],
+        ),
+        (
+            "unknown-size-keeps-the-last-count",
+            &[
+                Position(240.0),
+                Reconnect,
+                Bytes(300000, 1000000),
+                Bytes(300000, 0),
+                Seek(600.0),
+                HeldEnd {
+                    unloaded: false,
+                    held: false,
+                },
+                Played(240.0),
+            ],
+        ),
         (
             "sized",
             &[

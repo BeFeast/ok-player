@@ -154,7 +154,6 @@ pub struct PlaybackClock {
     course: Course,
     run: Run,
     web: LastSeen,
-    paused_at: Option<f64>,
     false_end: bool,
     dragging: bool,
     resume_drag: bool,
@@ -174,7 +173,6 @@ impl PlaybackClock {
             course: Course::default(),
             run: Run::default(),
             web: LastSeen::default(),
-            paused_at: None,
             false_end: false,
             dragging: false,
             resume_drag: false,
@@ -200,7 +198,7 @@ impl PlaybackClock {
         if read >= 0 {
             self.web.read = Some(read);
         }
-        if size >= 0 {
+        if size > 0 {
             self.web.size = Some(size);
         }
     }
@@ -230,7 +228,6 @@ impl PlaybackClock {
             self.held_end = false;
             self.finished = false;
         }
-        self.paused_at = None;
         self.request = Some(Request {
             id,
             target,
@@ -244,6 +241,7 @@ impl PlaybackClock {
         self.false_end = false;
         // Resume and Repeat One begin here, even before a first picture.
         if opening {
+            self.web.position = None;
             self.played = target;
             self.course.last = Some(target);
         }
@@ -270,14 +268,15 @@ impl PlaybackClock {
 
     #[must_use]
     pub fn place(&self, now: Instant, leaving: bool) -> f64 {
+        // A seek can show its first picture and then wait for the network.
+        // Keep that landing even before two moving steps confirm playback.
+        let last = if leaving {
+            self.web.position.unwrap_or(self.played)
+        } else {
+            self.played
+        };
         let Some(request) = &self.request else {
-            // The queue uses the displayed clock after a settled paused seek.
-            // The last moving picture can still be waiting for two steps.
-            return if leaving {
-                self.paused_at.unwrap_or(self.played)
-            } else {
-                self.played
-            };
+            return last;
         };
         let recent = self
             .course
@@ -285,7 +284,7 @@ impl PlaybackClock {
             .is_some_and(|at| SeekUnderWay::since(at).is_place_on_leaving(now));
         let gone = !is_on_disk(&self.location)
             && (!leaving || !recent || request.failed || self.broke_off());
-        place_before_seek(gone, false, Some(self.played)).unwrap_or(request.target)
+        place_before_seek(gone, false, Some(last)).unwrap_or(request.target)
     }
 
     /// True when the new place should also move the visible thumb.
@@ -302,7 +301,6 @@ impl PlaybackClock {
         if !at.is_finite() || at < 0.0 {
             return false;
         }
-        self.web.position = Some(at);
         if let Some(r) = &mut self.request {
             if !r.accepted {
                 return false;
@@ -316,7 +314,7 @@ impl PlaybackClock {
         let broken = self.broke_off();
         if seeking || eof != Some(false) {
             self.run = Run::default();
-            if eof == Some(true) && crate::jellyfin::broke_off(&self.location) {
+            if eof == Some(true) && broken {
                 self.false_end = true;
             }
             // A search for a last picture is not a seek of the viewer.
@@ -334,8 +332,20 @@ impl PlaybackClock {
         } else {
             self.run.update(now, at);
         }
-        if self.false_end && (broken || is_web_address(&self.location)) {
-            return false;
+        let tail_start = self.length - (self.length / 10.0).min(15.0);
+        let tail = at > tail_start;
+        if self.false_end {
+            // A subtitle jump or Play can resume a held web stream without
+            // an explicit seek. Ignore the last pictures libmpv searches for
+            // on its own after a break far from the end.
+            if broken
+                || !is_web_address(&self.location)
+                || !may_report(true, self.run.steps)
+                || (tail && self.played < tail_start)
+            {
+                return false;
+            }
+            self.false_end = false;
         }
         let on_course = !broken || self.course.near(at, self.length);
         if on_course {
@@ -348,25 +358,18 @@ impl PlaybackClock {
         {
             self.course.heading = None;
         }
-        let tail = at > self.length - (self.length / 10.0).min(15.0);
         let plays = self.run.interval().filter(|_| on_course || !tail);
         crate::jellyfin::goes_on(&self.location, self.course.sought, plays);
         let failed = self.broke_off() || self.request.as_ref().is_some_and(|r| r.failed);
         let doubtful = failed || self.web.lost;
-        if !may_report(doubtful, if on_course { self.run.steps } else { 0 }) {
-            if !failed {
-                // A settled clock ends the seek, even if a reconnect warning
-                // means we still need two moving steps to update last_place.
-                self.request = None;
-                if paused {
-                    self.paused_at = Some(at);
-                    return !self.dragging;
-                }
-            }
+        if may_report(doubtful, if on_course { self.run.steps } else { 0 }) {
+            self.played = at;
+        } else if failed || (!paused && self.request.is_none()) {
             return false;
         }
-        self.paused_at = None;
-        self.played = at;
+        // Only an accepted picture can replace the last position. While
+        // seeking or held at EOF the engine may show its own search target.
+        self.web.position = Some(at);
         self.request = None;
         if at < self.length - 1.0 {
             self.finished = false;
@@ -375,8 +378,8 @@ impl PlaybackClock {
         !self.dragging
     }
 
-    /// For direct web streams the core decides whether the server cut the
-    /// file short. A reconnect warning alone does not invalidate a later EOF.
+    /// With keep-open the engine can stand at EOF in mid-film. The viewer
+    /// must have reached the end or asked for it. A short read can veto both.
     pub fn end(&mut self, duration: f64, read: i64, size: i64) -> bool {
         self.duration(duration);
         if self.dragging
@@ -390,20 +393,23 @@ impl PlaybackClock {
         }
         if self.broke_off() || self.web_cut_short(read, size) {
             self.false_end = true;
+            self.run = Run::default();
             self.request = None;
             self.held_end = false;
             return false;
         }
-        if !is_web_address(&self.location) {
-            let near = self.length - 1.0;
-            if let Some(r) = &mut self.request {
-                if r.target < near {
-                    r.failed = true;
-                    return false;
-                }
-            } else if self.paused_at.unwrap_or(self.played) < near {
-                return false;
+        // A pending target takes precedence: an EOF queued before Left
+        // must not finish the old position.
+        let at = self
+            .request
+            .as_ref()
+            .map_or_else(|| self.web.position.unwrap_or(self.played), |r| r.target);
+        if !self.length.is_finite() || at < self.length - 1.0 {
+            if self.request.is_none() && is_web_address(&self.location) {
+                self.false_end = true;
+                self.run = Run::default();
             }
+            return false;
         }
         if self.dragging {
             self.held_end = true;
@@ -416,10 +422,8 @@ impl PlaybackClock {
         if self.finished || self.false_end {
             return false;
         }
-        if self.length.is_finite() {
-            self.played = self.length;
-        }
-        self.paused_at = None;
+        self.played = self.length;
+        self.web.position = None;
         self.finished = true;
         self.request = None;
         self.held_end = false;

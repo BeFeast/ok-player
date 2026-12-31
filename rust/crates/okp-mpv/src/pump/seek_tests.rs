@@ -50,19 +50,31 @@ fn web_reconnects_match_the_host_clock() {
         for &event in events {
             now += Duration::from_millis(100);
             match event {
+                WebEvent::Live => snapshot.playback.duration = None,
+                WebEvent::Accept => {}
                 WebEvent::Reconnect => snapshot.web.lost |= is_lost_connection(RECONNECT),
                 WebEvent::Bytes(read, size) => {
                     snapshot.web.read = Some(read);
-                    snapshot.web.size = Some(size);
+                    if size > 0 {
+                        snapshot.web.size = Some(size);
+                    }
                 }
-                WebEvent::Seek(to) => snapshot.heads(&["seek", &to.to_string(), "absolute"], now),
-                WebEvent::Position(at) | WebEvent::Paused(at) => {
+                WebEvent::Seek(to) | WebEvent::Ask(to) => {
+                    snapshot.heads(&["seek", &to.to_string(), "absolute"], now)
+                }
+                WebEvent::Position(at)
+                | WebEvent::Paused(at)
+                | WebEvent::Seeking(at)
+                | WebEvent::EofClock(at) => {
+                    snapshot.seeks_now = matches!(event, WebEvent::Seeking(_));
+                    let eof = matches!(event, WebEvent::EofClock(_));
+                    snapshot.ends(eof, now);
                     snapshot.playback.paused = matches!(event, WebEvent::Paused(_));
                     snapshot.playback.time_pos = Some(at);
                     if is_web_address(&location) {
                         snapshot.web.position = Some(at);
                     }
-                    snapshot.moves_to(Some(at), true, now);
+                    snapshot.moves_to(Some(at), !snapshot.seeks_now && !eof, now);
                 }
                 WebEvent::Played(at) => assert_eq!(snapshot.place, Some(at), "{name}"),
                 WebEvent::Leave(at) => {
@@ -70,7 +82,7 @@ fn web_reconnects_match_the_host_clock() {
                     assert!(snapshot.diagnostics().arriving().is_none());
                     assert_eq!(snapshot.told().time_pos, Some(at), "{name}");
                 }
-                WebEvent::End(real) => {
+                WebEvent::End(real) | WebEvent::HeldEnd { unloaded: real, .. } => {
                     snapshot.ends(true, now);
                     snapshot.web.duration = snapshot.playback.duration;
                     snapshot.cut_short = is_web_address(&location) && snapshot.web.cut_short();
