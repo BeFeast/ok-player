@@ -24,7 +24,7 @@ const FILE_PREFIX: &str = ".okp-server-subtitle-";
 
 /// A subtitle of the server on the disk, readable for this user only. It is deleted with this.
 #[derive(Debug)]
-pub(super) struct SubtitleFile {
+pub(crate) struct SubtitleFile {
     path: tempfile::TempPath,
     /// Locked for as long as the player has the file: see [`remove_left_behind`].
     #[cfg(unix)]
@@ -34,13 +34,13 @@ pub(super) struct SubtitleFile {
 impl SubtitleFile {
     /// Where the next one is to be. Neither the name of the film nor that of the server gets into
     /// the file system.
-    pub(super) fn place(prefix: &str, language: &str, format: &str) -> PathBuf {
+    pub(crate) fn place(prefix: &str, language: &str, format: &str) -> PathBuf {
         let name = uuid::Uuid::new_v4().simple();
         std::env::temp_dir().join(format!("{prefix}{name}.{language}.{format}"))
     }
 
     /// Nothing may be at `path` yet.
-    pub(super) fn write(path: &Path, text: &str) -> std::io::Result<Self> {
+    pub(crate) fn write(path: &Path, text: &str) -> std::io::Result<Self> {
         let mut file = tempfile::Builder::new()
             .prefix(path.file_name().unwrap_or_default())
             .rand_bytes(0)
@@ -65,6 +65,10 @@ impl SubtitleFile {
             #[cfg(unix)]
             _lock,
         })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -116,9 +120,13 @@ fn remove_left_behind_in(folder: &Path) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let ours = [FILE_PREFIX, subtitles::PAGE_FILE]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        let ours = [
+            FILE_PREFIX,
+            subtitles::PAGE_FILE,
+            crate::youtube_captions::FILE_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
             && entry.file_type().is_ok_and(|it| it.is_file());
         if ours
             && let Ok(file) = std::fs::File::open(entry.path())
