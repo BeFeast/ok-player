@@ -396,6 +396,8 @@ struct PlayerState {
     kept_notice: Option<&'static str>,
     /// A double click took its Play back: see [`playback::take_play_back`].
     play_taken_back: Option<playback::PlayTakenBack>,
+    /// The viewer pressed Play on this `source_generation` before it finished loading.
+    played_while_loading: Option<u64>,
     source_generation: u64,
     /// libmpv `playlist_entry_id` of the current open source, used to reject
     /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
