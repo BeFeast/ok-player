@@ -35,6 +35,7 @@ jobs that passed. A missing token is a failure too: nothing was built.
 """
 import argparse
 import calendar
+import email.utils
 import hashlib
 import http.client
 import importlib.util
@@ -136,10 +137,26 @@ MAX_ALLOCATION_RERUNS = 5
 # with exponential backoff capped at MAX_BACKOFF_SECONDS. HTTP 401/403/404 fail immediately.
 DEFAULT_OUTAGE_TIMEOUT_MINUTES = 60
 OUTAGE_TIMEOUT_SECONDS = DEFAULT_OUTAGE_TIMEOUT_MINUTES * 60
-UNREADABLE_SECONDS = OUTAGE_TIMEOUT_SECONDS
+BRIEF_REFUSAL_SECONDS = 300
+UNREADABLE_SECONDS = BRIEF_REFUSAL_SECONDS
 MAX_BACKOFF_SECONDS = 300
 FATAL_HTTP_CODES = (401, 403, 404)
 _HTTP_STATUS_RE = re.compile(r"\banswered (\d{3})\b")
+_GIT_NETWORK_ERRORS = (
+    "could not resolve host",
+    "unable to access",
+    "failed to connect",
+    "connection timed out",
+    "connection reset",
+    "the remote end hung up unexpectedly",
+    "early eof",
+    "ssl_connect",
+    "gnutls",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "http 500", "http 502", "http 503", "http 504",
+    "returned error: 500", "returned error: 502", "returned error: 503", "returned error: 504",
+)
 SHARD_RERUN_MINUTES = 30
 BUILD_RERUN_MINUTES = 65
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
@@ -398,10 +415,11 @@ def head_label(sha):
 
 
 class BridgeError(Exception):
-    def __init__(self, message, *, transient=None, status_code=None):
+    def __init__(self, message, *, transient=False, status_code=None, retry_after=None):
         super().__init__(message)
-        self.transient = transient
+        self.transient = bool(transient)
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 def _error_status_code(error):
@@ -413,16 +431,62 @@ def _error_status_code(error):
 
 
 def is_transient_error(error):
-    """Whether a BridgeError represents a transient network/5xx/429 outage."""
-    explicit = getattr(error, "transient", None)
-    if explicit is not None:
-        return explicit
-    code = _error_status_code(error)
-    if code is not None:
-        if code in FATAL_HTTP_CODES or (code < 500 and code != 429):
-            return False
+    """True only for actual transient outages: network errors, 5xx, 429, rate-limit 403, network git errors."""
+    if getattr(error, "transient", False):
         return True
-    return True
+    code = _error_status_code(error)
+    if code is not None and (code >= 500 or code == 429):
+        return True
+    return False
+
+
+def is_briefly_tolerable_refusal(error):
+    """Ordinary HTTP 401/403/404 tolerated briefly while waiting on an already-known run."""
+    if is_transient_error(error):
+        return False
+    return _error_status_code(error) in FATAL_HTTP_CODES
+
+
+def _header(headers, name):
+    if not headers:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                return str(value).strip()
+    return None
+
+
+def _http_error_body(error):
+    if getattr(error, "fp", None) is None:
+        return ""
+    try:
+        raw = error.read()
+        return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception:
+        return ""
+
+
+def _parse_retry_after(headers):
+    retry_after = _header(headers, "Retry-After")
+    if retry_after is not None:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(retry_after)
+                return max(0.0, dt.timestamp() - time.time())
+            except (TypeError, ValueError):
+                pass
+    if _header(headers, "X-RateLimit-Remaining") == "0":
+        reset = _header(headers, "X-RateLimit-Reset")
+        if reset is not None:
+            try:
+                return max(0.0, float(reset) - time.time())
+            except ValueError:
+                pass
+    return None
 
 
 class GitHub:
@@ -447,17 +511,38 @@ class GitHub:
                 with urllib.request.urlopen(request, timeout=120) as response:
                     return response.read()
             except urllib.error.HTTPError as error:
-                if error.code in FATAL_HTTP_CODES or (error.code < 500 and error.code != 429):
+                try:
+                    body_text = _http_error_body(error)
+                    retry_after = _parse_retry_after(error.headers)
+                    remaining = _header(error.headers, "X-RateLimit-Remaining")
+                    code = error.code
+                finally:
+                    error.close()
+                is_rate_limit = code == 429 or (
+                    code == 403 and (
+                        retry_after is not None
+                        or remaining == "0"
+                        or "rate limit" in body_text.lower()
+                    )
+                )
+                if is_rate_limit:
                     raise BridgeError(
-                        f"GitHub {method} {url} answered {error.code}",
+                        f"GitHub {method} {url} answered {code}",
+                        transient=True,
+                        status_code=code,
+                        retry_after=retry_after,
+                    ) from None
+                if code in FATAL_HTTP_CODES or code < 500:
+                    raise BridgeError(
+                        f"GitHub {method} {url} answered {code}",
                         transient=False,
-                        status_code=error.code,
+                        status_code=code,
                     ) from None
                 if attempt == 3:
                     raise BridgeError(
-                        f"GitHub {method} {url} answered {error.code}",
+                        f"GitHub {method} {url} answered {code}",
                         transient=True,
-                        status_code=error.code,
+                        status_code=code,
                     ) from None
             except (OSError, http.client.HTTPException) as error:
                 # URLError covers a failed connect. A connection that breaks while the
@@ -551,7 +636,10 @@ class GitRemote:
     def _git(self, *args, check=True):
         result = subprocess.run(["git", "-C", self.repo, *self.auth, *args], capture_output=True, text=True)
         if check and result.returncode != 0:
-            raise BridgeError(f"git {args[0]} failed: {result.stderr.strip()}")
+            stderr = result.stderr.strip()
+            low = stderr.lower()
+            is_net = any(marker in low for marker in _GIT_NETWORK_ERRORS)
+            raise BridgeError(f"git {args[0]} failed: {stderr}", transient=is_net)
         return result
 
     def sha_of(self, ref):
@@ -833,16 +921,32 @@ def verify_beta_artifact(bundle, names, archive_bytes, *, expected_sha, expected
     return errors
 
 
+def _cancelled_without_failure(run, jobs):
+    """True when a completed run ended cancelled without any actual build or test failure."""
+    if run.get("status") != "completed" or run.get("conclusion") != "cancelled":
+        return False
+    for job in jobs:
+        if spare_helper(job):
+            continue
+        if job.get("conclusion") in ("failure", "timed_out"):
+            return False
+        if any(step.get("conclusion") in ("failure", "timed_out") for step in (job.get("steps") or [])):
+            return False
+    return True
+
+
 class Bridge:
     def __init__(self, github, remote, out=print, sleep=time.sleep, clock=time.monotonic,
                  poll_seconds=30, start_timeout=300, forgejo=None, tell_guard=lambda **facts: None,
-                 outage_timeout_seconds=OUTAGE_TIMEOUT_SECONDS, max_backoff_seconds=MAX_BACKOFF_SECONDS):
+                 outage_timeout_seconds=OUTAGE_TIMEOUT_SECONDS, max_backoff_seconds=MAX_BACKOFF_SECONDS,
+                 brief_refusal_seconds=BRIEF_REFUSAL_SECONDS):
         self.github, self.remote, self.out = github, remote, out
         self.sleep, self.clock, self.poll_seconds = sleep, clock, poll_seconds
         self.start_timeout, self.forgejo = start_timeout, forgejo
         self.tell_guard = tell_guard
         self.outage_timeout_seconds = outage_timeout_seconds
         self.max_backoff_seconds = max_backoff_seconds
+        self.brief_refusal_seconds = brief_refusal_seconds
 
     def _backoff_seconds(self, failures):
         base = max(1, self.poll_seconds)
@@ -866,6 +970,7 @@ class Bridge:
                 lambda rid=candidate["id"]: self.github.jobs(rid),
                 f"jobs of existing run {candidate['id']}",
                 deadline=deadline,
+                allow_brief_refusal=False,
             )
             if not verified(candidate, jobs):
                 continue
@@ -874,6 +979,7 @@ class Bridge:
                     lambda rid=candidate["id"]: self.github.artifacts(rid),
                     f"artifacts of existing run {candidate['id']}",
                     deadline=deadline,
+                    allow_brief_refusal=False,
                 ) if not a.get("expired")),
                 key=lambda a: a.get("created_at") or "",
             )
@@ -886,7 +992,7 @@ class Bridge:
         for candidate in matching:
             if candidate.get("status") == "completed":
                 continue
-            jobs = self._poll_jobs(candidate["id"])
+            jobs = self._poll_jobs(candidate["id"], allow_brief_refusal=False)
             aggregate = aggregate_job(candidate, jobs or [])
             if aggregate and aggregate.get("conclusion") == "failure":
                 continue
@@ -906,11 +1012,14 @@ class Bridge:
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
             existing_runs = self._patiently(
-                lambda: self.github.runs(ref, sha), "existing runs", deadline=init_deadline,
+                lambda: self.github.runs(ref, sha), "existing runs",
+                deadline=init_deadline, allow_brief_refusal=False,
             )
             adopted, adopted_jobs = self._find_adoptable_run(
                 ref, sha, existing_runs, build_only=build_only_if_passed, deadline=init_deadline,
             )
+            adopted_run = adopted is not None
+            fresh_fallback_used = False
             if adopted is not None:
                 run = adopted
                 run_id = run["id"]
@@ -936,10 +1045,13 @@ class Bridge:
                 self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
                 adopted_jobs = None
             started, reruns = self.clock(), 0
+            wall_deadline = started + wall_clock
             while True:
+                remaining_wall = max(0.0, wall_deadline - self.clock())
                 run, deadline_reason, jobs = self._wait_for_completion(
-                    run, timeout_seconds,
-                    max_timeout_seconds=wall_clock - (self.clock() - started),
+                    run,
+                    min(timeout_seconds, remaining_wall) if fresh_fallback_used else timeout_seconds,
+                    max_timeout_seconds=remaining_wall,
                     stall_timeout_seconds=stall_timeout_seconds,
                 )
                 if run.get("head_sha") and run["head_sha"] != sha:
@@ -961,7 +1073,7 @@ class Bridge:
                         else:
                             jobs = self._patiently(
                                 lambda: self.github.jobs(run_id), "the run's jobs",
-                                deadline=started + wall_clock,
+                                deadline=wall_deadline, allow_brief_refusal=True,
                             )
                     jobs = jobs or []
                     if verified(run, jobs):
@@ -972,7 +1084,7 @@ class Bridge:
                         diagnosis = diagnose(jobs, self._annotations(jobs), sha,
                                              deadline=deadline_reason is not None,
                                              deadline_reason=deadline_reason)
-                left = wall_clock - (self.clock() - started)
+                left = wall_deadline - self.clock()
                 if (diagnosis and diagnosis.kind == "runner_allocation"
                         and reruns < MAX_ALLOCATION_RERUNS
                         and left >= rerun_minutes(jobs) * 60):
@@ -983,6 +1095,37 @@ class Bridge:
                         report.append(line)
                         self.out(line)
                         continue
+                if (not passed and adopted_run and not fresh_fallback_used
+                        and _cancelled_without_failure(run, jobs) and left > 0):
+                    old_run_id = run_id
+                    fresh_fallback_used = True
+                    adopted_run = False
+                    adopted_jobs = None
+                    reruns = 0
+                    line = f"Adopted GitHub run {old_run_id} was cancelled; starting a fresh build."
+                    self.out(line)
+                    report.append(line)
+                    existing_now = self._patiently(
+                        lambda: self.github.runs(ref, sha), "existing runs",
+                        deadline=wall_deadline, allow_brief_refusal=False,
+                    )
+                    known = {item["id"] for item in existing_now} | {old_run_id}
+                    run_id = None
+                    self.tell_guard(ref=ref, known=sorted(known), run_id=None)
+                    if self.remote.sha_of(ref) == sha:
+                        self.remote.delete(ref)
+                    self.remote.push(sha, ref)
+                    self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
+                    run = self._wait_for_new_run(
+                        ref, sha, known,
+                        deadline=min(self.clock() + self.start_timeout, wall_deadline),
+                    )
+                    run_id = run["id"]
+                    self.tell_guard(run_id=run_id)
+                    self.out(f"GitHub run: {run['html_url']}")
+                    report.append(f"GitHub run: {run['html_url']}")
+                    self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
+                    continue
                 break
             finished = completed
             report.append(f"Conclusion: {conclusion}")
@@ -1000,7 +1143,7 @@ class Bridge:
                 run, download_dir, diagnosis, expected_sha=sha,
                 build_only=passed and build_only_if_passed,
                 beta=is_beta and passed,
-                deadline=started + wall_clock,
+                deadline=wall_deadline,
             )
             report += lines
             if passed and not app_ok:
@@ -1066,7 +1209,7 @@ class Bridge:
             try:
                 fresh = self.github.run(run["id"])
             except BridgeError as error:
-                if not is_transient_error(error):
+                if not (is_transient_error(error) or is_briefly_tolerable_refusal(error)):
                     raise
                 self.out(f"warning: could not read the run: {error}")
                 continue
@@ -1077,8 +1220,9 @@ class Bridge:
         self._cancel(run["id"])
         return None
 
-    def _wait_for_new_run(self, ref, sha, known):
-        deadline = self.clock() + self.start_timeout
+    def _wait_for_new_run(self, ref, sha, known, *, deadline=None):
+        if deadline is None:
+            deadline = self.clock() + self.start_timeout
         failures = 0
         while True:
             try:
@@ -1091,7 +1235,8 @@ class Bridge:
                 if now >= deadline:
                     raise
                 failures += 1
-                delay = min(self._backoff_seconds(failures), max(0.0, deadline - now))
+                min_wait = max(0.0, float(error.retry_after or 0.0))
+                delay = min(max(self._backoff_seconds(failures), min_wait), max(0.0, deadline - now))
                 self.out(f"warning: could not list runs while waiting for a new run: {error} "
                          f"(retrying in {int(delay)}s)")
                 if delay > 0:
@@ -1121,7 +1266,8 @@ class Bridge:
         last_state = None
         last_summary = None
         settled_polls, told_to_end = 0, False
-        outage_since, outage_failures = None, 0
+        outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
+        refusal_since = None
 
         while True:
             now = self.clock()
@@ -1134,7 +1280,7 @@ class Bridge:
             if state == "completed":
                 return run, None, []
 
-            jobs = None if outage_since is not None else self._poll_jobs(run["id"])
+            jobs = None if outage_since is not None else self._poll_jobs(run["id"], allow_brief_refusal=True)
             aggregate = aggregate_job(run, jobs or [])
             if aggregate:
                 # The verdict is there. What is left is a helper that ends in a moment, or one
@@ -1158,17 +1304,32 @@ class Bridge:
                 if summary and summary != last_summary:
                     self.out(f"GitHub run {run['id']} jobs: {summary}")
                     last_summary = summary
-            else:
+            elif outage_since is None:
+                # During a network outage job states are unknown, so active_elapsed does not advance.
                 if has_active_job(run, ()):
                     active_elapsed += dt
 
             total_elapsed = now - start_time
             stall_elapsed = now - last_progress_time
             if total_elapsed >= max_timeout_seconds:
+                if outage_since is not None:
+                    raise BridgeError(
+                        f"overall deadline reached ({int(total_elapsed // 60)}m / "
+                        f"{int(max_timeout_seconds // 60)}m) while GitHub was unreachable: "
+                        f"{last_outage_error}",
+                        transient=True,
+                    )
                 reason = (f"total wall-clock limit reached "
                           f"({int(total_elapsed // 60)}m / {int(max_timeout_seconds // 60)}m)")
                 return run, reason, jobs
             if active_elapsed >= timeout_seconds:
+                if outage_since is not None:
+                    raise BridgeError(
+                        f"active execution limit reached ({int(active_elapsed // 60)}m / "
+                        f"{int(timeout_seconds // 60)}m) while GitHub was unreachable: "
+                        f"{last_outage_error}",
+                        transient=True,
+                    )
                 reason = (f"active execution limit reached "
                           f"({int(active_elapsed // 60)}m / {int(timeout_seconds // 60)}m)")
                 return run, reason, jobs
@@ -1177,14 +1338,31 @@ class Bridge:
                           f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
                 return run, reason, jobs
 
-            delay = self._backoff_seconds(outage_failures) if outage_since is not None else self.poll_seconds
             remaining_wall = max(0.0, max_timeout_seconds - (self.clock() - start_time))
-            caps = [delay, remaining_wall]
-            if has_active_job(run, jobs or ()):
-                caps.append(max(0.0, timeout_seconds - active_elapsed))
             if outage_since is not None:
-                caps.append(max(0.0, self.outage_timeout_seconds - (self.clock() - outage_since)))
-            sleep_for = min(caps)
+                remaining_outage = max(0.0, self.outage_timeout_seconds - (self.clock() - outage_since))
+                if min_retry_after > remaining_wall:
+                    if remaining_wall > 0:
+                        self.sleep(remaining_wall)
+                    continue
+                if min_retry_after > remaining_outage:
+                    if remaining_outage > 0:
+                        self.sleep(remaining_outage)
+                    raise last_outage_error
+                delay = max(self._backoff_seconds(outage_failures), min_retry_after)
+                sleep_for = min(delay, remaining_wall, remaining_outage)
+            elif refusal_since is not None:
+                remaining_refusal = max(0.0, self.brief_refusal_seconds - (self.clock() - refusal_since))
+                caps = [self.poll_seconds, remaining_wall, remaining_refusal]
+                if has_active_job(run, jobs or ()):
+                    caps.append(max(0.0, timeout_seconds - active_elapsed))
+                sleep_for = min(caps)
+            else:
+                caps = [self.poll_seconds, remaining_wall]
+                if has_active_job(run, jobs or ()):
+                    caps.append(max(0.0, timeout_seconds - active_elapsed))
+                sleep_for = min(caps)
+
             if sleep_for <= 0 and remaining_wall <= 0:
                 continue
             if sleep_for > 0:
@@ -1192,56 +1370,90 @@ class Bridge:
             poll_started = self.clock()
             try:
                 run = self.github.run(run["id"])
-                outage_since, outage_failures = None, 0
+                if outage_since is not None:
+                    # Do not charge the final outage backoff interval to active_elapsed on recovery.
+                    last_time = self.clock()
+                outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
+                refusal_since = None
             except BridgeError as error:
-                if not is_transient_error(error):
-                    raise
-                # Go on with what is known, so that the overall deadlines still count.
                 now_err = self.clock()
-                if outage_since is None:
-                    outage_since = poll_started
-                outage_failures += 1
-                if now_err - outage_since >= self.outage_timeout_seconds:
+                if is_transient_error(error):
+                    if outage_since is None:
+                        outage_since = poll_started
+                    outage_failures += 1
+                    last_outage_error = error
+                    min_retry_after = max(0.0, float(error.retry_after or 0.0))
+                    refusal_since = None
+                    if now_err - outage_since >= self.outage_timeout_seconds:
+                        raise
+                    next_delay = max(self._backoff_seconds(outage_failures), min_retry_after)
+                    self.out(f"warning: could not read the run: {error} (retrying in {int(next_delay)}s)")
+                elif is_briefly_tolerable_refusal(error):
+                    outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
+                    if refusal_since is None:
+                        refusal_since = poll_started
+                    if now_err - refusal_since >= self.brief_refusal_seconds:
+                        raise
+                    self.out(f"warning: could not read the run: {error}")
+                else:
                     raise
-                next_delay = self._backoff_seconds(outage_failures)
-                self.out(f"warning: could not read the run: {error} (retrying in {int(next_delay)}s)")
 
-    def _patiently(self, read, what, *, deadline=None):
+    def _patiently(self, read, what, *, deadline=None, allow_brief_refusal=False):
         """What `read` returns, retried with growing backoff on transient errors."""
-        started, failures = None, 0
+        outage_started, failures = None, 0
+        refusal_started = None
         while True:
             poll_started = self.clock()
             try:
                 return read()
             except BridgeError as error:
-                if not is_transient_error(error):
-                    raise
                 now = self.clock()
-                if started is None:
-                    started = poll_started
-                failures += 1
-                if now - started >= self.outage_timeout_seconds:
+                if is_transient_error(error):
+                    if outage_started is None:
+                        outage_started = poll_started
+                    failures += 1
+                    refusal_started = None
+                    if now - outage_started >= self.outage_timeout_seconds:
+                        raise
+                    if deadline is not None and now >= deadline:
+                        raise
+                    min_wait = max(0.0, float(error.retry_after or 0.0))
+                    delay = max(self._backoff_seconds(failures), min_wait)
+                    remaining_outage = max(0.0, self.outage_timeout_seconds - (now - outage_started))
+                    caps = [delay, remaining_outage]
+                    if deadline is not None:
+                        caps.append(max(0.0, deadline - now))
+                    sleep_for = min(caps)
+                    self.out(f"warning: could not read {what}: {error} (retrying in {int(sleep_for)}s)")
+                    if sleep_for > 0:
+                        self.sleep(sleep_for)
+                elif allow_brief_refusal and is_briefly_tolerable_refusal(error):
+                    outage_started, failures = None, 0
+                    if refusal_started is None:
+                        refusal_started = poll_started
+                    if now - refusal_started >= self.brief_refusal_seconds:
+                        raise
+                    if deadline is not None and now >= deadline:
+                        raise
+                    remaining_refusal = max(0.0, self.brief_refusal_seconds - (now - refusal_started))
+                    caps = [self.poll_seconds, remaining_refusal]
+                    if deadline is not None:
+                        caps.append(max(0.0, deadline - now))
+                    sleep_for = min(caps)
+                    self.out(f"warning: could not read {what}: {error}")
+                    if sleep_for > 0:
+                        self.sleep(sleep_for)
+                else:
                     raise
-                if deadline is not None and now >= deadline:
-                    raise
-                delay = self._backoff_seconds(failures)
-                remaining_outage = max(0.0, self.outage_timeout_seconds - (now - started))
-                caps = [delay, remaining_outage]
-                if deadline is not None:
-                    caps.append(max(0.0, deadline - now))
-                sleep_for = min(caps)
-                self.out(f"warning: could not read {what}: {error} (retrying in {int(sleep_for)}s)")
-                if sleep_for > 0:
-                    self.sleep(sleep_for)
 
-    def _poll_jobs(self, run_id):
+    def _poll_jobs(self, run_id, *, allow_brief_refusal=True):
         try:
             return self.github.jobs(run_id)
         except BridgeError as error:
-            if not is_transient_error(error):
-                raise
-            self.out(f"warning: could not read the run's jobs: {error}")
-            return None
+            if is_transient_error(error) or (allow_brief_refusal and is_briefly_tolerable_refusal(error)):
+                self.out(f"warning: could not read the run's jobs: {error}")
+                return None
+            raise
 
     def _annotations(self, jobs):
         """Check-run annotations of the jobs that ran no step, keyed by job id."""
@@ -1276,7 +1488,8 @@ class Bridge:
         lines, archive_ok = [], False
         available = sorted(
             (a for a in self._patiently(
-                lambda: self.github.artifacts(run["id"]), "the run's artifacts", deadline=deadline,
+                lambda: self.github.artifacts(run["id"]), "the run's artifacts",
+                deadline=deadline, allow_brief_refusal=True,
             ) if not a.get("expired")),
             key=lambda a: a.get("created_at") or "",
         )
@@ -1293,7 +1506,7 @@ class Bridge:
             payload = self._patiently(
                 lambda url=artifact["archive_download_url"]: self.github.download(url),
                 f"artifact {artifact.get('name', 'archive')}",
-                deadline=deadline,
+                deadline=deadline, allow_brief_refusal=True,
             )
             with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
                 names = {Path(name).name: name for name in bundle.namelist()}
