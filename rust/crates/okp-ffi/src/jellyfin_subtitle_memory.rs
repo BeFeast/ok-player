@@ -1,8 +1,9 @@
 //! Stateful bridge for shells that deliver subtitle observations as events.
 
 use okp_core::jellyfin::{
-    Playing, SubtitleAction, SubtitleChoices, SubtitleFilm, SubtitleListing, SubtitleLoads,
-    SubtitleMemory, SubtitlePlayback, SubtitleRequest,
+    OpenSubtitleEdition, Playing, SubtitleAction, SubtitleChoices, SubtitleEdition, SubtitleFilm,
+    SubtitleListing, SubtitleLoads, SubtitleMemory, SubtitleOrigin, SubtitlePlayback,
+    SubtitleRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ pub struct OkpJellyfinSubtitleMemory {
     memory: SubtitleMemory,
     last: Option<Playing>,
     declined: Vec<BridgeAction>,
+    stored: Option<(u64, OpenSubtitleEdition)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -130,6 +132,28 @@ enum Request {
         location: String,
     },
     Clear,
+    ReconcileStored {
+        private_session: bool,
+    },
+    OpenStored {
+        film: SubtitleEdition,
+        opening: u64,
+        private_session: bool,
+    },
+    StoreExternal {
+        opening: u64,
+        path: PathBuf,
+        origin: SubtitleOrigin,
+        language: String,
+        private_session: bool,
+    },
+    CloseStored {
+        opening: u64,
+    },
+    RemoveStored {
+        account: String,
+        item: Option<String>,
+    },
     Choice {
         key: String,
     },
@@ -149,6 +173,9 @@ impl OkpJellyfinSubtitleMemory {
                 request,
                 timed,
             } => {
+                if now.playback.private_session {
+                    self.stored = None;
+                }
                 let (run, now) = now.playing();
                 memory.enters_run(run, &now);
                 let still_current = self.last.as_ref().filter(|last| {
@@ -220,7 +247,70 @@ impl OkpJellyfinSubtitleMemory {
             }
             Request::Clear => {
                 self.declined.clear();
+                self.stored = None;
                 json!(memory.clear_now().is_ok())
+            }
+            Request::ReconcileStored { private_session } => {
+                match memory.choices.reconcile_stored_subtitles(private_session) {
+                    Ok(()) => json!(true),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::OpenStored {
+                film,
+                opening,
+                private_session,
+            } => {
+                self.stored = None;
+                match memory.choices.open_subtitle_edition(&film, private_session) {
+                    Ok(Some((open, files))) => {
+                        self.stored = Some((opening, open));
+                        json!({"files": files})
+                    }
+                    Ok(None) => json!({"files": []}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::StoreExternal {
+                opening,
+                path,
+                origin,
+                language,
+                private_session,
+            } => {
+                let Some((_, open)) = self
+                    .stored
+                    .as_ref()
+                    .filter(|(active, _)| *active == opening)
+                else {
+                    return json!({"file": null});
+                };
+                match memory
+                    .choices
+                    .store_subtitle(open, &path, origin, &language, private_session)
+                {
+                    Ok(file) => json!({"file": file}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::CloseStored { opening } => {
+                if self
+                    .stored
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == opening)
+                {
+                    self.stored = None;
+                }
+                json!(true)
+            }
+            Request::RemoveStored { account, item } => {
+                match memory
+                    .choices
+                    .remove_subtitle_editions(&account, item.as_deref())
+                {
+                    Ok(()) => json!(true),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
             }
             Request::Choice { key } => memory
                 .remembered(&SubtitleFilm::Known(key))
@@ -264,6 +354,7 @@ pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_new(
         memory: SubtitleMemory::new(choices),
         last: None,
         declined: Vec::new(),
+        stored: None,
     }))
 }
 
@@ -324,6 +415,41 @@ mod tests {
                 value.unwrap()
             }
         }
+    }
+
+    #[test]
+    fn the_shell_can_reopen_stored_subtitles_and_cannot_write_for_an_old_or_private_opening() {
+        let folder = tempfile::tempdir().unwrap();
+        let index = CString::new(folder.path().join("index.json").to_str().unwrap()).unwrap();
+        let source = folder.path().join("found.srt");
+        std::fs::write(&source, "found subtitle").unwrap();
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(index.as_ptr(), false) });
+        let open = |opening, private_session| {
+            json!({
+                "operation": "open_stored", "film": {"account":"a", "item":"i", "edition":"e"},
+                "opening": opening, "private_session": private_session,
+            })
+        };
+        let store = |opening, private_session| {
+            json!({
+                "operation":"store_external", "opening":opening, "path":source,
+                "private_session":private_session, "origin":"found", "language":"eng",
+            })
+        };
+        assert_eq!(memory.ask(&open(1, false))["files"], json!([]));
+        assert!(memory.ask(&store(0, false))["file"].is_null());
+        assert!(memory.ask(&store(1, true))["file"].is_null());
+        let saved = memory.ask(&store(1, false))["file"].clone();
+        assert_eq!(saved["label"], "English · Found");
+        assert_eq!(memory.ask(&open(2, true))["files"], json!([]));
+        assert!(memory.ask(&store(1, false))["file"].is_null());
+        assert_eq!(memory.ask(&open(3, false))["files"], json!([saved]));
+        assert_eq!(
+            memory.ask(&json!({"operation":"remove_stored","account":"a","item":"i"})),
+            true
+        );
+        assert!(memory.ask(&store(3, false))["file"].is_null());
+        assert_eq!(memory.ask(&open(4, false))["files"], json!([]));
     }
 
     fn observe() -> Value {
