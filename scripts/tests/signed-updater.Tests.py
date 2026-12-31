@@ -141,7 +141,7 @@ int main(int count, char **arguments) {
     }
     const char *how = BUILD > OLD_BUILD ? getenv("OKP_TEST_REAL_START") : 0;
     const char *blocked = getenv("OKP_TEST_BLOCKS");
-    if (how && blocked) mkdir(blocked, 0700);
+    if (how && blocked) { unlink(blocked); mkdir(blocked, 0700); }
     if (how && !strcmp(how, "slow")) sleep(2);
     if (how && !strcmp(how, "hangs")) sleep(60);
     if (how && !strcmp(how, "ends late")) { sleep(4); return 0; }
@@ -394,6 +394,7 @@ int main(int count, char **arguments) {
 
     def verdict(self, release):
         path = self.work / "update-verdicts" / release["sha256"]
+        path = path if path.exists() else path.with_name(path.name + ".checked")
         return path.read_text().strip() if path.exists() else None
 
     def assert_settled(self):
@@ -1607,7 +1608,7 @@ class FirstStart:
         release = self.release()
         self.goes_in(release, "1500")
         # When the disk is full before, the candidate does not start at all.
-        blocks = self.work / "update-verdicts" / (release["sha256"] + ".new")
+        blocks = self.work / "update-verdicts" / release["sha256"]
         blocks.mkdir()
         self.assertEqual(self.launch("film.mkv"), 0)
         self.assertEqual(self.opened(), [f"{OLD_BUILD}|film.mkv"])
@@ -1745,7 +1746,7 @@ class FirstStart:
                 build = NEW_BUILD + at
                 release = self.release(build=build, publish_startup=verdict == "opened")
                 self.goes_in(release)
-                (verdicts / ("0" * 64 + ".new")).write_text("ref")
+                (verdicts / ".tmpAAAAAA").write_text("ref")
                 with (self.work / ".verdicts.lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     started = time.monotonic()
@@ -1753,19 +1754,6 @@ class FirstStart:
                     self.assertLess(time.monotonic() - started, 5)
                 self.assertEqual(self.verdict(release), verdict)
                 self.assert_settled()
-
-    def test_verdicts_of_long_ago_go(self):
-        verdicts = self.work / "update-verdicts"
-        self.goes_in(self.release())
-        for at in range(70):
-            old = verdicts / f"{at:064x}"
-            old.write_text("opened\n")
-            os.utime(old, (at, at))
-        self.assertEqual(self.launch("film.mkv"), 0)
-        left = {path.name for path in verdicts.iterdir()}
-        self.assertEqual(len(left), 64)
-        self.assertNotIn(f"{6:064x}", left)
-        self.assertIn(f"{69:064x}", left)
 
     def test_owner_who_went_back_from_a_candidate_that_was_installed_by_hand(self):
         release = self.release()

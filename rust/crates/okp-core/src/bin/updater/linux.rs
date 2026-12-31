@@ -212,7 +212,7 @@ pub fn keep(
             Some(false) => Verdict::Refused,
             None => known.once_more_in_vain(),
         };
-        now.write(&directory, &release.sha256)?;
+        now.write_checked(&directory, &release.sha256)?;
         match now {
             Verdict::Passed => {}
             Verdict::Refused => {

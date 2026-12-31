@@ -71,8 +71,10 @@ does not try the candidate itself. The time that the disk takes to read and chec
 The launcher is a file of its own. The ones that shipped before are brought up to date when the player
 starts. With one that you wrote yourself nothing goes in by itself.
 
-`update-verdicts/` has a file for each build that is known here, with the name of its SHA-256. When a new build has opened,
-`builds/` keeps it, the one before and the last one between them that was left. Folders are removed only when
+`update-verdicts/` has what is known of each build here, in files with the name of its SHA-256: the one with
+`.checked` says what came of its start without a window, and the other one, which counts for more, of its first
+start. When a new build has opened, `builds/` keeps it, the one before and the last one between them that was
+left. Folders are removed only when
 they have the mark of an updater and nothing of somebody else in them, and never a build whose `release.json`
 says `"local": true`.
 
