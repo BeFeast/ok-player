@@ -174,7 +174,8 @@ pub struct LastSeen {
 
 impl LastSeen {
     /// The file is held at its end, and this is the one look at it. `read`: where libmpv is in the
-    /// stream, which it does not know before the first packet after a seek.
+    /// stream, which it does not know before the first packet after a seek. `size`: None when it is not
+    /// known, or not any more.
     /// `searched`: libmpv has looked for a last picture before, so that place is not where the viewer was.
     pub fn held(
         &mut self,
@@ -183,12 +184,11 @@ impl LastSeen {
         duration: Option<f64>,
         searched: bool,
     ) {
-        let sized = |size: Option<i64>| size.is_some_and(|it| it > 0);
         // A playlist of parts never has a place, and a file without a size may have been closed.
-        let none = read.is_none() && sized(size);
+        let none = read.is_none() && size.is_some();
         // One that has searched is open. When it has lost its size, the server did not take a new
         // connection, and what was read are last pictures that had come long before.
-        let lost = searched && size.is_none() && sized(self.size);
+        let lost = searched && size.is_none() && self.size.is_some();
         self.nothing_came = self.read.is_some() && (none || lost);
         self.read = read.filter(|_| !searched).or(self.read);
         self.size = size.or(self.size);
@@ -316,11 +316,9 @@ mod tests {
         seen.held(Some(83 * MIB), SIZE, Some(600.0), false);
         assert_eq!(seen.end(), WebEnd::Whole, "a packet came");
         // The file has been closed, and says nothing any more.
-        for size in [None, Some(0)] {
-            let mut seen = refused();
-            seen.held(None, size, Some(600.0), false);
-            assert_eq!(seen.end(), WebEnd::Whole, "size {size:?}");
-        }
+        let mut seen = refused();
+        seen.held(None, None, Some(600.0), false);
+        assert_eq!(seen.end(), WebEnd::Whole, "no size");
         // A playlist of parts has no place in a stream at any time.
         let mut seen = LastSeen {
             read: None,
@@ -401,9 +399,13 @@ mod tests {
         assert!(seen.searches(Some(600.0), Some(600.0)));
         // They have been read by then, or not yet.
         for read in [Some(99 * MIB), None] {
+            let mut never = LastSeen { size: None, ..seen };
             let mut seen = seen;
             seen.held(read, None, Some(600.0), true);
             assert_eq!(seen.end(), WebEnd::Stopped, "{read:?}");
+            // A broadcast, or a server that has never named a size: none was lost.
+            never.held(read, None, Some(600.0), true);
+            assert_eq!(never.end(), WebEnd::Whole, "{read:?}");
         }
         for (at, tail) in [
             (Some(595.0), true),
