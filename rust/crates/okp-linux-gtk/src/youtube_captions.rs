@@ -25,7 +25,9 @@ pub(crate) fn poll(state: &Rc<RefCell<PlayerState>>) {
     };
     match answer {
         Some(Ok(file)) => {
-            if !load_subtitle_path(state, file) {
+            if load_subtitle_path(state, file.clone()) {
+                crate::file_choices::caption_added(&mut state.borrow_mut(), &file);
+            } else {
                 state.borrow_mut().kept_notice = Some("The subtitles could not be added.");
             }
         }

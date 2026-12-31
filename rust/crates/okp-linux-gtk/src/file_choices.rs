@@ -473,6 +473,32 @@ fn chosen_last(state: &mut PlayerState, id: Option<i64>) {
     }
 }
 
+/// The text of YouTube in `file`, which the viewer chose, is there and on. Its language is what the next
+/// films get.
+pub(crate) fn caption_added(state: &mut PlayerState, file: &Path) {
+    let Some((title, language)) = okp_core::youtube_captions::named(file) else {
+        return;
+    };
+    if in_private(state) {
+        return;
+    }
+    follow_settings(state);
+    let track = okp_core::player::TrackInfo {
+        id: 0,
+        kind: okp_core::player::TrackKind::Subtitle,
+        selected: true,
+        external: true,
+        default: false,
+        forced: false,
+        hearing_impaired: false,
+        visual_impaired: false,
+        title: Some(title.to_owned()),
+        lang: Some(language),
+    };
+    state.choices.hand_picked.chose(Some(&track));
+    save_last_subtitle(state);
+}
+
 /// The file of subtitle track `id`, when it has one of its own.
 fn subtitle_file(state: &PlayerState, id: i64) -> Option<PathBuf> {
     let tracks = state.mpv.as_ref()?.observed_tracks();
