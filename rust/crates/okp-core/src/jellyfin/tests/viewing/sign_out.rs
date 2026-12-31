@@ -12,10 +12,21 @@ struct Silent {
 }
 
 fn silent(replies: Vec<(u16, Vec<u8>, &'static str)>, path: &'static str, nth: usize) -> Silent {
+    silent_and(replies, path, nth, |_| ())
+}
+
+/// The same, and `hears` is told of each request before its answer.
+fn silent_and(
+    replies: Vec<(u16, Vec<u8>, &'static str)>,
+    path: &'static str,
+    nth: usize,
+    mut hears: impl FnMut(&Request) + Send + 'static,
+) -> Silent {
     let (tell, asked) = channel();
     let (go, wait) = channel();
     let mut seen = 0;
     let (url, calls) = serve_with_hook(replies, move |request| {
+        hears(request);
         seen += usize::from(request.line.contains(path));
         if seen == nth && request.line.contains(path) {
             tell.send(()).unwrap();
@@ -479,12 +490,23 @@ fn a_film_that_was_opened_again_keeps_what_its_place_needs() {
 /// says that the account does not get the film any more.
 #[test]
 fn a_row_that_is_asked_for_again_during_the_sign_out_keeps_its_last_place() {
-    for refused in [false, true] {
-        signs_out_while_a_row_is_asked_for_again(refused);
+    for refusal in [Refusal::None, Refusal::First, Refusal::DuringTheReport] {
+        signs_out_while_a_row_is_asked_for_again(refusal);
     }
 }
 
-fn signs_out_while_a_row_is_asked_for_again(refused: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    None,
+    /// Before the player says where the film is.
+    First,
+    /// While that report waits for the files of the film.
+    DuringTheReport,
+}
+
+fn signs_out_while_a_row_is_asked_for_again(refusal: Refusal) {
+    let refused = refusal == Refusal::First;
+    let saves = refusal == Refusal::None;
     let dir = tempfile::tempdir().unwrap();
     let mut row = movie();
     let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
@@ -503,7 +525,15 @@ fn signs_out_while_a_row_is_asked_for_again(refused: bool) {
         replies.extend([listed, (200, original(&["edit"]), "")]);
     }
     replies.push((204, vec![], ""));
-    let server = silent(replies, "/Items?", 4);
+    let refuses = Arc::new(Mutex::new(None::<String>));
+    let next = Arc::clone(&refuses);
+    let server = silent_and(replies, "/Items?", 4, move |request| {
+        if request.line.contains("/PlaybackInfo")
+            && let Some(row) = next.lock().unwrap().take()
+        {
+            direct::saved::refuse(&row);
+        }
+    });
     let mut client = Jellyfin::default();
     login(&mut client, &server.url);
     request(&mut client, scope(&dir, false));
@@ -536,10 +566,13 @@ fn signs_out_while_a_row_is_asked_for_again(refused: bool) {
     server.go.send(()).unwrap();
     assert!(!again.join().unwrap());
     assert_eq!(direct::saved::can_follow(&account, &rows[0]), !refused);
+    if refusal == Refusal::DuringTheReport {
+        *refuses.lock().unwrap() = Some(rows[0].clone());
+    }
     request(&mut client, observe(&row, 3190.0, false));
     let said = request(&mut client, observe(&row, 3200.0, true));
-    assert_eq!(said == json!({"saved":true}), !refused, "{said}");
-    assert_eq!(is_kept(&dir, "3200"), !refused);
+    assert_eq!(said == json!({"saved":true}), saves, "{said}");
+    assert_eq!(is_kept(&dir, "3200"), saves);
     request(&mut client, json!({"action":"logout"}));
     assert!(!direct::saved::can_follow(&account, &rows[0]));
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);

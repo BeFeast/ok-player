@@ -445,7 +445,9 @@ pub(in crate::jellyfin) fn follow(
         return Ok(());
     };
     let row = json!({"multiple": film.leave.multiple});
-    saved::follow_edition(server, viewing, stream, film.item, &film.edition, &row)?;
+    let info = server.playback_info(film.item)?;
+    let edition = (film.item, film.edition.as_str());
+    saved::follow_edition(server, viewing, stream, &info, edition, &row)?;
     viewing.begins_again(stream);
     Ok(())
 }

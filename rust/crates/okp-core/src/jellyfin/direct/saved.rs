@@ -1204,26 +1204,37 @@ pub(in crate::jellyfin) fn follow(
     let Some(ticket) = film(server, stream) else {
         return Ok(());
     };
+    let info = server.playback_info(ticket.pin.item)?;
+    // Meanwhile the decoder may have heard that the account does not get the film any more.
+    if ticket.asked_again && film(server, stream).is_none() {
+        return Err(Failure::NotListed);
+    }
     follow_edition(
         server,
         viewing,
         stream,
-        ticket.pin.item,
-        &ticket.pin.edition,
+        &info,
+        (ticket.pin.item, &ticket.pin.edition),
         &json!({}),
     )
 }
 
-/// Keep the places of `stream`, which is this edition of `item`. `row`: what is known of it.
+/// The server refuses the row while it is asked for something else.
+#[cfg(test)]
+pub(in crate::jellyfin) fn refuse(stream: &str) {
+    registry().get_mut(stream).unwrap().asked_again = false;
+}
+
+/// Keep the places of `stream`, which is this edition of the item that `info` tells the files of.
+/// `row`: what is known of it.
 pub(super) fn follow_edition(
     server: &Arc<Server>,
     viewing: &mut crate::jellyfin::viewing::Viewing,
     stream: &str,
-    item: Uuid,
-    edition: &str,
+    info: &Value,
+    (item, edition): (Uuid, &str),
     row: &Value,
 ) -> Result<(), Failure> {
-    let info = server.playback_info(item)?;
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;
