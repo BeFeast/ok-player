@@ -171,6 +171,49 @@ final class JellyfinSessionTests: XCTestCase {
         XCTAssertEqual(launch(locked, restore: user), 0)
     }
 
+    /// #1879: the files that are kept for an account go when the viewer signs out, also from an account that
+    /// could not be reached in this launch. A sign-in that has only expired costs nothing.
+    func testOnlyTheViewerSignsAnAccountOut() throws {
+        let name = "stored-subtitles-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        func library(expires: Bool = false, away: Bool = false) -> JellyfinLibrary {
+            var policies = 0
+            let library = JellyfinLibrary { request, reply in
+                switch request["action"] as? String {
+                case "login", "restore": reply(away ? JellyfinReply(error: "Unavailable") : JellyfinReply(user: "Viewer"))
+                case "visibility":
+                    policies += 1
+                    reply(expires && policies > 1 ? JellyfinReply(error: "Expired", expired: true)
+                        : JellyfinReply(preferenceProfile: "account"))
+                default: reply(JellyfinReply(items: []))
+                }
+            }
+            library.sortStore = JellyfinSortStore(defaults: defaults)
+            return library
+        }
+        var left: [String] = []
+
+        let expired = library(expires: true)
+        expired.accountSignedOut = { left.append($0) }
+        expired.server = saved.server
+        expired.username = "Viewer"
+        expired.connect(password: "fixture-password")
+        XCTAssertEqual(expired.user, "Viewer")
+        expired.setShowAdult(true)
+        XCTAssertNil(expired.user, "it has ended")
+        XCTAssertEqual(left, [])
+
+        let away = library(away: true)
+        away.accountSignedOut = { left.append($0) }
+        away.configureSignInStore(MemorySignIn(saved))
+        XCTAssertNil(away.user)
+        away.signOut()
+        XCTAssertEqual(left, ["account"], "the viewer forgot the sign-in")
+        away.signOut()
+        XCTAssertEqual(left, ["account"])
+    }
+
     func testLockedStoreAndOfflineServerRetainGrantButRevocationForgetsIt() {
         let store = MemorySignIn(saved)
         store.locked = true

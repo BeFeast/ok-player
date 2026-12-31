@@ -264,8 +264,7 @@ impl OkpJellyfinSubtitleMemory {
             Request::RemoveStored { account, item } => {
                 match self
                     .store
-                    .storage_handle()
-                    .remove_subtitle_editions(&account, item.as_deref())
+                    .remove_subtitle_editions_soon(&account, item.as_deref())
                 {
                     Ok(()) => json!(true),
                     Err(error) => json!({"error": error.to_string()}),
