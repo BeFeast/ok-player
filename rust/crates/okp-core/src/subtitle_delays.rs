@@ -149,7 +149,7 @@ impl SubtitleDelays {
         let delays = stored.delays.unwrap_or_default().into_iter();
         let mut all = Self {
             delays: delays.filter(|it| it.1.is_finite()).collect(),
-            unplaced: Some(delay).filter(|_| waits && !is_of_older),
+            unplaced: (waits && !is_of_older).then_some(delay),
         };
         if is_of_older {
             match was_on {

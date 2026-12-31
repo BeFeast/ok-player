@@ -374,6 +374,30 @@ fn two_players_that_move_one_twin_each_lose_neither() {
     }
 }
 
+/// The viewer moved the second one, and the first goes back to 0 only for its sake.
+#[test]
+fn a_twin_that_another_player_has_moved_since_is_not_reset() {
+    let folder = tempfile::tempdir().unwrap();
+    for (since, wanted) in [(0.4, 0.0), (0.9, 0.9)] {
+        let delays = json!({"s:8:eng:0": since, "s:9:eng:0": 0.5});
+        write(folder.path(), &json!({"used":1.5,"delay":0.0,"delays":delays}));
+        let mut choices = SubtitleChoices::at(folder.path().join("jellyfin-subtitles.json"));
+        let moved = |before, now, is_own| Delta {
+            before: Some(before),
+            now: Some(now),
+            is_own,
+        };
+        let changes = [
+            ("s:8:eng:0", moved(0.4, 0.0, false)),
+            ("s:9:eng:0", moved(0.5, 0.7, true)),
+        ];
+        let changes = changes.map(|(name, it)| (name.to_owned(), it));
+        choices.keep_delays("film", changes.into(), None, time());
+        let delays = json!({"s:8:eng:0": wanted, "s:9:eng:0": 0.7});
+        assert_eq!(on_disk(folder.path())["delays"], delays);
+    }
+}
+
 /// It knows one delay, and the film stays open in the newer player meanwhile.
 #[test]
 fn what_an_older_player_moves_while_the_film_is_open_is_kept() {
