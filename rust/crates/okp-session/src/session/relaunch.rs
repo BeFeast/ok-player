@@ -118,6 +118,8 @@ pub(super) struct Relaunch {
     pub(super) closes_on_private_switch: bool,
     // The current row was playing or paused, rather than merely waiting for Play.
     reopen_paused: bool,
+    // Only our own crash recovery document may be consumed on a normal return.
+    checkpoint: Option<Unshown>,
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     pub(super) restoring: Option<(PlaylistItem, f64)>,
@@ -328,12 +330,21 @@ impl Relaunch {
         self.reads_page && self.pending.is_some()
     }
 
+    fn finish_checkpoint(&mut self) {
+        if let Some(document) = self.checkpoint.take() {
+            let _ = document.take_away();
+        }
+    }
+
     /// The file `gone` went to the Trash. Unlike what the viewer takes out of History it costs a
     /// queue that waits, or is put away, only its own rows.
     /// Returns whether the queue that waits for Play has gone with it, unread.
     fn file_left(&mut self, gone: &Path) -> bool {
         let source = PlaylistItem::Local(gone.to_owned());
         self.source_left_added(&source);
+        if let Some(document) = self.checkpoint.take() {
+            self.checkpoint = document.without_file(gone).unwrap_or(Some(document));
+        }
         let went = self.page_unshown && self.page_loses(gone);
         if self.pending.is_some() {
             self.left_unread.push(gone.to_owned());
@@ -524,6 +535,7 @@ impl State {
                         self.queue.set_playlist(playlist);
                     }
                 } else {
+                    self.relaunch.finish_checkpoint();
                     self.private_films_end();
                 }
             }
@@ -1005,6 +1017,9 @@ impl State {
             .cloned()
             .collect();
         let goes = |row: &PlaylistItem| crate::playlist::is_of_library(row) && !stays.contains(row);
+        if left {
+            self.relaunch.finish_checkpoint();
+        }
         if left && let Some(queue) = &mut self.relaunch.public_queue {
             queue.account_left();
             let front = queue.list().current().cloned();
@@ -1089,6 +1104,25 @@ impl State {
             self.relaunch.public_queue = Some(queue);
         }
         self.playlist.forget_waiting();
+    }
+
+    /// Capture only the queue set aside on entry. An earlier launch's unseen queue has
+    /// priority, just as at quit. Never read guest rows to build a recovery document.
+    pub(super) fn private_checkpoint(&self) -> Option<QueueSave> {
+        let relaunch = &self.relaunch;
+        if !relaunch.closes_on_private_switch || relaunch.has_unshown() {
+            return None;
+        }
+        relaunch.public_queue.as_ref()?;
+        let (profile, queue) = self.without_removed(self.capture_page()?)?;
+        Some(QueueSave {
+            profile,
+            queue,
+            waits: !relaunch.reopen_paused,
+            joined: relaunch.added_before.is_none(),
+            generation: relaunch.generation,
+            timeout: relaunch.quit_save_timeout,
+        })
     }
 
     /// The queue is back. Only a previously open row starts paused, after its account
@@ -2030,6 +2064,15 @@ fn slot(queue: &ResumeQueue) -> Slot {
     }
 }
 
+pub(super) struct QueueSave {
+    profile: PathBuf,
+    queue: ResumeQueue,
+    waits: bool,
+    joined: bool,
+    generation: u64,
+    timeout: Duration,
+}
+
 impl Session {
     /// Provide fresh, profile-bound authorization for persisted Jellyfin queue
     /// entries on relaunch. Install it once the client is signed in or known
@@ -2155,6 +2198,50 @@ impl Session {
         let Some((profile, queue)) = capture else {
             return result;
         };
+        let save = QueueSave {
+            profile,
+            queue,
+            waits,
+            joined,
+            generation,
+            timeout,
+        };
+        if self.publish_queue(save, false, prepare).is_err() {
+            return rejected(RejectReason::Unavailable);
+        }
+        result
+    }
+
+    /// Finish the bounded save before acknowledging the switch. A disk failure must
+    /// never undo privacy or drop the in-memory copy.
+    pub(super) fn save_private_checkpoint(&self, save: QueueSave) {
+        let answer = save.timeout / 2;
+        let saved = self.publish_queue(save, true, move |profile, queue, slot| {
+            queue_resume::prepare_within(profile, slot, queue, answer)
+        });
+        if saved.is_err() {
+            lock(&self.shared.state).queue.push(Event::Notice {
+                text: "Could not save the queue for recovery after a restart.".into(),
+            });
+        }
+    }
+
+    fn publish_queue(
+        &self,
+        save: QueueSave,
+        checkpoint: bool,
+        prepare: impl FnOnce(&Path, &ResumeQueue, Slot) -> std::io::Result<queue_resume::PreparedSave>
+        + Send
+        + 'static,
+    ) -> std::io::Result<()> {
+        let QueueSave {
+            profile,
+            queue,
+            waits,
+            joined,
+            generation,
+            timeout,
+        } = save;
         // Never join an unresponsive media read, or hold the state lock while
         // waiting for the worker. A cancelled or late save cannot be published.
         let written = if waits { Slot::YouTube } else { slot(&queue) };
@@ -2162,32 +2249,33 @@ impl Session {
         let kept = queue.clone();
         let (send, receive) = mpsc::channel();
         let _ = thread::Builder::new()
-            .name("queue-quit".into())
+            .name("queue-save".into())
             .spawn(move || {
                 let _ = send.send(prepare(&profile, &queue, written));
             });
-        if let Ok(Ok(prepared)) = receive.recv_timeout(timeout) {
-            let state = lock(&self.shared.state);
-            if state.relaunch.generation == generation {
-                if prepared.commit().is_err() {
-                    return rejected(RejectReason::Unavailable);
-                }
-                let _ = queue_resume::clear_others(&folder, written);
-                if joined {
-                    let _ = queue_resume::forget_added(&folder);
-                }
-                let _ = kept.save_play_next(&folder);
-                let films = kept.jellyfin_refs();
-                let profiles = films.iter().map(|film| &*film.profile);
-                let _ = if joined {
-                    okp_core::jellyfin::save_viewers(&folder, profiles)
-                } else {
-                    okp_core::jellyfin::add_viewers(&folder, profiles)
-                };
-            }
-        } else {
-            return rejected(RejectReason::Unavailable);
+        let prepared = receive
+            .recv_timeout(timeout)
+            .map_err(std::io::Error::other)??;
+        let mut state = lock(&self.shared.state);
+        if state.relaunch.generation != generation || checkpoint && !state.history.is_private() {
+            return Ok(());
         }
-        result
+        prepared.commit()?;
+        if checkpoint {
+            state.relaunch.checkpoint = queue_resume::at_its_place(&folder, written);
+        }
+        let _ = queue_resume::clear_others(&folder, written);
+        if joined {
+            let _ = queue_resume::forget_added(&folder);
+        }
+        let _ = kept.save_play_next(&folder);
+        let films = kept.jellyfin_refs();
+        let profiles = films.iter().map(|film| &*film.profile);
+        let _ = if joined {
+            okp_core::jellyfin::save_viewers(&folder, profiles)
+        } else {
+            okp_core::jellyfin::add_viewers(&folder, profiles)
+        };
+        Ok(())
     }
 }

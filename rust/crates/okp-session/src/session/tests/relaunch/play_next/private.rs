@@ -148,6 +148,64 @@ fn private_switches_keep_the_middle_file_and_every_row_in_order() {
 }
 
 #[test]
+fn a_crash_in_private_keeps_only_the_public_queue() {
+    for film in [false, true] {
+        let player = Player::new();
+        let (session, engine, index) = if film {
+            let (session, engine) = plays_a_film(&player);
+            (session, engine, 0)
+        } else {
+            let (session, engine) = player.starts(true);
+            let files = fixture(player.root.path());
+            open_queue(&session, &engine, &files);
+            player.adds(&session, SECOND);
+            (session, engine, files.index)
+        };
+        let rows = titles(&session);
+        mac_private(&player, &session, true);
+        let saved = fs::read(shared(player.root.path())).expect("checkpoint at entry");
+        player.opens_a_file(&session, &engine);
+        player.adds(&session, FILM);
+        drop(session); // no CloseForQuit
+        assert_eq!(fs::read(shared(player.root.path())).unwrap(), saved);
+        player.library.lock().unwrap().policy(false);
+        let (session, engine) = player.starts(true);
+        assert_back(&session, &engine, &rows, index);
+    }
+}
+
+#[test]
+fn private_recovery_respects_resume_and_leaves_no_stale_queue_on_return() {
+    for enabled in [false, true] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        session.dispatch(&resume(enabled));
+        let files = fixture(player.root.path());
+        open_queue(&session, &engine, &files);
+        let rows = titles(&session);
+        mac_private(&player, &session, true);
+        assert_eq!(shared(player.root.path()).exists(), enabled);
+        mac_private(&player, &session, false);
+        assert_back(&session, &engine, &rows, files.index);
+        assert!(!shared(player.root.path()).exists());
+    }
+}
+
+#[test]
+fn a_crash_in_private_does_not_start_a_film_that_only_waited() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    player.adds(&session, SECOND);
+    mac_private(&player, &session, true);
+    drop(session);
+    player.library.lock().unwrap().policy(false);
+    let (session, engine) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["Second"]));
+    assert!(waits(&session));
+    assert!(!opened(&engine));
+}
+
+#[test]
 fn a_queue_that_only_waited_stays_hidden_then_waits_again() {
     let player = Player::new();
     let (session, engine) = player.starts(true);
