@@ -198,6 +198,7 @@ struct State {
     /// The generation of the source that was given a subtitle, or Off, of those.
     subtitle_carried: Option<u64>,
     subtitle_second_carried: Option<(u64, Option<i64>)>,
+    defer_server_secondary_subtitle: bool,
     subtitle_again: bool,
     /// See `QueryResult::SceneSelection`.
     subtitle_run: u64,
@@ -740,6 +741,7 @@ impl Session {
                 // A passive relaunch should not contact YouTube just to resume
                 // a local file. Guest playback remains available on demand.
                 state.url_resolver.configure_guest_start(prewarm);
+                state.defer_server_secondary_subtitle = true;
             }
         }
         session.commands = Mutex::new(commands);
@@ -967,6 +969,7 @@ impl Session {
                 hand_picked,
                 subtitle_carried: None,
                 subtitle_second_carried: None,
+                defer_server_secondary_subtitle: false,
                 subtitle_again: false,
                 subtitle_run: 0,
                 cue_sync: None,
@@ -9736,7 +9739,15 @@ impl State {
             picks
         };
         let known = self.history.own_tracks(tracks).map(without_named);
-        let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
+        let mut picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
+        if self.defer_server_secondary_subtitle
+            && matches!(self.machine.machine().snapshot().source.as_ref(),
+                Some(PlaylistItem::Url(url)) if okp_core::jellyfin::is_direct_play(url))
+            && let Some(id) = picked.secondary_subtitle.take()
+        {
+            // The shared rules restore this film's own primary subtitle before giving the second slot its track.
+            self.subtitle_second_carried = Some((self.source_generation, id));
+        }
         let mut named = self.pending_tracks.iter().map(|(kind, _)| *kind);
         if known.is_none()
             && !page.1
