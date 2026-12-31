@@ -244,6 +244,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (bad as u16, String::new(), NOT_PERMITTED.to_vec())
     } else if route.ends_with("/PlaybackInfo") && playback_status != 0 {
         (playback_status as u16, String::new(), Vec::new())
+    } else if route.ends_with("/Ancestors") && bad == 302 {
+        (302, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
@@ -280,15 +282,17 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
             media.len()
         );
         (206, headers, media[from..=to].to_vec())
-    } else if query.contains(FOLDER_LIST) && host.fail_folders.load(Ordering::SeqCst) {
-        (503, String::new(), Vec::new())
     } else if query.contains(FOLDER_LIST) {
         while host.slow_folders.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let rows = host.all_folders.lock().unwrap();
-        let reply = json!({"TotalRecordCount":rows.len(),"Items":*rows});
-        (200, String::new(), reply.to_string().into_bytes())
+        if host.fail_folders.load(Ordering::SeqCst) {
+            (503, String::new(), Vec::new())
+        } else {
+            let rows = host.all_folders.lock().unwrap();
+            let reply = json!({"TotalRecordCount":rows.len(),"Items":*rows});
+            (200, String::new(), reply.to_string().into_bytes())
+        }
     } else {
         while route.ends_with("/PlaybackInfo") && host.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
@@ -2967,6 +2971,38 @@ fn folder_failure_shows_checked_home_rows_and_retry_in_the_window() {
         library.more_button.emit_clicked();
         player.until("folders known", || library.model.borrow().hidden_set > 0);
         assert!(!library.more_button.is_visible());
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn failed_individual_folder_probe_leaves_a_working_retry_button() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![reported(film(FILM, "River"), 60.0)]);
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        server.host.bad_status.store(302, Ordering::SeqCst);
+        server.host.fail_folders.store(true, Ordering::SeqCst);
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        player.until("individual check", || {
+            server
+                .host
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("/Ancestors"))
+        });
+        player.settle();
+        assert!(library.more_button.is_visible());
+        assert_eq!(library.status.text(), RETRY_FOLDERS);
+        server.host.fail_folders.store(false, Ordering::SeqCst);
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        library.more_button.emit_clicked();
+        player.until("folders known", || library.model.borrow().hidden_set > 0);
         assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
     });
 }

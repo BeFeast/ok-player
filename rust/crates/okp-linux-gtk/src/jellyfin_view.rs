@@ -2818,11 +2818,15 @@ impl LibrarySurface {
         self.send(
             json!({"action":"folders","retry":retry}),
             move |me, reply| {
-                if me.shelf_turn.get() != turn || !reply["error"].is_null() {
+                if me.shelf_turn.get() != turn || reply["expired"] == true {
                     return;
                 }
-                let set = reply["hiddenSet"].as_u64().unwrap_or(0);
+                let failed = reply["error"].is_string();
+                let set = reply["hiddenSet"]
+                    .as_u64()
+                    .unwrap_or_else(|| me.model.borrow().hidden_set);
                 let status = match (set, reply["folders"].as_str()) {
+                    (0, _) if failed => Some(RETRY_FOLDERS),
                     (0, Some("loading")) => Some(LOADING_FOLDERS),
                     (0, Some("later")) => Some(RETRY_FOLDERS),
                     _ => None,
@@ -2849,6 +2853,7 @@ impl LibrarySurface {
                     });
                 }
                 let wait = match reply["folders"].as_str() {
+                    _ if failed => Duration::from_secs(30),
                     Some("loading") => FOLDERS_POLL,
                     Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
                     _ => return,
