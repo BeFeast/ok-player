@@ -440,6 +440,27 @@ mod tests {
         assert_eq!(player.delay, 1.5);
     }
 
+    /// History of a player from before #1880, which passes over the fields that it does not know.
+    #[test]
+    fn an_older_player_reads_history_with_zeros_as_ever() {
+        #[derive(serde::Deserialize)]
+        struct Before {
+            subtitle_enabled: Option<bool>,
+            subtitle_track_id: Option<i64>,
+            subtitle_delay: Option<f64>,
+        }
+        let twins = vec![track(1, "eng", None), track(2, "eng", None)];
+        let mut player = Player::with(Preferences::default(), twins);
+        player.choose(Some(1));
+        player.moves(-2.0);
+        let text = serde_json::to_string(&player.history).unwrap();
+        assert!(text.contains(r#""e:1:eng:0":0.0"#), "{text}");
+        let before: Before = serde_json::from_str(&text).unwrap();
+        assert_eq!(before.subtitle_enabled, Some(true));
+        assert_eq!(before.subtitle_track_id, Some(1));
+        assert_eq!(before.subtitle_delay, Some(-2.0));
+    }
+
     #[test]
     fn the_end_of_the_file_turns_nothing_off() {
         let mut player = Player::open(Preferences::default());

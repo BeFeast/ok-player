@@ -338,27 +338,110 @@ fn a_delay_that_is_written_late_is_kept_beside_that_of_another_player() {
     }
 }
 
+/// The first player has read the entry and is about to give the delay to its subtitle.
 #[test]
 fn what_an_older_player_left_does_not_come_back_after_a_clear() {
-    let folder = tempfile::tempdir().unwrap();
-    let russian = json!({"sidecar":{"index":7,"language":"rus"}});
-    write(
-        folder.path(),
-        &json!({"used":1.5,"pick":russian,"delay":-2.0}),
-    );
-    let mut choices = SubtitleChoices::at(folder.path().join("jellyfin-subtitles.json"));
-    let read = choices.choice("film").unwrap();
-    let mut other = Player::of(folder.path(), "");
-    other.clear();
-    let placed = Delta {
-        before: None,
-        now: Some(-2.0),
+    for cleared in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let russian = json!({"sidecar":{"index":7,"language":"rus"}});
+        write(
+            folder.path(),
+            &json!({"used":1.5,"pick":russian,"delay":-2.0}),
+        );
+        let mut other = Player::of(folder.path(), "");
+        if cleared {
+            AFTER_READ.set(Some(Box::new(move || other.clear())));
+        }
+        let mut player = Player::film_of(folder.path());
+        assert_eq!((player.on(), player.now.delay), (Some(3), -2.0));
+        player.rests();
+        player.memory.settle(Some(&player.now));
+        let file = folder.path().join("jellyfin-subtitles.json");
+        assert_eq!(file.exists(), !cleared);
+        if !cleared {
+            assert_eq!(on_disk(folder.path())["delays"], json!({"s:7:rus:0": -2.0}));
+        }
+    }
+}
+
+/// One more of a language and a kind: which of them is which is not known any more.
+#[test]
+fn a_twin_that_is_added_resets_its_kind_and_nothing_else() {
+    let (one, two, three) = ((8, "eng"), (9, "eng"), (10, "eng"));
+    let server = |more: &[(i32, &str)]| {
+        let mut all = vec![listed(HEBREW, 0), listed(RUSSIAN, 1), listed(one, 0)];
+        all.extend(more.iter().map(|it| listed(*it, 0)));
+        all
     };
-    let name = "s:7:rus:0".to_owned();
-    let placed = BTreeMap::from([(name.clone(), placed)]);
-    choices.keep_delays("film", placed, Some(On::Track(name)), read.used.unwrap());
-    assert_eq!(choices.choice("film"), None);
-    assert!(!folder.path().join("jellyfin-subtitles.json").exists());
+    let folder = tempfile::tempdir().unwrap();
+    let mine = folder.path().join("mine.srt");
+    std::fs::write(&mine, "mine").unwrap();
+    let mine = mine.to_str().unwrap();
+    let opens = |more: &[(i32, &str)]| {
+        let mut player = Player::of(folder.path(), "");
+        player.server = server(more);
+        player.open(&["eng"]);
+        player.arrive_all(&[HEBREW, RUSSIAN, one]);
+        player.arrive_all(more);
+        player
+    };
+    let has = |player: &mut Player, wanted: &[f64]| {
+        for (id, wanted) in (1..).zip(wanted) {
+            player.choose(Some(id));
+            assert_eq!(player.now.delay, *wanted, "{id}");
+        }
+    };
+    let mut player = opens(&[two]);
+    for (id, delay) in (1..).zip([0.1, 0.2, 0.3, 0.4, 0.5]) {
+        player.choose(Some(id));
+        player.set_delay(delay);
+        player.rests();
+    }
+    player.add_file(mine);
+    player.set_delay(0.6);
+    player.rests();
+    let mut player = opens(&[two]);
+    has(&mut player, &[0.1, 0.2, 0.3, 0.4, 0.5]);
+
+    let mut player = opens(&[two, three]);
+    has(&mut player, &[0.1, 0.2, 0.3, 0.0, 0.0, 0.0]);
+    player.add_file(mine);
+    assert_eq!(player.now.delay, 0.6);
+    player.choose(Some(5));
+    player.set_delay(0.7);
+    player.rests();
+    let mut player = opens(&[two, three]);
+    has(&mut player, &[0.1, 0.2, 0.3, 0.0, 0.7, 0.0]);
+}
+
+/// Of these fields a player from before #1880 needs the first two, and it reads no others.
+#[test]
+fn an_older_player_reads_an_entry_with_zeros_as_ever() {
+    #[derive(serde::Deserialize)]
+    struct Before {
+        used: f64,
+        delay: f64,
+        pick: Value,
+        rank: Option<u8>,
+        second: Option<Value>,
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let twins = [(8, "eng"), (9, "eng")];
+    let mut player = Player::of(folder.path(), "");
+    player.server = twins.map(|it| listed(it, 0)).to_vec();
+    player.open(&[]);
+    player.arrive_all(&twins);
+    player.choose(Some(1));
+    player.set_delay(-2.0);
+    player.rests();
+    let entry = on_disk(folder.path());
+    let delays = json!({"s:8:eng:0": -2.0, "s:9:eng:0": 0.0});
+    assert_eq!(entry["delays"], delays);
+    let before: Before = serde_json::from_value(entry).unwrap();
+    assert!(before.used > 0.0);
+    assert_eq!(before.delay, -2.0);
+    assert_eq!(before.pick, json!({"sidecar":{"index":8,"language":"eng"}}));
+    assert_eq!((before.rank, before.second), (None, None));
 }
 
 /// The same text at another address is the same subtitle.

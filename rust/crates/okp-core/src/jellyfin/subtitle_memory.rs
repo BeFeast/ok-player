@@ -628,6 +628,12 @@ struct Moved {
     looks: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What another player does between the reading of the delays and their writing.
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The rules for one of the two subtitles.
 #[derive(Debug, Default)]
 struct Rules {
@@ -955,6 +961,10 @@ impl Rules {
             return;
         }
         let choice = choices.choice(film).unwrap_or_default();
+        #[cfg(test)]
+        if let Some(meanwhile) = AFTER_READ.take() {
+            meanwhile();
+        }
         let was_on = now.was_on(&choice);
         let stored = Stored {
             delays: choice.delays.clone(),
