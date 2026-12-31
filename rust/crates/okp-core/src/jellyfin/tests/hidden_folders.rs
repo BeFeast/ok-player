@@ -284,6 +284,9 @@ impl World {
             let mut all = films();
             all.extend(episodes());
             let row = |id: &Value| folders.iter().chain(&all).find(|row| row["Id"] == *id);
+            if let Some(code) = row(&json!(item)).and_then(|r| r["AncestorFailure"].as_u64()) {
+                return (code as u16, Vec::new(), "");
+            }
             let mut chain = Vec::new();
             let mut at = row(&json!(item)).map(|row| &row["ParentId"]);
             while let Some(folder) = at.filter(|id| **id != hex(FILMS_DISK)).and_then(row) {
@@ -1551,4 +1554,41 @@ fn flattened_library_can_open_a_music_album_after_503() {
         json!({"action":"children","root":hex(music),"parent":hex(music),"offset":0,"music":true}),
     );
     assert_eq!(ids(&page["entries"]), [album], "{page}");
+}
+
+#[test]
+fn flattened_library_keeps_proven_neighbours_of_refused_titles() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    fake.world.folders.lock().unwrap().clear();
+    let rows = (0..36)
+        .map(|n| {
+            let mut row = film(0x700 + n, 0x900 + n);
+            row["AtRoot"] = true.into();
+            if n < 2 {
+                row["AncestorFailure"] = if n == 0 { 500 } else { 404 }.into();
+            }
+            row
+        })
+        .collect();
+    *fake.world.films.lock().unwrap() = rows;
+    let mut client = fake.client(&dir);
+    assert_eq!(settled(&mut client)["folders"], "later");
+    let list = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let page = request(&mut client, list.clone());
+    assert_eq!(
+        ids(&page["entries"]),
+        (0x702..0x724).collect::<Vec<_>>(),
+        "{page}"
+    );
+    assert!(page["missing"].is_string());
+    for n in [0x700, 0x701] {
+        assert!(!has_cover(&mut client, n));
+    }
+    for film in fake.world.films.lock().unwrap().iter_mut() {
+        film["AncestorFailure"] = Value::Null;
+    }
+    let again = request(&mut client, list);
+    assert_eq!(ids(&again["entries"]).len(), 36);
+    assert!(again["missing"].is_null());
 }
