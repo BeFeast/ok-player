@@ -17,6 +17,7 @@ pub(in crate::jellyfin) struct Music {
 // never a range response or a strong reference to the account.
 #[derive(Clone)]
 pub(super) struct Song {
+    pub(super) account_closed: bool,
     scope: Weak<()>,
     server: Weak<Server>,
     pub(super) item: Uuid,
@@ -42,7 +43,10 @@ impl Drop for Music {
 pub(super) fn open(location: &str) -> Option<Pending> {
     let song = song(location)?;
     let server = song.server.upgrade()?;
-    let (source, _) = original(&server, song.item, None, song.scope).ok()?;
+    let result = original(&server, song.item, None, song.scope);
+    let closed = matches!(result, Err(Failure::AccountClosed));
+    SONGS.lock().ok()?.get_mut(location)?.account_closed = closed;
+    let (source, _) = result.ok()?;
     Some(recording(source, &song.title))
 }
 
@@ -116,6 +120,7 @@ impl Music {
             songs.insert(
                 key.clone(),
                 Song {
+                    account_closed: false,
                     scope: scope.clone(),
                     server: Arc::downgrade(server),
                     item,

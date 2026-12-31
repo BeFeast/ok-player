@@ -171,6 +171,9 @@ enum Action {
         viewing: Option<viewing::Config>,
         #[serde(default)]
         libraries: bool,
+        /// Start the folder check alongside the first shelf request.
+        #[serde(default)]
+        check_folders: bool,
     },
     Children(libraries::Page),
     QueueMusic {
@@ -212,7 +215,10 @@ enum Action {
     /// applied, and again for as long as `folders` is `loading`, or after `again` seconds. With another
     /// `hiddenSet` than before, all that is shown is to be asked for again. `home` is already here.
     /// After `refill` Recently Added is to be read once more: it has gaps.
-    Folders,
+    Folders {
+        #[serde(default)]
+        retry: bool,
+    },
     /// The page of this title is open.
     Opened {
         id: String,
@@ -781,6 +787,7 @@ impl Jellyfin {
                         private_session,
                         viewing,
                         libraries,
+                        check_folders,
                     } => {
                         self.policy_refused = false;
                         self.out_of_hours = None;
@@ -858,6 +865,9 @@ impl Jellyfin {
                             reply["queued"] = self.queue.rows();
                         }
                         self.scope = Scope::Configured;
+                        if check_folders {
+                            server.visibility()?.folders().start(server);
+                        }
                         direct::saved::rows_changed();
                         return Ok(reply);
                     }
@@ -1000,9 +1010,12 @@ impl Jellyfin {
                     Action::Home => {
                         return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
                     }
-                    Action::Folders => {
+                    Action::Folders { retry } => {
                         let folders = visibility.folders();
                         if matches!(self.scope, Scope::Configured) {
+                            if retry {
+                                folders.retry();
+                            }
                             folders.start(server);
                         }
                         let mut reply = match folders.progress() {
@@ -1017,7 +1030,13 @@ impl Jellyfin {
                         if self.catalogue.recent_has_gaps(set) {
                             reply["refill"] = true.into();
                         }
-                        if set > 0 {
+                        if folders.needs_proof() {
+                            let locations = self.catalogue.home_locations();
+                            if !locations.is_empty() {
+                                visibility.prove_short(server, &locations)?;
+                                reply["home"] = self.catalogue.home(&self.viewing);
+                            }
+                        } else if set > 0 {
                             reply["home"] = self.catalogue.home(&self.viewing);
                         }
                         return Ok(reply);
@@ -1328,6 +1347,11 @@ impl Jellyfin {
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
                         let (page, identities) = movies(
                             server,
                             visibility,
@@ -1374,7 +1398,14 @@ impl Jellyfin {
                         )?;
                         (Shelf::Found(root, parent), true, page, identities)
                     }
-                    Action::Discover(options) => return Ok(self.catalogue.discover(options)),
+                    Action::Discover(options) => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
+                        return Ok(self.catalogue.discover(options));
+                    }
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
                             return Ok(json!({"images":{}}));
@@ -1533,7 +1564,7 @@ impl Jellyfin {
                                 }
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                                found = title(server, visibility, item, self.viewing.private)?;
+                                found = title(server, visibility, item, &self.viewing)?;
                                 &found
                             }
                             listed => listed?,
@@ -1781,14 +1812,17 @@ fn title(
     server: &Server,
     visibility: &Visibility,
     item: Uuid,
-    private: bool,
+    viewing: &viewing::Viewing,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
     let reply = server.get(
         "/Items",
         &[
             ("ids", &item.simple().to_string()),
-            ("enableUserData", if private { "false" } else { "true" }),
+            (
+                "enableUserData",
+                if viewing.private { "false" } else { "true" },
+            ),
             ("fields", fields(true)),
             ("collapseBoxSetItems", "false"),
             ("limit", "1"),
@@ -1797,7 +1831,25 @@ fn title(
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
-        [row] => allowed(server, visibility, item, row),
+        [row] => {
+            let title = allowed(server, visibility, item, row)?;
+            let folders = visibility.folders();
+            if !viewing.is_playing(item) {
+                if folders.waiting() || folders.hides_some() {
+                    visibility.prepare_found(server, rows)?;
+                    if !visibility.permits_found(row) {
+                        return Err(Failure::Hidden);
+                    }
+                }
+                // The complete list may have arrived while the ancestry was in flight.
+                if !folders.waiting()
+                    && (folders.hides_row(row) || folders.hides(&item.simple().to_string()))
+                {
+                    return Err(Failure::Hidden);
+                }
+            }
+            Ok(title)
+        }
         _ => Err(Failure::InvalidReply),
     }
 }
@@ -1885,7 +1937,9 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if query.is_some() {
+        if visibility.folders().needs_proof() {
+            visibility.prove_short(server, listed)?;
+        } else if query.is_some() {
             visibility.prepare_found(server, listed)?;
         } else {
             visibility.prepare(server, listed)?;
@@ -1911,7 +1965,9 @@ fn catalogue(
             {
                 identities.entry(id.to_owned()).or_insert(identity);
             }
-            shown += usize::from(!visibility.folders().hides_row(row));
+            // Keep one page for the first answer. Unknown folders must not make Home scan ahead.
+            shown +=
+                usize::from(visibility.folders().waiting() || !visibility.folders().hides_row(row));
             items.push(item);
         }
         if shown == PAGE_SIZE
@@ -2038,7 +2094,7 @@ fn similar(
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     let rows = &rows[..rows.len().min(16)];
-    visibility.prepare(server, rows)?;
+    visibility.prepare_shelf(server, rows)?;
     Ok(rows
         .iter()
         .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
