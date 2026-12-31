@@ -220,6 +220,10 @@ public sealed class JellyfinQueueReturn(
     /// <summary>This entry opens nothing before its account is there.</summary>
     public bool Waits(string? row) => row is not null && _waiting.Contains(row);
 
+    /// <summary>A restored row can wait for its account after an ordinary sign-out. The service raises
+    /// SignedOut before Changed, so a row with a live location has not been renamed back yet.</summary>
+    public bool KeepsOnSignOut(string row) => !isPrivate() && (Waits(row) || _opened.ContainsKey(row));
+
     /// <summary>This entry waits, or the server does not offer it: nothing of it was played.</summary>
     public bool Unplayed(string? row) =>
         Waits(row) || IsPage(row) || (row is not null && _opened.ContainsKey(row) && JellyfinPlaylist.IsUnavailable(row));

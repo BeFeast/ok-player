@@ -61,7 +61,8 @@ public sealed partial class PlayerView
         };
         jellyfin.SignedOut += () =>
         {
-            if (_queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate) && !_viewUnloaded)
+            if (_queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate, _queueReturn.KeepsOnSignOut)
+                && !_viewUnloaded)
             {
                 RebuildUpNext();
                 ApplyPage();

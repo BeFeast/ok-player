@@ -454,7 +454,7 @@ public sealed class QueueResumeTests : IDisposable
         player.PrivateChanged(true);
         player.Cancel();
         Assert.True(player.ReturnsLocal);
-        player.JellyfinSignedOut();
+        player.JellyfinSignedOut(new MediaLanes(), path => path, _ => false);
         Assert.Null(player.PrivateChanged(false));
         Assert.Empty(player.JellyfinRows(list, new string('b', 64), []));
         player.Finish();

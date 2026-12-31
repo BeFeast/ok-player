@@ -13,6 +13,27 @@ public enum MediaLane { Video, Music }
 /// <param name="queue">Null while the folder of the file was still being listed; it is listed again then.</param>
 public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
 {
+    internal ParkedLane? Withdraw(IReadOnlySet<string> gone, Func<string, string> titleOf, Func<string, bool> isPrivate)
+    {
+        bool there = !gone.Contains(Source);
+        Queue?.Withdraw(gone);
+        if (there)
+            return this;
+        return Queue is { Current: { } next } remaining
+            ? new ParkedLane(Lane, next, remaining)
+            {
+                Paused = Paused,
+                AwaitingPlay = AwaitingPlay,
+                Repeat = Repeat,
+                Shuffle = Shuffle,
+                Title = ParkedLane.DisplayTitle(titleOf(next)),
+                Withheld = Withheld,
+                Guest = Guest,
+                Private = Guest || isPrivate(next), // as the next entry of a queue is
+            }
+            : null;
+    }
+
     public MediaLane Lane => lane;
 
     public Playlist? Queue => queue;
@@ -230,24 +251,8 @@ public sealed class MediaLanes
     {
         if (Parked is not { } parked)
             return false;
-        bool there = !gone.Contains(parked.Source);
-        parked.Queue?.Withdraw(gone);
-        if (there)
-            return false;
-        Parked = parked.Queue is { Current: { } next } queue
-            ? new ParkedLane(parked.Lane, next, queue)
-            {
-                Paused = parked.Paused,
-                AwaitingPlay = parked.AwaitingPlay,
-                Repeat = parked.Repeat,
-                Shuffle = parked.Shuffle,
-                Title = ParkedLane.DisplayTitle(titleOf(next)),
-                Withheld = parked.Withheld,
-                Guest = parked.Guest,
-                Private = parked.Guest || isPrivate(next), // as the next entry of a queue is
-            }
-            : null;
-        return true;
+        Parked = parked.Withdraw(gone, titleOf, isPrivate);
+        return Parked != parked;
     }
 
     /// <summary>What the way back is called, as on Linux.</summary>

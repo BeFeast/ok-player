@@ -319,23 +319,30 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>A public Jellyfin queue is still playing across the switch.</summary>
     public bool HoldingJellyfin { get; private set; }
 
-    public bool JellyfinSignedOut(MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isPrivate)
-    {
-        JellyfinSignedOut();
-        if (lanes.Parked is not { } parked)
-            return false;
-        var gone = (parked.Queue?.Items ?? []).Append(parked.Source)
-            .Where(Jellyfin.JellyfinPlayback.IsStream).ToHashSet(StringComparer.Ordinal);
-        return gone.Count > 0 && lanes.Withdraw(gone, titleOf, isPrivate);
-    }
-
-    public void JellyfinSignedOut()
+    /// <summary>Retire the account checkpoint and remove its live rows from the queues out of view.</summary>
+    /// <returns>Whether the parked queue changed.</returns>
+    public bool JellyfinSignedOut(
+        MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isPrivate, Func<string, bool>? keeps = null)
     {
         HoldingJellyfin = false;
         Ask(new SignOutQueue());
-        if (PutAway is { } away && Jellyfin.JellyfinPlayback.IsStream(away.Source))
-            LetPutAwayGo();
+        if (PutAway is { } away && SignedOutRows(away, keeps) is { Count: > 0 } putAwayRows)
+        {
+            if (away.Withdraw(putAwayRows, titleOf, isPrivate) is { } remaining)
+                PutAway = remaining;
+            else
+                LetPutAwayGo();
+        }
+        if (lanes.Parked is not { } parked || SignedOutRows(parked, keeps) is not { Count: > 0 } parkedRows)
+            return false;
+        lanes.Withdraw(parkedRows, titleOf, isPrivate);
+        return true;
     }
+
+    private static HashSet<string> SignedOutRows(ParkedLane lane, Func<string, bool>? keeps) =>
+        (lane.Queue?.Items ?? []).Append(lane.Source)
+            .Where(row => Jellyfin.JellyfinPlayback.IsStream(row) && keeps?.Invoke(row) != true)
+            .ToHashSet(StringComparer.Ordinal);
 
     /// <summary>Capture the public queue in memory while the video keeps playing.
     /// With resume enabled, the core can write a checkpoint in the background.</summary>
