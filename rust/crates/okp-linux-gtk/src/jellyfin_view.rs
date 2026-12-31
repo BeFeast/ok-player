@@ -620,7 +620,8 @@ impl Shelves {
             .collect()
     }
 
-    /// Home's rail: what to continue, then films to pick from. Only the first have a place.
+    /// Home's rail: what to continue, then what is new, then films to pick from. Only the first have
+    /// a place.
     fn home(&self, private: bool, include_movies: bool) -> Vec<HomeMovieItem> {
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
         let mut rail: Vec<HomeMovieItem> = continuing
@@ -629,11 +630,8 @@ impl Shelves {
             .take(HOME_MOVIE_LIMIT)
             .collect();
         let mut others = 0;
-        let films = self
-            .movies
-            .iter()
-            .filter(|_| include_movies)
-            .chain(self.recent.iter().filter(|row| row["kind"] == "Movie"));
+        let new = self.recent.iter().filter(|row| row["kind"] == "Movie");
+        let films = new.chain(self.movies.iter().filter(|_| include_movies));
         for film in films.filter_map(|row| home_item(row, false)) {
             if others == HOME_MOVIE_LIMIT {
                 break;
@@ -3493,7 +3491,7 @@ impl LibrarySurface {
             model.filtering_pages() && model.path.last().is_some_and(|folder| !folder.loading)
         };
         self.search_inside();
-        let (entries, heading, in_album, in_folder, more, view) = {
+        let (mut entries, heading, in_album, in_folder, more, view) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
                 Some(folder) => (
@@ -3520,6 +3518,12 @@ impl LibrarySurface {
                 view,
             )
         };
+        // Where a row stands is no part of its card: another one before it changes that.
+        for entry in &mut entries {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("folderIndex");
+            }
+        }
         let list = !in_album && view == LibraryView::List;
         // The text of the filter can arrive after the viewer went to "This computer".
         let laid_out = !in_album && !self.showing_computer.get();
