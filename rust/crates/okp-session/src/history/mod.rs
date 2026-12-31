@@ -322,6 +322,7 @@ impl SessionHistory {
             // What is chosen for it is of that session too, also once the session is over.
             current.passed_private = true;
             current.choices = Preferences::default();
+            current.forget_remembered();
         }
     }
 

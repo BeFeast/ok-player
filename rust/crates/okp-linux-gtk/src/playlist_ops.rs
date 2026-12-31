@@ -664,7 +664,10 @@ fn prepare_history_open_at(
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(url_start);
     let resume_enabled = state.settings.resume_enabled();
-    state.history.prepare(source, start, resume_enabled)
+    state
+        .history
+        .prepare(source, start, resume_enabled)
+        .filter(|_| !state.private_session && !state.opening_from_private)
 }
 
 /// The engine refused `source`: the history follows nothing now.

@@ -3678,3 +3678,51 @@ fn what_was_chosen_while_a_film_waited_is_told_before_its_load() {
     let found = (found.subtitle_track_id, found.secondary_subtitle_track_id);
     assert_eq!(found, (Some(1), Some(2)));
 }
+
+#[test]
+fn an_item_marked_private_after_dispatch_does_not_apply_or_announce_remembered_state_on_load() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit};
+    use okp_core::player::PlaybackStatus;
+
+    let mut history = ShellHistory::in_memory();
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    assert_eq!(history.prepare(&film, None), None);
+    history.dispatched(film.clone(), true, Explicit);
+    let _ = history.refresh(EngineReport {
+        loaded: true,
+        status: PlaybackStatus::Playing,
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    history.choose(Preferences {
+        subtitle_enabled: Some(true),
+        subtitle_track_id: Some(2),
+        ..Preferences::default()
+    });
+    let _ = history.refresh(EngineReport {
+        loaded: false,
+        status: PlaybackStatus::Paused,
+        time_pos: Some(120.0),
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    history.close();
+    let _ = history.poll();
+
+    let _ = history.prepare(&film, None);
+    history.dispatched(film.clone(), true, Automatic);
+    history.suppress_private(&film);
+    let followed = history.refresh(EngineReport {
+        loaded: true,
+        status: PlaybackStatus::Playing,
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    assert_eq!(followed.apply, None);
+    assert!(
+        !history
+            .poll()
+            .iter()
+            .any(|event| matches!(event, HistoryEvent::Resumed { .. }))
+    );
+}
