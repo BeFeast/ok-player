@@ -332,6 +332,8 @@ fn sync_uses_the_live_clock_and_rejects_stale_tracks_sources_and_results() {
         },
         vec![],
     );
+    // The other one begins without the delay of the first.
+    assert_eq!(sub_settings(&session).delay.value, 0.0);
     refuse(sync.clone());
     refuse(undo.clone());
     load_file(&session, &handle, "/media/Other.mkv", vec![track()]);
@@ -907,12 +909,16 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
             mpv_sub(9, "he", "subrip", true, path.to_str(), true),
         ],
     );
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(1.0));
+    handle.publish(|obs| obs.subtitle_delay = 1.0, vec![]);
     session.dispatch(&primary_command(None));
+    assert_eq!(handle.forwarded().last(), Some(&delay(0.0)));
     handle.publish(
         |obs| {
             obs.tracks[1].selected = false;
             obs.playback.time_pos = Some(17.0);
-            obs.subtitle_delay = 1.0;
+            obs.subtitle_delay = 0.0;
         },
         vec![],
     );
@@ -939,12 +945,20 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
         vec![],
     );
     sub_settings(&session);
-    handle.publish(|obs| obs.playback.time_pos = Some(17.1), vec![]);
+    // The line comes on with its own delay, after which the seek was reckoned.
+    assert_eq!(&handle.forwarded()[before + 2..], &[delay(1.0)]);
+    handle.publish(
+        |obs| {
+            obs.playback.time_pos = Some(17.1);
+            obs.subtitle_delay = 1.0;
+        },
+        vec![],
+    );
     sub_settings(&session);
-    assert_eq!(handle.forwarded().len(), before + 2);
+    assert_eq!(handle.forwarded().len(), before + 3);
     handle.publish(|obs| obs.playback.time_pos = Some(18.51), vec![]);
     sub_settings(&session);
-    assert_eq!(&handle.forwarded()[before + 2..], &[primary_command(None)]);
+    assert_eq!(&handle.forwarded()[before + 3..], &[primary_command(None)]);
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
     drop(session);
     let (again, another) = session_with_profile(dir.path());

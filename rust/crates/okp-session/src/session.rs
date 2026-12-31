@@ -4,7 +4,7 @@ mod dialogue;
 mod relaunch;
 pub use relaunch::JellyfinAuthorizer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -202,6 +202,8 @@ struct State {
     defer_server_secondary_subtitle: bool,
     subtitle_again: bool,
     file_delays: FileDelays,
+    /// The delay that each subtitle of an opening had when it was last on.
+    shown_delays: (u64, BTreeMap<i64, f64>),
     /// See `QueryResult::SceneSelection`.
     subtitle_run: u64,
     /// Selected external track, latest search hits and one-step sync undo.
@@ -978,6 +980,7 @@ impl Session {
                 defer_server_secondary_subtitle: false,
                 subtitle_again: false,
                 file_delays: FileDelays::default(),
+                shown_delays: Default::default(),
                 subtitle_run: 0,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
@@ -3639,6 +3642,7 @@ impl State {
         }
         // Not only now: an added file comes on by itself, some time later.
         self.follow_file_delays(engine, now);
+        self.note_shown_delay();
         // After what the viewer had chosen: a track that the film turned on by itself may go again
         // at once, and must not change the layout on its way (#1809).
         if engine.offers_subtitle_text_direction() && is_loaded(self.machine.machine().status()) {
@@ -9773,6 +9777,20 @@ impl State {
             }),
         });
         (tracks.collect(), [first, second])
+    }
+
+    fn note_shown_delay(&mut self) {
+        let snapshot = self.machine.machine().snapshot();
+        if !is_loaded(snapshot.status) {
+            return;
+        }
+        let delay = self.tracks.delay(snapshot.subtitle_delay);
+        if self.shown_delays.0 != self.source_generation {
+            self.shown_delays = (self.source_generation, BTreeMap::new());
+        }
+        if let (_, [Some(first), _]) = self.open_subtitles() {
+            self.shown_delays.1.insert(first, delay);
+        }
     }
 
     /// Whether the delays of the subtitles that are open are those of a file or a link. The film of
