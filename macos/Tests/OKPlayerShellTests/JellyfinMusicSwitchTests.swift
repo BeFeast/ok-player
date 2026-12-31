@@ -8,7 +8,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         var frozen: MusicSnapshot?
         var returns: [(Int, Int, Double)] = []
 
-        func freeze() -> MusicSnapshot? { frozen }
+        func freeze() -> MusicFreeze { .reply(frozen) }
 
         func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
             returns.append((index, count, position))
@@ -104,7 +104,18 @@ final class JellyfinMusicSwitchTests: XCTestCase {
     }
 
     @MainActor
-    private func musicReturn(relaunch: Bool, clear: Bool = false) throws {
+    func testPrivateEntryPreservesTheLastEditedQueueWhileDecoderIsBusyForThreeSeconds() throws {
+        try musicReturn(relaunch: false, busy: true)
+    }
+
+    @MainActor
+    func testNormalQuitRestoresTheAlbumPaused() throws {
+        try musicReturn(relaunch: true, normalQuit: true)
+    }
+
+    @MainActor
+    private func musicReturn(relaunch: Bool, clear: Bool = false, busy: Bool = false,
+                             normalQuit: Bool = false) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -151,11 +162,32 @@ final class JellyfinMusicSwitchTests: XCTestCase {
             decoder.frozen = MusicSnapshot(index: round == 0 ? 2 : 1, next: nil, position: 17.25,
                                            paused: true, failed: false, finished: false, codec: "flac",
                                            order: round == 0 ? [1, 2, 0] : [0, 1, 2])
-            client.dispatch(.history(action: .setPrivate(enabled: true)))
-            library.observePlayback(client.store.snapshot, privateSession: true)
-            XCTAssertTrue(library.musicQueue.isEmpty)
-            XCTAssertNil(library.musicTrack)
-            XCTAssertNil(library.pendingAlbum())
+            if normalQuit {
+                XCTAssertTrue(library.parkMusic())
+            } else {
+                if busy && round == 0 {
+                    // The last poll acknowledged an edit and a track change before the stall.
+                    try decoder.answer(index: 2, time: 17.25, order: [1, 2, 0])
+                    let worker = DispatchQueue(label: "test.busy.album")
+                    let started = DispatchSemaphore(value: 0)
+                    worker.async {
+                        started.signal()
+                        Thread.sleep(forTimeInterval: 3)
+                    }
+                    XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
+                    library.musicSession.decoder = MusicDecoder(worker: worker)
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                client.dispatch(.history(action: .setPrivate(enabled: true)))
+                library.observePlayback(client.store.snapshot, privateSession: true)
+                if busy && round == 0 {
+                    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+                    library.musicSession.decoder = decoder
+                }
+                XCTAssertTrue(library.musicQueue.isEmpty)
+                XCTAssertNil(library.musicTrack)
+                XCTAssertNil(library.pendingAlbum())
+            }
             if relaunch {
                 client.dispatch(.closeForQuit())
                 client.close()

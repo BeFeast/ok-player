@@ -34,8 +34,13 @@ extension MusicDecoding {
     func discard(_ stream: String) { stream.withCString { okp_music_discard($0) } }
 }
 
+enum MusicFreeze {
+    case reply(MusicSnapshot?)
+    case timedOut
+}
+
 protocol MusicResuming: MusicDecoding {
-    func freeze() -> MusicSnapshot?
+    func freeze() -> MusicFreeze
     func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double)
 }
 
@@ -49,9 +54,13 @@ struct AlbumReturn: Codable, Equatable {
 
 /// The decoder has its own serial worker. Artwork and album requests may take
 /// seconds on a remote server and must never delay Pause or Seek.
-private final class MusicDecoder: MusicResuming {
-    private let worker = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)
+final class MusicDecoder: MusicResuming {
+    private let worker: DispatchQueue
     private var handle: OpaquePointer?
+
+    init(worker: DispatchQueue = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)) {
+        self.worker = worker
+    }
 
     deinit { okp_music_free(handle) }
 
@@ -62,9 +71,17 @@ private final class MusicDecoder: MusicResuming {
         }
     }
 
-    func freeze() -> MusicSnapshot? {
+    func freeze() -> MusicFreeze {
         // Serialize with pending edits, seeks and automatic advancement, ahead of stop.
-        worker.sync { execute(["op": "pause", "paused": true]) }
+        var snapshot: MusicSnapshot?
+        let pause = DispatchWorkItem { [self] in
+            snapshot = execute(["op": "pause", "paused": true])
+        }
+        worker.async(execute: pause)
+        // Leave time for persistence and the session switch. Only read the result
+        // after completion. A late pause stays ahead of stop on the serial queue.
+        guard pause.wait(timeout: .now() + .milliseconds(350)) == .success else { return .timedOut }
+        return .reply(snapshot)
     }
 
     func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
@@ -242,8 +259,17 @@ final class JellyfinMusicSession {
     }
 
     func freeze(profile: String, path: [String]) -> AlbumReturn? {
-        guard let playing, let decoder = decoder as? MusicResuming,
-              let state = decoder.freeze(), state.paused, !state.failed, !state.finished,
+        guard let playing, let decoder = decoder as? MusicResuming else { return nil }
+        let result = decoder.freeze()
+        if case .timedOut = result {
+            // The last acknowledged queue already reflects edits and removals.
+            let songs = queue
+            guard let current = track ?? parkedTrack,
+                  let index = songs.firstIndex(where: { $0 === current }) else { return nil }
+            return AlbumReturn(profile: profile, path: path, songs: songs.map(\.id),
+                               index: index, position: position, parked: parkedTrack != nil, canReturn: canReturn)
+        }
+        guard case .reply(let state?) = result, state.paused, !state.failed, !state.finished,
               let order = state.order, let index = order.firstIndex(of: state.index),
               order.allSatisfy({ playing.entries.indices.contains($0) }) else { return nil }
         return AlbumReturn(profile: profile, path: path, songs: order.map { playing.entries[$0].id },
