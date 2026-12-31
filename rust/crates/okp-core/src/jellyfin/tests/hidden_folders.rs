@@ -1928,3 +1928,44 @@ fn restricted_phone_can_fetch_the_cover_and_still_open_a_checked_collection() {
     assert!(contents.rows.iter().any(|row| row["id"] == hex(0x501)));
     assert_eq!(fake.asked(&format!("{}/Ancestors", hex(set))), 0);
 }
+
+#[test]
+fn review_retry_checks_untried_siblings_first() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    unavailable_library(&fake, 1, true);
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = 500.into();
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let _ = request(&mut client, first_page());
+    assert_eq!(fake.asked("/Ancestors"), 1);
+    fake.world.log.lock().unwrap().clear();
+    fake.world.films.lock().unwrap().push(film(0x701, FILMS_DISK));
+    let page = request(&mut client, first_page());
+    assert_eq!(ids(&page["entries"]), [0x701], "{page}");
+    let log = fake.world.log.lock().unwrap();
+    let first = log.iter().find(|p| p.contains("/Ancestors")).unwrap();
+    assert!(first.contains(&hex(0x701)), "{log:?}");
+}
+
+#[test]
+fn review_playlist_inside_a_set_does_not_acquire_a_denial() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let set = 0x500;
+    *fake.world.films.lock().unwrap() = vec![
+        json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}),
+        json!({"Id":hex(0x501),"ParentId":hex(FILMS_DISK),"Type":"Playlist","Name":"Mix",
+            "InSet":hex(set),"AncestorFailure":404}),
+    ];
+    let mut client = fake.client(&dir);
+    let policy = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
+    );
+    assert!(policy["error"].is_null(), "{policy}");
+    settled(&mut client);
+    let page = request(&mut client, first_page());
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x501))), 0);
+    assert!(ids(&page["entries"]).contains(&0x501), "{page}");
+}

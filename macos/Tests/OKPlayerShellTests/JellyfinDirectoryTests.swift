@@ -75,6 +75,23 @@ final class JellyfinDirectoryTests: XCTestCase {
         return try XCTUnwrap(library.directory)
     }
 
+    func testReloadLeavesThePlayingQueueIntact() throws {
+        library.openLibrary(try login())
+        let song = try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+        {"id":"song","title":"Song","kind":"Audio","folder":false}
+        """.utf8))
+        try deliver(JellyfinReply(entries: [song], missing: "Unchecked", reloadFolder: true))
+        let page = try XCTUnwrap(library.directory)
+        library.musicSession.playing = page
+        let count = requests.count
+        library.loadMore(page, retry: 0)
+        XCTAssertEqual(requests.count, count)
+        XCTAssertEqual(library.musicSession.queue.map { $0.id }, ["song"])
+        library.musicSession.playing = nil
+        library.loadMore(page, retry: 0)
+        XCTAssertEqual(requests.count, count + 1)
+    }
+
     func testReloadRebuildsMovieFilesFromTheFirstPage() throws {
         library.openLibrary(try login())
         try deliver(JellyfinReply(entries: [try folder("below")], nextOffset: 36))
