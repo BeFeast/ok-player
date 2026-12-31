@@ -52,6 +52,16 @@ pub struct YoutubeCaptions {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+impl std::fmt::Debug for YoutubeCaptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YoutubeCaptions")
+            .field("wanted", &self.wanted.as_ref().map(|(caption, _)| caption))
+            .field("files", &self.files.len())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl YoutubeCaptions {
     #[must_use]
     pub fn with_waker(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -121,9 +131,11 @@ impl YoutubeCaptions {
             .collect()
     }
 
-    /// The viewer chose one of [`Self::offers`]. False when it is none.
-    pub fn choose(&mut self, language: &str, automatic: bool) -> bool {
-        self.choose_with(language, automatic, youtube_captions::read)
+    /// The viewer chose one of [`Self::offers`], maybe in a `private` session. False when it is none.
+    pub fn choose(&mut self, language: &str, automatic: bool, private: bool) -> bool {
+        self.choose_with(language, automatic, move |page, caption| {
+            youtube_captions::read(page, caption, private)
+        })
     }
 
     fn choose_with(

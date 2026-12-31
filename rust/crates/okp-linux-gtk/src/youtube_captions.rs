@@ -12,15 +12,16 @@ pub(crate) fn poll(state: &Rc<RefCell<PlayerState>>) {
             .current_url
             .as_deref()
             .filter(|url| okp_core::youtube_open::is_youtube_url(url));
-        state.youtube_captions.follow(page);
+        let captions = state.choices.youtube_captions_mut();
+        captions.follow(page);
         if state.media_load_state != network_media::MediaLoadState::Playing {
             return;
         }
         // A copy opens without a word from YouTube.
         if state.replay_engine_path.is_some() && !state.private_session {
-            state.youtube_captions.look_up();
+            captions.look_up();
         }
-        state.youtube_captions.poll()
+        captions.poll()
     };
     match answer {
         Some(Ok(file)) => {
@@ -50,16 +51,18 @@ pub(crate) fn append_rows(
         let (state, popover) = (Rc::clone(state), popover.clone());
         let status_toast = Rc::clone(status_toast);
         button.connect_clicked(move |_| {
-            let mut chosen = state.borrow_mut();
-            chosen
-                .youtube_captions
-                .choose(&caption.language, caption.automatic);
-            drop(chosen);
+            choose(&mut state.borrow_mut(), &caption);
             status_toast.show(&format!("Loading subtitles: {label}"));
             popover.popdown();
         });
         content.append(&button);
     }
+}
+
+pub(crate) fn choose(state: &mut PlayerState, caption: &CaptionOffer) {
+    let private = crate::file_choices::in_private(state);
+    let captions = state.choices.youtube_captions_mut();
+    captions.choose(&caption.language, caption.automatic, private);
 }
 
 fn row(caption: &CaptionOffer) -> String {
@@ -71,7 +74,7 @@ fn row(caption: &CaptionOffer) -> String {
     }
 }
 
-fn offers(tracks: &[Track], state: &PlayerState) -> Vec<CaptionOffer> {
+pub(crate) fn offers(tracks: &[Track], state: &PlayerState) -> Vec<CaptionOffer> {
     let has = |title: &str, language: &str| {
         tracks.iter().any(|track| {
             track.external
@@ -79,7 +82,7 @@ fn offers(tracks: &[Track], state: &PlayerState) -> Vec<CaptionOffer> {
                 && track.lang.as_deref() == Some(language)
         })
     };
-    state.youtube_captions.offers(has)
+    state.choices.youtube_captions().offers(has)
 }
 
 #[cfg(test)]

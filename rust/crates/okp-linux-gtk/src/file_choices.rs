@@ -20,6 +20,7 @@ use okp_core::jellyfin::{
 use okp_core::media_lanes::MediaLane;
 use okp_core::subtitle_kind::SubtitleKind;
 use okp_session::text_direction::{Choice, TextDirection};
+use okp_session::youtube_captions::YoutubeCaptions;
 
 #[derive(Debug, Default)]
 pub(crate) struct ViewerChoices {
@@ -52,6 +53,9 @@ struct OfFile {
     follows: bool,
     ab_loop: AbLoopState,
     added: AddedSubtitles,
+    /// What YouTube has for it. The texts that were read are among the added files, and both wait
+    /// together while a song plays over the video.
+    youtube: YoutubeCaptions,
 }
 
 /// The files of subtitles that the viewer added, a text of Scribe among them. The engine drops
@@ -186,6 +190,14 @@ impl ServerFilm {
 }
 
 impl ViewerChoices {
+    pub(crate) fn youtube_captions(&self) -> &YoutubeCaptions {
+        &self.file.youtube
+    }
+
+    pub(crate) fn youtube_captions_mut(&mut self) -> &mut YoutubeCaptions {
+        &mut self.file.youtube
+    }
+
     /// Whether AV1 was chosen for the open video, or H.264 again.
     pub(crate) fn av1(&self) -> Option<bool> {
         self.file.chosen.av1
@@ -229,7 +241,7 @@ fn per_file(choices: &Preferences) -> Preferences {
 }
 
 /// Whether what the viewer chooses now is of a private session, which may be over.
-fn in_private(state: &PlayerState) -> bool {
+pub(crate) fn in_private(state: &PlayerState) -> bool {
     state.playlist.is_private() || names_nothing(state)
 }
 
@@ -392,7 +404,7 @@ pub(crate) fn pick_track(
     if picked {
         let mut state = state.borrow_mut();
         if slot == TrackSlot::Subtitle {
-            state.youtube_captions.forget(); // the later choice counts
+            state.choices.file.youtube.forget(); // the later choice counts
         }
         let private = in_private(&state);
         state.choices.hand_picked.picked(slot, id, private);
@@ -822,6 +834,7 @@ pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option
 /// The viewer added a file of subtitles to the open file.
 pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path) {
     let private = in_private(state);
+    state.choices.file.youtube.forget(); // the later choice counts
     state.choices.hand_picked.subtitle_added(private);
     let slot = TrackSlot::Subtitle;
     state.choices.file.pick_of_server(slot, None);
