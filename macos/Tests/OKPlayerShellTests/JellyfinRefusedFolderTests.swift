@@ -17,7 +17,6 @@ final class JellyfinRefusedFolderTests: XCTestCase {
     private var asked: [[String: Any]] = []
     private var pending: [(JellyfinReply) -> Void] = []
     private var grants: [(JellyfinReply) -> Void] = []
-    private var queue: [JellyfinTitle] = []
     private lazy var library = JellyfinLibrary { [unowned self] request, reply in
         switch request["action"] as? String {
         case "login": reply(JellyfinReply(user: "Viewer"))
@@ -28,7 +27,6 @@ final class JellyfinRefusedFolderTests: XCTestCase {
             pending.append(reply)
         case "playmusic": grants.append(reply)
         case "play": reply(JellyfinReply(version: "one", stream: "okpjellyfin://film"))
-        case "enqueue": reply(JellyfinReply(queued: queue))
         default: reply(JellyfinReply())
         }
     }
@@ -58,9 +56,9 @@ final class JellyfinRefusedFolderTests: XCTestCase {
         try answer(JellyfinReply(entries: nodes, nextOffset: next))
     }
 
-    private func refuse(_ root: String, _ folders: String..., queued: [JellyfinTitle] = []) throws {
+    private func refuse(_ root: String, _ folders: String...) throws {
         let closed = folders.map { JellyfinClosedFolder(root: root, id: $0) }
-        try answer(JellyfinReply(error: denied, accessDenied: true, closed: closed, queued: queued))
+        try answer(JellyfinReply(error: denied, accessDenied: true, closed: closed))
     }
 
     /// Play the first song of an album in a music library.
@@ -450,20 +448,6 @@ final class JellyfinRefusedFolderTests: XCTestCase {
         XCTAssertEqual(library.folders.map(\.node.id), ["shows", "songs"])
         library.playMusic(songs, from: nil)
         XCTAssertEqual(grants.count, 2, "its songs are still granted")
-    }
-
-    func testOnlyWhatTheCoreTakesOutLeavesTheQueue() throws {
-        let films = try node("films"), shows = try node("shows")
-        let kept = try node("kept", "Movie"), gone = try node("gone", "Movie")
-        connect(films, shows)
-        library.openLibrary(shows)
-        try list(kept, gone)
-        queue = [kept, gone].compactMap(\.video)
-        library.queueNext(try XCTUnwrap(kept.video))
-        XCTAssertEqual(library.queued.map(\.id), ["kept", "gone"])
-        library.openLibrary(films)
-        try refuse("films", "films", queued: [XCTUnwrap(kept.video)])
-        XCTAssertEqual(library.queued.map(\.id), ["kept"])
     }
 
     func testAnOrdinaryErrorClosesNothing() throws {

@@ -253,16 +253,16 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             XCTAssertNil(library.selection, "a picked video does not open")
             XCTAssertNotNil(controls["directory.picked:clip4"])
             XCTAssertNotNil(controls["directory.addToPlaylist"])
-            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4"], "in the order of the list")
+            XCTAssertEqual(page.playlistPicks.map(\.id), ["clip1", "clip4"], "in the order of the list")
             try press("entry:clip4") { controls["directory.picked:clip4"] == nil }
-            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"])
+            XCTAssertEqual(page.playlistPicks.map(\.id), ["clip1"])
             page.pick(rows[4], through: true, in: page.entries)
-            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4", "clip5"], "Shift takes the range")
+            XCTAssertEqual(page.playlistPicks.map(\.id), ["clip1", "clip4", "clip5"], "Shift takes the range")
             try press("directory.stopPicking") {
                 controls["directory.picked:clip1"] == nil && controls["directory.unpicked:clip1"] == nil
                     && controls["directory.pick"] != nil
             }
-            XCTAssertTrue(page.pickedVideos.isEmpty)
+            XCTAssertTrue(page.playlistPicks.isEmpty)
         }
         XCTAssertEqual(reloads, 2)
         try press("directory.pick") { controls["directory.unpicked:clip1"] != nil }
@@ -277,6 +277,53 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         show(list: false)
         try press("entry:clip1") { library.selection != nil }
         XCTAssertEqual(library.selection?.id, "clip1")
+    }
+
+    @MainActor
+    func testJellyfinSearchResultsUseTheSamePickAndCancelActionsAsFolders() throws {
+        _ = NSApplication.shared
+        let film = try XCTUnwrap(decode("""
+        {"id":"hit","title":"Search Result","kind":"Movie","folder":false,
+         "video":{"id":"hit","title":"Search Result","kind":"Movie","duration":120,
+                  "position":0,"progress":0,"artwork":false}}
+        """).video)
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, playlistProfile: "profile"))
+            case "search": reply(JellyfinReply(items: [film]))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.connect(password: "fixture")
+        library.query = "Search Result"
+        library.search()
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        library.directoryControls = { controls = $0 }
+        let host = NSHostingView(rootView: JellyfinView(library: library, close: {}, play: { _, _ in },
+                                                       playlists: playlists))
+        host.sizingOptions = []
+        let frame = CGRect(x: 0, y: 0, width: 1000, height: 730)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        host.frame = frame
+        window.contentView = host
+
+        render(host, "search results", seen: { controls.keys.sorted() }) {
+            controls["jellyfin.shelf.pick"] != nil && controls["jellyfin.shelf.video:hit"] != nil
+        }
+        try XCTUnwrap(controls["jellyfin.shelf.pick"]?.activate)()
+        render(host, "select mode") { controls["jellyfin.shelf.stopPicking"] != nil }
+        try XCTUnwrap(controls["jellyfin.shelf.video:hit"]?.activate)()
+        XCTAssertEqual(playlists.jellyfinSelection.ordered(in: []).map(\.id), ["hit"])
+        XCTAssertNil(library.selection)
+        try XCTUnwrap(controls["jellyfin.shelf.stopPicking"]?.activate)()
+        XCTAssertTrue(playlists.jellyfinSelection.picked.isEmpty)
+        try XCTUnwrap(controls["jellyfin.shelf.video:hit"]?.activate)()
+        XCTAssertEqual(library.selection?.id, "hit")
     }
 
     private func recordings() throws -> (root: JellyfinNode, clips: [JellyfinNode]) {
@@ -353,7 +400,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
                 XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
                 filtered(by: text)
                 XCTAssertNotNil(controls["directory.filter"], "\(width), “\(text)”")
-                XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"], "another filter keeps the choice")
+                XCTAssertEqual(page.playlistPicks.map(\.id), ["clip1"], "another filter keeps the choice")
             }
             page.stopPicking()
         }

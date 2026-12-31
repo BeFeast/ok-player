@@ -203,6 +203,9 @@ struct JellyfinView: View {
             allowLANHTTP = false
             password = ""
         }
+        .onChange(of: library.shelf) { _, _ in playlists?.jellyfinSelection.stop() }
+        .onChange(of: library.searchTerm) { _, _ in playlists?.jellyfinSelection.stop() }
+        .onChange(of: library.directory?.node.id) { _, _ in playlists?.jellyfinSelection.stop() }
         .onChange(of: library.selection?.id) { _, id in
             if id != nil { searching = false }
         }
@@ -300,7 +303,9 @@ struct JellyfinView: View {
 
     private func goBack() {
         if library.selection != nil { library.closeSelection() }
+        else if library.directory?.playlistSelection.stop() == true { return }
         else if library.directory != nil { library.backToParent() }
+        else if playlists?.jellyfinSelection.stop() == true { return }
         else if !library.query.isEmpty || !library.searchTerm.isEmpty {
             searching = false
             library.show(library.shelf)
@@ -435,6 +440,13 @@ struct JellyfinView: View {
                 } else if !home {
                     VStack(alignment: .leading, spacing: 14) {
                         controls(tonight, width: width)
+                    }
+                }
+                if let playlists, let picker = shelfPicker, picker.picking || !shelfPicks.isEmpty {
+                    PlaylistVideoControls(selection: picker, playlists: playlists, width: width,
+                                          prefix: "jellyfin.shelf", jellyfin: true) { playlist in
+                        let title = home ? "Jellyfin" : library.searchTerm.isEmpty ? library.shelf.rawValue : library.searchTerm
+                        playlists.addVideos(picker, picker.ordered(in: shelfPicks), title, playlist)
                     }
                 }
                 if home && !library.privateSession {

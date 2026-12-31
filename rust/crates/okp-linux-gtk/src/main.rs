@@ -164,6 +164,7 @@ mod window;
 mod window_frame;
 mod wrap_row;
 mod xray;
+mod youtube_captions;
 mod youtube_signin;
 mod youtube_view;
 pub(crate) use about::*;

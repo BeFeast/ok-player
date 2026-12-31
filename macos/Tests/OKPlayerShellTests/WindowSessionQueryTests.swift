@@ -104,13 +104,6 @@ final class WindowSessionQueryTests: XCTestCase {
 
     // MARK: Single click versus double click
 
-    func testTheSessionClassifiesClicksWithCoresRules() {
-        XCTAssertEqual(client.videoClickIntent(clickCount: 1), .schedulePlayPause)
-        XCTAssertEqual(client.videoClickIntent(clickCount: 2), .cancelPlayPauseAndToggleFullscreen)
-        XCTAssertEqual(client.videoClickIntent(clickCount: 3), .ignore)
-        XCTAssertEqual(client.videoClickIntent(clickCount: Int.max), .ignore)
-    }
-
     func testReleasesWithoutMediaCanOnlyRequestFullscreen() {
         XCTAssertFalse(client.releaseVideoClick(count: 1))
         XCTAssertTrue(client.releaseVideoClick(count: 2))
@@ -177,6 +170,11 @@ final class WindowSessionQueryTests: XCTestCase {
         }
         _ = try expectStatus(.playing, step: "open") {
             client.dispatch(.open(source: MediaSource(kind: .local, location: file.path)))
+        }
+        for count in [3, Int.max] {
+            XCTAssertFalse(client.releaseVideoClick(count: count), "Click count \(count) must leave fullscreen alone")
+            client.drainEvents()
+            XCTAssertEqual(store.snapshot.status, .playing, "Click count \(count) must leave playback alone")
         }
         let sequence: [(Int, Status)] = [(1, .paused), (2, .playing), (1, .paused), (1, .playing), (2, .paused)]
         for (index, step) in sequence.enumerated() {

@@ -4,6 +4,7 @@ import SwiftUI
 /// The YouTube page: feeds and channels on the left, videos on the right.
 struct YouTubePageView: View {
     @Bindable var model: YouTubePageModel
+    var playlists: SavedPlaylistsModel? = nil
     @State private var drawer = false
     @State private var hidingKeyword = false
     @State private var keyword = ""
@@ -25,6 +26,7 @@ struct YouTubePageView: View {
         .background(WindowDragBackground())
         .background(PaletteRole.canvas.swiftUI)
         .foregroundStyle(PaletteRole.text.swiftUI)
+        .onChange(of: model.feed) { _, _ in picker?.stop() }
         .alert("Hide videos with this word or phrase", isPresented: $hidingKeyword) {
             TextField("Word or phrase", text: $keyword)
             Button("Hide") { model.hideKeyword(keyword); keyword = "" }
@@ -105,6 +107,11 @@ struct YouTubePageView: View {
         VStack(alignment: .leading, spacing: 0) {
             header(width: width, narrow: narrow)
             filters(width: width)
+            if let playlists, let picker, picker.picking || !picks.isEmpty {
+                PlaylistVideoControls(selection: picker, playlists: playlists, width: width, prefix: "youtube.videos") {
+                    playlists.addVideos(picker, picker.ordered(in: picks), model.page?.title ?? "YouTube", $0)
+                }.padding(.horizontal, 18).padding(.bottom, 8)
+            }
             notice
             if let page = model.page, page.total > 0 {
                 videos(page, width: width)
@@ -260,15 +267,30 @@ struct YouTubePageView: View {
         let groups = page.navigation.filter { $0.section == "groups" }
         if page.prefs.viewMode == "grid" {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 14, alignment: .top)], alignment: .leading, spacing: 16) {
-                ForEach(list) { YouTubeCardView(card: $0, model: model, groups: groups, grid: true, compact: true, writable: writable) }
+                ForEach(list) { videoCard($0, groups: groups, grid: true, compact: true) }
             }
         } else {
             LazyVStack(spacing: 8) {
                 ForEach(list) {
-                    YouTubeCardView(card: $0, model: model, groups: groups, grid: false, compact: width < 580, writable: writable)
+                    videoCard($0, groups: groups, grid: false, compact: width < 580)
                 }
             }
         }
+    }
+
+    private var picker: PlaylistVideoSelection? {
+        guard let playlists, !playlists.isPrivate, !model.isPrivate else { return nil }
+        return playlists.youTubeSelection
+    }
+
+    private var picks: [PlaylistVideoPick] {
+        guard let page = model.page else { return [] }
+        return (page.items + page.live).map(PlaylistVideoPick.init)
+    }
+
+    private func videoCard(_ card: YouTubeCard, groups: [YouTubeFeedLink], grid: Bool, compact: Bool) -> some View {
+        YouTubeCardView(card: card, model: model, groups: groups, grid: grid, compact: compact, writable: writable,
+                        pick: PlaylistPickCard(selection: picker, row: PlaylistVideoPick(card), rows: { picks }))
     }
 
     private var writable: Bool { model.page?.writable == true }
@@ -283,19 +305,41 @@ private struct YouTubeCardView: View {
     let model: YouTubePageModel
     let groups: [YouTubeFeedLink]
     let grid, compact, writable: Bool
+    let pick: PlaylistPickCard
     @State private var hovering = false
 
     var body: some View {
+        Group {
+            if pick.picking {
+                pick.decorate(Button { pick.activate {} } label: { content })
+                    .buttonStyle(.plain)
+            } else {
+                content
+                    .onTapGesture { pick.activate { model.play(card.url) } }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAction { model.play(card.url) }
+            }
+        }
+        .contextMenu { menu }
+        .accessibilityLabel(card.title)
+        .accessibilityIdentifier("youtube.video." + card.id)
+    }
+
+    private var content: some View {
         let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 14))
-        layout {
+        return layout {
             thumbnail.frame(width: grid ? nil : compact ? 128 : 176)
             VStack(alignment: .leading, spacing: 4) {
                 Text(card.title).font(.system(size: 14, weight: .semibold)).lineLimit(2).help(card.title)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 6) {
-                    if let id = card.channelId, let channel = card.channel {
-                        Button(channel) { model.open("channel:" + id) }
-                            .buttonStyle(.plain).foregroundStyle(PaletteRole.link.swiftUI).lineLimit(1)
+                    if let channel = card.channel {
+                        if !pick.picking, let id = card.channelId {
+                            Button(channel) { model.open("channel:" + id) }
+                                .buttonStyle(.plain).foregroundStyle(PaletteRole.link.swiftUI).lineLimit(1)
+                        } else {
+                            Text(channel).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                        }
                     }
                     if !grid { details }
                 }.font(.system(size: 12))
@@ -304,19 +348,13 @@ private struct YouTubeCardView: View {
                     Text(reason).font(.system(size: 11)).lineLimit(1).help(reason)
                         .foregroundStyle(PaletteRole.textMuted.swiftUI)
                 }
-                actions
+                if !pick.picking { actions }
             }
         }
         .padding(8)
         .background(hovering ? PaletteRole.surfaceRaised.swiftUI : .clear, in: RoundedRectangle(cornerRadius: 10))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture { model.play(card.url) }
-        .contextMenu { menu }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(card.title)
-        .accessibilityAction { model.play(card.url) }
-        .accessibilityIdentifier("youtube.video." + card.id)
     }
 
     private var details: some View {
@@ -349,7 +387,7 @@ private struct YouTubeCardView: View {
 
     private var actions: some View {
         HStack(spacing: 12) {
-            action("Play", "play.fill") { model.play(card.url) }
+            action("Play", "play.fill") { pick.activate { model.play(card.url) } }
             action("Add to Up Next", "text.badge.plus") { model.enqueue(card) }
             mark("Watch Later", card.later ? "clock.fill" : "clock", "later", on: card.later)
             mark(card.viewed ? "Mark as Unviewed" : "Mark as Viewed", card.viewed ? "checkmark.circle.fill" : "checkmark.circle",
@@ -375,26 +413,29 @@ private struct YouTubeCardView: View {
     }
 
     @ViewBuilder private var menu: some View {
-        Button("Play") { model.play(card.url) }
-        Button("Add to Up Next") { model.enqueue(card) }
-        Divider()
-        if let id = card.channelId {
-            Button("Open Channel Videos") { model.open("channel:" + id) }
-            Button(card.pinned == true ? "Unpin Channel" : "Pin Channel") { model.channel(id, "pin") }.disabled(!writable)
-            Button(card.muted == true ? "Show Channel" : "Hide Channel") { model.channel(id, "mute") }.disabled(!writable)
-            Menu("Channel Groups") {
-                ForEach(groups) { group in
-                    let name = String(group.feed.dropFirst("group:".count))
-                    Toggle(group.title, isOn: Binding(get: { card.groups?.contains(name) == true },
-                                                      set: { _ in model.channel(id, "group", group: name) }))
-                }
-            }.disabled(!writable)
+        pick.menu
+        if !pick.picking {
+            Button("Play") { model.play(card.url) }
+            Button("Add to Up Next") { model.enqueue(card) }
             Divider()
-        }
-        Button("Hide Video") { model.mark(card, "hide") }.disabled(!writable)
-        Button("Copy Link") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(card.url, forType: .string)
+            if let id = card.channelId {
+                Button("Open Channel Videos") { model.open("channel:" + id) }
+                Button(card.pinned == true ? "Unpin Channel" : "Pin Channel") { model.channel(id, "pin") }.disabled(!writable)
+                Button(card.muted == true ? "Show Channel" : "Hide Channel") { model.channel(id, "mute") }.disabled(!writable)
+                Menu("Channel Groups") {
+                    ForEach(groups) { group in
+                        let name = String(group.feed.dropFirst("group:".count))
+                        Toggle(group.title, isOn: Binding(get: { card.groups?.contains(name) == true },
+                                                          set: { _ in model.channel(id, "group", group: name) }))
+                    }
+                }.disabled(!writable)
+                Divider()
+            }
+            Button("Hide Video") { model.mark(card, "hide") }.disabled(!writable)
+            Button("Copy Link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(card.url, forType: .string)
+            }
         }
     }
 }

@@ -693,7 +693,8 @@ fn pending_replacement(root: &Path) -> (Session, ResumeQueue, Vec<u8>) {
 fn relaunch_failed_replacement_preserves_the_pending_document() {
     let dir = tempfile::tempdir().unwrap();
     let (session, previous, bytes) = pending_replacement(dir.path());
-    let result = session.close_preparing(false, |_, _| Err(std::io::Error::other("write failed")));
+    let result =
+        session.close_preparing(false, |_, _, _| Err(std::io::Error::other("write failed")));
     assert_eq!(result, rejected(RejectReason::Unavailable));
     assert_eq!(session.snapshot().status, Status::Idle);
     drop(session);
@@ -717,7 +718,7 @@ fn relaunch_replacement_commits_only_if_still_current() {
         let expected =
             ResumeQueue::capture(lock(&session.shared.state).playlist.list(), 77.0).unwrap();
         let prepared = queue_resume::prepare(root, &expected).unwrap();
-        let result = session.close_preparing(false, move |profile, snapshot| {
+        let result = session.close_preparing(false, move |profile, snapshot, _| {
             assert_eq!(snapshot, &expected);
             assert_eq!(fs::read(profile.join("queue-resume.json"))?, bytes);
             if clear {
@@ -853,6 +854,153 @@ fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_plac
         let left = stays.then_some(queue);
         assert_eq!(saved, place(left), "{retry:?}");
     }
+}
+
+/// #1678: a film broke off while it played, and a quit beside its failure card lost Up Next.
+#[test]
+fn a_quit_beside_the_card_of_a_film_that_broke_off_keeps_the_queue_and_its_place() {
+    let jump = |index| Command::Playlist {
+        action: PlaylistAction::Jump { index },
+    };
+    // What the viewer does before the quit, and whether the queue is kept at that film.
+    for (step, stays) in [
+        (None, true),
+        (Some(jump(5)), true),  // Retry, and the server is still silent
+        (Some(jump(4)), false), // another row, which has not loaded
+        (Some(private(true)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        queue.index = 5;
+        let (session, engine) = session_at(dir.path());
+        open_queue(&session, &engine, &queue);
+        fail(&session, &engine);
+        if let Some(step) = &step {
+            session.dispatch(step);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = place(queue_resume::take(dir.path()).unwrap());
+        assert_eq!(saved, place(stays.then_some(queue)), "{step:?}");
+    }
+}
+
+/// The place where it broke off holds only until the film plays again.
+#[test]
+fn a_film_that_breaks_off_twice_is_kept_where_it_broke_off_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 5;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    fail(&session, &engine);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 5 },
+    });
+    report_loaded(&session, &engine);
+    engine.publish(|state| state.playback.time_pos = Some(120.0), vec![]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
+    fail(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    queue.position = 120.0;
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
+/// It never loaded. The queue stays at it, from its beginning.
+#[test]
+fn a_quit_beside_the_card_of_a_film_that_never_opened_keeps_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 4;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 5 },
+    });
+    fail(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    (queue.index, queue.position) = (5, 0.0);
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
+/// The viewer takes the film out of History beside its card, and presses Retry. The place where it
+/// broke off is gone with the entry.
+#[test]
+fn a_place_that_was_forgotten_beside_the_card_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    let film = MediaSource::local(queue.entries[0].local_path().unwrap());
+    let other = MediaSource::local(&dir.path().join("elsewhere").join("other.wav"));
+    leave_only(&queue, 0);
+    queue.entries.truncate(1);
+    queue.index = 0;
+    let remove = |source: &MediaSource| HistoryAction::Remove {
+        source: source.clone(),
+    };
+    // What is forgotten, whether Retry fails as well, and the place that is kept.
+    for (forgets, fails, kept) in [
+        (HistoryAction::Clear {}, false, None),
+        (HistoryAction::Clear {}, true, Some(0.0)),
+        (remove(&film), false, None),
+        (remove(&film), true, Some(0.0)),
+        (remove(&other), false, Some(77.0)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, engine) = session_at(root.path());
+        open_queue(&session, &engine, &queue);
+        fail(&session, &engine);
+        let said = format!("{forgets:?}, fails: {fails}");
+        session.dispatch(&Command::History { action: forgets });
+        let retry = session.dispatch(&open_one(&film));
+        assert!(matches!(retry, DispatchResult::Accepted { .. }), "{said}");
+        if fails {
+            fail(&session, &engine);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = queue_resume::take(root.path()).unwrap();
+        assert_eq!(saved.map(|queue| queue.position), kept, "{said}");
+    }
+}
+
+/// The file is gone, and the viewer confirms that its entry goes too.
+#[test]
+fn the_place_of_a_missing_file_goes_with_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 5;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    fail(&session, &engine);
+    let kept = || {
+        let state = lock(&session.shared.state);
+        state.relaunch.restoring.as_ref().map(|(_, place)| *place)
+    };
+    assert_eq!(kept(), Some(77.0));
+    let film = queue.current_path().unwrap().to_owned();
+    fs::remove_file(&film).unwrap();
+    session.dispatch(&Command::History {
+        action: HistoryAction::RemoveMissing {
+            sources: vec![MediaSource::local(&film)],
+        },
+    });
+    assert_eq!(kept(), Some(0.0));
 }
 
 /// Retry on the failure card. An open of the same file replaces all of Up Next, so a shell jumps.
@@ -1432,7 +1580,7 @@ fn check_late_save(has_previous: bool) {
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
     let (reached, held_since) = std::sync::mpsc::channel();
-    let result = session.close_preparing(false, move |profile, snapshot| {
+    let result = session.close_preparing(false, move |profile, snapshot, _| {
         reached.send(Instant::now()).unwrap();
         // A simulated slow media volume, held until the test releases it after
         // the quit. Never leave a runaway test thread.
@@ -1626,3 +1774,4 @@ fn relaunch_passive_load_respects_dismissal_until_play_or_explicit_reopen() {
 
 mod mixed;
 mod network;
+mod play_next;

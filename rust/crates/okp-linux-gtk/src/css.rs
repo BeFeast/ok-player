@@ -692,14 +692,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.94);
         }
 
-        .okp-idle-canvas.is-preview-substrate {
-            background: #050507;
-        }
-
-        .okp-idle-canvas.is-preview-substrate.is-preview-bright {
-            background: #f4f7fa;
-        }
-
         .okp-idle-titlebar {
             min-height: 34px;
             padding-left: 15px;
@@ -892,8 +884,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: linear-gradient(135deg, @okp_dark_surface_raised, @okp_dark_surface);
             border: 1px solid rgba(255, 255, 255, 0.07);
         }
-
-        .okp-history-thumbnail.is-finished { opacity: 0.55; }
 
         progressbar.okp-recent-progress,
         progressbar.okp-history-thumb-progress {
@@ -7633,6 +7623,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-idle-canvas.is-dark {
             background: @okp_dark_canvas;
+        }
+
+        .okp-idle-canvas.is-preview-substrate {
+            background: #050507;
+        }
+
+        .okp-idle-canvas.is-preview-substrate.is-preview-bright {
+            background: #f4f7fa;
         }
 
         .is-dark .okp-brand-tile {

@@ -86,6 +86,8 @@ struct Host {
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
     playback_status: AtomicUsize,
+    /// A saved playlist lookup fails when it contains all of these IDs.
+    refused_saved_ids: Mutex<Vec<&'static str>>,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
     /// So many more albums are in its library of music.
@@ -146,6 +148,7 @@ impl Server {
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             playback_status: AtomicUsize::new(0),
+            refused_saved_ids: Mutex::new(Vec::new()),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
@@ -237,6 +240,10 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);
     let playback_status = host.playback_status.load(Ordering::SeqCst);
+    let refuses_saved = query.contains("fields=MediaSources") && query.contains("ids=") && {
+        let ids = host.refused_saved_ids.lock().unwrap();
+        !ids.is_empty() && ids.iter().all(|id| query.contains(id))
+    };
     let (status, headers, body) = if bad != 0
         && query.contains(&format!("parentId={MUSIC}"))
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
@@ -250,7 +257,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
         (401, String::new(), NOT_PERMITTED.to_vec())
-    } else if host.away.load(Ordering::SeqCst)
+    } else if refuses_saved
+        || host.away.load(Ordering::SeqCst)
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())

@@ -71,7 +71,7 @@ final class AppModel {
         switch link.phase {
         case .noPlayer, .connected: return nil
         case .connecting: return "Connecting…"
-        case .needsPairing: return "Pair again"
+        case .needsPairing: return "Not paired"
         case .lost: return "Not connected"
         }
     }
@@ -239,7 +239,7 @@ final class AppModel {
     var obstacle: RemoteProblem? {
         switch link.phase {
         case .lost(let problem): return problem
-        case .needsPairing: return .pairAgain(link.player?.name ?? "the player")
+        case .needsPairing: return .pairAgain(link.player?.name ?? "The player")
         case .noPlayer:
             switch discovery.status {
             case .denied: return .localNetworkDenied

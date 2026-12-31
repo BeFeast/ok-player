@@ -6,7 +6,7 @@ use crate::jellyfin::subtitle_loader::SubtitleFile;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::jellyfin) struct Selection {
     revision: String,
@@ -21,6 +21,11 @@ impl Selection {
             audio: None,
             subtitle: None,
         }
+    }
+
+    /// Whether it names a sound, and whether it names subtitles or none of them.
+    pub(super) fn names(&self) -> (bool, bool) {
+        (self.audio.is_some(), self.subtitle.is_some())
     }
 }
 
@@ -215,6 +220,23 @@ fn describe(sources: &[Value]) -> Result<(Vec<Value>, bool), Failure> {
         }));
     }
     Ok((versions, multiple))
+}
+
+/// What `selection` means for this edition, asked before the film is opened.
+pub(super) fn chosen(
+    server: &Server,
+    item: Uuid,
+    edition: &str,
+    selection: &Selection,
+) -> Result<(Initial, Vec<AudioChoice>), Failure> {
+    let sources = media_sources(server, item)?;
+    let mut found = sources.iter().filter(|source| source["Id"] == edition);
+    let source = found.next().ok_or(Failure::NoDirectPlay)?;
+    let streams = version(source).ok_or(Failure::NoDirectPlay)?.streams;
+    let audio = audio::choices(streams);
+    let multiple = sources.len() > 1;
+    let initial = resolve(server, item, source, multiple, selection, &audio)?;
+    Ok((initial, audio))
 }
 
 pub(super) fn resolve(

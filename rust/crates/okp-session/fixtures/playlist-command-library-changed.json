@@ -1,0 +1,1 @@
+{ "schema_version": 1, "command": { "playlist": { "action": { "library_changed": { "change": "signed_out" } } } } }

@@ -391,20 +391,17 @@ fn visible_set(
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
         }
-        let page = server.check_resource(
-            "/Items",
-            &[
-                ("parentId", &parent),
-                ("recursive", "false"),
-                ("collapseBoxSetItems", "false"),
-                ("startIndex", &offset.to_string()),
-                ("limit", &PAGE_SIZE.to_string()),
-                ("enableTotalRecordCount", "true"),
-                ("enableUserData", "false"),
-                ("enableImages", "false"),
-                ("fields", "Genres,Tags,CustomRating,ParentId"),
-            ],
-        )?;
+        let page = server.collection_members(&[
+            ("parentId", &parent),
+            ("recursive", "false"),
+            ("collapseBoxSetItems", "false"),
+            ("startIndex", &offset.to_string()),
+            ("limit", &PAGE_SIZE.to_string()),
+            ("enableTotalRecordCount", "true"),
+            ("enableUserData", "false"),
+            ("enableImages", "false"),
+            ("fields", "Genres,Tags,CustomRating,ParentId"),
+        ])?;
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
             let Some(child) = id(member) else { continue };
@@ -461,24 +458,28 @@ fn check_sets(
 ) -> Result<HashMap<Uuid, bool>, Failure> {
     let answers = std::sync::Mutex::new(HashMap::new());
     let checked = super::in_turn(server.patience, || {
-        Visibility::probe_parallel(ids, |set, stopped| {
-            match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
-                Ok(show) => {
-                    answers
-                        .lock()
-                        .map_err(|_| Failure::Unavailable)?
-                        .insert(set, show);
+        Visibility::probe_parallel(
+            ids,
+            || true,
+            |set, stopped| {
+                match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
+                    Ok(show) => {
+                        answers
+                            .lock()
+                            .map_err(|_| Failure::Unavailable)?
+                            .insert(set, show);
+                    }
+                    Err(
+                        error @ (Failure::Expired
+                        | Failure::AccountClosed
+                        | Failure::Unavailable
+                        | Failure::RateLimited),
+                    ) => return Err(error),
+                    Err(_) => {}
                 }
-                Err(
-                    error @ (Failure::Expired
-                    | Failure::AccountClosed
-                    | Failure::Unavailable
-                    | Failure::RateLimited),
-                ) => return Err(error),
-                Err(_) => {}
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     });
     if let Err(error @ (Failure::Expired | Failure::AccountClosed)) = checked {
         return Err(error);

@@ -21,9 +21,46 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertNil(PlaylistState().waiting)
     }
 
-    func testAQuitTellsTheSessionWhetherItsQueueIsTheWholeOne() {
-        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: true), .closeForQuit())
-        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: false), .closeForQuit(queueIncomplete: true))
+    /// #1827: a film of Play Next waits in the same way. It has no place to show, and can be taken out.
+    func testAFilmThatWaitsIsNoYouTubeVideo() {
+        let film = MediaSource(kind: .url, location: "okpjellyfin://row/A.mkv")
+        func waits(_ title: String) -> PlaylistState {
+            PlaylistState(items: [PlaylistEntry(source: film, title: title)], currentIndex: 0, waitingAt: 0)
+        }
+        XCTAssertEqual(waits("The Sea").waiting?.title, "The Sea")
+        XCTAssertEqual(waits("").waiting?.title, "Jellyfin title")
+        XCTAssertTrue(waits("The Sea").canRemoveWaiting)
+        XCTAssertEqual(waits("The Sea").next, film)
+        XCTAssertTrue(queue().canRemoveWaiting, "a page of YouTube as well")
+        let file = PlaylistEntry(source: MediaSource(kind: .local, location: "/Films/Harbour.mkv"), title: "Harbour.mkv")
+        XCTAssertTrue(PlaylistState(items: [file], currentIndex: 0, waitingAt: 40).canRemoveWaiting, "it was behind a film")
+        XCTAssertEqual(queue(waitingAt: nil).next?.location, "/tmp/0.mkv")
+        XCTAssertNil(queue(waitingAt: nil, after: 0).next)
+        XCTAssertFalse(queue(waitingAt: nil).canRemoveWaiting)
+    }
+
+    /// Nothing is open while films wait, and a phone is told of what is open only.
+    func testAPhoneIsNotToldWhatWaits() {
+        let state = RemoteHostState(snapshot: SessionSnapshot(), display: .clear, title: "The Sea")
+        XCTAssertEqual(state.status, .idle)
+        XCTAssertNil(state.title)
+        XCTAssertNil(state.media)
+    }
+
+    func testTheNextLaunchSaysOnceThatTheMusicIsGone() throws {
+        let suite = "music-at-quit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MusicAtQuit.note(playing: true, privateSession: false, in: defaults)
+        XCTAssertTrue(MusicAtQuit.take(from: defaults))
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
+
+        MusicAtQuit.note(playing: true, privateSession: true, in: defaults)
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
+
+        MusicAtQuit.note(playing: true, privateSession: false, in: defaults)
+        MusicAtQuit.note(playing: false, privateSession: false, in: defaults)
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
     }
 
     func testPlayNextStartsAtOnceOnlyWithNothingToFollow() {

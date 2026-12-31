@@ -42,6 +42,7 @@ mod trickplay;
 mod tv_format;
 mod tv_proxy;
 mod tv_subtitles;
+mod viewers;
 mod viewing;
 mod visibility;
 
@@ -56,8 +57,10 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{
-    is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
-    saved_open_failure, server_unavailable, unavailable_reason, unavailable_title,
+    RowTracks, add_row, added_film, added_row_lives, choose_row_tracks, hold_added_rows,
+    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, release_added_row,
+    row_changes, row_tracks, saved_account_closed, saved_open_failure, server_unavailable,
+    unavailable_reason, unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -79,6 +82,7 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
+pub use viewers::{forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers};
 pub use viewing::{Places, place_kept, place_left};
 
 /// What the listener reads when the server went away in the middle of a song.
@@ -87,6 +91,7 @@ pub const SONG_BROKE_OFF: &str = "The connection was lost before the end of the 
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
 pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, SubtitleChoices};
+pub(crate) use subtitle_loader::SubtitleFile;
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
 pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
@@ -196,6 +201,8 @@ enum Action {
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
+    /// The viewer has chosen a subtitle track.
+    TvText,
     TvStop,
     PlayMusic {
         root: Uuid,
@@ -240,7 +247,12 @@ enum Action {
         version: Option<String>,
         selection: Option<direct::options::Selection>,
     },
-    RetryQueue,
+    /// Play Next: a row for the queue of the session (#1827).
+    QueueRow {
+        id: String,
+        version: Option<String>,
+        selection: Option<direct::options::Selection>,
+    },
     Unqueue {
         id: String,
     },
@@ -257,6 +269,11 @@ enum Action {
         videos: Option<Vec<Uuid>>,
     },
     PreparePlaylist {
+        sources: Vec<crate::playlist_library::PlaylistSource>,
+    },
+    /// The rows of the last start. No request names it: only the session of this process asks.
+    #[serde(skip)]
+    AuthorizeRows {
         sources: Vec<crate::playlist_library::PlaylistSource>,
     },
     ActivatePlaylist {
@@ -526,7 +543,7 @@ impl Jellyfin {
     /// viewing profile. Returns one fresh `okpjellyfin://` stream URI per
     /// reference (matching order, with unavailable rows marked unavailable)
     /// and activates the batch, or `None` if signed out, private, or the
-    /// active profile does not match every reference.
+    /// server says nothing. A row that is not this viewer's gets a stand-in.
     pub fn authorize_resume_pins(
         &mut self,
         refs: &[crate::queue_resume::JellyfinRef],
@@ -534,24 +551,69 @@ impl Jellyfin {
         if refs.is_empty() {
             return Some(Vec::new());
         }
-        let sources = refs
+        // Rows of another viewer do not keep the ones of this viewer from opening. The same viewer may
+        // have chosen something else to be shown since: then the rows are asked for under that.
+        let Session::Ready(server) = &self.session else {
+            return None;
+        };
+        let profile = self
+            .viewing
+            .playlist_profile(server.visibility().ok()?.as_ref())?;
+        let viewer = self.viewing.preference_profile()?;
+        let whose: Vec<_> = refs
             .iter()
-            .map(crate::queue_resume::JellyfinRef::to_playlist_source)
+            .map(|film| {
+                if film.profile == profile {
+                    Some(true)
+                } else {
+                    viewers::viewer_of(&film.profile).map(|it| it == viewer)
+                }
+            })
             .collect();
+        let sources: Vec<_> = refs
+            .iter()
+            .zip(&whose)
+            .filter(|(_, own)| **own == Some(true))
+            .map(|(film, _)| {
+                let mut film = film.clone();
+                film.profile.clone_from(&profile);
+                film.to_playlist_source()
+            })
+            .collect();
+        let mut own = self.authorize_own(sources)?.into_iter();
+        let row = |(film, own_row): (&crate::queue_resume::JellyfinRef, &Option<bool>)| {
+            if *own_row == Some(true) {
+                return own.next();
+            }
+            let row = film.unavailable_row();
+            if *own_row == Some(false) {
+                viewers::note_row_of_another(&row);
+            }
+            Some(row)
+        };
+        refs.iter().zip(&whose).map(row).collect()
+    }
+
+    fn authorize_own(
+        &mut self,
+        sources: Vec<crate::playlist_library::PlaylistSource>,
+    ) -> Option<Vec<String>> {
+        let asked = sources.len();
+        if asked == 0 {
+            return Some(Vec::new());
+        }
         let reply = self
-            .dispatch(Action::PreparePlaylist { sources }, None)
+            .dispatch(Action::AuthorizeRows { sources }, None)
             .ok()?;
-        let batch = Uuid::parse_str(reply["playlistBatch"].as_str()?).ok()?;
         let streams = reply["playlistStreams"]
             .as_array()?
             .iter()
             .map(|value| value.as_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
-        if streams.len() != refs.len() {
+        if streams.len() != asked {
             return None;
         }
-        self.dispatch(Action::ActivatePlaylist { batch }, None)
-            .ok()?;
+        self.saved.activate_beside();
         Some(streams)
     }
 
@@ -563,7 +625,7 @@ impl Jellyfin {
             Err(error) => (Err(error), None),
         };
         let polling = matches!(action, Ok(Action::Poll));
-        let mut reply = match action.and_then(|action| self.dispatch(action, ask)) {
+        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
             Ok(response) => response,
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
@@ -582,9 +644,6 @@ impl Jellyfin {
                 reply
             }
         };
-        if reply["queued"].is_array() {
-            self.queue.describe_wait(&mut reply);
-        }
         if let Some(number) = ask {
             self.viewing.places.settle(number);
         }
@@ -734,13 +793,11 @@ impl Jellyfin {
                         if self.viewing.private != private_session {
                             self.held_queue = None;
                             self.queue = queue::Queue::default();
+                            self.saved = direct::saved::Playlists::default();
                         }
                         self.viewing.hold(private_session);
-                        let mut prior = std::mem::take(&mut self.queue);
-                        if prior.needs_retry() {
-                            self.held_queue = Some(std::mem::take(&mut prior));
-                        }
-                        self.saved = direct::saved::Playlists::default();
+                        let prior = std::mem::take(&mut self.queue);
+                        self.saved.hold_added();
                         self.rows = Default::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
@@ -772,6 +829,9 @@ impl Jellyfin {
                         };
                         let mut reply = self.viewing.configure(viewing, private_session);
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
+                            if let Some(viewer) = self.viewing.preference_profile() {
+                                viewers::note(&profile, &viewer);
+                            }
                             reply["playlistProfile"] = profile.into();
                         }
                         if let Some(profile) = self.viewing.preference_profile() {
@@ -785,7 +845,14 @@ impl Jellyfin {
                         }
                         self.catalogue = Catalogue::within(policy.folders());
                         self.remote.catalogue = Catalogue::within(policy.folders());
+                        let profile = self.viewing.playlist_profile(&policy);
                         server.set_visibility(policy)?;
+                        if let Err(error) = self.saved.recheck(server, profile.as_deref()) {
+                            self.policy_refused = matches!(error, Failure::AccountClosed);
+                            self.held_queue.get_or_insert(prior);
+                            server.set_visibility(Visibility::closed())?;
+                            return Err(error);
+                        }
                         if let Some(mut held) = self.held_queue.take() {
                             if let Err(error) = held.recheck(server) {
                                 self.policy_refused = matches!(error, Failure::AccountClosed);
@@ -800,6 +867,7 @@ impl Jellyfin {
                         if check_folders {
                             server.visibility()?.folders().start(server);
                         }
+                        direct::saved::rows_changed();
                         return Ok(reply);
                     }
                     Action::Children(page) => {
@@ -906,6 +974,12 @@ impl Jellyfin {
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
                             "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
                         }));
+                    }
+                    Action::TvText => {
+                        if let Some(stream) = &self.tv_stream {
+                            stream.proxy.ask_again_for_subtitles();
+                        }
+                        return Ok(json!({}));
                     }
                     Action::TvStop => {
                         self.tv_stream = None;
@@ -1041,9 +1115,23 @@ impl Jellyfin {
                             .queue
                             .insert(server, &self.catalogue, id, version, selection);
                     }
-                    Action::RetryQueue => {
-                        self.queue.retry(server)?;
-                        return Ok(json!({"queued":self.queue.rows()}));
+                    Action::QueueRow {
+                        id,
+                        version,
+                        selection,
+                    } => {
+                        self.catalogue.row(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        let profile = self.viewing.playlist_profile(visibility);
+                        let account = self.viewing.account().unwrap_or_default().to_owned();
+                        return self.saved.add(
+                            server,
+                            &self.viewing.places,
+                            &account,
+                            profile.as_deref(),
+                            item,
+                            (version, selection),
+                        );
                     }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
                     Action::CapturePlaylist {
@@ -1059,7 +1147,13 @@ impl Jellyfin {
                             None => direct::saved::capture(self, server, streams, album),
                         };
                     }
-                    Action::PreparePlaylist { sources } => {
+                    action @ (Action::PreparePlaylist { .. } | Action::AuthorizeRows { .. }) => {
+                        let one_by_one = matches!(action, Action::AuthorizeRows { .. });
+                        let (Action::PreparePlaylist { sources }
+                        | Action::AuthorizeRows { sources }) = action
+                        else {
+                            return Err(Failure::InvalidRequest);
+                        };
                         let profile = self
                             .viewing
                             .playlist_profile(visibility)
@@ -1071,6 +1165,7 @@ impl Jellyfin {
                             &account,
                             &profile,
                             sources,
+                            one_by_one,
                         );
                     }
                     Action::ActivatePlaylist { batch } => {

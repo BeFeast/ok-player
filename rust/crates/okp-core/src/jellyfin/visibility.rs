@@ -408,6 +408,16 @@ impl Visibility {
         server: &Server,
         rows: impl IntoIterator<Item = &'a Value>,
     ) -> Result<(), Failure> {
+        self.prepare_while(server, rows, || true)
+    }
+
+    /// Stop scheduling ancestry requests when the caller no longer needs the page.
+    pub(super) fn prepare_while<'a>(
+        &self,
+        server: &Server,
+        rows: impl IntoIterator<Item = &'a Value>,
+        wanted: impl Fn() -> bool + Sync,
+    ) -> Result<(), Failure> {
         if !self.restricted() || self.physical.is_empty() {
             return Ok(());
         }
@@ -421,7 +431,7 @@ impl Visibility {
                 .take(MAX_PROBES.min(MAX_ENTRIES.saturating_sub(known.len())))
                 .collect::<Vec<_>>()
         };
-        Self::probe(&pending, |item| self.check(server, item))
+        Self::probe(&pending, wanted, |item| self.check(server, item))
     }
 
     /// Preserve the normal batched path until the first full folder check fails.
@@ -484,25 +494,31 @@ impl Visibility {
                 }
             }
         }
-        Self::probe(&items, |item| {
-            if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
-                return Err(Failure::InvalidRequest);
-            }
-            let path = format!("/Items/{}/Ancestors", item.simple());
-            let open = match server.get(&path, &[]) {
-                Ok(reply) => self.open_ancestry(item, &reply),
-                // Nobody knows where it is, so it is not shown. The next search asks again.
-                Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            if let Ok(mut known) = self.places.write()
-                && known.set == set
-                && known.open.len() < MAX_ENTRIES
-            {
-                known.open.insert(places[&item], open);
-            }
-            Ok(())
-        })
+        Self::probe(
+            &items,
+            || true,
+            |item| {
+                if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                    return Err(Failure::InvalidRequest);
+                }
+                let path = format!("/Items/{}/Ancestors", item.simple());
+                let open = match server.get(&path, &[]) {
+                    Ok(reply) => self.open_ancestry(item, &reply),
+                    // Nobody knows where it is, so it is not shown. The next search asks again.
+                    Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Ok(mut known) = self.places.write()
+                    && known.set == set
+                    && known.open.len() < MAX_ENTRIES
+                {
+                    known.open.insert(places[&item], open);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Whether a row of a search may be shown: it is itself allowed, and so is every folder above it.
@@ -596,9 +612,10 @@ impl Visibility {
             }
             Ok(())
         };
+        let probe = || Self::probe(&pending, || true, check);
         let outcome = match turn_left() {
-            Some(_) => Self::probe(&pending, check),
-            None => in_turn(limit, || Self::probe(&pending, check)),
+            Some(_) => probe(),
+            None => in_turn(limit, probe),
         };
         match outcome {
             Err(error @ (Failure::AccountClosed | Failure::Expired)) => Err(error),
@@ -608,20 +625,25 @@ impl Visibility {
 
     fn probe(
         pending: &[Uuid],
+        wanted: impl Fn() -> bool + Sync,
         check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
         if pending.len() <= WORKERS {
             for &item in pending {
+                if !wanted() {
+                    break;
+                }
                 check(item)?;
             }
             return Ok(());
         }
-        Self::probe_parallel(pending, |id, _| check(id))
+        Self::probe_parallel(pending, wanted, |id, _| check(id))
     }
 
     /// Set listings can each require multiple pages, so share even a small group across workers.
     pub(super) fn probe_parallel(
         pending: &[Uuid],
+        wanted: impl Fn() -> bool + Sync,
         check: impl Fn(Uuid, &AtomicBool) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
         let failed = AtomicBool::new(false);
@@ -630,6 +652,7 @@ impl Visibility {
             [only] => return check(*only, &failed),
             _ => {}
         }
+        let wanted = &wanted;
         let check = &check;
         let left = turn_left();
         let late = AtomicBool::new(false);
@@ -642,7 +665,7 @@ impl Visibility {
                         .spawn_scoped(scope, move || -> Result<(), Failure> {
                             let work = || {
                                 for &item in chunk {
-                                    if failed.load(Ordering::Acquire) {
+                                    if failed.load(Ordering::Acquire) || !wanted() {
                                         break;
                                     }
                                     if let Err(error) = check(item, failed) {

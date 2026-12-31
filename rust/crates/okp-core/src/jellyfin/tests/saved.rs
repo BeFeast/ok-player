@@ -1058,7 +1058,7 @@ fn narrow_1667_account_reason_fits_the_linux_toast() {
 }
 
 #[test]
-fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
+fn picked_videos_keep_their_order_and_name_only_visible_version_choices() {
     let dir = tempfile::tempdir().unwrap();
     let id = |n: u128| Uuid::from_u128(n);
     let source = |edition: &str| {
@@ -1092,177 +1092,11 @@ fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
         ]),
         "{reply}"
     );
+    assert_eq!(
+        reply["playlistVersionChoices"],
+        json!([{"item":id(12),"label":"Two cuts"}]),
+        "{reply}"
+    );
     assert!(request(&mut client, ask(vec![]))["error"].is_string());
     assert_eq!(calls.join().unwrap().len(), 2);
-}
-
-#[test]
-fn held_queue_retries_unchecked_tail_on_next_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let other = Uuid::from_u128(43).simple().to_string();
-    let mut rows: Value = serde_json::from_slice(&item_page()).unwrap();
-    let mut copy = rows["Items"][0].clone();
-    copy["Id"] = json!(other);
-    rows["Items"].as_array_mut().unwrap().push(copy);
-    let views = || body(r#"{"Items":[]}"#);
-    let (address, calls) = serve(vec![
-        (200, account()),
-        body(&rows.to_string()),
-        (403, vec![]),
-        views(),
-        (429, vec![]),
-        (503, vec![]),
-        views(),
-        body(&rows["Items"][1].to_string()),
-        body(&rows["Items"][0].to_string()),
-    ]);
-    let mut client = Jellyfin::default();
-    login(&mut client, &address);
-    let mut settings = policy(&dir, false);
-    request(&mut client, settings.clone());
-    request(&mut client, json!({"action":"resume"}));
-    for id in [ID, &other] {
-        let queued = request(
-            &mut client,
-            json!({"action":"enqueue","id":id,"version":"cut","selection":{"revision":"pin"}}),
-        );
-        assert_eq!(queued["queued"][0]["id"], id, "{queued}");
-    }
-    settings["libraries"] = true.into();
-    assert_eq!(
-        request(&mut client, settings.clone())["error"],
-        Failure::AccountClosed.message()
-    );
-    let first = request(&mut client, settings.clone());
-    assert_eq!(first["queueWaiting"], 2, "{first}");
-    assert_eq!(first["queued"], json!([]));
-    assert_eq!(first["queueRetryAfter"], 30);
-    let second = request(&mut client, json!({"action":"retryqueue"}));
-    assert_eq!(second["queueWaiting"], 2, "{second}");
-    assert_eq!(second["queueRetryAfter"], 60);
-    assert_eq!(second["queued"], json!([]));
-    assert!(client.queue.next(&other).is_err());
-    let retry = request(&mut client, settings);
-    assert_eq!(retry["queued"][0]["id"], other, "{retry}");
-    assert_eq!(retry["queued"][1]["id"], ID);
-    calls.join().unwrap();
-}
-
-#[test]
-fn scheduled_queue_retry_does_not_close_the_client_on_403() {
-    let dir = tempfile::tempdir().unwrap();
-    let (address, calls) = serve(vec![
-        (200, account()),
-        (200, item_page()),
-        (200, playback_info("cut")),
-        (403, vec![]),
-        body(r#"{"Items":[]}"#),
-        (429, vec![]),
-        (403, vec![]),
-        (200, item_page()),
-        body(&json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie"}).to_string()),
-    ]);
-    let mut client = Jellyfin::default();
-    login(&mut client, &address);
-    let mut settings = policy(&dir, false);
-    request(&mut client, settings.clone());
-    request(&mut client, json!({"action":"resume"}));
-    request(&mut client, json!({"action":"enqueue","id":ID}));
-    settings["libraries"] = true.into();
-    request(&mut client, settings.clone());
-    let held = request(&mut client, settings);
-    assert_eq!(held["queueWaiting"], 1);
-    let retry = request(&mut client, json!({"action":"retryqueue"}));
-    assert_eq!(retry["queueWaiting"], 1, "{retry}");
-    assert_eq!(
-        request(&mut client, json!({"action":"resume"}))["items"][0]["id"],
-        ID
-    );
-    assert_eq!(
-        request(&mut client, json!({"action":"retryqueue"}))["queued"][0]["id"],
-        ID
-    );
-    calls.join().unwrap();
-}
-
-#[test]
-fn retry_appends_the_waiting_suffix_without_changing_the_ready_choice_at_eof() {
-    check_three_queued_titles(false);
-}
-
-#[test]
-fn persistent_500_for_one_queued_title_only_holds_that_title() {
-    check_three_queued_titles(true);
-}
-
-fn check_three_queued_titles(isolated: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let ids = [
-        ID.to_owned(),
-        Uuid::from_u128(52).simple().to_string(),
-        Uuid::from_u128(53).simple().to_string(),
-    ];
-    let rows = ids
-        .iter()
-        .map(|id| json!({"Id":id,"Name":"Sea","Type":"Movie"}))
-        .collect::<Vec<_>>();
-    let (address, calls) = serve(vec![
-        (200, account()),
-        body(&json!({"Items":rows}).to_string()),
-        (403, vec![]),
-        body(r#"{"Items":[]}"#),
-        if isolated {
-            (500, vec![])
-        } else {
-            body(&rows[0].to_string())
-        },
-        if isolated {
-            body(&rows[1].to_string())
-        } else {
-            (429, vec![])
-        },
-        if isolated {
-            body(&rows[2].to_string())
-        } else {
-            body(&rows[1].to_string())
-        },
-        if isolated {
-            (500, vec![])
-        } else {
-            body(&rows[2].to_string())
-        },
-    ]);
-    let mut client = Jellyfin::default();
-    login(&mut client, &address);
-    let mut settings = policy(&dir, false);
-    request(&mut client, settings.clone());
-    request(&mut client, json!({"action":"resume"}));
-    for id in ids.iter().rev() {
-        request(
-            &mut client,
-            json!({"action":"enqueue","id":id,"version":"cut","selection":{"revision":"pin"}}),
-        );
-    }
-    settings["libraries"] = true.into();
-    request(&mut client, settings.clone());
-    let first = request(&mut client, settings);
-    if isolated {
-        for reply in [first, request(&mut client, json!({"action":"retryqueue"}))] {
-            assert_eq!(reply["queueWaiting"], 1, "{reply}");
-            assert_eq!(reply["queued"][0]["id"], ids[1]);
-            assert_eq!(reply["queued"][1]["id"], ids[2]);
-            assert!(client.queue.next(&ids[0]).is_err());
-        }
-        calls.join().unwrap();
-        return;
-    }
-    assert_eq!(first["queueWaiting"], 2, "{first}");
-    let choice = first["queued"][0]["id"].as_str().unwrap();
-    let restored = request(&mut client, json!({"action":"retryqueue"}));
-    assert_eq!(restored["queueWaiting"], 0, "{restored}");
-    assert_eq!(client.queue.next(choice).unwrap().id, ids[0]);
-    for (i, id) in ids.iter().enumerate() {
-        assert_eq!(restored["queued"][i]["id"], *id);
-    }
-    calls.join().unwrap();
 }

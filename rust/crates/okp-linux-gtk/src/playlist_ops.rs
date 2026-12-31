@@ -2946,6 +2946,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
+    crate::youtube_captions::poll(state);
     crate::file_choices::follow_text_direction(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
@@ -2984,11 +2985,12 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             let playhead = match status {
                 okp_core::player::PlaybackStatus::Playing
                 | okp_core::player::PlaybackStatus::Paused => {
-                    // The target of a seek is no place yet: the server can hang, and then refuse it.
-                    crate::jellyfin_viewing::Playhead::new(
-                        time_pos.filter(|_| seeking.is_none()),
+                    // Private playback records only what was played, even on leaving.
+                    crate::jellyfin_viewing::Playhead::from_clock(
+                        time_pos.filter(|_| !state.private_session || seeking.is_none()),
                         duration,
                         status == okp_core::player::PlaybackStatus::Playing,
+                        seeking,
                     )
                 }
                 _ => None,

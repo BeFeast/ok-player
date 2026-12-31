@@ -628,6 +628,12 @@ extension TVSession {
         return presentation?.id == request.id ? captions : nil
     }
 
+    /// The viewer chose a track. A text that was refused just now is asked for again at once.
+    func askAgainForCaptions(_ request: TVPresentation) async {
+        guard presentation?.id == request.id else { return }
+        _ = await send(["action": "tvtext"])
+    }
+
     /// The subtitles that the viewer chose for this film. Nil: the settings of the device decide.
     /// They come back with the next stream of it, after sleep or when it is opened again.
     func subtitles(of request: TVPresentation) -> TVSubtitleChoice? { chosenSubtitles[request.item.id] }

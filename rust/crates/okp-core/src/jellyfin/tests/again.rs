@@ -25,6 +25,10 @@ struct Host {
     log: Arc<Mutex<Vec<String>>>,
     away: Arc<AtomicBool>,
     hidden: Arc<AtomicBool>,
+    /// It answers nothing but 403, as outside the hours of an account.
+    closed: Arc<AtomicBool>,
+    /// It thinks about how a film can be played.
+    slow: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -36,21 +40,29 @@ impl Host {
             log: Arc::default(),
             away: Arc::default(),
             hidden: Arc::default(),
+            closed: Arc::default(),
+            slow: Arc::default(),
         };
         let (log, away) = (host.log.clone(), host.away.clone());
         let hidden = host.hidden.clone();
+        let closed = host.closed.clone();
+        let slow = host.slow.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 if away.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (log, hidden) = (log.clone(), hidden.clone());
+                let (log, hidden, slow) = (log.clone(), hidden.clone(), slow.clone());
+                let closed = closed.load(Ordering::SeqCst);
                 // An open film that nobody reads on holds its answer up, and only its own.
                 thread::spawn(move || {
                     let request = read_request(&stream);
                     let path = request.line.split_whitespace().nth(1).unwrap().to_owned();
                     log.lock().unwrap().push(path.clone());
+                    while path.contains("/PlaybackInfo") && slow.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     let rows = json!([{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
                         "MediaSources":sources()}]);
                     let mut headers = String::new();
@@ -81,6 +93,12 @@ impl Host {
                         json!({"Items":rows,"TotalRecordCount":1})
                             .to_string()
                             .into_bytes()
+                    };
+                    let body = if closed {
+                        status = 403;
+                        Vec::new()
+                    } else {
+                        body
                     };
                     // The reader may be gone by now.
                     let _ = write!(
@@ -800,4 +818,239 @@ fn a_row_of_a_server_that_was_away_tells_nothing_once_the_film_is_hidden() {
         client.logout();
         assert_eq!(shown(&new), general, "{case}: signed out");
     }
+}
+
+/// A row that Play Next puts into the queue of the session.
+fn queue_row(client: &mut Jellyfin, selection: Option<Value>) -> String {
+    // A private session has no shelf of what was begun, but it can search.
+    request(client, json!({"action":"lookup","query":"Night"}));
+    let mut ask = json!({"action":"queuerow","id":ID,"version":CUT});
+    if let Some(mut selection) = selection {
+        selection["revision"] = revision(&sources()[0], false).into();
+        ask["selection"] = selection;
+    }
+    let reply = request(client, ask);
+    let stream = reply["queueStream"].as_str();
+    stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
+}
+
+/// #1827: a film of Play Next is a row like the others, and none of them takes another one back.
+#[test]
+fn a_film_of_play_next_waits_beside_the_rows_of_the_queue() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let opens = |stream: &str| DirectStream::open(stream).is_some();
+    let first = queue_row(&mut client, None);
+    let second = queue_row(&mut client, None);
+    assert_ne!(first, second);
+    assert_eq!(direct_play_title(&first).as_deref(), Some("A Night at Sea"));
+    // What a saved queue writes down: the profile, the film and the edition.
+    let (profile, item, edition) = resume_pin(&first).unwrap();
+    assert_eq!((item, &*edition), (Uuid::parse_str(ID).unwrap(), CUT));
+
+    // The viewer opens another queue, and then one more.
+    let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":CUT});
+    let mut replace = || {
+        let ask = json!({"action":"prepareplaylist","sources":[row]});
+        let reply = request(&mut client, ask);
+        let batch = json!({"action":"activateplaylist","batch":reply["playlistBatch"]});
+        assert!(request(&mut client, batch)["error"].is_null());
+        reply["playlistStreams"][0].as_str().unwrap().to_owned()
+    };
+    let queue = replace();
+    assert!(opens(&queue) && opens(&first) && opens(&second));
+    let next = replace();
+    assert!(resume_pin(&queue).is_none(), "the queue before is gone");
+    assert!(opens(&next) && opens(&first) && opens(&second));
+    // A song or a disc is no film, and what is not on the page is not queued.
+    let unknown = json!({"action":"queuerow","id":Uuid::from_u128(5).simple().to_string()});
+    assert!(!request(&mut client, unknown)["error"].is_null());
+
+    drop(client);
+    assert!(!opens(&first) && resume_pin(&first).is_none(), "signed out");
+}
+
+/// The tracks of the page go with the row, before it is opened and each time that it is.
+#[test]
+fn a_film_of_play_next_has_the_tracks_that_were_chosen_on_its_page() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let plain = queue_row(&mut client, None);
+    let chosen = queue_row(&mut client, Some(json!({"audio":2,"subtitle":-1})));
+    let has = |stream: &str, name: &str| {
+        let options = load_options(stream, None);
+        let mut found = options.into_iter().filter(|(option, _)| *option == name);
+        found.next().map(|(_, value)| value)
+    };
+    for time in ["the first time", "once more"] {
+        assert_eq!(has(&chosen, "aid").as_deref(), Some("2"), "{time}");
+        assert_eq!(has(&chosen, "sid").as_deref(), Some("no"), "{time}");
+        assert_eq!((has(&plain, "aid"), has(&plain, "sid")), (None, None));
+        assert!(DirectStream::open(&chosen).is_some(), "{time}");
+    }
+    // Nothing of that is written down.
+    let written = format!("{:?}", resume_pin(&chosen).unwrap());
+    assert_eq!(written, format!("{:?}", resume_pin(&plain).unwrap()));
+}
+
+/// A private session has no profile to keep a queue for. Its rows end with it, and those of before do
+/// not go into it.
+#[test]
+fn a_film_of_play_next_in_a_private_session_is_written_nowhere() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let opens = |stream: &str| DirectStream::open(stream).is_some();
+    let public = queue_row(&mut client, None);
+    policy(&mut client, &dir, true);
+    assert!(!opens(&public) && direct_play_title(&public).is_none());
+    let private = queue_row(&mut client, None);
+    assert!(opens(&private));
+    assert!(resume_pin(&private).is_none(), "nothing to write down");
+    policy(&mut client, &dir, false);
+    assert!(!opens(&private) && direct_play_title(&private).is_none());
+    assert!(resume_pin(&private).is_none());
+}
+
+/// The viewer changes what the library shows. A film that is still there keeps its row, and one that
+/// is hidden now says nothing about what it was.
+#[test]
+fn a_film_of_play_next_goes_through_a_new_policy_only_when_it_is_allowed() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    policy(&mut client, &dir, false);
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
+    assert!(resume_pin(&row).is_some());
+    assert!(DirectStream::open(&row).is_some());
+
+    host.hidden.store(true, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(is_unavailable_playlist_stream(&row), "its row stays");
+    assert_eq!(direct_play_title(&row), None);
+    assert_eq!(unavailable_title(&row), None);
+    assert_eq!(unavailable_reason(&row), "Jellyfin item unavailable");
+    assert!(DirectStream::open(&row).is_none());
+    assert!(
+        resume_pin(&row).is_some(),
+        "the next start looks at it again"
+    );
+    // It is allowed again, and nobody has to press Retry.
+    host.hidden.store(false, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(!is_unavailable_playlist_stream(&row));
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
+    assert!(DirectStream::open(&row).is_some());
+}
+
+/// The sound and the subtitle can be files beside the film. The engine is told their names before the
+/// row opens, and these have to be the ones that open with it.
+#[test]
+fn a_film_of_play_next_opens_with_the_files_that_were_chosen_on_its_page() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, Some(json!({"audio":5,"subtitle":4})));
+    for time in ["the first time", "once more"] {
+        let options = load_options(&row, None);
+        let sound = option(&options, "audio-file").unwrap();
+        let text = option(&options, "sub-file").unwrap();
+        assert!(audio_choices(&row).is_empty(), "only with its film");
+        let open = DirectStream::open(&row).unwrap();
+        // The engine asks for it by this name.
+        assert_eq!(audio_choices(&row)[0].uri, sound, "{time}");
+        let chosen = &subtitles(&row, None).unwrap()["chosen"]["file"];
+        assert_eq!(chosen["path"], text, "{time}");
+        assert!(std::fs::exists(&text).unwrap(), "{time}");
+        drop(open);
+    }
+    let text = option(&load_options(&row, None), "sub-file").unwrap();
+    release_added_row(&row);
+    assert!(DirectStream::open(&row).is_none() && resume_pin(&row).is_none());
+    assert!(!std::fs::exists(&text).unwrap(), "it goes with the row");
+}
+
+/// The film is being opened while a new policy hides it. The answer from before changes nothing.
+#[test]
+fn an_open_that_began_before_a_new_policy_does_not_bring_the_film_back() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    host.slow.store(true, Ordering::SeqCst);
+    host.asked();
+    let opening = {
+        let row = row.clone();
+        thread::spawn(move || DirectStream::open(&row).is_some())
+    };
+    while !host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|it| it.contains("/PlaybackInfo"))
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+    host.hidden.store(true, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(is_unavailable_playlist_stream(&row));
+    host.slow.store(false, Ordering::SeqCst);
+    assert!(!opening.join().unwrap());
+    assert!(is_unavailable_playlist_stream(&row));
+    assert_eq!(
+        (direct_play_title(&row), unavailable_title(&row)),
+        (None, None)
+    );
+}
+
+/// The rows of the last start get their addresses while another queue is open.
+#[test]
+fn rows_of_the_last_start_do_not_end_the_queue_that_is_open() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let (profile, item, edition) = resume_pin(&queue_row(&mut client, None)).unwrap();
+    let film = crate::queue_resume::JellyfinRef {
+        profile,
+        item,
+        edition,
+    };
+    let mut rows = || {
+        client
+            .authorize_resume_pins(std::slice::from_ref(&film))
+            .unwrap()
+    };
+    let [open, back] = [rows(), rows()];
+    assert!(resume_pin(&open[0]).is_some() && resume_pin(&back[0]).is_some());
+    // One of them is Play Next again, and a new policy finds it.
+    assert!(add_row(&back[0]));
+    policy(&mut client, &dir, false);
+    assert!(resume_pin(&open[0]).is_none());
+    assert!(DirectStream::open(&back[0]).is_some());
+}
+
+/// The server lets the account in only at some hours, and a new policy comes outside of them. The film
+/// says nothing meanwhile. When the account is let in again its row is as it was (#1667, #1827).
+#[test]
+fn a_film_of_play_next_waits_while_the_account_is_not_let_in() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    host.closed.store(true, Ordering::SeqCst);
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let reply = request(&mut client, ask);
+    assert!(!reply["error"].is_null(), "{reply}");
+    assert!(direct_play_title(&row).is_none() && DirectStream::open(&row).is_none());
+    // It says who it is only to the next start, which asks again.
+    assert!(resume_pin(&row).is_some() && added_row_lives(&row));
+    host.closed.store(false, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
+    assert!(resume_pin(&row).is_some() && DirectStream::open(&row).is_some());
 }

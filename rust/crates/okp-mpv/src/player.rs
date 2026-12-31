@@ -3359,7 +3359,7 @@ impl Mpv {
         if matches!(args.first(), Some(&"seek" | &"sub-seek"))
             && let Some(pump) = &self.pump
         {
-            pump.seeks();
+            pump.seeks(args);
         }
         check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, ptrs.as_ptr()) })
     }
