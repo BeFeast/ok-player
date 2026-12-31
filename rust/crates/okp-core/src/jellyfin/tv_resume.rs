@@ -1,5 +1,5 @@
 //! Resolve the first Apple TV open requested by a phone against the file that will play.
-use super::{Failure, Server, direct, in_turn, turn_is_over, viewing::uuid};
+use super::{Failure, Server, direct, in_turn, viewing::uuid};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -10,6 +10,14 @@ use uuid::Uuid;
 pub(super) struct PhoneResume {
     position: Option<f64>,
     edition: Option<String>,
+}
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LOOKUP_TIMEOUT_OVERRIDE: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(LOOKUP_TIMEOUT) };
 }
 
 impl PhoneResume {
@@ -26,15 +34,20 @@ impl PhoneResume {
         // A cached place tagged with a different edition is evidence that item-wide data may
         // still belong to that edition, even if the server now lists only one file.
         let unambiguous = !multiple && (self.edition.is_none() || matches_phone);
-        in_turn(Duration::from_secs(2), || match server.get(&path, &[]) {
+        #[cfg(not(test))]
+        let timeout = LOOKUP_TIMEOUT;
+        #[cfg(test)]
+        let timeout = LOOKUP_TIMEOUT_OVERRIDE.get();
+        match in_turn(timeout, || server.get(&path, &[])) {
             Ok(data) => Ok(server_position(&data, item, edition, unambiguous)),
-            Err(Failure::Unavailable) if turn_is_over() && matches_phone => Ok(self
+            Err(error @ (Failure::Expired | Failure::AccountClosed)) => Err(error),
+            Err(Failure::Denied) => Ok(0.0),
+            Err(_) if matches_phone || unambiguous => Ok(self
                 .position
                 .filter(|n| n.is_finite() && *n > 0.0)
                 .unwrap_or(0.0)),
-            Err(error @ (Failure::Expired | Failure::AccountClosed)) => Err(error),
             Err(_) => Ok(0.0),
-        })
+        }
     }
 }
 

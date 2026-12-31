@@ -2364,89 +2364,141 @@ fn failed_set_members_are_reported_for_retry() {
     calls.join().unwrap();
 }
 
-fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected: f64) {
-    use std::time::{Duration, Instant};
+const SILENT_USER_DATA: &str = "delayed UserData body";
+const TRUNCATED_USER_DATA: &str = "truncated UserData body";
 
+#[derive(Default)]
+struct PhoneTvOptions {
+    listed_source_count: Option<u64>,
+    private: bool,
+    iphone: bool,
+}
+
+fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected: f64) {
+    let user_data = stamp.map_or_else(|| body(SILENT_USER_DATA), |data| body(&data.to_string()));
+    check_phone_tv_start(
+        sources,
+        phone,
+        Some(user_data),
+        PhoneTvOptions::default(),
+        Ok(Some(expected)),
+    );
+}
+
+fn check_phone_tv_start(
+    sources: &[&str],
+    phone: Value,
+    user_data: Option<(u16, Vec<u8>)>,
+    options: PhoneTvOptions,
+    expected: Result<Option<f64>, Failure>,
+) {
     let item = Uuid::from_u128(2).simple().to_string();
     let selected = sources[0];
     let sources: Vec<_> = sources
         .iter()
         .map(|id| json!({"Id":id,"Protocol":"File","SupportsTranscoding":true}))
         .collect();
-    const STALLED: &str = "delayed UserData body";
-    let silent = stamp.is_none();
-    let lookup = format!("/UserItems/{item}/UserData");
-    let (origin, calls) = serve_with_writer(
-        [
-            body(LOGIN),
-            page(vec![root(1, "Films", "movies")]),
-            page(vec![child(1, 2, "Film", "Movie")]),
-            body(&json!({"MediaSources":sources}).to_string()),
-            stamp.map_or_else(|| body(STALLED), |data| body(&data.to_string())),
+    let mut film = child(1, 2, "Film", "Movie");
+    film["MediaSourceCount"] = json!(options.listed_source_count);
+    let mut replies = vec![
+        body(LOGIN),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![film]),
+        body(&json!({"MediaSources":sources}).to_string()),
+    ];
+    let lookup_expected = user_data.is_some();
+    let silent = user_data
+        .as_ref()
+        .is_some_and(|(_, data)| data == SILENT_USER_DATA.as_bytes());
+    replies.extend(user_data);
+    if expected.is_ok() {
+        replies.extend([
             body(concat!(
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nmain.m3u8?variant=small\n",
                 "#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmain.m3u8?variant=large\n",
             )),
             (204, vec![]),
-        ]
-        .into_iter()
-        .map(|(status, bytes)| (status, bytes, ""))
-        .collect(),
+        ]);
+    }
+    let (origin, calls) = serve_with_writer(
+        replies
+            .into_iter()
+            .map(|(status, bytes)| (status, bytes, ""))
+            .collect(),
         |_| {},
         |stream, body| {
-            if body == STALLED.as_bytes() {
-                std::thread::sleep(Duration::from_millis(2800));
-                let _ = stream.write_all(body);
-            } else {
+            if body == SILENT_USER_DATA.as_bytes() {
+                use std::io::Read as _;
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            } else if body != TRUNCATED_USER_DATA.as_bytes() {
                 stream.write_all(body).unwrap();
             }
         },
     );
     let mut client = Jellyfin::default();
     login(&mut client, &origin);
-    configure(&mut client, false);
+    configure(&mut client, options.private);
     children(&mut client, 1, 1, 0);
-    let asked = Instant::now();
+    // A fresh response should win even when the test process is heavily loaded.
+    let timeout = &super::super::tv_resume::LOOKUP_TIMEOUT_OVERRIDE;
+    let previous = (!silent).then(|| timeout.replace(Duration::from_secs(30)));
     let reply = request(
         &mut client,
-        json!({"action":"tvplay","id":item,"start":19.0,"phoneResume":phone}),
+        json!({"action":"tvplay","id":item,"start":19.0,"phoneResume":phone,"iphone":options.iphone}),
     );
-    let elapsed = asked.elapsed();
-    assert!(reply["stream"].is_string(), "{reply}");
-    if silent {
-        assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
+    if let Some(previous) = previous {
+        timeout.set(previous);
     }
-    assert_eq!(reply["start"], expected, "{reply}");
-    let url = reply["stream"].as_str().unwrap();
-    let http = ureq::Agent::config_builder()
-        .proxy(None)
-        .build()
-        .new_agent();
-    let master = http
-        .get(url)
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-    assert_eq!(
-        master.contains(&format!(
-            "#EXT-X-START:TIME-OFFSET={expected:.3},PRECISE=YES"
-        )),
-        expected > 0.0,
-        "{master}"
-    );
-    request(&mut client, json!({"action":"tvstop"}));
+    match expected {
+        Ok(expected) => {
+            assert!(reply["stream"].is_string(), "{reply}");
+            assert_eq!(reply["start"], json!(expected), "{reply}");
+            if options.iphone {
+                assert_eq!(reply["sounds"], 0, "{reply}");
+            }
+            let master = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent()
+                .get(reply["stream"].as_str().unwrap())
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap();
+            let offset = expected.unwrap_or(19.0);
+            if offset > 0.0 {
+                assert!(
+                    master.contains(&format!("#EXT-X-START:TIME-OFFSET={offset:.3},PRECISE=YES")),
+                    "{master}"
+                );
+            } else {
+                assert!(!master.contains("#EXT-X-START:"), "{master}");
+            }
+            request(&mut client, json!({"action":"tvstop"}));
+        }
+        Err(error) => assert_eq!(reply, super::super::refusal(&error)),
+    }
     let calls = calls.join().unwrap();
-    assert!(calls[4].line.contains(&lookup), "{}", calls[4].line);
-    assert!(
-        calls[5]
-            .line
-            .contains(&format!("MediaSourceId={selected}&")),
-        "{}",
-        calls[5].line
-    );
+    let lookups: Vec<_> = calls
+        .iter()
+        .filter(|call| call.line.contains("/UserData"))
+        .collect();
+    assert_eq!(lookups.len(), usize::from(lookup_expected));
+    if lookup_expected {
+        assert!(
+            lookups[0]
+                .line
+                .contains(&format!("/UserItems/{item}/UserData"))
+        );
+    }
+    if reply["stream"].is_string() {
+        let stream_call = &calls[4 + usize::from(lookup_expected)].line;
+        assert!(
+            stream_call.contains(&format!("MediaSourceId={selected}&")),
+            "{stream_call}"
+        );
+    }
 }
 
 #[test]
@@ -2518,4 +2570,94 @@ fn phone_tv_distrusts_an_untagged_server_position_after_an_edition_change() {
     phone_tv_start(&["cut"], phone.clone(), Some(data.clone()), 0.0);
     data["MediaSourceId"] = json!("cut");
     phone_tv_start(&["cut"], phone, Some(data), 48.0);
+}
+
+#[test]
+fn phone_tv_timeout_uses_untagged_position_for_the_only_file() {
+    phone_tv_start(&["cut"], json!({"position":19.0}), None, 19.0);
+}
+
+#[test]
+fn phone_tv_uses_cached_position_after_immediate_503() {
+    check_phone_tv_start(
+        &["cut", "other"],
+        json!({"position":19.0,"edition":"cut"}),
+        Some((503, vec![])),
+        PhoneTvOptions::default(),
+        Ok(Some(19.0)),
+    );
+}
+
+#[test]
+fn phone_tv_uses_untagged_position_for_one_file_after_a_bad_response() {
+    for response in [(429, vec![]), body("not JSON"), body(TRUNCATED_USER_DATA)] {
+        check_phone_tv_start(
+            &["cut"],
+            json!({"position":19.0}),
+            Some(response),
+            PhoneTvOptions::default(),
+            Ok(Some(19.0)),
+        );
+    }
+}
+
+#[test]
+fn phone_tv_private_session_skips_user_data() {
+    check_phone_tv_start(
+        &["cut"],
+        json!({"position":31.0,"edition":"cut"}),
+        None,
+        PhoneTvOptions {
+            private: true,
+            ..Default::default()
+        },
+        Ok(Some(0.0)),
+    );
+}
+
+#[test]
+fn phone_tv_respects_listed_source_count_when_playback_info_has_one_file() {
+    let item = Uuid::from_u128(2).simple().to_string();
+    for response in [
+        body(&json!({"ItemId":item,"PlaybackPositionTicks":480_000_000}).to_string()),
+        (503, vec![]),
+    ] {
+        check_phone_tv_start(
+            &["cut"],
+            json!({"position":19.0}),
+            Some(response),
+            PhoneTvOptions {
+                listed_source_count: Some(2),
+                ..Default::default()
+            },
+            Ok(Some(0.0)),
+        );
+    }
+}
+
+#[test]
+fn phone_tv_propagates_user_data_authentication_and_account_errors() {
+    for (status, failure) in [(401, Failure::Expired), (403, Failure::AccountClosed)] {
+        check_phone_tv_start(
+            &["cut"],
+            json!({"position":19.0,"edition":"cut"}),
+            Some((status, vec![])),
+            PhoneTvOptions::default(),
+            Err(failure),
+        );
+    }
+}
+
+#[test]
+fn phone_tv_ignores_phone_resume_for_iphone_playback() {
+    check_phone_tv_start(
+        &["cut"],
+        json!({"position":31.0,"edition":"cut"}),
+        None,
+        PhoneTvOptions {
+            iphone: true,
+            ..Default::default()
+        },
+        Ok(None),
+    );
 }

@@ -805,3 +805,36 @@ fn lookup_groups_duplicate_movie_copies_and_keeps_all_playback_ids_authorized() 
     }
     calls.join().unwrap();
 }
+
+#[test]
+fn movie_listing_identifies_the_edition_of_a_cached_position() {
+    let cut = json!({"Id":"cut","Protocol":"File"});
+    let other = json!({"Id":"other","Protocol":"File"});
+    let rows: Vec<_> = [
+        (json!([cut]), 1, None),
+        (json!([cut, other]), 2, None),
+        (json!([cut]), 2, None),
+        (json!([cut, other]), 2, Some("other")),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (sources, count, tag))| {
+        let mut row = movie(index as u32 + 1);
+        row["MediaSources"] = sources;
+        row["MediaSourceCount"] = json!(count);
+        row["UserData"] = json!({"PlaybackPositionTicks":190_000_000,"MediaSourceId":tag});
+        row
+    })
+    .collect();
+    let page = json!({"Items":rows,"TotalRecordCount":4});
+    let (server, calls) = serve(vec![body(LOGIN), body(&page.to_string())]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &server);
+    let result = request(&mut client, json!({"action":"movies","browse":true}));
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for (item, edition) in items.iter().zip([Some("cut"), None, None, Some("other")]) {
+        assert_eq!(item["positionEdition"], json!(edition), "{item}");
+    }
+    calls.join().unwrap();
+}
