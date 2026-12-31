@@ -770,6 +770,62 @@ fn retry_stays_paused_after_mpris_pause_cancels_play_while_loading() {
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_preserves_play_requested_before_a_restored_jellyfin_film_failed_to_load() {
+    on_gtk_thread(|| {
+        for play in [true, false] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let left = Player::watched(&server, folder.path());
+            let player = Player::plain_start(folder.path());
+            player.shows_the_film();
+            player.sign_in(&server);
+            player.until("the film is back at its place", || player.paused_at(left));
+            assert_eq!(
+                player.state.borrow().media_load_state,
+                network_media::MediaLoadState::Loading
+            );
+            if play {
+                crate::playback::toggle_play_pause(&player.state);
+                player.until("engine unpaused", || !player.playback().paused);
+            }
+            player.poll();
+            assert!(
+                player.state.borrow().history.awaiting_play(),
+                "no Playing report yet"
+            );
+
+            let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+            player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+            player.until("engine idle after failure", || {
+                player.playback().time_pos.is_none()
+            });
+            crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+            assert!(crate::queue_resume::title_waits(&player.state.borrow()));
+
+            player.play_song("song.wav");
+            player.until("the song plays", || {
+                player.playback().time_pos.is_some_and(|time| time < 30.0)
+                    && !player.playback().paused
+            });
+            player.return_to_film();
+            player.settle();
+            player.until("the film is back at its place", || {
+                player
+                    .playback()
+                    .time_pos
+                    .is_some_and(|time| (time - left).abs() < 5.0)
+            });
+            assert_eq!(
+                player.playback().paused,
+                !play,
+                "Play while loading: {play}"
+            );
+        }
+    });
+}
+
 /// #1660: a restored Jellyfin film that already played and broke off must come back unpaused from
 /// under a song, and Next after it must play as well.
 #[test]

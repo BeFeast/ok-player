@@ -1150,13 +1150,15 @@ pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) 
     open_again(state, url, false)
 }
 
+/// History waits for a Playing report. Play can precede a load failure,
+/// and must survive both Retry and setting the film aside under a song.
+pub(crate) fn restored_wants_play(state: &PlayerState) -> bool {
+    let requested = state.played_while_loading == Some(state.source_generation);
+    (!state.history.awaiting_play() || requested) && !state.history.is_held()
+}
+
 fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
-    // It played before it broke off, or the viewer pressed Play while it was still loading.
-    let plays = chosen && {
-        let state = state.borrow();
-        let played_while_loading = state.played_while_loading == Some(state.source_generation);
-        (!state.history.awaiting_play() || played_while_loading) && !state.history.is_held()
-    };
+    let plays = chosen && restored_wants_play(&state.borrow());
     if open_page_in_front(state, None, chosen) {
         return true;
     }
