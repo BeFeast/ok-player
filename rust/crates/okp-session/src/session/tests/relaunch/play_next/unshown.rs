@@ -495,3 +495,130 @@ fn another_file_that_leaves_the_history_costs_the_unseen_queue_nothing() {
     let all = ["away.wav", "Second", "last.wav"];
     assert!(wait_for(|| titles(&session) == all));
 }
+
+/// A video that was added stands in front, Play was pressed, and the page has not opened when the player
+/// quits. That is no reason to write over a queue that nobody has seen.
+#[test]
+#[cfg(unix)]
+fn a_page_that_did_not_open_leaves_the_unseen_queue() {
+    for for_play in [false, true] {
+        let player = Player::new();
+        let mut drive = Drive::new(&player, for_play);
+        drive.goes(true);
+        let (session, _) = starts_without_it(&player, true);
+        player.adds(&session, FILM);
+        let page = MediaSource::url("https://www.youtube.com/watch?v=SameVideo01");
+        let action = PlaylistAction::Queue {
+            sources: vec![page.clone()],
+            mode: QueueMode::Append,
+        };
+        act(&session, action);
+        assert!(
+            wait_for(|| playlist(&session).items.len() == 2),
+            "{for_play}"
+        );
+        act(&session, PlaylistAction::Remove { index: 0 });
+        assert!(waits(&session), "{for_play}");
+        session.dispatch(&Command::TogglePause {});
+        quits(session);
+        drive.comes(true);
+        let (session, _) = player.starts(true);
+        assert!(
+            wait_for(|| playlist(&session).items.len() == 3),
+            "{for_play}"
+        );
+        let items = playlist(&session).items;
+        assert_eq!(items[0].title, "away.wav", "{for_play}");
+        assert_eq!(items[1].source, page, "{for_play}");
+    }
+}
+
+/// The drive is away, and the viewer tidies up the history. That costs the queue on the drive nothing
+/// that it does not hold, and neither the films beside it.
+#[test]
+#[cfg(unix)]
+fn a_tidied_history_costs_the_unseen_queue_nothing() {
+    for for_play in [false, true] {
+        for says_so in [false, true] {
+            for films in [false, true] {
+                let said = format!("{for_play} {says_so} films: {films}");
+                let player = Player::new();
+                let mut drive = Drive::new(&player, for_play);
+                drive.goes(says_so);
+                let (session, _) = starts_without_it(&player, says_so);
+                let other = player.root.path().join("other.wav");
+                fs::write(&other, b"media").unwrap();
+                let source = MediaSource::local(&other);
+                if films {
+                    player.adds(&session, SECOND);
+                    let action = PlaylistAction::Queue {
+                        sources: vec![source.clone()],
+                        mode: QueueMode::Append,
+                    };
+                    act(&session, action);
+                    let shown = wait_for(|| titles(&session) == ["Second", "other.wav"]);
+                    assert!(shown, "{said}: {:?}", titles(&session));
+                }
+                let action = HistoryAction::Remove { source };
+                session.dispatch(&Command::History { action });
+                quits(session);
+                drive.comes(says_so);
+                let (session, _) = player.starts(true);
+                let all: &[&str] = if films {
+                    &["away.wav", "Second", "last.wav"]
+                } else {
+                    &["away.wav", "last.wav"]
+                };
+                let shown = wait_for(|| titles(&session) == all);
+                assert!(shown, "{said}: {:?}", titles(&session));
+            }
+        }
+    }
+}
+
+/// The queue with the added film waits for its account, and the player quits in a private session. The
+/// film stands there once, and still as one of Play Next.
+#[test]
+fn an_added_film_does_not_stand_twice_after_a_private_quit() {
+    let player = Player::new();
+    let (session, _) = hidden(&player);
+    player.adds(&session, SECOND);
+    quits(session);
+    player.library.lock().unwrap().hides("");
+    let (session, _) = player.starts(false);
+    assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+    assert!(wait_for(|| shared(player.root.path()).exists()));
+    session.dispatch(&private(true));
+    quits(session);
+    let (session, engine) = player.starts(true);
+    let shown = wait_for(|| titles(&session) == ["Film", "Second"]);
+    assert!(shown, "{:?}", titles(&session));
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::Close {});
+    assert_eq!(titles(&session), ["Second"]);
+    assert!(waits(&session));
+}
+
+/// What plays takes the old queue along, and not whose the films are that are not in sight.
+#[test]
+#[cfg(unix)]
+fn it_stays_known_whose_the_unseen_films_are() {
+    let player = Player::new();
+    let mut drive = Drive::new(&player, true);
+    drive.goes(false);
+    let (session, _) = starts_without_it(&player, false);
+    player.adds(&session, SECOND);
+    let row = playlist(&session).items[0].source.location.clone();
+    let (profile, ..) = okp_core::jellyfin::resume_pin(&row).unwrap();
+    quits(session);
+    let file = player.root.path().join("queue-resume-viewers.json");
+    let known = || fs::read_to_string(&file).is_ok_and(|text| text.contains(&profile));
+    assert!(known());
+    let (session, engine) = starts_without_it(&player, false);
+    player.opens_a_file(&session, &engine);
+    assert!(known(), "a file is open");
+    session.dispatch(&Command::Close {});
+    assert!(known(), "it is closed");
+    quits(session);
+    assert!(known(), "after the quit");
+}

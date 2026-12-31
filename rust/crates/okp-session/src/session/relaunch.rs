@@ -108,6 +108,9 @@ pub(super) struct Relaunch {
     // What the last launches have left beside a queue that they could not show. It has not been in
     // Up Next in this one.
     added_before: Option<ResumeQueue>,
+    // What the viewer has removed from the history while it stands in Up Next beside a queue that
+    // nobody has seen. The rest of Up Next is kept without it.
+    not_kept: Vec<PlaylistItem>,
     // Up Next around the page as a private session found it. It comes back, and the page waits
     // again, once nothing of that session is open.
     public_queue: Option<KeptQueue>,
@@ -260,9 +263,15 @@ impl Relaunch {
                 let _ = queue_resume::clear_in(profile, *slot);
             }
             if slots.len() == SLOTS.len() {
-                let _ = okp_core::jellyfin::forget_viewers(profile);
                 let _ = queue_resume::forget_play_next(profile);
-                if self.added_before.is_none() {
+                if let Some(added) = &self.added_before {
+                    // Whose these films are has to stay known as long as they do.
+                    okp_core::jellyfin::learn_viewers(profile);
+                    let films = added.jellyfin_refs();
+                    let profiles = films.iter().map(|film| &*film.profile);
+                    let _ = okp_core::jellyfin::save_viewers(profile, profiles);
+                } else {
+                    let _ = okp_core::jellyfin::forget_viewers(profile);
                     let _ = queue_resume::forget_added(profile);
                 }
             }
@@ -418,12 +427,15 @@ impl Relaunch {
         let queue = self.waiting.clone().or_else(|| self.waited.clone())?;
         let superseded = Arc::clone(&self.superseded);
         let count = *lock(&superseded);
+        // It has the rows that the last launches could only write beside it.
+        let joined = self.added_before.is_none();
         Some(move || {
             // Probe and write outside the lock; publish under it.
             if let Ok(prepared) = queue_resume::prepare(&profile, &queue) {
                 let superseded = lock(&superseded);
-                if *superseded == count {
-                    let _ = prepared.commit_if_absent();
+                if *superseded == count && prepared.commit_if_absent().is_ok() && joined {
+                    let _ = queue.save_play_next(&profile);
+                    let _ = queue_resume::forget_added(&profile);
                 }
             }
         })
@@ -459,6 +471,7 @@ impl State {
             // The queue of before a private session comes back, forgotten or not.
             if !private {
                 self.relaunch.forgotten = false;
+                self.relaunch.not_kept.clear();
             }
         } else if matches!(result, DispatchResult::Failed { .. }) {
             // The queue is the new one all the same, and its next rows can be played.
@@ -537,6 +550,22 @@ impl State {
             HistoryAction::Remove { source } => {
                 let item = source.to_item();
                 let open = queue_resume::contains_source(self.playlist.list(), &item);
+                if self.relaunch.has_unshown() {
+                    // Only what is in that queue costs it, and nobody else has to pay.
+                    self.relaunch.restoring = None;
+                    if self.relaunch.public_queue.is_none() && open {
+                        self.relaunch.not_kept.push(item.clone());
+                    }
+                    // It still opens in this run, from its start.
+                    if let Some((row, place)) = &mut self.relaunch.page
+                        && same_source(row, &item)
+                    {
+                        *place = 0.0;
+                    }
+                    self.relaunch.forget_unseen(&item);
+                    self.relaunch.public_scan = false;
+                    return;
+                }
                 if self.relaunch.public_queue.is_none() && (self.playlist.is_reading() || open) {
                     self.relaunch.forgotten = true;
                 }
@@ -839,6 +868,21 @@ impl State {
             self.playlist.films_waited();
         }
         self.authorize_rows();
+    }
+
+    /// What waits, without what the viewer has removed from the history.
+    fn without_removed(
+        &self,
+        (profile, queue): (PathBuf, ResumeQueue),
+    ) -> Option<(PathBuf, ResumeQueue)> {
+        let mut gone = self.relaunch.not_kept.iter();
+        let queue = gone.try_fold(queue, |queue, it| queue.without_source(it))?;
+        Some((profile, queue))
+    }
+
+    /// Nothing that was removed from the history is in the queue. One that plays with it is not kept.
+    fn is_clean(&self, queue: &ResumeQueue) -> bool {
+        !self.relaunch.not_kept.iter().any(|it| queue.contains(it))
     }
 
     /// The quit leaves the saved queue as it is, and keeps what waits for Play in this launch beside it,
@@ -1948,10 +1992,14 @@ impl Session {
                 relaunch.unshown.is_some() || relaunch.waited.is_some() || relaunch.page_unshown;
             // What waits in this launch is kept beside it.
             let apart = unshown || waiting.is_some();
-            let page = state.capture_page();
-            let films = state.capture_films().filter(|_| !queue_incomplete);
+            let page = state
+                .capture_page()
+                .and_then(|it| state.without_removed(it));
+            let films = state
+                .capture_films()
+                .and_then(|it| state.without_removed(it))
+                .filter(|_| !queue_incomplete);
             let kept = !apart || state.keep_added(page.clone().or_else(|| films.clone()));
-            let page = page.filter(|_| !apart);
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
@@ -1963,16 +2011,19 @@ impl Session {
                         .or_else(|| state.capture_restoring())
                 })
                 .flatten()
+                .filter(|(_, queue)| state.is_clean(queue))
                 .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)));
+            // Nothing that has not played goes over a queue that nobody has seen.
+            let free = capture.is_none() && !apart;
+            let page = page.filter(|_| free);
+            let unopened = (free && page.is_none() && !queue_incomplete)
+                .then(|| state.capture_unopened_page())
+                .flatten()
+                .filter(|(_, queue)| state.is_clean(queue));
+            let films = films.filter(|_| free && page.is_none() && unopened.is_none());
             // What waits for Play must not start by itself in the next launch.
-            let waits = capture.is_none() && page.is_some();
-            let capture = capture.or(page).or_else(|| {
-                (!queue_incomplete)
-                    .then(|| state.capture_unopened_page())
-                    .flatten()
-            });
-            let films = films.filter(|_| capture.is_none() && !apart);
-            let (waits, capture) = (waits || films.is_some(), capture.or(films));
+            let waits = page.is_some() || films.is_some();
+            let capture = capture.or(page).or(unopened).or(films);
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
             let result = state.dispatch_player_with_resume(engine, &Command::Close {}, true);
