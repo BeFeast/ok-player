@@ -39,6 +39,9 @@ final class OwnVideo: NSObject {
     /// Shown while the first frame is loading so the screen never sits blank.
     @ObservationIgnored private var loadingOverlay: UIView?
     @ObservationIgnored private var loadingIsCompact = false
+    /// The room at the top of the player, which the panel and the notes stand below.
+    @ObservationIgnored private var bar: (room: UILayoutGuide, height: NSLayoutConstraint)?
+    @ObservationIgnored private var topBar = VideoTopBar()
     /// Once the current runner has shown a picture, a small spinner stands for a film that waits.
     @ObservationIgnored private var hadPicture = false
     @ObservationIgnored private var wait = VideoWait()
@@ -117,6 +120,7 @@ final class OwnVideo: NSObject {
         note = nil
         captionNote = nil
         notes = nil
+        bar = nil
         subtitles?.removeFromSuperview()
         subtitles = nil
         loadingOverlay?.removeFromSuperview()
@@ -192,6 +196,7 @@ final class OwnVideo: NSObject {
         wasPlaying = playing
         rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
+        if let overlay = controller.contentOverlayView { keepTopFree(in: overlay, controller) }
         tellLoading(runner, controller)
         tellWaiting(runner, controller)
         tellWhatIsMissing(controller)
@@ -325,7 +330,7 @@ final class OwnVideo: NSObject {
             return
         }
         guard let overlay = controller.contentOverlayView else { return }
-        let compact = controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
+        let compact = Self.isOnItsSide(controller)
         // The player can turn after the note was made, and the upright one has no room for its text then.
         guard loadingOverlay == nil || loadingIsCompact != compact else { return }
         let isTurned = loadingOverlay != nil
@@ -380,7 +385,7 @@ final class OwnVideo: NSObject {
             stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: padH),
             stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -padH),
             pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: topOffset),
+            pill.topAnchor.constraint(equalTo: keepTopFree(in: overlay, controller).bottomAnchor, constant: topOffset),
             pill.bottomAnchor.constraint(lessThanOrEqualTo: overlay.centerYAnchor, constant: -48),
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
@@ -450,9 +455,26 @@ final class OwnVideo: NSObject {
         if let text { UIAccessibility.post(notification: .announcement, argument: text) }
     }
 
-    /// AVKit gives its overlay no safe area, and a note would stand under the Dynamic Island.
-    private static func safeArea(of overlay: UIView, in controller: AVPlayerViewController) -> UILayoutGuide {
-        overlay.isDescendant(of: controller.view) ? controller.view.safeAreaLayoutGuide : overlay.safeAreaLayoutGuide
+    private static func isOnItsSide(_ controller: AVPlayerViewController) -> Bool {
+        controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
+    }
+
+    /// AVKit gives its overlay no safe area, and a note would stand under the Dynamic Island. That of the
+    /// player is not known yet when a film begins to open. The window under it has the same.
+    @discardableResult
+    private func keepTopFree(in overlay: UIView, _ controller: AVPlayerViewController) -> UILayoutGuide {
+        let window = controller.view.window ?? Self.top?.viewIfLoaded?.window
+        let height = CGFloat(topBar.height(inset: window.map { Double($0.safeAreaInsets.top) }, isOnItsSide: Self.isOnItsSide(controller)))
+        if let bar, bar.room.owningView === overlay {
+            if bar.height.constant != height { bar.height.constant = height }
+            return bar.room
+        }
+        let room = UILayoutGuide()
+        overlay.addLayoutGuide(room)
+        let constraint = room.heightAnchor.constraint(equalToConstant: height)
+        NSLayoutConstraint.activate([room.topAnchor.constraint(equalTo: overlay.topAnchor), constraint])
+        bar = (room, constraint)
+        return room
     }
 
     /// Between the buttons at the top and those in the middle, one note under the other. The buttons at
@@ -478,7 +500,7 @@ final class OwnVideo: NSObject {
         stack.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: 70),
+            stack.topAnchor.constraint(equalTo: keepTopFree(in: overlay, controller).bottomAnchor, constant: 70),
             stack.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             stack.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
