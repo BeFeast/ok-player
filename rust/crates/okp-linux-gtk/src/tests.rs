@@ -8974,9 +8974,11 @@ X11_APP_CLEAR_WAITER=/bin/true
 gdbus() {{ printf '(false,)\n'; }}
 sleep() {{
   if [[ "$1" == "$STOP_TIMEOUT_SECONDS" ]]; then
-    # Observe this exact watchdog PID and keep it live beyond the outer deadline.
+    # Record the actual sleep PID without extending the watchdog. If the
+    # player has already exited when wait -n starts, Bash can wait for the
+    # watchdog alone. It must still expire within the probe's deadline.
     printf '%s\n' "$BASHPID" >"$OUT_DIR/watchdog.pid"
-    exec sleep {watchdog_lifetime}
+    exec sleep "$1"
   fi
   command sleep "$@"
 }}
@@ -9004,8 +9006,7 @@ if kill -0 "$watchdog_pid" 2>/dev/null; then
   kill "$watchdog_pid"
   exit 1
 fi
-"#,
-        watchdog_lifetime = probe_timeout * 2
+"#
     );
     let output = std::process::Command::new("timeout")
         .args([
