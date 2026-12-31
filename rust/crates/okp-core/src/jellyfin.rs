@@ -40,6 +40,7 @@ pub(crate) mod tests;
 mod transport;
 mod trickplay;
 mod tv_format;
+mod tv_parts;
 mod tv_proxy;
 mod tv_subtitles;
 mod viewing;
@@ -176,7 +177,8 @@ enum Action {
     /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
     /// A shell that named a directory in `viewing` gets a `place` in the reply, to be given
     /// as the `stream` of `observe`. With `resume` its video opens where that place was kept,
-    /// and `start` in the reply says where.
+    /// and `start` in the reply says where. `picture`: the number of a track from
+    /// `pictureTracks`, for the server to draw into the film.
     TvPlay {
         id: String,
         #[serde(default)]
@@ -185,6 +187,7 @@ enum Action {
         hdr: bool,
         #[serde(default)]
         safe: bool,
+        picture: Option<u32>,
         tv: Option<tv_format::Tv>,
         #[serde(default)]
         iphone: bool,
@@ -820,6 +823,7 @@ impl Jellyfin {
                         start,
                         hdr,
                         safe,
+                        picture,
                         tv,
                         iphone,
                         resume,
@@ -860,7 +864,7 @@ impl Jellyfin {
                             true => tv_format::Tv::iphone(hdr),
                             false => tv_format::Tv::apple(hdr),
                         });
-                        let opened = server.tv_stream(item, source, start, &tv, safe);
+                        let opened = server.tv_stream(item, source, start, &tv, safe, picture);
                         if opened.is_err() {
                             self.viewing.forget_streams(place.take());
                         }

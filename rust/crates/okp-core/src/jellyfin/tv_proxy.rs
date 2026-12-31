@@ -3,6 +3,7 @@
 //! The authenticated transport, query strings and upstream errors stay here.
 use super::{
     Failure,
+    tv_parts::{self, Cuts, Parts},
     tv_subtitles::{Asked, Report, Subtitles},
 };
 use crate::sha256sums::sha256_hex;
@@ -11,7 +12,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -34,6 +35,13 @@ pub(super) struct Times {
     segment: Option<u64>,
 }
 
+/// Where a film opens, and what its list of parts is made of.
+pub(super) struct Opening {
+    /// Seconds from the start of the film.
+    pub(super) start: f64,
+    pub(super) cuts: Cuts,
+}
+
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
     subtitles: Arc<Subtitles>,
@@ -48,7 +56,7 @@ impl Proxy {
         origin: &str,
         item: Uuid,
         master: &str,
-        start: f64,
+        Opening { start, cuts }: Opening,
         subtitles: Subtitles,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
@@ -96,6 +104,8 @@ impl Proxy {
             } else {
                 0.0
             },
+            cuts,
+            listed: OnceLock::new(),
             first: Mutex::default(),
             first_cv: Arc::clone(&first_cv),
             prime: Mutex::new(initial_prime),
@@ -454,6 +464,9 @@ struct Prime {
 struct Session {
     /// Seconds from the start of the video.
     start: f64,
+    cuts: Cuts,
+    /// The parts of the server's list, once it has come.
+    listed: OnceLock<Parts>,
     first: Mutex<First>,
     first_cv: Arc<Condvar>,
     prime: Mutex<Prime>,
@@ -464,6 +477,14 @@ struct Session {
     done: Arc<AtomicBool>,
     get: Arc<Get>,
     stop: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The text of a list. None if it is larger than any list is.
+fn manifest(response: Response<ureq::Body>) -> io::Result<Option<String>> {
+    let mut body = String::new();
+    let mut reader = response.into_body().into_reader().take(MAX_MANIFEST + 1);
+    reader.read_to_string(&mut body)?;
+    Ok((body.len() as u64 <= MAX_MANIFEST).then_some(body))
 }
 
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
@@ -489,6 +510,28 @@ fn valid_range(range: &str) -> bool {
 }
 
 impl Session {
+    fn parts(&self) -> Option<&Parts> {
+        match &self.cuts {
+            Cuts::Here(parts) => Some(parts),
+            Cuts::Listed => self.listed.get(),
+            Cuts::Unknown => None,
+        }
+    }
+
+    /// As [`Self::call_upstream`], for a part of the film. One from which ffmpeg would count wrong
+    /// is asked for after an earlier one.
+    fn read(&self, path: &str, range: Option<&str>) -> Result<Response<ureq::Body>, Failure> {
+        if let Some(earlier) = self.parts().and_then(|parts| parts.before(path))
+            && let Ok(response) = self.call_upstream(&earlier, None)
+        {
+            // ffmpeg is past it when all of it is here.
+            let mut body = response.into_body().into_reader();
+            let mut buf = [0; 32768];
+            while !self.done.load(Ordering::Acquire) && body.read(&mut buf).is_ok_and(|n| n > 0) {}
+        }
+        self.call_upstream(path, range)
+    }
+
     /// Mark the session closed and wake all waiters (used on Drop and listener exit).
     fn shutdown(&self) {
         self.done.store(true, Ordering::Release);
@@ -536,16 +579,25 @@ impl Session {
         if response.status().as_u16() != 200 {
             return Err(());
         }
-        let mut body = String::new();
-        if response
-            .into_body()
-            .into_reader()
-            .take(MAX_MANIFEST + 1)
-            .read_to_string(&mut body)
-            .is_err()
-            || body.len() as u64 > MAX_MANIFEST
-        {
-            return Err(());
+        let mut body = manifest(response).ok().flatten().ok_or(())?;
+        if !name.ends_with("/master.m3u8") {
+            match &self.cuts {
+                Cuts::Here(parts) => body = parts.list(&body).unwrap_or(body),
+                Cuts::Listed => {
+                    if tv_parts::made_up(&body) && path.contains(tv_parts::LENGTH) {
+                        let longer = path.replace(tv_parts::LENGTH, tv_parts::LONG);
+                        let response = self.call_upstream(&longer, None).map_err(|_| ())?;
+                        if response.status().as_u16() != 200 {
+                            return Err(());
+                        }
+                        body = manifest(response).ok().flatten().ok_or(())?;
+                    }
+                    if let Some(parts) = Parts::listed(&body) {
+                        let _ = self.listed.set(parts);
+                    }
+                }
+                Cuts::Unknown => (),
+            }
         }
         let is_master = name.ends_with("/master.m3u8");
         let mut routes = self.routes.lock().unwrap();
@@ -702,7 +754,7 @@ impl Session {
                 (init_pair, seg_pair)
             {
                 let asked = Instant::now();
-                let seg_res = self.call_upstream(&seg_path, None);
+                let seg_res = self.read(&seg_path, None);
                 self.times
                     .lock()
                     .unwrap()
@@ -806,7 +858,7 @@ impl Session {
                     return;
                 }
                 let asked = Instant::now();
-                let seg_res = self.call_upstream(&seg_path, None);
+                let seg_res = self.read(&seg_path, None);
                 self.times
                     .lock()
                     .unwrap()
@@ -880,7 +932,7 @@ impl Session {
                 }
             };
             if let Some((seg_name, seg_path)) = listed {
-                let res = self.call_upstream(&seg_path, None);
+                let res = self.read(&seg_path, None);
                 let mut first = self.first.lock().unwrap();
                 *first = match res {
                     Ok(response) => {
@@ -908,7 +960,7 @@ impl Session {
             }
         }
         let asked = Instant::now();
-        let response = self.call_upstream(path, range);
+        let response = self.read(path, range);
         let mut times = self.times.lock().unwrap();
         let time = if name.ends_with("/master.m3u8") {
             &mut times.master
@@ -1154,7 +1206,7 @@ mod tests {
         let (notify, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, Subtitles::default(), move |path, range| {
+        let proxy = Proxy::start(ORIGIN, id, &master, at(0.0), Subtitles::default(), move |path, range| {
             seen.lock().unwrap().push((path.to_owned(), range.map(str::to_owned)));
             let reply = Response::builder().header("Set-Cookie", "secret");
             Ok(if path.contains("master.m3u8") {
@@ -1238,7 +1290,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
@@ -1285,7 +1337,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
@@ -1343,8 +1395,13 @@ mod tests {
                 ORIGIN,
                 id,
                 &format!("/Videos/{id}/master.m3u8"),
-                22.0,
-                Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+                at(22.0),
+                Subtitles::of(
+                    &source,
+                    "edition",
+                    super::super::tv_subtitles::Clock::Film,
+                    false,
+                ),
                 move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
                 || {},
             )
@@ -1389,7 +1446,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
             || {},
@@ -1418,8 +1475,13 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
-            Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+            at(0.0),
+            Subtitles::of(
+                &source,
+                "edition",
+                super::super::tv_subtitles::Clock::Film,
+                false,
+            ),
             move |path, _| {
                 seen.lock().unwrap().push(path.to_owned());
                 if path.contains("/Subtitles/5/") {
@@ -1494,6 +1556,161 @@ mod tests {
         assert!(load(&url, &lists[0].replace("subtitles-0", "subtitles-9"), "").contains("404"));
     }
 
+    fn at(start: f64) -> Opening {
+        Opening {
+            start,
+            cuts: Cuts::Unknown,
+        }
+    }
+
+    /// A part from which the server would count wrong is asked for after an earlier one, also when
+    /// it is the first that is played.
+    #[test]
+    fn the_server_reaches_a_part_between_close_key_frames_from_an_earlier_one() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let parts = Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(parts),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                if let Some((_, part)) = path.split_once("hls1/main/") {
+                    seen.lock()
+                        .unwrap()
+                        .push(part.split('.').next().unwrap().to_owned());
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call().unwrap();
+            response.body_mut().read_to_string().unwrap()
+        };
+        let origin = &proxy.url()[..proxy.url()[7..].find('/').unwrap() + 7];
+        let master = get(proxy.url());
+        let list = get(&format!("{origin}{}", master.lines().last().unwrap()));
+        let paths: Vec<_> = list.lines().filter(|line| line.starts_with('/')).collect();
+        assert_eq!(paths.len(), 5, "{list}");
+        // The header and the first part are asked for ahead of the player.
+        let header = list.split('"').nth(1).unwrap();
+        assert_eq!(get(&format!("{origin}{header}")), "init");
+        assert_eq!(get(&format!("{origin}{}", paths[0])), "part");
+        for (part, expected) in [(1, vec!["1"]), (2, vec!["1", "2"]), (3, vec!["3"])] {
+            asked.lock().unwrap().clear();
+            assert_eq!(get(&format!("{origin}{}", paths[part])), "part");
+            assert_eq!(*asked.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_player_that_is_gone_asks_for_no_part_after_the_earlier_one() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let (reached, at_earlier) = std::sync::mpsc::channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap()),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                if let Some((_, part)) = path.split_once("hls1/main/") {
+                    let part = part.split('.').next().unwrap().to_owned();
+                    seen.lock().unwrap().push(part.clone());
+                    if part == "1" {
+                        reached.send(()).unwrap();
+                        held.lock().unwrap().recv().unwrap();
+                    }
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call()?;
+            response.body_mut().read_to_string()
+        };
+        let origin = proxy.url()[..proxy.url()[7..].find('/').unwrap() + 7].to_owned();
+        let master = get(proxy.url()).unwrap();
+        let list = get(&format!("{origin}{}", master.lines().last().unwrap())).unwrap();
+        let path = list.lines().filter(|line| line.starts_with('/')).nth(2);
+        let part = format!("{origin}{}", path.unwrap());
+        // The header and the first part are asked for ahead of the player.
+        let header = list.split('"').nth(1).unwrap();
+        get(&format!("{origin}{header}")).unwrap();
+        let first = list.lines().find(|line| line.starts_with('/')).unwrap();
+        get(&format!("{origin}{first}")).unwrap();
+        asked.lock().unwrap().clear();
+        std::thread::scope(|scope| {
+            let player = scope.spawn(|| get(&part));
+            at_earlier.recv().unwrap();
+            drop(proxy);
+            go_on.send(()).unwrap();
+            assert!(player.join().unwrap().is_err());
+        });
+        assert_eq!(*asked.lock().unwrap(), ["1"]);
+    }
+
+    /// The part that is asked for ahead of the player is reached from an earlier one too.
+    #[test]
+    fn a_film_that_opens_at_a_part_between_close_key_frames_asks_for_an_earlier_one_first() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                // The player goes back by the longest part, to the one at 9 s.
+                start: 15.2,
+                cuts: Cuts::Here(Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap()),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                if let Some((_, part)) = path.split_once("hls1/main/") {
+                    let part = part.split('.').next().unwrap().to_owned();
+                    seen.lock().unwrap().push(part);
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let header = list.split('"').nth(1).unwrap();
+        assert!(load(&url, header, "").ends_with("init"));
+        let part = list.lines().filter(|line| line.starts_with('/')).nth(2);
+        assert!(load(&url, part.unwrap(), "").ends_with("part"));
+        assert_eq!(*asked.lock().unwrap(), ["1", "2", "-1"]);
+    }
+
     /// What Jellyfin 12.4 answers for a copied HDR film.
     fn film(path: &str) -> &'static str {
         if path.contains("master.m3u8") {
@@ -1533,8 +1750,16 @@ mod tests {
             seen.lock().unwrap().push(name.to_owned());
             Ok(Response::new(ureq::Body::builder().data(film(path))))
         };
-        let proxy =
-            Proxy::start(ORIGIN, id, &master, start, Subtitles::default(), get, || {}).unwrap();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &master,
+            at(start),
+            Subtitles::default(),
+            get,
+            || {},
+        )
+        .unwrap();
         let url = proxy.url().parse().unwrap();
         (proxy, url, asked)
     }
@@ -1660,7 +1885,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             |_, _| {
                 Ok(Response::builder()
@@ -1721,7 +1946,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 seen.lock().unwrap().push(path.to_owned());
@@ -1754,7 +1979,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 if path.ends_with("master.m3u8") && seen.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1789,7 +2014,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 let _ = in_get_tx.send(());
@@ -1843,7 +2068,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            22.0,
+            at(22.0),
             Subtitles::default(),
             move |path, range| {
                 let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
@@ -1916,7 +2141,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            22.0,
+            at(22.0),
             Subtitles::default(),
             move |path, _| {
                 // Fail prime's master fetch once so main is loaded on demand (leaving First::Listed).
@@ -1979,7 +2204,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            22.0,
+            at(22.0),
             Subtitles::default(),
             move |path, _| {
                 let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
@@ -2033,7 +2258,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
@@ -2087,7 +2312,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             |_, _| Err(Failure::Unavailable),
             || {},
@@ -2116,7 +2341,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             |_, _| Err(Failure::Unavailable),
             || {},
