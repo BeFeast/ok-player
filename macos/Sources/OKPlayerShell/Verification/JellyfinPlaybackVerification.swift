@@ -18,9 +18,13 @@ extension VerifyRun {
 
     /// A film is seen from its own first frame, and that comes when the engine and the layer are ready for it.
     /// `swaps` says nothing of it: it counts the frames as well that a layer does not keep yet.
+    /// How long it took goes into the report: a viewer sees nothing for that time.
     func waitForPicture(_ step: String) async throws {
+        let start = ProcessInfo.processInfo.systemUptime
         do {
             try await wait(step) { self.app.video?.isSeen == true }
+            interactionChecks.append(["name": "picture", "step": step,
+                                      "waited_ms": Int((ProcessInfo.processInfo.systemUptime - start) * 1000)])
         } catch let error as VerifyError {
             throw VerifyError("\(error.localizedDescription) \(pictureState)", blocked: error.blocked)
         }
