@@ -600,9 +600,11 @@ impl Asking {
         // What was asked for after this part waits for it, and not the other way round.
         let mut before = self.open.iter().take_while(|open| **open != part);
         let is_held_up = before.any(is_held_up);
+        // Three in a row are a film that plays on, and the last one waits for the other two.
+        let is_next = ahead == NEAR + 1 && (copy + 1..part).all(|at| self.open.contains(&at));
         if ahead <= NEAR && is_held_up {
             Some(JUMP_WAITS)
-        } else if ahead <= NEAR {
+        } else if ahead <= NEAR || is_next {
             None
         } else if ahead <= far {
             Some(JUMP_WAITS)
@@ -2729,6 +2731,7 @@ mod tests {
         let film = Copying::start(keys, 0.0, 99, Duration::ZERO);
         assert!(film.plays(0) && film.plays(30) && film.plays(0));
         assert!(film.plays(32) && film.plays(33));
+        assert!(!film.asked().contains(&"anew".to_owned()));
     }
 
     #[test]
@@ -2757,6 +2760,23 @@ mod tests {
         let session = &film._proxy.session;
         assert!(session.read("/hls1/main/1.mp4?a=1", None).is_ok());
         assert_eq!(film.asked(), ["0", "1", "1"]);
+    }
+
+    /// Each part takes longer than the timer of a jump, and the player asks for three at once.
+    #[test]
+    fn a_slow_server_that_keeps_up_is_left_alone() {
+        let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        film.odd.lock().unwrap().slow = Some((1, JUMP_WAITS + Duration::from_millis(500)));
+        thread::scope(|scope| {
+            for part in 1..=3 {
+                let film = &film;
+                scope.spawn(move || assert!(film.plays(part)));
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(film.asked(), ["1", "2", "3"]);
     }
 
     /// The server goes there for it as it does for the player.
@@ -2820,7 +2840,15 @@ mod tests {
             open: vec![101, 102, 103],
             ..Asking::default()
         };
-        assert!(asking.patience(101, 24).is_none() && asking.patience(102, 24).is_none());
+        assert!((101..=103).all(|part| asking.patience(part, 24).is_none()));
+        // A jump of three parts, and many short steps.
+        let steps = |open: Vec<usize>| Asking {
+            copy: Some(100),
+            open,
+            ..Asking::default()
+        };
+        assert!(steps(vec![103]).patience(103, 24).is_some());
+        assert!(steps((101..=104).collect()).patience(104, 24).is_some());
     }
 
     /// Without the earlier part ffmpeg would begin at the wrong one, and count wrong.
