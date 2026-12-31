@@ -20,6 +20,9 @@ pub struct Shown<'a> {
     pub tracks: &'a [OpenTrack],
     pub first: Option<i64>,
     pub second: Option<i64>,
+    /// The viewer has turned the first one off, whatever the engine shows. Without this, no track at all is one
+    /// moment of a load.
+    pub is_off: bool,
     /// The delay that the engine was asked for last.
     pub delay: f64,
     /// Nothing is told to History.
@@ -55,6 +58,11 @@ impl Shown<'_> {
         (is_beside && rest.starts_with('.')).then(|| Subtitle::Beside(rest[1..].to_owned()))
     }
 
+    fn has_file(&self, id: i64, file: &str) -> bool {
+        let mut tracks = self.tracks.iter();
+        tracks.any(|it| it.id == id && it.file.as_deref() == Some(file))
+    }
+
     fn subtitles(&self) -> Vec<Subtitle> {
         let tracks = self.tracks.iter();
         tracks.filter_map(|it| self.of_film(it)).collect()
@@ -72,6 +80,10 @@ pub struct FileSubtitleDelays {
     on: Option<(Option<i64>, Option<Subtitle>)>,
     /// What the engine was last asked for.
     given: f64,
+    /// All the subtitles of the film when it last showed any.
+    present: Vec<Subtitle>,
+    /// A file that was added and is still being read, and where the viewer has moved it meanwhile.
+    comes: Option<(String, f64)>,
 }
 
 /// What a shell does after a look.
@@ -123,12 +135,12 @@ impl FileSubtitleDelays {
         if before == Some(on)
             || on.is_some_and(|id| shown.tracks.iter().all(|it| it.id != id))
             // The tracks go when the file ends or loads again, and nobody has turned them off.
-            || shown.tracks.is_empty() && before.flatten().is_some()
+            || shown.tracks.is_empty() && before.flatten().is_some() && !shown.is_off
         {
             return Answer::default();
         }
         let track = on.and_then(|id| shown.subtitle(id));
-        let subtitles = shown.subtitles();
+        let subtitles = self.subtitles(shown);
         let mut keep = None;
         if chosen {
             // A delay that nobody owns belongs to the one before, or else to this one.
@@ -142,6 +154,16 @@ impl FileSubtitleDelays {
             keep = self.to_keep(track.as_ref(), shown, &subtitles);
         }
         self.on = Some((on, track.clone()));
+        // The file is there, or the viewer has turned to something else.
+        if let Some((file, delay)) = self.comes.take()
+            && on.is_some_and(|id| shown.has_file(id, &file))
+        {
+            self.now.moved(track.as_ref(), delay, &subtitles);
+            if !shown.private {
+                self.kept.moved(track.as_ref(), delay, &subtitles);
+            }
+            keep = self.to_keep(track.as_ref(), shown, &subtitles);
+        }
         let wanted = self.now.wanted(track.as_ref(), &subtitles);
         let has = |delay: f64| (delay - wanted).abs() < SAME;
         let is_there = has(self.given) && has(shown.delay);
@@ -173,10 +195,13 @@ impl FileSubtitleDelays {
         let track = match &self.on {
             // While the engine changes to another copy of the file it shows none for a moment, and nobody has
             // turned it off: a look would have seen that.
-            Some((id, track)) if *id == leading || leading.is_none() => track.clone(),
+            Some((id, track)) if *id == leading || leading.is_none() && !shown.is_off => {
+                track.clone()
+            }
             _ => leading.and_then(|id| shown.subtitle(id)),
         };
-        let subtitles = shown.subtitles();
+        let subtitles = self.subtitles(shown);
+        self.comes = None;
         self.given = delay;
         self.now.moved(track.as_ref(), delay, &subtitles);
         if !shown.private {
@@ -186,29 +211,20 @@ impl FileSubtitleDelays {
     }
 
     /// The same right after the viewer added `file`, which the engine still reads: it is the one that comes on
-    /// next, and the one that is meant.
-    pub fn moved_for_added(
-        &mut self,
-        file: &str,
-        delay: f64,
-        shown: &Shown,
-    ) -> Option<Preferences> {
-        let comes = OpenTrack {
-            id: 0,
-            language: None,
-            rank: 0,
-            file: Some(file.to_owned()),
-        };
-        let track = shown.of_film(&comes);
-        let track = track.unwrap_or_else(|| Subtitle::added(file));
-        let subtitles = shown.subtitles();
+    /// next, and the one that is meant. Nobody reads the file for this, as its drive may not answer. When it does
+    /// not come, the shell says so with `moved`.
+    pub fn moved_for_added(&mut self, file: &str, delay: f64) {
         self.given = delay;
-        self.now.moved(Some(&track), delay, &subtitles);
-        if !shown.private {
-            self.kept.moved(Some(&track), delay, &subtitles);
+        self.comes = Some((file.to_owned(), delay));
+    }
+
+    /// The film has the same subtitles while the engine shows none for a moment. Without them those of one
+    /// language and kind would lose their delays, as if some of them had gone.
+    fn subtitles(&mut self, shown: &Shown) -> Vec<Subtitle> {
+        if !shown.tracks.is_empty() {
+            self.present = shown.subtitles();
         }
-        let on = shown.leading().and_then(|id| shown.subtitle(id));
-        self.to_keep(on.as_ref(), shown, &subtitles)
+        self.present.clone()
     }
 
     fn to_keep(
@@ -290,6 +306,7 @@ mod tests {
                 tracks: &self.tracks,
                 first: self.first,
                 second: self.second,
+                is_off: false,
                 delay: self.delay,
                 private: self.private,
             };
@@ -561,17 +578,14 @@ mod tests {
                 tracks,
                 first,
                 second: None,
+                is_off: false,
                 delay,
                 private: false,
             };
             let mut delays =
                 FileSubtitleDelays::loaded(&Preferences::default(), &shown(&tracks, before, 0.0));
             delays.look(&shown(&tracks, before, 0.0), false);
-            assert!(
-                delays
-                    .moved_for_added(file, 0.25, &shown(&tracks, before, 0.0))
-                    .is_some()
-            );
+            delays.moved_for_added(file, 0.25);
             // The engine has one delay for all, and nothing has to be asked of it when the file comes on.
             let with_file = vec![track(1, "eng", None), track(2, "und", Some(file))];
             let answer = delays.look(&shown(&with_file, Some(2), 0.25), true);
@@ -593,6 +607,7 @@ mod tests {
             tracks,
             first,
             second: None,
+            is_off: false,
             delay,
             private: false,
         };
@@ -615,5 +630,64 @@ mod tests {
             3.0,
             "it waits for the next one"
         );
+    }
+
+    /// The viewer turns the subtitles off while the engine changes to another copy, and moves the delay before it
+    /// shows any track. That is of nobody, and not of the one that was on.
+    #[test]
+    fn a_delay_after_off_is_not_of_the_one_that_was_on_even_without_tracks() {
+        let tracks = vec![track(1, "eng", None), track(2, "rus", None)];
+        let shown = |tracks, first, is_off, delay| Shown {
+            film: None,
+            tracks,
+            first,
+            second: None,
+            is_off,
+            delay,
+            private: false,
+        };
+        let mut delays = FileSubtitleDelays::loaded(
+            &Preferences::default(),
+            &shown(&tracks, Some(1), false, 0.0),
+        );
+        delays.look(&shown(&tracks, Some(1), false, 0.0), false);
+        delays.moved(1.0, &shown(&tracks, Some(1), false, 0.0));
+        for looks in [false, true] {
+            let mut delays = delays.clone();
+            if looks {
+                delays.look(&shown(&[], None, true, 1.0), true);
+            }
+            let kept = delays.moved(3.0, &shown(&[], None, true, 1.0)).unwrap();
+            let kept = kept.subtitle_delays.unwrap();
+            assert_eq!(
+                kept.into_values().collect::<Vec<_>>(),
+                [1.0],
+                "looks: {looks}"
+            );
+        }
+    }
+
+    /// Two of one language and kind are told apart by their place, so the film has to have both.
+    #[test]
+    fn twins_keep_their_delays_while_the_engine_shows_no_tracks() {
+        let tracks = vec![track(1, "eng", None), track(2, "eng", None)];
+        let shown = |tracks, first, delay| Shown {
+            film: None,
+            tracks,
+            first,
+            second: None,
+            is_off: false,
+            delay,
+            private: false,
+        };
+        let mut delays =
+            FileSubtitleDelays::loaded(&Preferences::default(), &shown(&tracks, Some(1), 0.0));
+        for (id, delay) in [(1, 1.0), (2, 2.0), (1, 1.0)] {
+            delays.look(&shown(&tracks, Some(id), 0.0), true);
+            delays.moved(delay, &shown(&tracks, Some(id), 0.0));
+        }
+        delays.moved(1.5, &shown(&[], None, 1.0));
+        let has = |id| delays.delay_of(id, &shown(&tracks, Some(id), 0.0));
+        assert_eq!((has(1), has(2)), (1.5, 2.0));
     }
 }

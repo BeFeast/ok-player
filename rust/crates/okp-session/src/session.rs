@@ -9961,12 +9961,16 @@ impl State {
         then: impl FnOnce(&mut FileSubtitleDelays, &Shown) -> T,
     ) -> T {
         let (tracks, [mut first, mut second]) = self.open_subtitles();
+        let mut is_off = false;
         // The engine tells of what it was asked for a moment later.
         if let Some((asked, at)) = self.file_delays.asked {
-            if asked == first || at.elapsed() > crate::tracks::ANSWERS {
+            // Without any track, Off looks as if it had come already.
+            let has_come = asked == first && !tracks.is_empty();
+            if has_come || at.elapsed() > crate::tracks::ANSWERS {
                 self.file_delays.asked = None;
             } else {
                 first = asked;
+                is_off = asked.is_none();
             }
         }
         let wanted = self.tracks.wanted_secondary();
@@ -9987,6 +9991,7 @@ impl State {
             tracks: &tracks,
             first,
             second,
+            is_off,
             delay: self.tracks.delay(snapshot.subtitle_delay),
             private: self.history.is_private() || self.playlist.is_guest(),
         };
@@ -10103,7 +10108,10 @@ impl State {
                     added.path.clone()
                 });
                 let keep = self.with_file_delays(|rules, shown| match &added {
-                    Some(path) => rules.moved_for_added(path, *seconds, shown),
+                    Some(path) => {
+                        rules.moved_for_added(path, *seconds);
+                        None
+                    }
                     None => rules.moved(*seconds, shown),
                 });
                 if let Some(keep) = keep {

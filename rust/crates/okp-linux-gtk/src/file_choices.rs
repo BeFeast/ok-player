@@ -672,9 +672,12 @@ fn with_shown<T>(state: &mut PlayerState, then: impl FnOnce(&Shown) -> T) -> Opt
     let mut first = first.map(|track| track.id);
     // The engine tells of what it was asked for a moment later.
     let waits = &mut state.choices.file.delay_waits;
+    let is_off = matches!(waits[0], Some((None, polls)) if polls > 0)
+        && (first.is_some() || tracks.iter().all(|it| it.kind != TrackKind::Subtitle));
     for (shown, waits) in [&mut first, &mut second].into_iter().zip(waits) {
         match waits {
-            Some((asked, polls)) if *asked != *shown && *polls > 0 => *shown = *asked,
+            // Without any track, Off looks as if it had come already.
+            Some((asked, polls)) if (*asked != *shown || is_off) && *polls > 0 => *shown = *asked,
             _ => *waits = None,
         }
     }
@@ -692,6 +695,7 @@ fn with_shown<T>(state: &mut PlayerState, then: impl FnOnce(&Shown) -> T) -> Opt
         tracks: &tracks,
         first,
         second,
+        is_off,
         delay,
         private: in_private(state),
     }))
@@ -763,7 +767,10 @@ fn delay_moved(state: &mut PlayerState, delay: f64) -> Option<Preferences> {
         .and_then(|(path, _)| path.to_str())
         .map(str::to_owned);
     let keep = with_shown(state, |shown| match &added {
-        Some(file) => delays.moved_for_added(file, delay, shown),
+        Some(file) => {
+            delays.moved_for_added(file, delay);
+            None
+        }
         None => delays.moved(delay, shown),
     });
     state.choices.file.delays = Some(delays);
