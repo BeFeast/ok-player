@@ -69,10 +69,24 @@ final class VideoColorSpaceTests: XCTestCase {
         XCTAssertTrue(video.isSeen)
     }
 
+    private var windows: [NSWindow] = []
+
+    override func tearDown() {
+        windows.forEach { $0.close() }
+        windows = []
+        super.tearDown()
+    }
+
     private func view(_ draws: (() -> Bool)?) throws -> VideoView {
         _ = NSApplication.shared
         let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
-        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        // Core Animation draws into a layer that is in a window, also when that has never been on the screen.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 64, height: 36), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = video
+        CATransaction.flush()
+        windows.append(window)
         if let draws { video.videoLayer.attach { _, _ in draws() } }
         return video
     }
