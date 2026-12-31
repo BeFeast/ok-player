@@ -1253,8 +1253,14 @@ pub(super) fn open(location: &str) -> Option<Pending> {
     // sign-out: the row opens nothing, but its last place is still to be saved.
     if let Some(entry) = registry()
         .get_mut(location)
-        .filter(|entry| !entry.held && entry.lives() && Some(entry.policies) == before)
+        .filter(|entry| Some(entry.policies) == before)
     {
+        if refuses(&error) {
+            entry.asked_again = false;
+        }
+        if entry.held || !entry.lives() {
+            return None;
+        }
         entry.open_error = match error {
             Failure::AccountClosed => Some(OpenError::Closed),
             _ => {
@@ -1271,6 +1277,15 @@ pub(super) fn open(location: &str) -> Option<Pending> {
         };
     }
     None
+}
+
+/// The server has said that the account does not get this title, also when the viewer has signed out
+/// since: no place is saved for it then.
+fn refuses(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::NotListed | Failure::Denied | Failure::AccountClosed
+    )
 }
 
 /// The film did not open, but nobody said that the viewer may not see it. Its row keeps the title
@@ -1297,8 +1312,13 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         if ticket.state == State::Restored {
             let mut map = registry();
             let entry = map.get_mut(location).ok_or(Failure::InvalidRequest)?;
+            if entry.held || entry.policies != ticket.policies {
+                return Err(Failure::InvalidRequest);
+            }
+            // Another opening may have been refused since `ticket`.
+            let opened = entry.asked_again || entry.state != State::Unavailable;
             entry.withdraw();
-            entry.asked_again = !ticket.music;
+            entry.asked_again = opened && !ticket.music;
         }
         let item = ticket.pin.item;
         let rows = visible_rows(&server, &[item])?;

@@ -475,9 +475,16 @@ fn a_film_that_was_opened_again_keeps_what_its_place_needs() {
 }
 
 /// A row that a Retry has opened is proved anew at each opening. The viewer signs out while the server is
-/// silent to that question: the row opens nothing, and its last place is saved.
+/// silent to that question: the row opens nothing, and its last place is saved. Not when the server then
+/// says that the account does not get the film any more.
 #[test]
 fn a_row_that_is_asked_for_again_during_the_sign_out_keeps_its_last_place() {
+    for refused in [false, true] {
+        signs_out_while_a_row_is_asked_for_again(refused);
+    }
+}
+
+fn signs_out_while_a_row_is_asked_for_again(refused: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut row = movie();
     let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
@@ -490,7 +497,12 @@ fn a_row_that_is_asked_for_again_during_the_sign_out_keeps_its_last_place() {
     replies.push(listed.clone());
     replies.extend(film());
     // The third opening, and then what the first report of the place asks.
-    replies.extend([listed, (200, original(&["edit"]), ""), (204, vec![], "")]);
+    if refused {
+        replies.push((200, br#"{"Items":[]}"#.to_vec(), ""));
+    } else {
+        replies.extend([listed, (200, original(&["edit"]), "")]);
+    }
+    replies.push((204, vec![], ""));
     let server = silent(replies, "/Items?", 4);
     let mut client = Jellyfin::default();
     login(&mut client, &server.url);
@@ -523,10 +535,11 @@ fn a_row_that_is_asked_for_again_during_the_sign_out_keeps_its_last_place() {
     assert!(direct::saved::can_follow(&account, &rows[0]));
     server.go.send(()).unwrap();
     assert!(!again.join().unwrap());
+    assert_eq!(direct::saved::can_follow(&account, &rows[0]), !refused);
     request(&mut client, observe(&row, 3190.0, false));
     let said = request(&mut client, observe(&row, 3200.0, true));
-    assert_eq!(said, json!({"saved":true}));
-    assert!(is_kept(&dir, "3200"));
+    assert_eq!(said == json!({"saved":true}), !refused, "{said}");
+    assert_eq!(is_kept(&dir, "3200"), !refused);
     request(&mut client, json!({"action":"logout"}));
     assert!(!direct::saved::can_follow(&account, &rows[0]));
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);
