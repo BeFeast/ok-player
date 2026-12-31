@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 /// So many of one film are kept.
-const LIMIT: usize = 32;
+pub(crate) const LIMIT: usize = 32;
 
 /// A subtitle of a film, as it is found again at the next opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,11 @@ pub enum Subtitle {
 }
 
 impl Subtitle {
+    #[must_use]
+    pub fn is_added(&self) -> bool {
+        matches!(self, Self::Kept(_))
+    }
+
     #[must_use]
     pub fn name(&self) -> String {
         match self {
@@ -130,6 +135,51 @@ impl SubtitleDelays {
         }
     }
 
+    /// What was changed since `before`, None for a delay that is gone.
+    #[must_use]
+    pub fn since(&self, before: &BTreeMap<String, f64>) -> BTreeMap<String, Option<f64>> {
+        let gone = before
+            .keys()
+            .filter(|name| !self.delays.contains_key(*name));
+        let gone = gone.map(|name| (name.clone(), None));
+        let new = self.delays.iter();
+        let new = new.filter(|(name, delay)| before.get(*name) != Some(delay));
+        gone.chain(new.map(|(name, delay)| (name.clone(), Some(*delay))))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn by_name(&self) -> &BTreeMap<String, f64> {
+        &self.delays
+    }
+
+    /// A delay waits for the first subtitle that is on.
+    #[must_use]
+    pub fn is_unplaced(&self) -> bool {
+        self.unplaced.is_some()
+    }
+
+    /// What the engine is to have while this one is on, or nothing.
+    #[must_use]
+    pub fn wanted(&self, on: Option<&Subtitle>, present: &[Subtitle]) -> f64 {
+        match on {
+            Some(track) if track.is_added() || self.unplaced.is_none() => self.get(track, present),
+            _ => self.unplaced.unwrap_or_default(),
+        }
+    }
+
+    /// The viewer moved it while this one was on, or nothing.
+    pub fn moved(&mut self, on: Option<&Subtitle>, delay: f64, present: &[Subtitle]) {
+        let Some(track) = on else {
+            self.unplaced = Some(clean(delay)).filter(|it| *it != 0.0);
+            return;
+        };
+        if !track.is_added() {
+            self.unplaced = None;
+        }
+        self.set(track, delay, present);
+    }
+
     /// `present`: all the subtitles that the film has now.
     #[must_use]
     pub fn get(&self, track: &Subtitle, present: &[Subtitle]) -> f64 {
@@ -158,8 +208,11 @@ impl SubtitleDelays {
     }
 
     /// A subtitle is on. True when it got the delay that an older player has left for it, which is
-    /// then to be written down.
+    /// then to be written down. A file that was added now is not the one that it was left for.
     pub fn turned_on(&mut self, track: &Subtitle, present: &[Subtitle]) -> bool {
+        if track.is_added() {
+            return false;
+        }
         let Some(delay) = self.unplaced.take() else {
             return false;
         };

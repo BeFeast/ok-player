@@ -7,6 +7,9 @@ use serde_json::json;
 #[path = "second_subtitle_tests.rs"]
 mod second;
 
+#[path = "subtitle_delay_tests.rs"]
+mod delays;
+
 const HEBREW: (i32, &str) = (4, "heb");
 const RUSSIAN: (i32, &str) = (7, "rus");
 const MINE: &str = "/m/mine.srt";
@@ -44,6 +47,11 @@ fn listed((index, language): (i32, &str), rank: u8) -> Listed {
         language,
         rank,
     }
+}
+
+/// It knows one delay for the film.
+fn an_older_player_moves(choices: &mut SubtitleChoices, delay: f64) {
+    choices.keep_delays("film", BTreeMap::new(), Some(On::Nothing(delay)), time());
 }
 
 fn known(name: &str) -> Film {
@@ -672,7 +680,7 @@ fn an_event_driven_queue_carries_a_choice_but_not_its_delay() {
 fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
     for chosen_on_page in [false, true] {
         let mut player = Player::new("rus");
-        player.memory.choices.keep_delay("film", -2.0, time());
+        an_older_player_moves(&mut player.memory.choices, -2.0);
         player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
         player.choose(Some(2));
         assert_eq!(player.now.delay, -2.0);
@@ -696,7 +704,7 @@ fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
 #[test]
 fn retrying_an_unseen_row_carries_the_queue_language_without_the_delay() {
     let mut player = Player::new("rus");
-    player.memory.choices.keep_delay("film", -2.0, time());
+    an_older_player_moves(&mut player.memory.choices, -2.0);
     player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
     player.choose(Some(2));
     assert_eq!(player.now.delay, -2.0);
@@ -1025,7 +1033,8 @@ fn a_delay_right_before_the_film_loads_again_is_kept_too() {
     player.now.again = true;
     let listing = Some(player.listing());
     player.load(&[], listing.clone());
-    assert!(player.sent.is_empty(), "not the older one");
+    let newest = |it: &Action| *it == Action::Delay(-2.0);
+    assert!(player.sent.iter().all(newest), "not the older one");
     player.now.delay = -2.0; // the shell gives a film that loads again its delay
     player.look();
     player.look();
@@ -1121,7 +1130,7 @@ fn a_delay_is_as_old_as_the_key_that_moved_it() {
     assert!(!file.exists(), "the history was cleared after that");
 
     let mut player = moved(1.0);
-    other.choices.keep_delay("film", 3.0, time());
+    an_older_player_moves(&mut other.choices, 3.0);
     player.look();
     assert_eq!(player.kept_delay("film"), Some(3.0));
 
@@ -1131,7 +1140,9 @@ fn a_delay_is_as_old_as_the_key_that_moved_it() {
     player.memory.asked(Request::Track(None), &player.now);
     assert_eq!(player.kept("film"), Some(Pick::Off));
     player.look();
-    assert_eq!(player.kept_delay("film"), Some(2.0));
+    let choice = player.memory.choices.choice("film").unwrap();
+    let delays: Vec<_> = choice.delays.unwrap().into_values().collect();
+    assert_eq!((choice.delay, delays), (0.0, vec![2.0]), "of the track");
     assert_eq!(player.kept("film"), Some(Pick::Off));
 }
 
@@ -1149,7 +1160,10 @@ fn a_delay_right_before_the_end_of_the_film_is_kept_but_not_that_of_an_added_fil
         (player.now.tracks, player.now.selected) = (vec![], None);
         player.answer();
         player.memory.settle(Some(&player.now));
-        assert_eq!(player.kept_delay("film"), (!added).then_some(-2.0));
+        // The one of the film. The file has its own beside it.
+        let kept = player.memory.choices.choice("film").unwrap();
+        assert_eq!(kept.delay, if added { 0.0 } else { -2.0 });
+        assert_eq!(kept.delays.unwrap().len(), 1);
     }
 }
 
@@ -1238,8 +1252,11 @@ fn a_choice_made_before_the_film_is_known_stays() {
     player.choose(None);
     player.now.listing = Some(player.listing());
     player.arrive(HEBREW);
-    assert_eq!((player.on(), player.now.delay), (None, 2.0));
-    assert!(player.sent.is_empty());
+    assert_eq!((player.on(), player.now.delay), (None, 0.0));
+    player.choose(Some(1));
+    assert_eq!(player.now.delay, 2.0);
+    player.choose(Some(2));
+    assert_eq!(player.now.delay, -1.0);
 }
 
 #[test]
