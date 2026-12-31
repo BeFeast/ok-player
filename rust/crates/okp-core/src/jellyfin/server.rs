@@ -339,6 +339,28 @@ impl Server {
         &self.base
     }
 
+    /// The question for the connection that tells what changed, and where it goes. Nothing when a proxy
+    /// is set: that one is for requests.
+    pub(super) fn socket(
+        &self,
+    ) -> Option<(
+        tungstenite::handshake::client::Request,
+        Vec<std::net::SocketAddr>,
+    )> {
+        use tungstenite::client::IntoClientRequest;
+        if self.agent.config().proxy().is_some() {
+            return None;
+        }
+        let uri = self.base.parse::<Uri>().ok()?;
+        // `https` becomes `wss`, `http` becomes `ws`.
+        let address = format!("ws{}/socket", self.base.strip_prefix("http")?);
+        let mut request = address.into_client_request().ok()?;
+        request
+            .headers_mut()
+            .insert("Authorization", self.auth.clone());
+        Some((request, self.lan.addresses(&uri)?))
+    }
+
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
         let device = if cfg!(target_os = "tvos") {
             "Apple TV"

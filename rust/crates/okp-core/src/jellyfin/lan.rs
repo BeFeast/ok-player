@@ -167,6 +167,24 @@ impl LanResolver {
         Some(STANDARD.encode(bytes))
     }
 
+    /// Where a connection to the server goes that is not a request: to the same place as those.
+    pub(super) fn addresses(&self, uri: &Uri) -> Option<Vec<SocketAddr>> {
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        let host = uri.host()?.trim_matches(['[', ']']);
+        let found = self.lookup(uri, false, || {
+            let mut addresses = self.empty();
+            let found = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))?;
+            for address in found.take(16) {
+                addresses.push(address);
+            }
+            Ok(addresses)
+        });
+        Some(found.ok()?.iter().copied().collect())
+    }
+
     fn lookup(
         &self,
         uri: &Uri,

@@ -18,11 +18,13 @@ mod libraries;
 mod matroska;
 mod mp4;
 pub mod mpv_stream;
+mod news;
 mod posters;
 mod queue;
 pub(crate) mod remote;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
+pub use news::News;
 pub use sign_out::SignOut;
 #[cfg(feature = "faces")]
 mod scout;

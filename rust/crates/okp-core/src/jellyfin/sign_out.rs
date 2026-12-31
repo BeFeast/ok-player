@@ -8,24 +8,40 @@
 //! `logout` has its turn.
 //!
 //! [`Places::ahead`]: super::Places::ahead
-use std::sync::Arc;
+use super::news::Line;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Stays valid for as long as the client, whoever is signed in.
 #[derive(Clone, Default)]
-pub struct SignOut(Arc<AtomicU64>);
+pub struct SignOut(Arc<Count>);
+
+#[derive(Default)]
+struct Count {
+    number: AtomicU64,
+    /// The connections that a sign-out ends.
+    lines: Mutex<Vec<Weak<Line>>>,
+}
 
 impl SignOut {
     /// The addresses end now. The requests to sign in that come after this take the number that is
     /// returned along, as `"after"`.
     pub fn now(&self) -> u64 {
-        let number = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+        let number = self.0.number.fetch_add(1, Ordering::AcqRel) + 1;
+        let lines = std::mem::take(&mut *self.lines());
+        for line in lines.iter().filter_map(Weak::upgrade) {
+            line.hang_up();
+        }
         super::direct::saved::rows_changed();
         number
     }
 
     pub(super) fn number(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.number.load(Ordering::Acquire)
+    }
+
+    fn lines(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Line>>> {
+        self.0.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A sign-in that was asked for after so many of them. None: just now.
@@ -43,5 +59,17 @@ pub(super) struct Term(SignOut, u64);
 impl Term {
     pub(super) fn is_over(&self) -> bool {
         self.0.number() > self.1
+    }
+
+    /// End `line` when the viewer leaves this sign-in, without waiting for anything.
+    pub(super) fn ends_with(&self, line: &Arc<Line>) {
+        {
+            let mut lines = self.0.lines();
+            lines.retain(|line| line.strong_count() > 0);
+            lines.push(Arc::downgrade(line));
+        }
+        if self.is_over() {
+            line.hang_up();
+        }
     }
 }
