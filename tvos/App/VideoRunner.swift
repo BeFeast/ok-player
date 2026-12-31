@@ -181,7 +181,8 @@ final class VideoRunner {
         guard captionRows != nil else { return }
         asked = choice
         if case .track(let name) = choice { captionRows?.chosen = name } else { captionRows?.chosen = nil }
-        (captionRows?.failed, captionRows?.silent) = (false, false)
+        captionRows?.failed = false
+        captionRows?.silent = false
     }
 
     func tryAgain() {
