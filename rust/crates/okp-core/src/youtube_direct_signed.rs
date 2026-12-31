@@ -1611,6 +1611,7 @@ fn build_resolved_stream(
         video_height: parsed.video.height,
         av1: None,
     };
+    crate::youtube_captions::remember_player_reply(original_url, reply);
     // Often without the chapters, which the watch page then names.
     crate::page_facts::remember_stream(&resolved, false);
     resolved

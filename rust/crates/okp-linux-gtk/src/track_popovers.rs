@@ -92,6 +92,7 @@ pub(crate) fn populate_subtitle_popover(
         });
         content.append(&button);
     }
+    crate::youtube_captions::append_rows(&content, popover, &tracks, &state, &status_toast);
 
     content.append(&divider());
     let media_available = has_loaded_media(&state);
