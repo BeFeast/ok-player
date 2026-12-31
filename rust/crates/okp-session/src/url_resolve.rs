@@ -1181,6 +1181,13 @@ impl SessionUrlResolver {
         Some(broker)
     }
 
+    fn recovery_clients_first(&self) -> bool {
+        std::env::var_os("OKP_1871_VARIANT").is_some_and(|value| value == "A")
+            || self
+                .recovered_at
+                .is_some_and(|time| time.elapsed() < RECOVERY_HINT_AGE)
+    }
+
     fn current_standby_key(&mut self) -> Option<url_resolver::StandbyKey> {
         if !self.standby_eligible() || self.installing_managed_tools() {
             return None;
@@ -1196,8 +1203,7 @@ impl SessionUrlResolver {
             &executable,
             self.public_yt_dlp_cache_dir().as_deref(),
             self.public_deno_cache_dir().as_deref(),
-            self.recovered_at
-                .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE),
+            self.recovery_clients_first(),
             broker.as_deref(),
         )
     }
@@ -1286,9 +1292,7 @@ impl SessionUrlResolver {
         let deno_dir = prewarm.then(|| self.public_deno_cache_dir()).flatten();
         let yt_dlp_cache_dir = prewarm.then(|| self.public_yt_dlp_cache_dir()).flatten();
         let managed_snapshot = self.managed.clone();
-        let recovery_first = self
-            .recovered_at
-            .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE);
+        let recovery_first = self.recovery_clients_first();
         let standby = Arc::clone(&self.standby);
         let allowed = Arc::clone(&self.standby_allowed);
         let spawned = thread::Builder::new()
@@ -2232,10 +2236,7 @@ impl SessionUrlResolver {
             cookie_dir: self.cookie_dir.clone(),
             external_cookies,
             js_on_default: managed,
-            recovery_first: direct_vod_open
-                && self
-                    .recovered_at
-                    .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE),
+            recovery_first: direct_vod_open && self.recovery_clients_first(),
             prefer_direct_vod: direct_vod_open,
             no_cache: managed && !public,
             cache_dir: self
