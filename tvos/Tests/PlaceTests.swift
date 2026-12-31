@@ -121,6 +121,25 @@ final class PlaceTests: XCTestCase {
                        "one that cannot be read does not replace a good one")
     }
 
+    func testADocumentThatCannotBeReadKeepsItsCopyWhileAnotherIsKept() async throws {
+        try write("{\"position\":10}", "ada")
+        try write("{\"position\":20}", "bea")
+        await places().keep()
+        try write("not a document", "ada")
+        try write("{\"position\":30}", "bea")
+        await places().keep()
+        let kept = copy.load()?.mapValues { String(decoding: $0, as: UTF8.self) }
+        XCTAssertEqual(kept, ["jellyfin-viewing-v1-ada.json": "{\"position\":10}",
+                              "jellyfin-viewing-v1-bea.json": "{\"position\":30}"])
+
+        await places().forget()
+        await places().keep()
+        await places().restore()
+        XCTAssertEqual(copy.load(), [:])
+        XCTAssertNil(text("ada"))
+        XCTAssertNil(text("bea"))
+    }
+
     func testAfterASignOutNothingComesBack() async throws {
         let session = makeSession()
         await session.pair()
