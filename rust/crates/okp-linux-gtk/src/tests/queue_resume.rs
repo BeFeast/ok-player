@@ -3133,6 +3133,44 @@ fn the_waiting_video_that_a_session_tried_under_a_song_comes_back_with_its_publi
 }
 
 #[test]
+fn history_reopens_the_same_private_page_with_its_public_av1_choice() {
+    for av1 in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        run.history_has_it_at(60.0);
+        run.state.borrow_mut().history.record_source_preferences(
+            &page,
+            okp_core::history::Preferences {
+                av1: Some(av1),
+                ..Default::default()
+            },
+            false,
+        );
+        let copy = run.save_a_copy(&folder);
+        run.answer_with(&folder, "exit 1");
+        run.private(true);
+        load_media_url(&run.state, PAGE.to_owned());
+        run.until_refused();
+        run.private(false);
+        {
+            let state = run.state.borrow();
+            assert_eq!(state.current_url.as_deref(), Some(PAGE));
+            assert!(names_nothing(&state));
+            assert!(!crate::av1_choice::is_chosen(&state, PAGE));
+        }
+
+        run.answer_with(&folder, NEVER);
+        assert!(crate::history_view::load_history_source(&run.state, page));
+        let state = run.state.borrow();
+        assert!(!names_nothing(&state));
+        assert_eq!(state.replay_engine_path.as_ref(), (!av1).then_some(&copy));
+        assert_eq!(state.url_resolver.is_resolving(), av1);
+        assert_eq!(crate::av1_choice::is_chosen(&state, PAGE), av1);
+    }
+}
+
+#[test]
 fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
     for private in [true, false] {
         let folder = Folder::new();
@@ -3394,6 +3432,38 @@ fn a_private_page_under_a_song_that_cannot_come_back_is_not_named() {
         assert_eq!(state.current_url.as_deref(), Some(page));
         assert_eq!(state.remote.is_unnamed(state.source_generation), private);
         assert_eq!(names_nothing(&state), private);
+    }
+}
+
+#[test]
+fn only_a_public_queue_resumes_the_next_track_after_a_private_session() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let next = folder.item(2);
+        run.state.borrow_mut().history.record_source_with_title(
+            &next,
+            60.0,
+            120.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        run.session(true);
+        if !private {
+            run.session(false);
+        }
+        assert!(play_list(&run.state, vec![folder.item(1), next.clone()]));
+        run.until_loaded();
+        run.session(false);
+        assert_eq!(run.state.borrow().playlist.is_private(), private);
+        assert!(advance_playlist_on_eof(&run.state));
+        let state = run.state.borrow();
+        assert_eq!(current_history_source(&state), Some(next));
+        assert_eq!(
+            state.pending_resume.map(|p| p.target.seconds),
+            (!private).then_some(60.0)
+        );
     }
 }
 

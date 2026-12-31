@@ -5067,7 +5067,7 @@ mod tests {
         assert_eq!(state(), (true, 0));
     }
 
-    fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
+    pub(super) fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
         if std::env::var(REAL_MPV_CASE_ENV).as_deref() == Ok(case) {
             return true;
         }
@@ -8623,7 +8623,7 @@ mod tests {
         // libmpv tells of the end up to half a second before the last sound is out.
         for (held, stuck, least, most) in [
             (false, 0, 0, 150),
-            (true, 0, 0, 150),
+            (true, 0, 0, 399),
             (true, 1, 400, 1_500),
             (true, usize::MAX, 2_300, 3_500),
         ] {

@@ -1145,6 +1145,38 @@ fn collections_reveal_only_sets_with_visible_members() {
     assert_eq!(remote.opens(7, 70), Err(404));
 }
 
+/// #1864: a first phone page of collections that none can be checked does not
+/// lose its missing count when the core reads on to the second page by itself.
+#[test]
+fn collections_missing_is_added_up_over_the_pages_one_answer_read() {
+    let mut rows: Vec<Value> = (100..136)
+        .map(|n| {
+            let mut set = row(7, n, &format!("Unchecked {n}"), "BoxSet");
+            set["IsFolder"] = true.into();
+            set
+        })
+        .collect();
+    let mut saga = row(7, 200, "Saga", "BoxSet");
+    saga["IsFolder"] = true.into();
+    rows.push(saga);
+    let mut film = row(1, FILM, "Low Tide", "Movie");
+    film["In"] = hex(200).into();
+    rows.push(film);
+    let mut libraries = films();
+    libraries.push(root(7, "Collections", "boxsets"));
+    let server = Server::start(libraries, rows);
+    for n in 100..136 {
+        server.refused.lock().unwrap().push(hex(n));
+    }
+    let remote = Remote::new(&server, &[], false);
+    let page = remote.player.get(&folder_node(7, 7), &remote.token).json();
+    assert_eq!(titles(&page), ["Saga"], "{page}");
+    assert_eq!(
+        page["missing"], "Could not check 36 collections. Try again.",
+        "{page}"
+    );
+}
+
 /// A collection can also lie in a library itself, and gather films from the others.
 #[test]
 fn a_collection_among_home_videos_leaves_out_a_film_that_nothing_proves() {

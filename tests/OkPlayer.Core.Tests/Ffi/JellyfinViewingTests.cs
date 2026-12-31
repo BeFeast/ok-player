@@ -9,6 +9,7 @@ namespace OkPlayer.Core.Tests.Ffi;
 public sealed class JellyfinViewingTests : IDisposable
 {
     private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const string Library = "00000000000000000000000000000001";
     private const double Length = 7200;
     private const string Stopped = "/Sessions/Playing/Stopped";
     private static readonly byte[] File = new byte[1000];
@@ -54,7 +55,10 @@ public sealed class JellyfinViewingTests : IDisposable
             """),
         $"/UserItems/{Film}/UserData" => HttpAnswer.Json(UserData),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
-        var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
+        var target when target.Contains("Views") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
+        var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
+            $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
             $$"""{"Items":[{"Id":"{{Film}}","Name":"Night","Type":"Movie","RunTimeTicks":72000000000,"UserData":{{UserData}}}]}"""),
         _ => HttpAnswer.Json("", 404),
@@ -294,6 +298,51 @@ public sealed class JellyfinViewingTests : IDisposable
         player.ReachedEnd();
         Assert.Equal(0, (await OpenAsync(player)).Start);
         Assert.Empty((await player.HomeAsync())!.Continuing);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Signing_out_during_sign_in_ends_only_the_late_session(bool signInAgain)
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var server = new LoopbackServer(call =>
+        {
+            if (call.Target == "/Users/AuthenticateByName" && arrived.TrySetResult())
+            {
+                release.Wait(TimeSpan.FromSeconds(60));
+                return HttpAnswer.Json("""{"User":{"Name":"Bea"},"AccessToken":"late-token"}""");
+            }
+            return Answer(call);
+        });
+        using var player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => false, _ => { });
+        var first = player.SignInAsync(server.Address, "Bea", "p", remember: false);
+        try
+        {
+            await arrived.Task.WaitAsync(Limit);
+            await player.SignOutAsync().WaitAsync(Limit);
+            if (signInAgain)
+                await player.SignInAsync(server.Address, "Ada", "p", remember: false).WaitAsync(Limit);
+            Assert.False(first.IsCompleted);
+            Assert.DoesNotContain(server.Calls, call => call.Target == "/Sessions/Logout");
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Limit));
+        await player.Retiring.WaitAsync(Limit);
+        var logout = Assert.Single(server.Calls, call => call.Target == "/Sessions/Logout");
+        Assert.Equal("POST", logout.Method);
+        Assert.Contains("Token=\"late-token\"", logout.Authorization);
+        Assert.Equal(signInAgain ? "Ada" : null, player.User);
+        if (signInAgain)
+        {
+            await player.RefreshAsync().WaitAsync(Limit);
+            Assert.Contains("Token=\"private-token\"", server.Calls.Last().Authorization);
+        }
     }
 
     [Fact]

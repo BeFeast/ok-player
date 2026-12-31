@@ -436,14 +436,48 @@ extension VerifyRun {
     private func captureHistory(_ name: String) async throws {
         let history = app.history
         let onPage = history.showsInlineHistory
+        var posterTimeout: [String: Any]?
         if name == "shelf" || name == "history" {
-            let first = history.welcome.entries.first?.id ?? ""
+            let newest = history.welcome.entries.first
+            let first = newest?.id ?? ""
+            let key = "poster:\(first)"
+            func hasPosterBounds() -> Bool {
+                (onPage ? history.pageBounds : history.shelfBounds)[key] != nil
+            }
             do {
                 try await wait("actual decoded frame is laid out for the newest record") {
-                    (onPage ? history.pageBounds : history.shelfBounds)["poster:\(first)"] != nil
+                    hasPosterBounds()
                 }
             } catch {
                 failures.append(onPage ? "history_page:poster" : "welcome_resume_shelf:poster")
+                var diagnostic: [String: Any] = ["bounds_at_timeout": hasPosterBounds()]
+                // The cache shows whether a decoded frame is available on disk. SwiftUI's
+                // private loaded state is not observable here without changing the view.
+                if let newest, newest.source.kind == .local,
+                   let fingerprint = HistoryPosters.fingerprint(newest.source.location) {
+                    diagnostic["decoded_frame_cached_at_timeout"] = posterCacheFiles().contains(fingerprint + ".png")
+                }
+                if let window = app.window {
+                    let size = window.frame.size
+                    let image = await captureCompositor(width: Int((size.width * 2).rounded()),
+                                                        height: Int((size.height * 2).rounded()), window: window)
+                    if let image {
+                        let screenshot = "\(name)-poster-timeout-pre-layout"
+                        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                        if SmokeSnapshots.write(png, in: options.output.path, as: screenshot) {
+                            diagnostic["pre_layout_png"] = screenshot + ".png"
+                        }
+                    }
+                }
+                // WindowServer capture suspends, so a preference can arrive before forced layout.
+                diagnostic["bounds_before_layout"] = hasPosterBounds()
+                app.window?.contentView?.layoutSubtreeIfNeeded()
+                diagnostic["bounds_after_layout"] = hasPosterBounds()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+                diagnostic["bounds_after_main_actor_turn"] = hasPosterBounds()
+                posterTimeout = diagnostic
             }
             let dark = history.welcome.entries.first(where: { $0.title == "Dark fallback" })?.id ?? ""
             let bounds = onPage ? history.pageBounds : history.shelfBounds
@@ -470,7 +504,7 @@ extension VerifyRun {
         try png.write(to: options.output.appendingPathComponent(file))
         let bounds = onPage ? history.pageBounds : history.shelfBounds
         let entries = onPage ? historyRows : Array(history.welcome.visible)
-        observations.append([
+        var observation: [String: Any] = [
             "name": name, "png": file, "capture": "app_composite_2x", "render_scale": 2,
             "surface": onPage ? "history" : "continue-watching", "window_points": dimensions(root.bounds),
             "geometry": bounds.filter { !$0.key.contains(":") }.mapValues { dimensions($0.frame) },
@@ -478,7 +512,9 @@ extension VerifyRun {
                 "title": entry.title, "state": entry.state.rawValue, "progress": entry.progress,
                 "available": entry.isAvailable, "poster": bounds["poster:\(entry.id)"] != nil,
             ] as [String: Any] },
-        ])
+        ]
+        observation["poster_timeout"] = posterTimeout
+        observations.append(observation)
     }
 
     // MARK: M12 Privacy, Retention, Trash & Clear

@@ -585,8 +585,7 @@ fn an_imported_youtube_caption_keeps_its_name_and_leaves_the_offers() {
 }
 
 impl Player {
-    fn delayed_subtitle(&self) -> fs::File {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn subtitle_pipe(&self) -> PathBuf {
         let file = self.root.path().join("slow.srt");
         assert!(
             Command::new("mkfifo")
@@ -595,7 +594,17 @@ impl Player {
                 .unwrap()
                 .success()
         );
+        file
+    }
+
+    fn delayed_subtitle(&self) -> fs::File {
+        let file = self.subtitle_pipe();
         assert!(load_subtitle_path(&self.state, file.clone()));
+        Self::subtitle_writer(file)
+    }
+
+    fn subtitle_writer(file: PathBuf) -> fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(writer) = fs::OpenOptions::new()
@@ -653,6 +662,79 @@ fn delayed_subtitle_cannot_replace_a_track_or_off() {
         assert_eq!(player.shown().first, choice);
         assert_eq!(player.in_history(0).1, choice);
     }
+}
+
+#[test]
+fn only_the_last_subtitle_choice_returns_with_a_local_film() {
+    for off in [false, true] {
+        let player = Player::new();
+        player.queue(&[0, 1]);
+        let file = player.root.path().join("mine.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+        assert!(load_subtitle_path(&player.state, file));
+        if off {
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+        }
+        // No command reply has reached the window, even for the initial read.
+        let song = vec![player.song.clone()];
+        assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+        player.has_loaded(&player.song);
+        assert_eq!(player.number_of("mine.srt"), None);
+        assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+        player.has_loaded(&player.films[0]);
+        if off {
+            assert_eq!(player.shown().first, None);
+        } else {
+            player.wait_for_imports(1);
+            let chosen = player
+                .number_of("mine.srt")
+                .expect("the added file is back");
+            assert_eq!(player.shown().first, Some(chosen));
+        }
+        player.next(1);
+        assert_eq!(player.number_of("mine.srt"), None);
+    }
+}
+
+#[test]
+fn a_second_file_chosen_during_a_slow_read_returns_with_the_film() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let second = player.root.path().join("second.srt");
+    fs::write(&second, "1\n00:00:00,000 --> 00:00:50,000\nSecond\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, second));
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    drop(writer);
+    player.has_loaded(&player.song);
+    assert_eq!(player.number_of("second.srt"), None);
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    player.has_loaded(&player.films[0]);
+    player.wait_for_imports(1);
+    let selected = player.number_of("second.srt").unwrap();
+    assert_eq!(player.shown().first, Some(selected));
+}
+
+#[test]
+fn a_slow_subtitle_on_return_leaves_the_window_free_to_turn_it_off() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.add("slow.srt");
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    player.has_loaded(&player.song);
+    fs::remove_file(file).unwrap();
+    let pipe = player.subtitle_pipe();
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    player.has_loaded(&player.films[0]);
+
+    // The film has loaded and the window accepts Off while the engine still waits for bytes.
+    let writer = Player::subtitle_writer(pipe);
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+    player.finish_subtitles(writer, 1);
+    assert!(player.number_of("slow.srt").is_some());
+    assert_eq!(player.shown().first, None);
 }
 
 #[test]

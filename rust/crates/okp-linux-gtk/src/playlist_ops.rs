@@ -511,8 +511,8 @@ pub(crate) fn load_saved_copy(
     keeps_queue: bool,
 ) -> bool {
     let url = &split.url;
-    // The copy is of the track that the player takes by itself.
-    if crate::av1_choice::wanted(&state.borrow(), url) {
+    // The copy is of the track that yt-dlp takes by itself.
+    if crate::av1_choice::saved_for_open(&state.borrow(), url) == Some(true) {
         return false;
     }
     let cached = {
@@ -531,7 +531,7 @@ pub(crate) fn load_saved_copy(
     };
 
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, false);
     let path = cached.path.clone();
     let replay_title = {
         let state = state.borrow();
@@ -646,13 +646,14 @@ pub(crate) fn prepare_history_open(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
 ) -> Option<f64> {
-    prepare_history_open_at(state, source, None)
+    prepare_history_open_at(state, source, None, false)
 }
 
 fn prepare_history_open_at(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
     url_start: Option<f64>,
+    private: bool,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
     crate::file_choices::settle_server_film(&mut state);
@@ -663,8 +664,13 @@ fn prepare_history_open_at(
         .and_then(|directives| directives.resume_seconds)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(url_start);
+    // The caller already used queue_is_private for a queue step. A new
+    // public open can still have the previous private queue in front.
     let resume_enabled = state.settings.resume_enabled();
-    state.history.prepare(source, start, resume_enabled)
+    state
+        .history
+        .prepare(source, start, resume_enabled)
+        .filter(|_| !private && !state.private_session && !state.opening_from_private)
 }
 
 /// The engine refused `source`: the history follows nothing now.
@@ -1133,7 +1139,7 @@ fn load_media_path_source(
         return false;
     }
     let source = PlaylistItem::Local(path.clone());
-    let start = prepare_history_open(state, &source);
+    let start = prepare_history_open_at(state, &source, None, private);
     let lane_start = state.borrow_mut().lane_start.take();
 
     let result = {
@@ -1299,7 +1305,7 @@ fn load_media_url_source(
         return false;
     }
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, private);
     let lane_start = state.borrow_mut().lane_start.take();
     if okp_core::jellyfin::is_direct_play(url)
         && okp_core::jellyfin::direct_play_title(url).is_none()
@@ -1992,7 +1998,8 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
 pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    let enabled = state.settings.replay_cache_enabled() && !crate::av1_choice::wanted(&state, &url);
+    let enabled =
+        state.settings.replay_cache_enabled() && !crate::av1_choice::is_chosen(&state, &url);
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);
@@ -3866,10 +3873,17 @@ pub(crate) fn load_subtitle_import(
         return true;
     }
 
-    submit_subtitle(&mut state.borrow_mut(), path, true)
+    submit_subtitle(&mut state.borrow_mut(), path, true, Import::New)
+}
+
+#[derive(Clone, Copy)]
+enum Import {
+    New,
+    Restore,
 }
 
 pub(crate) struct PendingSubtitleCommand {
+    import: Import,
     id: u64,
     path: PathBuf,
     title: String,
@@ -3879,6 +3893,20 @@ pub(crate) struct PendingSubtitleCommand {
     select: bool,
     selecting: bool,
     submitted: Option<Instant>,
+}
+
+impl PendingSubtitleCommand {
+    fn is_private(&self, state: &PlayerState) -> bool {
+        self.private || self.private_switches != state.private_switches
+    }
+}
+
+/// Only the latest choice can still turn a subtitle on. An older read may finish after it.
+pub(crate) fn pending_subtitle_choice(state: &PlayerState) -> Option<(&Path, bool)> {
+    let pending = state.subtitle_commands.back()?;
+    pending
+        .select
+        .then(|| (pending.path.as_path(), pending.is_private(state)))
 }
 
 /// A later track, Off or another file wins even when the disk has not answered yet.
@@ -3891,7 +3919,32 @@ pub(crate) fn supersede_subtitle_import(state: &mut PlayerState) {
     }
 }
 
-fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool {
+/// Restore the menu without reading any files on the window thread. Submit the selected
+/// file last, so a later choice (including Off) can still supersede it while the disk waits.
+pub(crate) fn restore_subtitles(
+    state: &mut PlayerState,
+    files: Vec<PathBuf>,
+    first: Option<PathBuf>,
+) {
+    if !state.subtitle_commands.is_empty() {
+        return;
+    }
+    for file in files {
+        if Some(&file) != first.as_ref() {
+            submit_subtitle(state, file, false, Import::Restore);
+        }
+    }
+    if let Some(file) = first {
+        let select = state.pending_subtitles.is_empty()
+            && state
+                .pending_launch_tracks
+                .as_ref()
+                .is_none_or(|tracks| tracks.subtitle.is_none());
+        submit_subtitle(state, file, select, Import::Restore);
+    }
+}
+
+fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import: Import) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // Screenshots and poster captures have their own ranges of libmpv command IDs.
@@ -3926,6 +3979,7 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool
         state.choices.youtube_captions_mut().forget();
     }
     state.subtitle_commands.push_back(PendingSubtitleCommand {
+        import,
         id,
         path,
         title,
@@ -4028,8 +4082,16 @@ pub(crate) fn complete_subtitle_import(
     }
     let pending = state.subtitle_commands.remove(index)?;
     if success {
-        let private = pending.private || pending.private_switches != state.private_switches;
-        crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
+        match pending.import {
+            Import::New => {
+                let private = pending.is_private(state);
+                crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
+            }
+            Import::Restore if pending.select => {
+                crate::file_choices::subtitle_restored(state, &pending.path);
+            }
+            Import::Restore => {}
+        }
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");
     }
@@ -4060,7 +4122,7 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
     }
     let select = !std::mem::take(&mut state.pending_subtitles_overruled);
     for path in std::mem::take(&mut state.pending_subtitles) {
-        submit_subtitle(&mut state, path, select);
+        submit_subtitle(&mut state, path, select, Import::New);
     }
 }
 
@@ -4112,6 +4174,29 @@ mod queue_tests {
             history,
             ..PlayerState::default()
         }))
+    }
+
+    #[test]
+    fn the_choice_waiting_for_submission_is_already_the_one_to_park() {
+        let mut state = PlayerState::default();
+        let file = Path::new("second.srt");
+        state.subtitle_commands.push_back(PendingSubtitleCommand {
+            import: Import::New,
+            id: 2,
+            path: file.to_owned(),
+            title: String::new(),
+            language: String::new(),
+            private: false,
+            private_switches: state.private_switches,
+            select: true,
+            selecting: false,
+            submitted: None,
+        });
+        assert_eq!(pending_subtitle_choice(&state), Some((file, false)));
+        state.private_switches += 1;
+        assert_eq!(pending_subtitle_choice(&state), Some((file, true)));
+        supersede_subtitle_import(&mut state);
+        assert_eq!(pending_subtitle_choice(&state), None);
     }
 
     #[test]

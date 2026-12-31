@@ -396,6 +396,8 @@ struct PlayerState {
     kept_notice: Option<&'static str>,
     /// A double click took its Play back: see [`playback::take_play_back`].
     play_taken_back: Option<playback::PlayTakenBack>,
+    /// The viewer pressed Play on this `source_generation` before it finished loading.
+    played_while_loading: Option<u64>,
     source_generation: u64,
     /// libmpv `playlist_entry_id` of the current open source, used to reject
     /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
@@ -455,6 +457,10 @@ struct PlayerState {
     choices: file_choices::ViewerChoices,
     /// Whether the open YouTube video can play in AV1, and does.
     av1: av1_choice::Av1Choice,
+    /// Whether YouTube videos play in AV1 by themselves. None: ask the graphics card.
+    av1_by_itself: Option<bool>,
+    /// The videos whose AV1 did not open, until the player closes.
+    av1_refused: HashSet<String>,
     /// The same for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.

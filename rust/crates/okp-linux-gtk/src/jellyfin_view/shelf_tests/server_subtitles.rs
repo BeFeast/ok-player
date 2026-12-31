@@ -87,6 +87,44 @@ fn song_and_back(player: &Player) {
     film_has_loaded(player);
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_added_to_a_jellyfin_film_just_before_a_song_returns_with_the_film() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One"), film(OTHER, "Two")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM, OTHER]);
+        film_has_loaded(&player);
+        let file = folder.path().join("mine.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            file.clone()
+        ));
+        // No reply is delivered to the window before the song takes over.
+        player.play_song("song.wav");
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+        player.return_to_film();
+        player.settle();
+        film_has_loaded(&player);
+        let toast = crate::StatusToast::new();
+        after_polls(&player, "the added file is on", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::track_popovers::read_tracks(&player.state)
+                .iter()
+                .any(|track| {
+                    track.selected
+                        && track.external_filename.as_deref().map(Path::new) == Some(file.as_path())
+                })
+        });
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+    });
+}
+
 fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
     on_gtk_thread(move || {
         let films = vec![with_files(FILM, &[HEBREW, RUSSIAN])];

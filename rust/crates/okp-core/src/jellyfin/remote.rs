@@ -62,12 +62,14 @@ pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
     pub(crate) missing: Option<&'static str>,
     answers: Weak<()>,
+    server: Weak<Server>,
 }
 
 impl RemoteShows {
     /// Whether nothing was hidden or refused since they were found. Never waits.
     pub(crate) fn may_be_shown(&self) -> bool {
-        self.answers.strong_count() > 0
+        let server = self.server.upgrade();
+        self.answers.strong_count() > 0 && server.is_some_and(|server| !server.stopped())
     }
 }
 
@@ -77,10 +79,22 @@ pub(crate) struct RemoteLibraries {
     pub(crate) others: Vec<Value>,
 }
 
+/// What a phone or a window is told of the sets that could not be checked.
+pub(crate) fn collections_missing(count: usize) -> String {
+    if count == 1 {
+        "Could not check 1 collection. Try again.".to_owned()
+    } else {
+        format!("Could not check {count} collections. Try again.")
+    }
+}
+
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
     pub(crate) missing: Option<String>,
+    /// How many sets were left out of this page, so a phone answer that read
+    /// on to another page can add them up instead of dropping the first.
+    pub(crate) missing_count: usize,
 }
 
 impl Jellyfin {
@@ -97,6 +111,7 @@ impl Jellyfin {
                     rows: Vec::new(),
                     next: None,
                     missing: None,
+                    missing_count: 0,
                 });
             }
             // A row over the main films and the shows. Films of other libraries
@@ -238,10 +253,14 @@ impl Jellyfin {
         })?;
         // Only now: a refusal of this question has had its say in `missing`.
         let answers = Arc::downgrade(&self.remote.answers);
+        let Session::Ready(server) = &self.session else {
+            return Err(RemoteFailure::SignedOut);
+        };
         Ok(RemoteShows {
             found,
             missing,
             answers,
+            server: Arc::downgrade(server),
         })
     }
 
@@ -330,6 +349,7 @@ impl Jellyfin {
             Ok(RemotePage {
                 rows: entries,
                 missing,
+                missing_count: reply["missingCount"].as_u64().unwrap_or(0) as usize,
                 next: reply["nextOffset"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok()),
@@ -432,6 +452,7 @@ impl Jellyfin {
             rows,
             next,
             missing: None,
+            missing_count: 0,
         })
     }
 
@@ -511,6 +532,9 @@ impl Jellyfin {
         let Session::Ready(server) = &self.session else {
             return Err(RemoteFailure::SignedOut);
         };
+        if server.stopped() {
+            return Err(RemoteFailure::SignedOut); // `logout` has not had its turn
+        }
         // Before the player's own policy check nothing may be listed.
         match self.scope {
             Scope::Configured => {}
@@ -525,6 +549,10 @@ impl Jellyfin {
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
         self.remote.untold.extend(closed);
+        if server.stopped() {
+            // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
+            return Err(RemoteFailure::SignedOut);
+        }
         if matches!(&result, Err(error) if error.expired()) {
             // As in `request`: the window learns of it from its next request.
             self.clear_playback();

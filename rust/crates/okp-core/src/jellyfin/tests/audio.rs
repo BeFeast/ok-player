@@ -76,3 +76,25 @@ fn mismatched_translation_responses_cannot_replace_playing_video() {
         calls.join().unwrap();
     }
 }
+
+/// The server answers for the sound when the viewer has just signed out (#1875).
+#[test]
+fn a_translation_that_comes_after_the_sign_out_does_not_open() {
+    for leaves in [false, true] {
+        let mut data = replies();
+        data.push((206, vec![1], AUDIO_PROBE));
+        let left = std::sync::Arc::new(std::sync::OnceLock::<SignOut>::new());
+        let leave = left.clone();
+        let (address, calls) = serve_with_hook(data, move |request| {
+            if let Some(leave) = leave.get().filter(|_| request.line.contains("/Audio/")) {
+                leave.now();
+            }
+        });
+        let (client, _video, track) = play(&address);
+        if leaves {
+            assert!(left.set(client.sign_out()).is_ok());
+        }
+        assert_eq!(DirectStream::open(&track.uri).is_some(), !leaves);
+        calls.join().unwrap();
+    }
+}

@@ -326,7 +326,27 @@ fn the_next_file_starts_with_its_own_tracks_and_delay_and_no_ended_flash() {
         store.statuses
     );
     assert!(store.errors.is_empty(), "{:?}", store.errors);
-    assert_eq!(store.state, session.snapshot(), "events and query agree");
+    assert!(
+        wait_for(|| {
+            store.drain(&session);
+            !store.state.seeking
+        }),
+        "the seek to the start never ended: {:?}",
+        store.state
+    );
+    // A query asks the engine anew, and what it finds is an event as well. So the query comes first, and
+    // the events up to it say the same.
+    let mut asked = SessionSnapshot::default();
+    let agree = wait_for(|| {
+        asked = session.snapshot();
+        store.drain(&session);
+        store.state == asked
+    });
+    assert!(
+        agree,
+        "events and query agree: {:?}, {asked:?}",
+        store.state
+    );
     drop(session);
     root.close().expect("fixture directory is removed");
 }

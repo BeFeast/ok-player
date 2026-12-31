@@ -33,7 +33,6 @@ public sealed partial class JellyfinService(
         public readonly SerialWorker Places = new("Jellyfin places");
         public readonly SerialWorker Requests = new("Jellyfin requests");
         public string? User;
-        public bool SignedIn;  // the server knows this session
         public bool Private;   // the policy the core applies now
         public bool Saved;     // the sign-in on disk is this one
         public readonly HashSet<string> Streams = []; // the locations this account was given
@@ -280,10 +279,11 @@ public sealed partial class JellyfinService(
             throw Unavailable(e);
         }
         _session = session;
+        bool signedIn = false;
         try
         {
             var reply = await SendAsync(session, request);
-            session.SignedIn = true;
+            signedIn = true;
             session.User = Decode(reply, JellyfinContract.Default.JellyfinUserReply).User;
             await ApplyPolicyAsync(session);
             log(saved ? "jellyfin: saved sign-in restored" : "jellyfin: signed in");
@@ -293,7 +293,7 @@ public sealed partial class JellyfinService(
         {
             log($"jellyfin: sign-in failed ({(e as JellyfinException)?.Kind.ToString() ?? e.GetType().Name})");
             if (_session == session)
-                Close(logout: !saved);
+                Close(logout: signedIn && !saved);
             throw;
         }
     }
@@ -581,7 +581,8 @@ public sealed partial class JellyfinService(
             {
                 try
                 {
-                    if (logout && session.SignedIn) // it may have been signing in until now
+                    // A sign-in can succeed after the UI has left. Only this client's core knows whether it has a token.
+                    if (logout)
                         session.Transport.Request(request);
                 }
                 catch (Exception e)

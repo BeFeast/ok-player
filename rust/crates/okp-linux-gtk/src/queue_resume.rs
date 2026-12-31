@@ -1130,18 +1130,35 @@ pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     open_again(state, url, true)
 }
 
+/// A title whose address came during a private session waits on its `Waits::Ready` card.
+/// One that played and broke off keeps its failure card until the viewer presses Play or Retry.
+pub(crate) fn open_answered(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    let ready = {
+        let state = state.borrow();
+        state.media_load_state == network_media::MediaLoadState::Failed
+            && state
+                .last_load_diagnostic
+                .as_ref()
+                .is_some_and(|card| card.message == Waits::Ready.text())
+    };
+    ready && open_again(state, url, false)
+}
+
 /// The saved copy of `url` failed. A restored video goes on from the network with its queue.
 /// The viewer chose nothing, so a video removed from History stays removed.
 pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     open_again(state, url, false)
 }
 
+/// History waits for a Playing report. Play can precede a load failure,
+/// and must survive both Retry and setting the film aside under a song.
+pub(crate) fn restored_wants_play(state: &PlayerState) -> bool {
+    let requested = state.played_while_loading == Some(state.source_generation);
+    (!state.history.awaiting_play() || requested) && !state.history.is_held()
+}
+
 fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
-    // It played before it broke off, and the viewer asks for it again.
-    let plays = chosen && {
-        let state = state.borrow();
-        !state.history.awaiting_play() && !state.history.is_held()
-    };
+    let plays = chosen && restored_wants_play(&state.borrow());
     if open_page_in_front(state, None, chosen) {
         return true;
     }

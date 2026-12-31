@@ -171,6 +171,11 @@ class Fixture(BaseHTTPRequestHandler):
                 "Name": "Movies", "Id": FOLDER, "Type": "CollectionFolder",
                 "CollectionType": "movies",
             }]})
+        elif uri.path == f"/Items/{MOVIE}/Ancestors":
+            self.reply([{
+                "Name": "Movies", "Id": FOLDER, "Type": "CollectionFolder",
+                "CollectionType": "movies",
+            }])
         elif uri.path == "/UserItems/Resume":
             self.reply({"Items": [], "TotalRecordCount": 0})
         elif uri.path == "/Items":
