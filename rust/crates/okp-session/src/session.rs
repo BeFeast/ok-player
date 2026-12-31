@@ -11186,6 +11186,7 @@ impl State {
             match local_handoff::finish_pending_handoff_subtitles(
                 engine,
                 observation,
+                &self.handoff_files,
                 &mut self.pending_handoff_subtitles,
                 &mut self.tracks,
             ) {

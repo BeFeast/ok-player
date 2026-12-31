@@ -1139,6 +1139,72 @@ fn a_delay_that_is_moved_during_a_handoff_is_not_put_back() {
     assert_eq!(delays.last(), Some(&delay(1.25)));
 }
 
+/// The files of the handoff are there while the engine has not answered for one that the viewer added. The
+/// handoff waits for that answer: after a refusal it still gives back what was on.
+#[test]
+fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    let dir = unique_temp_dir("okp-session-late-refusal");
+    let path = dir.path().join("extra.srt");
+    fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = |with_file: bool| {
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, false),
+            mpv_sub(2, "he", "subrip", false, None, true),
+        ];
+        if with_file {
+            tracks.push(mpv_sub(3, "und", "subrip", true, path.to_str(), false));
+        }
+        tracks
+    };
+    load_file(&session, &handle, "/media/test.mkv", tracks(false));
+    lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+        expected_external_paths: vec![path.to_string_lossy().into_owned()],
+        subtitle_intent: SelectedTrackIntent::Match(TrackDescriptor {
+            id: 1,
+            external: false,
+            external_filename: None,
+            default: false,
+            title: None,
+            lang: Some("en".to_owned()),
+            codec: None,
+        }),
+        secondary_subtitle_intent: SelectedTrackIntent::Off,
+        subtitle_delay: 0.0,
+        strict: false,
+        deadline: Instant::now() + Duration::from_secs(30),
+    });
+    let ids = ["/media/one.srt", "/media/two.srt"].map(|path| {
+        let path = path.to_owned();
+        let reply = session.dispatch(&Command::AddSubtitle { path });
+        let DispatchResult::Accepted { request_id } = reply else {
+            panic!("{reply:?}");
+        };
+        request_id
+    });
+    let refused = |request_id| MpvEvent::CommandReply {
+        request_id,
+        error: -12,
+    };
+    handle.publish(|obs| obs.tracks = tracks(true), vec![refused(ids[0])]);
+    handle.publish(|obs| obs.playback.volume = 42.0, vec![]);
+    assert!(wait_for(|| session.snapshot().volume == 42.0));
+    let waits = || {
+        lock(&session.shared.state)
+            .pending_handoff_subtitles
+            .is_some()
+    };
+    assert!(waits(), "one file has no answer yet");
+    handle.publish(|_| {}, vec![refused(ids[1])]);
+    assert!(wait_for(|| !waits()));
+    let mut choices = handle.forwarded();
+    choices.retain(|it| *it == primary_command(Some(1)));
+    assert_eq!(choices.len(), 1, "{:?}", handle.forwarded());
+}
+
 /// The same with a choice: the subtitle from before the handoff does not come on again over it.
 #[test]
 fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {

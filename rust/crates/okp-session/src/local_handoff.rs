@@ -242,6 +242,11 @@ impl AddedFiles {
         });
     }
 
+    /// The engine can still refuse a file, and then what was on before it is to come back.
+    pub(crate) fn can_give_back(&self) -> bool {
+        self.0.iter().any(|it| it.before.is_some())
+    }
+
     /// The viewer has chosen something else. No answer changes that any more.
     pub(crate) fn chosen(&mut self) {
         for file in &mut self.0 {
@@ -261,6 +266,10 @@ impl AddedFiles {
         };
         let file = self.0.remove(at);
         if !refused {
+            // It is on, and no refusal of one that was added before it turns that back.
+            for file in &mut self.0[..at] {
+                file.before = None;
+            }
             return;
         }
         let (intent, known) = commit.unzip();
@@ -882,10 +891,12 @@ pub(crate) fn restore_after_handoff_loaded(
 }
 
 /// Complete deferred primary/secondary subtitle selection once asynchronous
-/// `sub-add` entries appear in `observation.tracks` (or timeout).
+/// `sub-add` entries appear in `observation.tracks` and the engine has answered for the files that the
+/// viewer added meanwhile (or timeout).
 pub(crate) fn finish_pending_handoff_subtitles(
     engine: &dyn Engine,
     observation: &Observation,
+    added: &AddedFiles,
     pending: &mut Option<PendingHandoffSubtitles>,
     tracks: &mut TrackState,
 ) -> Result<bool, String> {
@@ -899,7 +910,7 @@ pub(crate) fn finish_pending_handoff_subtitles(
                 && t.external_filename.as_deref() == Some(path.as_str())
         })
     });
-    if !all_present && Instant::now() < state.deadline {
+    if (!all_present || added.can_give_back()) && Instant::now() < state.deadline {
         return Ok(false);
     }
     let state = pending.take().expect("checked above");
@@ -1157,6 +1168,18 @@ mod tests {
         files.answered(2, true, Some(&mut waits), Some((&mut kept, &mut known)));
         assert_eq!(kept, first);
         assert_eq!(known, ["/one.srt"]);
+        // The second one is there before the first is refused: the second stays on.
+        let mut files = AddedFiles::default();
+        let (mut waits, mut kept, mut known) = (SelectedTrackIntent::Off, first, Vec::new());
+        for (id, path) in [(1, "/one.srt"), (2, "/two.srt")] {
+            files.adds(path, id, Some(&mut waits), Some((&mut kept, &mut known)));
+        }
+        let second = kept.clone();
+        files.answered(2, false, Some(&mut waits), Some((&mut kept, &mut known)));
+        assert!(!files.can_give_back());
+        files.answered(1, true, Some(&mut waits), Some((&mut kept, &mut known)));
+        assert_eq!((waits, kept), (SelectedTrackIntent::Auto, second));
+        assert_eq!(known, ["/two.srt"]);
     }
 
     #[test]
