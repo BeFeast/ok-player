@@ -3011,6 +3011,19 @@ mod tests {
         assert!(asking.wants_again(16) && !asking.wants_again(15));
     }
 
+    /// An MP4 film whose edit list moves the picture by 5 ms, with a key frame every 5 s.
+    fn moved_keys() -> Vec<f64> {
+        let later = (1..40).map(|at| f64::from(at) * 5.0 + 0.005);
+        std::iter::once(0.0).chain(later).collect()
+    }
+
+    /// The part with 180.5 s is number 36, and the player reads the one before it too.
+    #[test]
+    fn a_film_whose_first_part_is_a_little_longer_asks_for_no_part_too_many() {
+        let film = Copying::start(moved_keys(), 180.5, 99, Duration::ZERO);
+        assert_eq!(film.asked(), ["35"]);
+    }
+
     /// No copy runs yet that the first part would have to wait for.
     #[test]
     fn a_film_that_goes_on_from_its_middle_is_copied_once() {

@@ -111,7 +111,9 @@ impl Parts {
                 continue;
             } else if line.starts_with("#EXT-X-TARGETDURATION:") {
                 let longest = (0..self.starts.len()).map(|part| self.length(part));
-                let longest = longest.fold(1.0, f64::max).ceil();
+                // To the nearest second, as RFC 8216 compares them. The player goes back by this
+                // much, so a second too many costs a part that nobody sees.
+                let longest = longest.fold(1.0, f64::max).round();
                 head.push_str(&format!("#EXT-X-TARGETDURATION:{longest}\n"));
             } else if line.starts_with('#') {
                 head.push_str(line);
@@ -226,6 +228,23 @@ mod tests {
         ), "{list}");
         assert_eq!(list.matches("#EXTINF:").count(), 4);
         assert!(parts.list("#EXTM3U\n#EXT-X-ENDLIST\n").is_none());
+    }
+
+    #[test]
+    fn the_longest_part_is_told_to_the_nearest_second() {
+        for (second, seconds, told) in [
+            (5.005, 10.005, 5),
+            (5.4, 10.4, 5),
+            (5.5, 10.5, 6),
+            (0.4 + 5.0, 11.0, 6),
+        ] {
+            let list = Parts::of(vec![0.0, second], seconds)
+                .unwrap()
+                .list(SERVER)
+                .unwrap();
+            let line = format!("#EXT-X-TARGETDURATION:{told}\n");
+            assert!(list.contains(&line), "{second} of {seconds}: {list}");
+        }
     }
 
     #[test]
