@@ -135,7 +135,7 @@ pub struct Session {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     commands: Mutex<CommandRegistry>,
-    settings: Mutex<Option<SettingsStore>>,
+    settings: Arc<Mutex<Option<SettingsStore>>>,
     decoder_policy: DecoderPolicy,
     advanced_config: Mutex<AdvancedConfig>,
 }
@@ -1098,16 +1098,18 @@ impl Session {
         // Publish the engine's initial state (volume, speed) without waiting for
         // the first engine change.
         shared.signal.notify();
+        let settings = Arc::new(Mutex::new(settings));
         let thread_shared = Arc::clone(&shared);
+        let thread_settings = Arc::clone(&settings);
         let thread = thread::Builder::new()
             .name("okp-session-events".to_owned())
-            .spawn(move || event_loop(&thread_shared))
+            .spawn(move || event_loop(&thread_shared, &thread_settings))
             .expect("spawning the session event thread must succeed");
         Self {
             shared,
             thread: Some(thread),
             commands: Mutex::new(CommandRegistry::default()),
-            settings: Mutex::new(settings),
+            settings,
             decoder_policy: DecoderPolicy::default(),
             advanced_config: Mutex::new(AdvancedConfig::default()),
         }
@@ -1762,14 +1764,7 @@ impl Session {
         };
         let last = state.hand_picked.take_unsaved();
         drop(state);
-        if let Some(last) = last {
-            let patch = SubtitleSettingsPatch {
-                last_choice: Some(last),
-                ..SubtitleSettingsPatch::default()
-            };
-            // It holds until the player quits, also when it cannot be written.
-            let _ = subtitles::save_subtitle_settings(lock(&self.settings).as_mut(), patch);
-        }
+        save_last_choice(&self.settings, last);
         self.shared.signal.notify();
         result
     }
@@ -3345,7 +3340,19 @@ impl Drop for Session {
 /// How long the process waits for a cancelled karaoke job to tell its service.
 const KARAOKE_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
-fn event_loop(shared: &Arc<Shared>) {
+/// After a choice of subtitles. Not while the state is locked: this writes to the disk.
+fn save_last_choice(settings: &Mutex<Option<SettingsStore>>, last: Option<String>) {
+    if last.is_some() {
+        let patch = SubtitleSettingsPatch {
+            last_choice: last,
+            ..SubtitleSettingsPatch::default()
+        };
+        // It holds until the player quits, also when it cannot be written.
+        let _ = subtitles::save_subtitle_settings(lock(settings).as_mut(), patch);
+    }
+}
+
+fn event_loop(shared: &Arc<Shared>, settings: &Mutex<Option<SettingsStore>>) {
     let mut deadline = None;
     loop {
         shared.signal.wait(deadline);
@@ -3355,15 +3362,17 @@ fn event_loop(shared: &Arc<Shared>) {
         // The wakeup slot is held across the call so that `set_wakeup` returning
         // guarantees the replaced wakeup is no longer running.
         let wakeup = lock(&shared.wakeup);
-        let fire = {
+        let (fire, last) = {
             let mut state = lock(&shared.state);
             deadline = state.refresh(&*shared.engine, Instant::now());
             let fire = wakeup.is_some() && state.armed && state.queue.has_pending();
             if fire {
                 state.armed = false;
             }
-            fire
+            (fire, state.hand_picked.take_unsaved())
         };
+        // The text of a caption came, and nobody sent a command for that.
+        save_last_choice(settings, last);
         if fire && let Some(wakeup) = wakeup.as_ref() {
             wakeup();
         }
@@ -9734,6 +9743,7 @@ impl State {
                 self.captions.look_up();
             }
             if let Some(Ok(path)) = self.captions.poll() {
+                let named = okp_core::youtube_captions::named(&path);
                 let path = path.to_string_lossy().into_owned();
                 if let DispatchResult::Rejected { message, .. } =
                     self.forward(engine, &Command::AddSubtitle { path })
@@ -9743,6 +9753,12 @@ impl State {
                         message,
                         request_id: None,
                     });
+                } else if let Some((_, language)) = named
+                    && !self.history.is_private()
+                    && !self.playlist.is_guest()
+                {
+                    // An added file says nothing of its language, but the viewer chose this one by it.
+                    self.hand_picked.chose_language(&language);
                 }
             }
         }

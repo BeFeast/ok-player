@@ -1308,6 +1308,11 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         film_has_loaded(&player);
         shows(&player, Some("rus"));
         pick(&player, None);
+        // Off is the last choice now. This is about what is kept, so Settings count again.
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
         open_on_page(&player, &[OTHER, EPISODE]);
         go_to_next_row(&player);
         film_has_loaded(&player);
@@ -1366,11 +1371,12 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         let folder = tempfile::tempdir().unwrap();
         let player = start_player(&server, folder.path());
         let state = &player.state;
-        let languages = Some("ru,rus");
-        state
-            .borrow_mut()
-            .settings
-            .set_subtitle_default_language(languages);
+        // That ends the last choice too: this is about the queue and what a film has of its own.
+        let only_settings_count = || {
+            let settings = &mut state.borrow_mut().settings;
+            settings.set_subtitle_default_language(Some("ru,rus"));
+        };
+        only_settings_count();
         let shows = |expected: Option<&str>, what: &str| {
             film_has_loaded(&player);
             let both = ["heb".to_owned(), "rus".to_owned()];
@@ -1393,6 +1399,7 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         shows(Some("rus"), "the language of Settings");
         pick(Some("heb"));
 
+        only_settings_count();
         open_on_page(&player, &[FILM, OTHER, EPISODE]);
         shows(Some("rus"), "the language of Settings");
         pick(None);
@@ -1402,6 +1409,7 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         shows(None, "Off is still what the viewer wants of the others");
 
         // Off of a private session goes no further than the queue of that session.
+        only_settings_count();
         open_on_page(&player, &[EPISODE, OTHER, FILM]);
         shows(Some("rus"), "the language of Settings");
         crate::playback::switch_private_session(state);
@@ -1483,13 +1491,13 @@ fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
         crate::playback::adjust_subtitle_delay(&player.state, -0.5);
         player.until("it is moved", || delay(&player) == -0.5);
         on(&player, Some("rus"));
-        // Another film has nothing of it.
-        opens(&player, OTHER, None);
+        // Another film has the language that was chosen last, and nothing else of it.
+        opens(&player, OTHER, Some("rus"));
         assert_eq!(delay(&player), 0.0);
         opens(&player, FILM, Some("rus"));
         player.until("the delay is back", || delay(&player) == -0.5);
 
-        // Off is this film's, and not that of another one that the viewer opens.
+        // Off is this film's too when another language of Settings has ended the last choice.
         pick(&player, None);
         let state = &player.state;
         state

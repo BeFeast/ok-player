@@ -1356,7 +1356,8 @@ fn load_media_url_source(
     }
 
     let result = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
+        state.choices.loads(url);
         load_new_url_source(&state, url, lane_start)
     };
     let entry = match result {

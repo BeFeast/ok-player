@@ -420,6 +420,22 @@ impl HandPickedTracks {
         }
     }
 
+    /// The same for a text in `language` that is no track of the engine yet.
+    pub fn chose_language(&mut self, language: &str) {
+        self.chose(Some(&TrackInfo {
+            id: 0,
+            kind: TrackKind::Subtitle,
+            selected: true,
+            external: true,
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            title: None,
+            lang: Some(language.to_owned()),
+        }));
+    }
+
     /// The last choice for the settings, once after each change. Empty when there is none any more.
     pub fn take_unsaved(&mut self) -> Option<String> {
         let last = self.wish.as_ref().and_then(|wish| wish.last.as_ref());

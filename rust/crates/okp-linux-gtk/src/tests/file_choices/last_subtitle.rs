@@ -184,3 +184,32 @@ fn both_queues_have_the_same_last_choice() {
     player.has_loaded(&films[1]);
     player.has_first(Some(2), "from the other queue");
 }
+
+/// The rule gives a film its first subtitle, but the second one was chosen for that film.
+#[test]
+fn the_second_subtitle_of_a_film_stays_when_the_last_choice_is_the_same_track() {
+    let player = Player::new();
+    let subtitles = [("eng", false), ("rus", false)];
+    let films = ["one", "two"];
+    let films = films.map(|name| {
+        let name = format!("{name}.mkv");
+        film(player.root.path(), &name, "eng", &subtitles)
+    });
+    let last = |language: &str| {
+        let settings = &mut player.state.borrow_mut().settings;
+        settings.set_last_subtitle_choice(language);
+    };
+    last("ru");
+    player.opens(&films[0]);
+    player.has_first(Some(2), "by the rule");
+    let slot = TrackSlot::SecondarySubtitle;
+    assert!(pick_track(&player.state, slot, Some(1)));
+    player.until("both are on", || player.shown().second == Some(1));
+    player.opens(&films[1]);
+    last("en");
+    player.opens(&films[0]);
+    player.until("the second one is on, and is not the first", || {
+        let shown = player.shown();
+        (shown.first, shown.second) == (None, Some(1))
+    });
+}

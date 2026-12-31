@@ -30,6 +30,8 @@ pub(crate) struct ViewerChoices {
     file: OfFile,
     /// The file these are about comes back from under the other lane.
     returns: bool,
+    /// The film of a server that opens next is loaded with its subtitles, or with none.
+    named: bool,
 }
 
 /// The choices for the one file.
@@ -45,6 +47,10 @@ struct OfFile {
     chosen: Preferences,
     /// The second subtitle that came along the queue, for the rules of a server.
     carried_second: Option<Option<i64>>,
+    /// The first subtitle, or none, that a film of a server was given as it loaded, and for how many more
+    /// polls that holds. The engine tells of it a moment later, and until then the second one would take
+    /// the same track for free.
+    given_first: Option<(Option<i64>, u32)>,
     /// The row before in the queue was a film of a server too.
     follows: bool,
     ab_loop: AbLoopState,
@@ -172,6 +178,16 @@ impl ServerFilm {
 }
 
 impl ViewerChoices {
+    #[cfg(test)]
+    pub(crate) fn follows_the_rule(&self) -> bool {
+        self.hand_picked.gave_last()
+    }
+
+    /// The engine is about to load `url`. Whether that names its subtitles is known only before.
+    pub(crate) fn loads(&mut self, url: &str) {
+        self.named = okp_core::jellyfin::names_subtitles(url);
+    }
+
     pub(crate) fn youtube_captions(&self) -> &YoutubeCaptions {
         &self.file.youtube
     }
@@ -196,6 +212,7 @@ impl ViewerChoices {
             hand_picked,
             file: OfFile::default(),
             returns: same_file,
+            named: false,
         };
         (queue, move |state: &mut PlayerState| {
             state.choices.file = OfFile {
@@ -275,6 +292,9 @@ pub(crate) fn opens(
         Opens::NewQueue
     };
     choices.hand_picked.opening(opens, private);
+    if std::mem::take(&mut choices.named) {
+        choices.hand_picked.subtitles_are_named();
+    }
     if again && (private || !choices.file.private) {
         choices.file.loaded = false;
     } else {
@@ -348,9 +368,19 @@ pub(crate) fn loaded(
             // The queue tells of it once: a film that loads again still has it.
             let second = given.secondary_subtitle.take();
             state.choices.file.carried_second = second.or(state.choices.file.carried_second);
+            let polls = ServerFilm::ATTEMPTS;
+            state.choices.file.given_first = given.subtitle.map(|first| (first, polls));
         }
         named_by_link = subtitle;
-        let given = given.fitting(&tracks);
+        let mut given = given.fitting(&tracks);
+        // The second subtitle was chosen for this file, and the first one only by the rule.
+        let second = known.and_then(|own| own.secondary_subtitle).flatten();
+        if second.is_some()
+            && state.choices.hand_picked.gave_last()
+            && given.subtitle == Some(second)
+        {
+            given.subtitle = Some(None);
+        }
         let its_own = if state.choices.hand_picked.gave_last() {
             // Not a choice for this file: the next one counts for it as well.
             PickedTracks {
@@ -424,6 +454,7 @@ pub(crate) fn pick_track(
     if picked {
         let mut state = state.borrow_mut();
         if slot == TrackSlot::Subtitle {
+            state.choices.file.given_first = None;
             state.choices.file.youtube.forget(); // the later choice counts
         }
         let private = in_private(&state);
@@ -464,8 +495,10 @@ pub(crate) fn pick_track(
 /// Subtitle track `id`, or Off, is what the next films get.
 fn chosen_last(state: &mut PlayerState, id: Option<i64>) {
     follow_settings(state);
-    let tracks = state.mpv.as_ref().map(subtitle_tracks).unwrap_or_default();
-    let track = tracks.iter().find(|track| Some(track.id) == id);
+    let tracks = state.mpv.as_ref().map(Mpv::observed_tracks);
+    let tracks = tracks.unwrap_or_default();
+    let mut subtitles = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
+    let track = subtitles.find(|track| Some(track.id) == id);
     if id.is_none() || track.is_some() {
         let track = track.map(okp_session::core_track);
         state.choices.hand_picked.chose(track.as_ref());
@@ -476,26 +509,14 @@ fn chosen_last(state: &mut PlayerState, id: Option<i64>) {
 /// The text of YouTube in `file`, which the viewer chose, is there and on. Its language is what the next
 /// films get.
 pub(crate) fn caption_added(state: &mut PlayerState, file: &Path) {
-    let Some((title, language)) = okp_core::youtube_captions::named(file) else {
+    let Some((_, language)) = okp_core::youtube_captions::named(file) else {
         return;
     };
     if in_private(state) {
         return;
     }
     follow_settings(state);
-    let track = okp_core::player::TrackInfo {
-        id: 0,
-        kind: okp_core::player::TrackKind::Subtitle,
-        selected: true,
-        external: true,
-        default: false,
-        forced: false,
-        hearing_impaired: false,
-        visual_impaired: false,
-        title: Some(title.to_owned()),
-        lang: Some(language),
-    };
-    state.choices.hand_picked.chose(Some(&track));
+    state.choices.hand_picked.chose_language(&language);
     save_last_subtitle(state);
 }
 
@@ -719,6 +740,25 @@ pub(crate) fn follow_text_direction(state: &mut PlayerState) {
     direction.update(generation, shown, |layout| set_layout(mpv, layout));
 }
 
+/// The first subtitle: the one that the film was given, until the engine has told of it.
+fn first_now(state: &mut PlayerState) -> Option<i64> {
+    let (tracks, second) = state.mpv.as_ref()?.observed_tracks_and_secondary_subtitle();
+    // The engine calls the second one selected too.
+    let mut on = tracks.iter().filter(|track| track.selected);
+    let first = on.find(|track| track.kind == TrackKind::Subtitle && Some(track.id) != second);
+    let first = first.map(|track| track.id);
+    match state.choices.file.given_first {
+        Some((given, polls)) if given != first && polls > 0 => {
+            state.choices.file.given_first = Some((given, polls - 1));
+            given
+        }
+        _ => {
+            state.choices.file.given_first = None;
+            first
+        }
+    }
+}
+
 /// The film of a server that is on, as the rules for its subtitles see it.
 fn playing(state: &mut PlayerState) -> Option<Playing> {
     if state.lanes.active() != MediaLane::Video
@@ -735,6 +775,8 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
     }
     state.choices.file.seen = true;
     state.server_film.ask(&location);
+    follow_settings(state);
+    let first = first_now(state);
     let state = &*state;
     let mpv = state.mpv.as_ref()?;
     let listing = state.server_film.listing.clone();
@@ -749,10 +791,6 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
     };
     let (mut tracks, second) = mpv.observed_tracks_and_secondary_subtitle();
     tracks.retain(|track| track.kind == TrackKind::Subtitle);
-    // The engine calls the second one selected too.
-    let mut on = tracks.iter().filter(|track| track.selected);
-    let first = on.find(|track| Some(track.id) != second);
-    let first = first.map(|track| track.id);
     let served = state.server_subtitles.given();
     let served = served.filter_map(|it| Some((it.index(), it.path().to_str()?.to_owned())));
     Some(Playing {
@@ -771,7 +809,7 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         delay: mpv.observed_subtitle_delay(),
         asked_delay: subtitle_delay(state),
         film,
-        preferred: crate::mpv_bridge::subtitle_languages(&state.settings),
+        preferred: state.choices.hand_picked.languages(),
         tracks: tracks
             .into_iter()
             .map(|track| OpenTrack {
@@ -792,6 +830,7 @@ fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
     let private = in_private(state);
     for action in actions {
         if let SubtitleAction::Select(id) | SubtitleAction::Restore(id) = &action {
+            state.choices.file.given_first = None;
             before_subtitles(state, Some(*id), None);
         }
         if let SubtitleAction::Second(id) = &action {
@@ -889,6 +928,7 @@ pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path) {
     let private = in_private(state);
     state.choices.file.youtube.forget(); // the later choice counts
     follow_settings(state);
+    state.choices.file.given_first = None;
     state.choices.hand_picked.subtitle_added(private);
     save_last_subtitle(state);
     state.choices.file.first_has_no_number();
