@@ -500,6 +500,18 @@ impl Catalogue {
         .collect()
     }
 
+    /// Whether a title that Home was given is hidden by now.
+    pub(super) fn hides_on_home(&self) -> bool {
+        [
+            Shelf::Resume,
+            Shelf::Recent,
+            Shelf::NewFilms,
+            Shelf::History,
+        ]
+        .into_iter()
+        .any(|shelf| self.rows(shelf).iter().any(|row| self.is_hidden(row)))
+    }
+
     /// Recently Added is read, and lists enough that this set does not hide.
     pub(super) fn fills_recent(&mut self, set: u64) {
         self.recent_for = set;
@@ -1253,10 +1265,11 @@ impl Catalogue {
     }
 
     /// All films were read, and the list is another one now: these, in this order. The new ones
-    /// among them are `fresh`.
+    /// among them are `fresh`, from what was `read` again.
     pub(super) fn reorder_movies(
         &mut self,
         order: &[uuid::Uuid],
+        read: &[uuid::Uuid],
         fresh: Vec<Value>,
         fresh_identities: HashMap<String, MovieIdentity>,
     ) -> Result<(), Failure> {
@@ -1271,6 +1284,11 @@ impl Catalogue {
             rows.extend(
                 known.filter_map(|row| Some((row["id"].as_str()?.to_owned(), row.clone()))),
             );
+        }
+        // What was read again and is not among the fresh ones is not to be shown any more.
+        for id in read.iter().map(|id| id.simple().to_string()) {
+            rows.remove(&id);
+            identities.remove(&id);
         }
         identities.extend(fresh_identities);
         rows.extend(

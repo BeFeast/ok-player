@@ -86,10 +86,12 @@ struct Folder {
 
 #[derive(Default)]
 struct State {
-    /// Whether with details and with the newest films, and what was listed.
+    /// Whether with details and with the newest films, and what was listed of both.
     recent: Option<((bool, bool), HashSet<Uuid>)>,
     home: Option<Tape>,
     gone: HashSet<Uuid>,
+    /// Other folders are hidden than the shell knows of.
+    hides_others: bool,
     movies: Option<(bool, List)>,
     folders: HashMap<Key, Folder>,
     readings: u64,
@@ -112,6 +114,8 @@ pub(in crate::jellyfin) struct Lists(Option<Arc<Mutex<State>>>);
 pub(in crate::jellyfin) struct Ready {
     pub(in crate::jellyfin) home: Option<((bool, bool), Tape)>,
     pub(in crate::jellyfin) gone: HashSet<Uuid>,
+    /// All that is shown is to be looked at again.
+    pub(in crate::jellyfin) hides_others: bool,
     pub(in crate::jellyfin) movies: Option<(bool, News)>,
 }
 
@@ -140,10 +144,9 @@ impl Lists {
         self.0.as_deref().map(lock)
     }
 
-    pub(in crate::jellyfin) fn read_recent(&self, how: (bool, bool), page: &Value) {
+    pub(in crate::jellyfin) fn read_recent(&self, how: (bool, bool), rows: HashSet<Uuid>) {
         if let Some(mut state) = self.state() {
-            let rows = page["items"].as_array().into_iter().flatten();
-            state.recent = Some((how, rows.filter_map(|row| id(row, "id")).collect()));
+            state.recent = Some((how, rows));
         }
     }
 
@@ -226,6 +229,7 @@ impl Lists {
         Ready {
             home: state.home.take().map(|tape| (how, tape)),
             gone: std::mem::take(&mut state.gone),
+            hides_others: std::mem::take(&mut state.hides_others),
             movies,
         }
     }
@@ -292,18 +296,26 @@ impl Lists {
             // A new film mostly comes in a new folder. In a marked one that is hidden as well, and
             // only a new list of the folders says so.
             let folders = visibility.folders();
+            let set = folders.set();
             folders.wait_in_flight(server, FOLDERS_WAIT);
             folders.refresh_in_turn(server, FOLDERS_WAIT)?;
             if folders.progress() != hidden_folders::Progress::Ready {
                 return Err(Failure::FoldersUnavailable);
             }
+            if folders.set() != set {
+                lock(state).hides_others = true; // also when a later question fails
+            }
         }
-        let mut told = false;
+        let hides_others = lock(state).hides_others;
+        let mut told = hides_others;
 
         let home = {
             let state = lock(state);
             state.recent.as_ref().and_then(|(how, rows)| {
-                let new = change.compare || !change.added.is_empty() || change.touches(rows);
+                let new = hides_others
+                    || change.compare
+                    || !change.added.is_empty()
+                    || change.touches(rows);
                 new.then_some(*how)
             })
         };
@@ -311,12 +323,10 @@ impl Lists {
             let (page, tape) =
                 server::record(|| recent(server, &visibility, browse, films, &Viewing::default()));
             let newest = page?;
+            let rows = newest.ids();
             if let Some(Err(error)) = newest.films {
                 return Err(error);
             }
-            let (page, _) = newest.titles;
-            let rows = page["items"].as_array().into_iter().flatten();
-            let rows = rows.filter_map(|row| id(row, "id")).collect();
             let mut state = lock(state);
             state.recent = Some(((browse, films), rows));
             state.home = Some(tape);
@@ -355,8 +365,11 @@ impl Lists {
                 let fresh =
                     |ids: &[Uuid]| libraries::warm(server, &visibility, (root, parent), sort, ids);
                 match compare(&rows, whole, change, order, fresh) {
-                    // The library is closed to the account by now. Reading it says so.
-                    Err(Failure::Denied | Failure::NotListed) => Some(News::Again),
+                    // The library is closed to the account by now, or its order cannot be told: a
+                    // playlist can have an entry twice. Reading it says so, and the others go on.
+                    Err(Failure::Denied | Failure::NotListed | Failure::InvalidReply) => {
+                        Some(News::Again)
+                    }
                     other => other?,
                 }
             };

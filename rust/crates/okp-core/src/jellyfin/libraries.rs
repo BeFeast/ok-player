@@ -68,7 +68,15 @@ pub(super) fn warm(
         for ids in ids.chunks(PAGE_SIZE) {
             let page = by_ids(server, parent, sort, ids)?;
             let (rows, ..) = page_rows(&page, 0)?;
-            if !visibility.shows_all() && rows.iter().any(|row| row["Type"] == "BoxSet") {
+            // A library among the rows of the virtual Folders view has a grant of its own. Looking for
+            // what it is in would close it: see `in_scope` in `children`.
+            let asks_more = |row: &Value| {
+                matches!(
+                    row["Type"].as_str(),
+                    Some("BoxSet" | "CollectionFolder" | "UserView")
+                )
+            };
+            if !visibility.shows_all() && rows.iter().any(asks_more) {
                 return Ok(false);
             }
             visibility.prepare_rows(server, rows)?;

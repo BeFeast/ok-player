@@ -33,6 +33,8 @@ const BEAT: Duration = Duration::from_secs(30);
 /// The titles of one season arrive in several messages. They are one change.
 const QUIET: Duration = Duration::from_millis(300);
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
+/// How soon it is seen that what changed was read.
+const LOOK: Duration = Duration::from_millis(50);
 /// With more titles than this it is cheaper to compare what was read.
 const MANY: usize = 400;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -107,6 +109,18 @@ impl Change {
     fn touches<'a>(&self, rows: impl IntoIterator<Item = &'a Uuid>) -> bool {
         let mut rows = rows.into_iter();
         rows.any(|row| self.updated.contains(row) || self.removed.contains(row))
+    }
+
+    /// What could not be read is read together with what came since.
+    fn also(&mut self, unread: Self) {
+        self.compare |= unread.compare;
+        self.added.extend(unread.added);
+        self.updated.extend(unread.updated);
+        self.removed.extend(unread.removed);
+        self.folders.extend(unread.folders);
+        if self.compare {
+            *self = Self::everything();
+        }
     }
 
     fn everything() -> Self {
@@ -252,7 +266,7 @@ fn open(server: &Server, line: &Line) -> Result<Socket, Refusal> {
 }
 
 /// Reads what changed, so that it can be taken without the server. True when a shell has to know.
-pub(super) type Read = Box<dyn Fn(&Arc<Server>, &Change) -> Result<bool, Failure> + Send>;
+pub(super) type Read = Box<dyn Fn(&Arc<Server>, &Change) -> Result<bool, Failure> + Send + Sync>;
 
 struct Listener {
     line: Arc<Line>,
@@ -302,8 +316,18 @@ impl Listener {
         }
     }
 
-    /// Until the connection ends.
-    fn listen(&self, mut socket: Socket, missed: bool) {
+    /// Until the connection ends. What changed is read beside it: that can take longer than either
+    /// end waits for a sign of the other.
+    fn listen(&self, socket: Socket, missed: bool) {
+        std::thread::scope(|scope| self.listen_in(scope, socket, missed));
+    }
+
+    fn listen_in<'scope>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        mut socket: Socket,
+        missed: bool,
+    ) {
         let mut change = match missed {
             true => Change::everything(),
             false => Change::default(),
@@ -312,28 +336,42 @@ impl Listener {
         let mut due = missed.then(Instant::now);
         let mut latest = due;
         let mut failures = 0;
+        let mut reading: Option<std::sync::mpsc::Receiver<(Change, Result<bool, Failure>)>> = None;
         let mut heard = Instant::now();
         let mut every = BEAT;
         let mut beat = heard + every;
         loop {
             let now = Instant::now();
-            if due.is_some_and(|due| due <= now) {
-                let Some(server) = self.server() else { return };
-                // It may have been cut while the server was asked: then nobody hears of it.
-                match (self.read)(&server, &change) {
-                    Ok(told) => {
-                        (change, due, latest, failures) = (Change::default(), None, None, 0);
-                        if told && !self.line.is_over() && !server.stopped() {
+            if let Some(answer) = &reading {
+                match answer.try_recv() {
+                    Ok((_, Ok(told))) => {
+                        (reading, failures) = (None, 0);
+                        // It may have been cut while the server was asked: then nobody hears of it.
+                        if told && self.server().is_some() {
                             self.news.grow();
                         }
                     }
-                    Err(_) => {
+                    Ok((unread, Err(_))) => {
+                        reading = None;
+                        change.also(unread);
                         failures += 1;
                         let wait = Duration::from_secs(1 << failures.min(9));
                         due = Some(Instant::now() + wait.min(LONGEST_PAUSE));
                     }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 }
-                continue;
+            }
+            if reading.is_none() && due.is_some_and(|due| due <= now) {
+                let Some(server) = self.server() else { return };
+                let asked = std::mem::take(&mut change);
+                (due, latest) = (None, None);
+                let (answers, answer) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let told = (self.read)(&server, &asked);
+                    let _ = answers.send((asked, told));
+                });
+                reading = Some(answer);
             }
             if beat <= now {
                 if socket
@@ -349,7 +387,11 @@ impl Listener {
             if heard.elapsed() > SILENCE {
                 return;
             }
-            let until = due.map_or(beat, |due| due.min(beat));
+            let until = match (&reading, due) {
+                (Some(_), _) => beat.min(now + LOOK),
+                (None, Some(due)) => due.min(beat),
+                (None, None) => beat,
+            };
             let wait = until
                 .saturating_duration_since(now)
                 .max(Duration::from_millis(1));

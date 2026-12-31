@@ -408,7 +408,13 @@ impl Server {
         }
         let uri = self.base.parse::<Uri>().ok()?;
         // `https` becomes `wss`, `http` becomes `ws`.
-        let address = format!("ws{}/socket", self.base.strip_prefix("http")?);
+        let (_, place) = self.base.split_once("://")?; // the viewer can have typed it in capitals
+        let scheme = if uri.scheme_str()? == "https" {
+            "wss"
+        } else {
+            "ws"
+        };
+        let address = format!("{scheme}://{place}/socket");
         let mut request = address.into_client_request().ok()?;
         request
             .headers_mut()

@@ -24,6 +24,11 @@ type Peer = WebSocket<TcpStream>;
 impl Desk {
     /// `answers`: what each reading of a change ends with. After that all are good.
     fn new(answers: Vec<Result<bool, Failure>>) -> Self {
+        Self::reading_for(answers, Duration::ZERO)
+    }
+
+    /// Each reading of a change takes so long.
+    fn reading_for(answers: Vec<Result<bool, Failure>>, long: Duration) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = format!("http://{}/jf", listener.local_addr().unwrap());
         let mut server = Server::new(&address).unwrap();
@@ -47,6 +52,7 @@ impl Desk {
                 compare: change.compare,
             };
             let _ = tell.send(copy);
+            std::thread::sleep(long);
             lock(&answers).next().unwrap_or(Ok(true))
         });
         let connection = news.listen(&server, false, read);
@@ -271,4 +277,27 @@ fn a_whole_library_at_once_is_compared_and_not_listed() {
         .collect();
     change.note(&json!({"ItemsAdded":many}));
     assert_eq!(change, Change::everything());
+}
+
+#[test]
+fn the_server_is_answered_and_heard_while_a_long_change_is_read() {
+    let desk = Desk::reading_for(Vec::new(), Duration::from_secs(5));
+    let (mut peer, ..) = desk.accept();
+    peer.send(Message::text(
+        r#"{"MessageType":"ForceKeepAlive","Data":2}"#,
+    ))
+    .unwrap();
+    tell(&mut peer, "ItemsAdded", &[FILM]);
+    assert!(desk.change().added.contains(&FILM));
+    for _ in 0..3 {
+        let text = peer.read().unwrap().into_text().unwrap();
+        assert_eq!(text.as_str(), r#"{"MessageType":"KeepAlive"}"#);
+    }
+    assert_eq!(desk.news.number(), 0, "it is still read");
+    // What comes meanwhile is a change of its own.
+    tell(&mut peer, "ItemsAdded", &[OTHER]);
+    desk.grown.recv_timeout(SOON).unwrap();
+    let next = desk.change();
+    assert!(next.added.contains(&OTHER) && !next.added.contains(&FILM));
+    desk.grown.recv_timeout(SOON).unwrap();
 }

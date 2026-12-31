@@ -757,3 +757,111 @@ fn newest_films_that_do_not_come_take_nothing_away() {
     let home = good(&mut client, json!({"action":"news"}))["home"].clone();
     assert_eq!(titles(&home["films"]), ["Carol", "Anna"]);
 }
+
+/// The folder of film 5 gets the label while its film is on Home.
+#[test]
+fn a_folder_that_is_marked_while_its_film_is_on_home_takes_it_away_and_says_so() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", DISK);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    let known = good(&mut client, json!({"action":"folders"}))["hiddenSet"].clone();
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["Tags"] = json!(["Adult"]);
+    fake.say("ItemsUpdated", &[5 + 0x1_0000]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert_eq!(titles(&reply["home"]["recent"]), ["Anna"]);
+    assert!(
+        reply["hiddenSet"].is_u64() && reply["hiddenSet"] != known,
+        "{reply}"
+    );
+    let again = good(&mut client, json!({"action":"news"}));
+    assert!(
+        again["hiddenSet"].is_null() && again["home"].is_null(),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_film_that_is_only_among_the_newest_films_and_gets_the_label_leaves_home() {
+    let fake = Fake::new(&[(1, "Zoe"), (2, "Anna")]);
+    for n in 0..40 {
+        let mut episode = film(0x400 + n, DISK, &format!("Episode {n}"));
+        episode["Type"] = "Episode".into();
+        fake.world.films.lock().unwrap().push(episode);
+    }
+    let mut client = fake.client();
+    let recent = json!({"action":"recent","browse":true,"films":true});
+    let home = good(&mut client, recent)["home"].clone();
+    assert_eq!(titles(&home["films"]), ["Anna", "Zoe"]);
+    fake.world.films.lock().unwrap()[0]["Tags"] = json!(["Adult"]);
+    fake.say("ItemsUpdated", &[1]);
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(titles(&home["films"]), ["Anna"]);
+}
+
+#[test]
+fn a_film_that_gets_the_label_leaves_the_list_of_all_films() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"movies","browse":true}));
+    assert_eq!(films(&mut client), ["Anna", "Berta"]);
+    fake.world.films.lock().unwrap()[1]["Tags"] = json!(["Adult"]);
+    fake.say("ItemsUpdated", &[2]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert!(reply["moviesFrom"].is_null(), "{reply}");
+    assert_eq!(films(&mut client), ["Anna"]);
+}
+
+#[test]
+fn a_folder_whose_order_cannot_be_told_does_not_stop_the_news() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    let twice = fake.world.films.lock().unwrap()[0].clone();
+    fake.world.films.lock().unwrap().push(twice);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    let mut shell = Shell::open(&mut client, 1);
+    fake.add(3, "Carol", DISK);
+    fake.say("ItemsAdded", &[3]);
+    grown(&client, 0);
+    let (reply, patched) = shell.news(&mut client);
+    assert!(!patched, "the folder is read again: {reply}");
+    assert!(
+        reply["home"]["recent"].to_string().contains("Carol"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn an_address_in_capitals_gets_the_news_as_well() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &fake.url.replace("http://", "HTTP://"));
+    fake.policy(&mut client, true, false);
+    fake.connected(1);
+}
+
+/// The virtual view of all folders has the libraries themselves as its rows.
+#[test]
+fn a_library_that_changes_among_the_rows_of_a_view_stays_open() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let library =
+        json!({"Id":hex(LIBRARY),"Name":"Films","Type":"CollectionFolder","IsFolder":true});
+    fake.world.films.lock().unwrap().push(library);
+    let mut client = Jellyfin::default();
+    login(&mut client, &fake.url);
+    let policy = json!({"action":"visibility","show_adult":false,"private_libraries":[hex(0xa9)],
+        "libraries":true,"private_session":false,"live":true,"viewing":{"directory":fake.dir.path()}});
+    good(&mut client, policy);
+    until("the folders", || {
+        good(&mut client, json!({"action":"folders"}))["folders"] == "ready"
+    });
+    fake.connected(1);
+    let mut shell = Shell::open(&mut client, 1);
+    fake.say("ItemsUpdated", &[LIBRARY]);
+    grown(&client, 0);
+    shell.news(&mut client);
+    Shell::open(&mut client, 1); // which was refused after that
+}

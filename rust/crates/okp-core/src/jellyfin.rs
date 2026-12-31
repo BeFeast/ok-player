@@ -992,6 +992,8 @@ impl Jellyfin {
                         let mut reply = json!({"news":number});
                         let before = self.catalogue.home(&self.viewing);
                         let ready = self.libraries.lists.take();
+                        // `before` was looked at when these folders were hidden already.
+                        let hides_shown = ready.hides_others && self.catalogue.hides_on_home();
                         for item in &ready.gone {
                             let id = item.simple().to_string();
                             self.catalogue.withdraw_title(&id);
@@ -1018,8 +1020,11 @@ impl Jellyfin {
                             }
                         }
                         let home = self.catalogue.home(&self.viewing);
-                        if home != before {
+                        if home != before || hides_shown {
                             reply["home"] = home;
+                        }
+                        if ready.hides_others {
+                            reply["hiddenSet"] = visibility.folders().set().into();
                         }
                         if let Some((browse, films)) = ready.movies {
                             let took = match films {
@@ -1040,8 +1045,12 @@ impl Jellyfin {
                                             &mut identities,
                                         ));
                                     }
-                                    self.catalogue
-                                        .reorder_movies(&patch.order, rows, identities)
+                                    self.catalogue.reorder_movies(
+                                        &patch.order,
+                                        &patch.fresh,
+                                        rows,
+                                        identities,
+                                    )
                                 }),
                             };
                             reply["movies"] = true.into();
@@ -1521,10 +1530,11 @@ impl Jellyfin {
                     }
                     Action::Recent { browse, films } => {
                         let set = visibility.folders().set();
+                        let newest = recent(server, visibility, browse, films, &self.viewing)?;
+                        let rows = newest.ids();
                         let (page, identities) =
-                            recent(server, visibility, browse, films, &self.viewing)?
-                                .shelve(&mut self.catalogue, &self.viewing)?;
-                        self.libraries.lists.read_recent((browse, films), &page);
+                            newest.shelve(&mut self.catalogue, &self.viewing)?;
+                        self.libraries.lists.read_recent((browse, films), rows);
                         self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
@@ -2216,6 +2226,16 @@ struct Newest {
 }
 
 impl Newest {
+    /// The titles and the films. A film can be on its shelf alone.
+    fn ids(&self) -> std::collections::HashSet<Uuid> {
+        let films = self.films.iter().flatten();
+        let pages = std::iter::once(&self.titles).chain(films);
+        pages
+            .flat_map(|(page, _)| page["items"].as_array().into_iter().flatten())
+            .filter_map(|row| Uuid::parse_str(row["id"].as_str()?).ok())
+            .collect()
+    }
+
     /// Keep the films, and give back the titles for a shelf of their own. Without an answer for the
     /// films those that were listed before stay, and the page says so.
     fn shelve(
