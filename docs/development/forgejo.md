@@ -6,7 +6,7 @@ The canonical repository and issue tracker are [Forgejo](https://git.oklabs.uk/B
 `.forgejo/workflows/rust.yml` has three jobs. "Rust workspace (Linux)" is the required
 check: repository gates, formatting, Clippy and the workspace tests. "Linux smokes" runs
 the virtual display smokes, and "Linux packaging and playback" the policy tests of scripts
-and packages, the signed updater and the longest playback test. Both run side by side on
+and packages, the signed updater and the long playback tests. Both run side by side on
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job for same-repository pull
 requests (40-minute job timeout, with a 32-minute build-queue client deadline so the client
