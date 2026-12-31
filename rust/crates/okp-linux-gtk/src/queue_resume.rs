@@ -836,10 +836,10 @@ pub(crate) fn reopen_after_private(shared: &Rc<RefCell<PlayerState>>) {
     };
     shared.borrow_mut().remote.nothing_private_is_open();
     if queue.reopen {
-        if let Some(current) = queue.playlist.current() {
-            if !load_restored(shared, current, queue.position, false) {
-                return;
-            }
+        if let Some(current) = queue.playlist.current()
+            && !load_restored(shared, current, queue.position, false)
+        {
+            return;
         }
         shared.borrow_mut().lanes.started(MediaLane::Video, None);
     } else {
