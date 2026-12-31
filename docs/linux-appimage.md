@@ -68,6 +68,11 @@ to exit. Then the new build has its first start at once, in the same way: with a
 the link that moves when its window is open. Otherwise the build before is opened again. It is also the way
 to a build that was refused or that you went back from.
 
+`.appimage.lock` says that a player is open. Each player holds it for itself, and nothing that it starts or
+leaves behind does. Builds before this one left it to the process that mounts the AppImage, which can outlive
+the player. When only such leftovers hold it, the updater puts a new file in its place. It does not end them,
+and it keeps a build whose files they still have mounted.
+
 For a manual update with the player closed, run `ok-player --update beta` or
 `ok-player --update stable`. Both routes share the install lock and verify the
 selected manifest's OpenPGP signature, provenance, AppImage signature, size, and

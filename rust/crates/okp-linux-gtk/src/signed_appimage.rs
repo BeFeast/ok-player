@@ -50,29 +50,72 @@ pub(crate) fn lacks_a_display_for_the_updater() -> bool {
     lacks
 }
 
-/// The launcher hands its lock over to this process, and it says that a player is open. A browser that
-/// is opened from here would keep it long after that.
+/// The launcher hands a lock over to this process, and it says that a player is open. The process that has
+/// mounted the AppImage got the same one, and a browser that is opened from here would get it too. Both can
+/// be there long after this. So this has a lock of its own, and gives that one back for all of them.
 pub(crate) fn keep_install_lock_to_ourselves() {
-    for lock in install_locks() {
-        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
+    keep_to_ourselves(Path::new("/"));
 }
 
-/// An updater holds it for itself until this has opened. When that was ended meanwhile, the next player
-/// would wait for this one to close.
-fn share_install_lock() {
-    for lock in install_locks() {
+/// The locks below `root`. Only the tests have others. False while an updater has one for itself.
+fn keep_to_ourselves(root: &Path) -> bool {
+    let mut all = true;
+    for lock in install_locks(root) {
+        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let same = std::ffi::CString::new(format!("/proc/self/fd/{lock}")).unwrap_or_default();
+        unsafe {
+            let own = libc::open(same.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if own < 0 {
+                all = false;
+                continue;
+            }
+            // Its own first, so there is no moment without one. An updater that tries this build has the
+            // other for itself until this has opened.
+            if libc::flock(own, libc::LOCK_SH | libc::LOCK_NB) == 0 {
+                libc::flock(lock, libc::LOCK_UN);
+                libc::close(lock);
+            } else {
+                libc::close(own);
+                all = false;
+            }
+        }
+    }
+    all
+}
+
+/// The updater that tries this build has the lock for itself until the link names this one: whoever waits for
+/// it opens the build that the link names. When that updater was ended, this lets them go on.
+fn take_install_lock_after_the_updater() {
+    const UPDATER: Duration = Duration::from_secs(5);
+    let began = std::time::Instant::now();
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        if keep_to_ourselves(Path::new("/")) {
+            return glib::ControlFlow::Break;
+        }
+        if began.elapsed() < UPDATER {
+            return glib::ControlFlow::Continue;
+        }
+        share_install_lock(Path::new("/"));
+        glib::ControlFlow::Break
+    });
+}
+
+fn share_install_lock(root: &Path) {
+    for lock in install_locks(root) {
         unsafe { libc::flock(lock, libc::LOCK_SH | libc::LOCK_NB) };
     }
+    keep_to_ourselves(root);
 }
 
-fn install_locks() -> Vec<libc::c_int> {
+fn install_locks(root: &Path) -> Vec<libc::c_int> {
     let open = std::fs::read_dir("/proc/self/fd");
     let open = open.into_iter().flatten().flatten();
     open.filter(|entry| {
         std::fs::read_link(entry.path()).is_ok_and(|file| {
-            file.file_name()
-                .is_some_and(|name| name == ".appimage.lock")
+            file.starts_with(root)
+                && file
+                    .file_name()
+                    .is_some_and(|name| name == ".appimage.lock")
         })
     })
     .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
@@ -576,8 +619,11 @@ impl AppImageUpdates {
         let build = self.build.clone();
         when_opened(window, ANSWERS, is_out_of_sight, move || {
             let (build, source) = (build.as_str(), UPDATE_SOURCE);
-            share_install_lock();
-            tell_updater(Answer::Opened { build, source })
+            let told = tell_updater(Answer::Opened { build, source });
+            if told {
+                take_install_lock_after_the_updater();
+            }
+            told
         });
     }
 }
@@ -843,11 +889,11 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
 
     #[test]
     fn a_program_that_the_player_opens_does_not_keep_the_install_lock() {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::IntoRawFd;
         let root = tempfile::tempdir().unwrap();
         let lock = std::fs::File::create(root.path().join(".appimage.lock")).unwrap();
         // As the launcher hands it over.
-        unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) };
+        unsafe { libc::fcntl(lock.into_raw_fd(), libc::F_SETFD, 0) };
         let inherits = || {
             let list = Command::new("/bin/ls")
                 .args(["-l", "/proc/self/fd"])
@@ -856,24 +902,67 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             list.contains(root.path().to_str().unwrap())
         };
         assert!(inherits());
-        keep_install_lock_to_ourselves();
+        keep_to_ourselves(root.path());
         assert!(!inherits());
     }
 
     #[test]
     fn a_player_that_has_opened_does_not_keep_the_next_one_waiting() {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsRawFd, IntoRawFd};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(".appimage.lock");
         let lock = std::fs::File::create(&path).unwrap();
         // As an updater holds it that tries this build.
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let next = std::fs::File::open(&path).unwrap();
-        let locks = |how| unsafe { libc::flock(next.as_raw_fd(), how | libc::LOCK_NB) == 0 };
-        assert!(!locks(libc::LOCK_SH));
-        share_install_lock();
-        assert!(locks(libc::LOCK_SH));
-        assert!(!locks(libc::LOCK_EX), "it is still open");
+        let _ = lock.into_raw_fd();
+        // Not among the open files of this process, which the player takes for its own.
+        let locks = |how: &str| {
+            let mut flock = Command::new("flock");
+            flock.args([how, "--nonblock"]).arg(&path).arg("true");
+            flock.status().unwrap().success()
+        };
+        assert!(!locks("--shared"));
+        assert!(!keep_to_ourselves(root.path()));
+        assert!(!locks("--shared"), "the updater still has it for itself");
+        share_install_lock(root.path());
+        assert!(locks("--shared"));
+        assert!(!locks("--exclusive"), "it is still open");
+    }
+
+    #[test]
+    fn the_install_lock_ends_with_the_player_and_not_with_the_mount_process() {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".appimage.lock");
+        let lock = std::fs::File::create(&path).unwrap();
+        // The launcher has it, and the runtime of the AppImage starts the process that mounts it.
+        let mounts = lock.try_clone().unwrap();
+        let mut mounts = Command::new("sleep")
+            .arg("60")
+            .stdin(mounts)
+            .spawn()
+            .unwrap();
+        let lock = lock.into_raw_fd();
+        assert_eq!(unsafe { libc::flock(lock, libc::LOCK_SH) }, 0);
+        let is_free = || {
+            let mut flock = Command::new("flock");
+            flock
+                .args(["--exclusive", "--nonblock"])
+                .arg(&path)
+                .arg("true");
+            flock.status().unwrap().success()
+        };
+        assert!(!is_free());
+        keep_to_ourselves(root.path());
+        assert!(!is_free(), "the player is open");
+        // The player ends, and with it what it has open.
+        for own in install_locks(root.path()) {
+            drop(unsafe { std::fs::File::from_raw_fd(own) });
+        }
+        let is_free = is_free();
+        let _ = mounts.kill();
+        let _ = mounts.wait();
+        assert!(is_free, "the mount process still has it");
     }
 
     #[test]
@@ -896,7 +985,8 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             );
             window.present();
             assert_eq!(said.get(), 0, "nothing is painted yet");
-            settle(|| said.get() == 1);
+            // On a busy computer the second time can follow at once.
+            settle(|| said.get() >= 1);
             settle(|| said.get() == 2);
             for _ in 0..10 {
                 window.queue_draw();

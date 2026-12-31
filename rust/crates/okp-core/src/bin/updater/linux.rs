@@ -13,6 +13,8 @@ use verdict::Verdict;
 
 #[path = "candidate.rs"]
 mod candidate;
+#[path = "players.rs"]
+mod players;
 #[path = "verdict.rs"]
 mod verdict;
 
@@ -482,7 +484,17 @@ fn remove_stage_of_another(stage: &Path) -> Result<()> {
     let is_ours = |entry: &fs::DirEntry| {
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
-        [PROFILE, SAID, BUILD, LINK, GONE, WAITING, "first-start"].contains(&name)
+        [
+            PROFILE,
+            SAID,
+            BUILD,
+            LINK,
+            GONE,
+            WAITING,
+            "first-start",
+            players::LOCK,
+        ]
+        .contains(&name)
             || name.starts_with("OK-Player-") && name.ends_with(".AppImage")
     };
     if !entries.iter().all(is_ours) {
@@ -618,14 +630,13 @@ pub fn switch(
     }
     // Every open player holds this lock, and the last one to close gets it. It is given back for the
     // question to the channel: whoever opens the player meanwhile does not wait for the network.
-    let players = directory.join(".appimage.lock");
-    drop(install_lock(&players)?);
+    drop(players::lock_out(&directory, Duration::from_secs(15))?);
     let release = published()?
         .filter(|release| release.sha256 == asked.expected)
         .ok_or("The channel changed. Nothing was installed.")?;
     // The answer is good for a moment only, so there is no long wait any more. All that counts is read
     // from here on: other players and the owner may have changed it since this one closed.
-    let _lock = install_lock_within(&players, Duration::from_secs(2))?;
+    let _lock = players::lock_out(&directory, Duration::from_secs(2))?;
     if next_start(&directory)? >= number_of(&release)? {
         return Ok(());
     }
@@ -663,7 +674,8 @@ pub fn switch(
 }
 
 /// Keep the new build, the one before, and the last one between them that somebody went back from.
-/// Nobody runs any of the others: the new one has opened with no other player beside it.
+/// No player runs from the others: the new one has opened with no other beside it. What such a player has
+/// left behind can still have its files mounted, and then that build stays too.
 fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let builds = directory.join("builds");
     // Whatever the numbers say, the build that the next start opens stays.
@@ -682,7 +694,11 @@ fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let left = left.max();
     for build in ours {
         let folder = builds.join(build.to_string());
-        if build != new && build != before && Some(build) != left && !next.starts_with(&folder) {
+        let is_kept = build == new || build == before || Some(build) == left;
+        if !is_kept
+            && !next.starts_with(&folder)
+            && !players::is_in_use(&directory.join(link_of(&build.to_string())))
+        {
             let _ = discard(directory, &folder);
         }
     }
@@ -795,7 +811,7 @@ impl Installation {
     ) -> Result<()> {
         let stage = staging.path();
         let directory = &self.directory;
-        let players = install_lock(&directory.join(".appimage.lock"))?;
+        let players = players::lock_out(directory, Duration::from_secs(15))?;
         require_owned_directory(&directory.join("builds"))?;
         if !has_a_place(directory, release) {
             return Err("Different bytes already exist for the update build.".into());
@@ -827,7 +843,7 @@ impl Installation {
         {
             return Ok(());
         }
-        let players = lock_file(&self.directory.join(".appimage.lock"))?;
+        let players = lock_file(&self.directory.join(players::LOCK))?;
         let mut command = a_player(&previous_image);
         command
             .process_group(0)
@@ -836,7 +852,7 @@ impl Installation {
         if unsafe { libc::flock(lock, libc::LOCK_SH) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
-        // The player keeps it as long as it is open.
+        // The player takes one of its own when it opens.
         unsafe {
             command.pre_exec(move || match libc::fcntl(lock, libc::F_SETFD, 0) {
                 0 => Ok(()),

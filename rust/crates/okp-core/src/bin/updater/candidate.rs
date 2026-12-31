@@ -172,7 +172,9 @@ fn remove_candidate(directory: &Path, candidate: &Candidate) -> Result<()> {
     let place = directory.join("builds").join(candidate.build.to_string());
     if fs::read_link(directory.join(MANAGED_IMAGE))? == candidate.image() {
         candidate.was_installed_by_hand(directory)?;
-    } else if is_our_build(&place) == Some(candidate.build) {
+    } else if is_our_build(&place) == Some(candidate.build)
+        && !players::is_in_use(&directory.join(candidate.image()))
+    {
         discard(directory, &place)?;
     }
     forget(directory)
@@ -275,10 +277,9 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
         return Ok(AS_ALWAYS);
     }
     // With a player open there is no first start: it gets the files.
-    let players = lock_file(&directory.join(".appimage.lock"))?;
-    if !try_lock(&players) {
+    let Ok(players) = players::lock_out(&directory, Duration::ZERO) else {
         return Ok(AS_ALWAYS);
-    }
+    };
     let mut command = Command::new(directory.join(candidate.image()));
     command.args(args);
     let (mut child, leader) = match candidate.open(&directory, &claim, &players, command)? {
@@ -340,7 +341,7 @@ impl Candidate {
 
     /// Start it, and wait for its window. Then the link moves to it. This has the claim, and `players` is
     /// locked for this alone: whoever has looked for the note too early waits there for what the link is
-    /// then. The candidate gets that lock and keeps it as long as it is open, like every player.
+    /// then. The candidate gets that lock, and like every player it has one of its own after that.
     pub fn open(
         &self,
         directory: &Path,
@@ -350,8 +351,10 @@ impl Candidate {
     ) -> Result<Outcome> {
         let outcome = self.watch(directory, claim, players, command);
         let lock = match &outcome {
+            // The link has moved, so whoever waits may go on. The player takes one of its own now, and gives
+            // this one back.
             Ok(Outcome::Opened(_)) => libc::LOCK_SH,
-            // For whatever it has left behind too.
+            // Also for whatever it has left behind.
             _ => libc::LOCK_UN,
         };
         unsafe { libc::flock(players.as_raw_fd(), lock) };

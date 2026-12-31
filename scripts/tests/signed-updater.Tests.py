@@ -75,11 +75,40 @@ class Fixture(unittest.TestCase):
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 
+// A player has a lock of its own, and gives back the one that it was started with.
+static void take_the_lock(void) {
+    for (int at = 3; at < 64; at++) {
+        char link[64], file[4096];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", at);
+        ssize_t size = readlink(link, file, sizeof file - 1);
+        if (size < 0) continue;
+        file[size] = 0;
+        if (!strstr(file, "/.appimage.lock")) continue;
+        int own = open(link, O_RDONLY | O_CLOEXEC);
+        // The updater that tries this build gives it back when the link has moved, or was ended.
+        for (int times = 0; flock(own, LOCK_SH | LOCK_NB); times++) {
+            if (times == 100) flock(at, LOCK_SH | LOCK_NB);
+            usleep(50000);
+        }
+        flock(at, LOCK_UN);
+        close(at);
+        return;
+    }
+}
+
 int main(int count, char **arguments) {
+    if (count == 3 && !strcmp(arguments[1], "--mounts")) {
+        // The process of the AppImage runtime that has mounted it: it serves the files, whoever still lives.
+        open(arguments[2], O_RDWR);
+        sleep(60);
+        return 0;
+    }
     if (count == 2 && !strcmp(arguments[1], "--self-check")) {
         const char *home = getenv("HOME");
         if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY") || !home || !strstr(home, "/.okp-update-")) return 4;
@@ -145,6 +174,7 @@ int main(int count, char **arguments) {
     if (!file) return 2;
     fprintf(file, "%d\\n%s\\n", BUILD, SOURCE);
     if (fclose(file)) return 2;
+    take_the_lock();
     if (how && !strcmp(how, "slow")) sleep(3);
     const char *status = getenv("OKP_TEST_STATUS");
     return status ? atoi(status) : 0;
@@ -391,6 +421,30 @@ int main(int count, char **arguments) {
         lock.close()
         self.addCleanup(lambda: player.poll() is None and player.kill())
         return player
+
+    def left_behind(self, what, build=OLD_BUILD):
+        """What a player of `build` has left when it closed, and it has the lock of its launcher."""
+        image = self.work / f"builds/{build}/{name(build)}"
+        fuse = self.work / "fuse"
+        fuse.touch()
+        command = [image, "--mounts", fuse] if what == "mount process" else ["sleep", "60"]
+        with (self.work / ".appimage.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            left = subprocess.Popen(command, pass_fds=(lock.fileno(),), env={**os.environ, "APPIMAGE": str(image)})
+        self.addCleanup(left.wait)
+        self.addCleanup(left.kill)
+        if what == "mount process":
+            # What /proc lists can be gone when it is read.
+            def serves():
+                try:
+                    return any(os.readlink(file) == str(fuse) for file in Path(f"/proc/{left.pid}/fd").iterdir())
+                except FileNotFoundError:
+                    return False
+
+            self.until(serves)
+        else:
+            self.until(lambda: os.readlink(f"/proc/{left.pid}/exe").endswith(("/sleep", "/coreutils")))
+        return left
 
     def quit(self, player):
         player.terminate()
@@ -799,6 +853,48 @@ class SignedAppImage(Fixture):
         self.assertEqual(self.apply(release)[0], 0)
         self.assertEqual(self.target.readlink().parent.name, str(NEW_BUILD))
 
+    def test_open_player_is_waited_for_beside_what_another_has_left(self):
+        release = self.release()
+        left = self.left_behind("mount process")
+        helper, other = self.close_beside_another(release)
+        lock = (self.work / ".appimage.lock").stat().st_ino
+        time.sleep(2)
+        self.assertIsNone(helper.poll())
+        self.assertFalse((self.work / "first-start").exists())
+        self.assertEqual((self.work / ".appimage.lock").stat().st_ino, lock)
+        self.quit(other)
+        self.assertEqual(helper.wait(timeout=30), 0, helper.stderr.read())
+        self.assert_candidate(NEW_BUILD)
+        self.assertIsNone(left.poll())
+
+    def test_build_whose_files_are_still_mounted_stays(self):
+        old = [OLD_BUILD - 2, OLD_BUILD - 1]
+        for build in old:
+            folder = self.work / f"builds/{build}"
+            self.image(build, folder / name(build))
+            folder.chmod(0o700)
+            (folder / "release.json").write_text(json.dumps({"build": build}))
+        left = self.left_behind("mount process", old[0])
+        self.goes_in(self.release())
+        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.target.readlink().parent.name, str(NEW_BUILD))
+        self.assertEqual([(self.work / f"builds/{build}").exists() for build in old], [True, False])
+        self.assertIsNone(left.poll())
+        # The next one takes it away.
+        left.kill()
+        left.wait()
+        self.running, self.previous = NEW_BUILD, self.target.readlink()
+        self.assertEqual(self.apply(self.release(build=NEW_BUILD + 1))[0], 0)
+        self.assertFalse((self.work / f"builds/{old[0]}").exists())
+
+    def test_install_and_relaunch_does_not_wait_for_what_a_player_has_left(self):
+        left = self.left_behind("mount process")
+        status, _, error = self.apply(self.release())
+        self.assertEqual(status, 0, error)
+        self.assertEqual(self.target.readlink().parent.name, str(NEW_BUILD))
+        self.assertIsNone(left.poll())
+        self.assert_settled()
+
     def test_old_builds_go_when_a_new_one_goes_in(self):
         builds = self.work / "builds"
 
@@ -1179,6 +1275,21 @@ class FirstStart:
         self.launch(OKP_TEST_REAL_START="is ended")
         self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
 
+    def test_what_a_closed_player_has_left_is_no_open_player(self):
+        for at, what in enumerate(("mount process", "browser")):
+            with self.subTest(what=what):
+                self.opened_list().unlink(missing_ok=True)
+                self.running, self.previous = int(self.target.readlink().parent.name), self.target.readlink()
+                left = [self.left_behind(what, self.running)]
+                build = NEW_BUILD + at
+                self.goes_in(self.release(build=build))
+                left.append(self.left_behind(what, self.running))
+                self.assertEqual(self.launch("film.mkv"), 0)
+                self.assertEqual(self.opened(), [f"{build}|film.mkv"])
+                self.assertEqual(self.target.readlink().parent.name, str(build))
+                self.assertEqual([it.poll() for it in left], [None, None])
+                self.assert_settled()
+
     def test_candidate_has_the_lock_of_every_open_player(self):
         self.goes_in(self.release())
         launcher = self.launch(wait=False, OKP_TEST_REAL_START="slow")
@@ -1245,9 +1356,9 @@ class FirstStart:
                 self.goes_in(self.release())
                 self.launch("cut.mkv", OKP_TEST_DIES_AFTER="opened")
                 image = self.work / f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"
-                if damage == "gone":
-                    image.unlink()
-                else:
+                # In place of the file, because the player still runs from it.
+                image.unlink()
+                if damage == "changed":
                     image.write_bytes(b"x")
                 self.assertEqual(self.launch("film.mkv"), 0)
                 self.assertEqual(self.opened(), [f"{NEW_BUILD}|cut.mkv", f"{OLD_BUILD}|film.mkv"])
