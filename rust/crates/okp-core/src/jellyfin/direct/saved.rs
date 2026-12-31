@@ -1266,13 +1266,14 @@ pub(super) fn open(location: &str) -> Option<Pending> {
         .get_mut(location)
         .filter(|entry| Some(entry.policies) == before)
     {
+        let lives = entry.lives(); // once: the viewer may sign out meanwhile
         if refuses(&error) {
             entry.asked_again = false;
-            if !entry.lives() {
+            if !lives {
                 entry.withdraw(); // a row that had not been open before, too
             }
         }
-        if entry.held || !entry.lives() {
+        if entry.held || !lives {
             return None;
         }
         entry.open_error = match error {
