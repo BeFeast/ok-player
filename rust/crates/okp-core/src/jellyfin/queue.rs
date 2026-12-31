@@ -45,42 +45,58 @@ impl Queue {
         self.waiting
             .sort_by_key(|entry| std::cmp::Reverse(entry.order));
         self.retry_after = 0;
-        self.retry(server)
+        self.check_waiting(server)
     }
 
     pub(super) fn retry(&mut self, server: &Server) -> Result<(), Failure> {
+        match self.check_waiting(server) {
+            // A scheduled retry is not a new policy decision. Keep the queue exactly
+            // as it was and let a foreground action report any account restriction.
+            Err(Failure::AccountClosed) => {
+                self.back_off();
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn back_off(&mut self) {
+        self.retry_after = (self.retry_after * 2).clamp(30, 600);
+    }
+
+    fn check_waiting(&mut self, server: &Server) -> Result<(), Failure> {
         let policy = server.visibility()?;
         let mut allowed = HashSet::new();
-        let mut pending = HashSet::new();
-        // Do not change either list until we know the account is still open.
-        for entry in &self.waiting {
-            let Ok(id) = Uuid::parse_str(&entry.id) else {
-                continue;
-            };
-            match server
-                .item(id)
-                .and_then(|row| super::allowed(server, &policy, id, &row))
-            {
-                Ok(_) => {
-                    allowed.insert(entry.order);
+        // Keep a verified prefix. An in-flight retry may append to it but cannot
+        // change the first ready row while the player is advancing at EOF.
+        let checked = super::in_turn(std::time::Duration::from_secs(12), || {
+            for (index, entry) in self.waiting.iter().enumerate() {
+                if super::turn_is_over() {
+                    return Ok(index);
                 }
-                Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-                Err(Failure::Unavailable | Failure::RateLimited) => {
-                    pending.insert(entry.order);
+                let Ok(id) = Uuid::parse_str(&entry.id) else {
+                    continue;
+                };
+                match server
+                    .item(id)
+                    .and_then(|row| super::allowed(server, &policy, id, &row))
+                {
+                    Ok(_) => {
+                        allowed.insert(entry.order);
+                    }
+                    Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                    Err(Failure::Unavailable | Failure::RateLimited) => return Ok(index),
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
-        }
-        for entry in std::mem::take(&mut self.waiting) {
-            if allowed.contains(&entry.order) {
-                self.ready.push(entry);
-            } else if pending.contains(&entry.order) {
-                self.waiting.push(entry);
-            }
-        }
-        self.ready
-            .sort_by_key(|entry| std::cmp::Reverse(entry.order));
-        self.retry_after = (self.retry_after * 2).clamp(30, 600);
+            Ok(self.waiting.len())
+        })?;
+        self.ready.extend(
+            self.waiting
+                .drain(..checked)
+                .filter(|entry| allowed.contains(&entry.order)),
+        );
+        self.back_off();
         Ok(())
     }
 

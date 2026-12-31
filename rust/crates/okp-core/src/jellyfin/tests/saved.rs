@@ -1111,7 +1111,6 @@ fn held_queue_retries_unchecked_tail_on_next_policy() {
         (403, vec![]),
         views(),
         (429, vec![]),
-        body(&rows["Items"][0].to_string()),
         (503, vec![]),
         views(),
         body(&rows["Items"][1].to_string()),
@@ -1135,16 +1134,100 @@ fn held_queue_retries_unchecked_tail_on_next_policy() {
         Failure::AccountClosed.message()
     );
     let first = request(&mut client, settings.clone());
-    assert_eq!(first["queueWaiting"], 1, "{first}");
-    assert_eq!(first["queued"][0]["id"], ID);
+    assert_eq!(first["queueWaiting"], 2, "{first}");
+    assert_eq!(first["queued"], json!([]));
     assert_eq!(first["queueRetryAfter"], 30);
     let second = request(&mut client, json!({"action":"retryqueue"}));
-    assert_eq!(second["queueWaiting"], 1, "{second}");
+    assert_eq!(second["queueWaiting"], 2, "{second}");
     assert_eq!(second["queueRetryAfter"], 60);
-    assert_eq!(second["queued"][0]["id"], ID);
+    assert_eq!(second["queued"], json!([]));
     assert!(client.queue.next(&other).is_err());
     let retry = request(&mut client, settings);
     assert_eq!(retry["queued"][0]["id"], other, "{retry}");
     assert_eq!(retry["queued"][1]["id"], ID);
+    calls.join().unwrap();
+}
+
+#[test]
+fn scheduled_queue_retry_does_not_close_the_client_on_403() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve(vec![
+        (200, account()),
+        (200, item_page()),
+        (200, playback_info("cut")),
+        (403, vec![]),
+        body(r#"{"Items":[]}"#),
+        (429, vec![]),
+        (403, vec![]),
+        (200, item_page()),
+        body(&json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie"}).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    request(&mut client, settings.clone());
+    request(&mut client, json!({"action":"resume"}));
+    request(&mut client, json!({"action":"enqueue","id":ID}));
+    settings["libraries"] = true.into();
+    request(&mut client, settings.clone());
+    let held = request(&mut client, settings);
+    assert_eq!(held["queueWaiting"], 1);
+    let retry = request(&mut client, json!({"action":"retryqueue"}));
+    assert_eq!(retry["queueWaiting"], 1, "{retry}");
+    assert_eq!(
+        request(&mut client, json!({"action":"resume"}))["items"][0]["id"],
+        ID
+    );
+    assert_eq!(
+        request(&mut client, json!({"action":"retryqueue"}))["queued"][0]["id"],
+        ID
+    );
+    calls.join().unwrap();
+}
+
+#[test]
+fn retry_appends_the_waiting_suffix_without_changing_the_ready_choice_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = [
+        ID.to_owned(),
+        Uuid::from_u128(52).simple().to_string(),
+        Uuid::from_u128(53).simple().to_string(),
+    ];
+    let rows = ids
+        .iter()
+        .map(|id| json!({"Id":id,"Name":"Sea","Type":"Movie"}))
+        .collect::<Vec<_>>();
+    let (address, calls) = serve(vec![
+        (200, account()),
+        body(&json!({"Items":rows}).to_string()),
+        (403, vec![]),
+        body(r#"{"Items":[]}"#),
+        body(&rows[0].to_string()),
+        (429, vec![]),
+        body(&rows[1].to_string()),
+        body(&rows[2].to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    request(&mut client, settings.clone());
+    request(&mut client, json!({"action":"resume"}));
+    for id in ids.iter().rev() {
+        request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"cut","selection":{"revision":"pin"}}),
+        );
+    }
+    settings["libraries"] = true.into();
+    request(&mut client, settings.clone());
+    let first = request(&mut client, settings);
+    assert_eq!(first["queueWaiting"], 2, "{first}");
+    let choice = first["queued"][0]["id"].as_str().unwrap();
+    let restored = request(&mut client, json!({"action":"retryqueue"}));
+    assert_eq!(restored["queueWaiting"], 0, "{restored}");
+    assert_eq!(client.queue.next(choice).unwrap().id, ids[0]);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(restored["queued"][i]["id"], *id);
+    }
     calls.join().unwrap();
 }

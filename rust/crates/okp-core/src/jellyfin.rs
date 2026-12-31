@@ -1042,14 +1042,7 @@ impl Jellyfin {
                             .insert(server, &self.catalogue, id, version, selection);
                     }
                     Action::RetryQueue => {
-                        if let Err(error) = self.queue.retry(server) {
-                            if matches!(error, Failure::AccountClosed) {
-                                self.policy_refused = true;
-                                self.held_queue = Some(std::mem::take(&mut self.queue));
-                                server.set_visibility(Visibility::closed())?;
-                            }
-                            return Err(error);
-                        }
+                        self.queue.retry(server)?;
                         return Ok(json!({"queued":self.queue.rows()}));
                     }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
