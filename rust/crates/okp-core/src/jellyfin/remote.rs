@@ -362,7 +362,7 @@ impl Jellyfin {
     #[cfg(test)]
     pub(crate) fn remote_artwork(&mut self, id: Uuid) -> Result<Vec<u8>, RemoteFailure> {
         let plan = self.plan_picture(id, false)?;
-        let data = plan.fetch().ok_or(RemoteFailure::Unknown)?;
+        let data = plan.fetch()?;
         self.finish_picture(id, &plan, data)
     }
 
@@ -449,8 +449,19 @@ impl Jellyfin {
                 .into_iter()
                 .find(|id| self.remote.catalogue.copy(id).is_some())
             && folders.hides(&id)
-            && let Some(row) = folders.location(&id)
+            && let Some(mut row) = folders.location(&id)
         {
+            let listed = self
+                .remote
+                .catalogue
+                .artwork_row(&id)
+                .ok_or(Failure::InvalidRequest)?;
+            row["Type"] = listed["kind"].clone();
+            // A virtual collection has no physical root. Its checked members,
+            // never an ancestry probe on the collection, authorize its cover.
+            if row["Type"] == "BoxSet" {
+                return Ok(());
+            }
             policy.prove_short(server, &[row])?;
         }
         Ok(())
