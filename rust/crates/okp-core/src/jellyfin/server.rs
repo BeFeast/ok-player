@@ -10,7 +10,7 @@ use std::{
     io::Read,
     net::Ipv4Addr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -687,7 +687,7 @@ impl Server {
         } else {
             Subtitles::default()
         };
-        let session = Uuid::new_v4().simple();
+        let session = Uuid::new_v4().simple().to_string();
         let device = self.device_id;
         let master = format!(
             "/Videos/{}/master.m3u8?MediaSourceId={id}&DeviceId={device}&PlaySessionId={session}&{}",
@@ -695,24 +695,62 @@ impl Server {
             format.query
         );
         let reader = Arc::clone(self);
-        let owner = Arc::clone(self);
-        super::tv_proxy::Proxy::start(
-            self.origin(),
-            item,
-            &master,
-            super::tv_proxy::Opening { start, cuts },
-            subtitles,
-            move |path, range| reader.tv_resource(path, range),
-            move || {
-                // Scope cancellation to this player even when a new session
-                // on the same device has already started.
+        // Another copy of the film is another session with files of its own. The server deletes those
+        // of a session a while after its end, also what the same one has written since.
+        let current = Arc::new(Mutex::new(Arc::new(session.clone())));
+        let end = {
+            let owner = Arc::clone(self);
+            // Scope cancellation to this player even when a new session on the same device has
+            // already started.
+            move |session: &str| {
                 let _ = owner
                     .agent()
                     .delete(format!("{}/Videos/ActiveEncodings", owner.base))
                     .header("Authorization", owner.auth.clone())
                     .query("deviceId", device.to_string())
-                    .query("playSessionId", session.to_string())
+                    .query("playSessionId", session)
                     .call();
+            }
+        };
+        let (asked, stopped, ended) = (Arc::clone(&current), Arc::clone(&current), end.clone());
+        let anew: super::tv_proxy::Anew = Box::new(move || {
+            let next = Arc::new(Uuid::new_v4().simple().to_string());
+            let before = std::mem::replace(&mut *current.lock().unwrap(), next);
+            let ended = ended.clone();
+            // The part that is waited for does not wait for this as well.
+            let _ = std::thread::Builder::new()
+                .name("tv-hls-end".into())
+                .spawn(move || {
+                    ended(&before);
+                    // A part that was asked of this session and still waits makes the server begin a
+                    // copy there again, and nobody else would end that one.
+                    let since = Instant::now();
+                    while Arc::strong_count(&before) > 1 && since.elapsed().as_secs() < 60 {
+                        std::thread::sleep(Duration::from_millis(300));
+                        ended(&before);
+                    }
+                });
+        });
+        super::tv_proxy::Proxy::start(
+            self.origin(),
+            item,
+            &master,
+            super::tv_proxy::Opening {
+                start,
+                cuts,
+                anew: format.copies_video.then_some(anew),
+            },
+            subtitles,
+            move |path, range| {
+                let of = Arc::clone(&asked.lock().unwrap());
+                let path = path.replace(&session, &of);
+                // Held as long as a part is asked for, see above.
+                let _held = super::tv_parts::number(&path).map(|_| of);
+                reader.tv_resource(&path, range)
+            },
+            move || {
+                let session = Arc::clone(&stopped.lock().unwrap());
+                end(&session);
             },
         )
         .map(|stream| (stream, format.copies_video))
@@ -722,7 +760,7 @@ impl Server {
     fn tv_parts(&self, item: Uuid, source: &Value, id: &str) -> super::tv_parts::Cuts {
         let length = source["Size"].as_u64().unwrap_or(0);
         let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
-        let read = |from: u64, to: u64| {
+        let once = |from: u64, to: u64| {
             let wrong = || std::io::Error::from(std::io::ErrorKind::InvalidData);
             let route = MediaRoute::Video;
             let reply = self
@@ -737,6 +775,8 @@ impl Server {
                 Err(wrong())
             }
         };
+        // Without the index the clock of the whole film is wrong, so one lost answer is asked for again.
+        let read = |from, to| once(from, to).or_else(|_| once(from, to));
         super::mp4::keyframes(length, read)
             .ok()
             .and_then(|keys| super::tv_parts::Parts::of(keys, seconds))

@@ -14,6 +14,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -40,7 +41,12 @@ pub(super) struct Opening {
     /// Seconds from the start of the film.
     pub(super) start: f64,
     pub(super) cuts: Cuts,
+    /// Lets the server begin another copy for the next part that is asked for, and end this one.
+    /// Where it cannot, a part waits until the copy that runs is there.
+    pub(super) anew: Option<Anew>,
 }
+
+pub(super) type Anew = Box<dyn Fn() + Send + Sync>;
 
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
@@ -56,7 +62,7 @@ impl Proxy {
         origin: &str,
         item: Uuid,
         master: &str,
-        Opening { start, cuts }: Opening,
+        Opening { start, cuts, anew }: Opening,
         subtitles: Subtitles,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
@@ -106,6 +112,8 @@ impl Proxy {
             },
             cuts,
             listed: OnceLock::new(),
+            asking: Mutex::default(),
+            anew,
             first: Mutex::default(),
             first_cv: Arc::clone(&first_cv),
             prime: Mutex::new(initial_prime),
@@ -461,12 +469,50 @@ struct Prime {
     init: HashMap<String, Slot<Vec<u8>>>,
 }
 
+/// The parts that were asked for, to tell a jump from playing on.
+#[derive(Default)]
+struct Asking {
+    last: usize,
+    /// How often the server began another copy.
+    restarts: usize,
+}
+
+impl Asking {
+    /// Whether the player still wants `part`. It drops the one before when it jumps again, as it does
+    /// many times a second under a finger, and the server would go back for it.
+    fn wants(&self, part: usize) -> bool {
+        part.abs_diff(self.last) <= 2
+    }
+}
+
+/// How long a part may take after a jump. One that the server has comes at once. For another one, up
+/// to 24 parts ahead whatever their length, it waits until the copy that runs gets there: that can
+/// be minutes of the film (#1832). A new copy takes a second or two.
+const JUMP_WAITS: Duration = Duration::from_millis(600);
+/// Further ahead than [`FAR`] the server begins another copy by itself, unless the one that runs is
+/// close by then. Its first part takes about a second where the server copies slowly.
+const FAR_JUMP_WAITS: Duration = Duration::from_millis(1500);
+/// In parts, for a length of 1 s: `24 / SegmentLength` in Jellyfin 12.4.
+const FAR: usize = 24;
+
+/// How long to wait for `part` when the player had asked for `last` before. None if it plays on.
+fn patience(last: usize, part: usize) -> Option<Duration> {
+    match part.saturating_sub(last) {
+        // The player asks for a few ahead of each other.
+        0..=2 => None,
+        3..=FAR => Some(JUMP_WAITS),
+        _ => Some(FAR_JUMP_WAITS),
+    }
+}
+
 struct Session {
     /// Seconds from the start of the video.
     start: f64,
     cuts: Cuts,
     /// The parts of the server's list, once it has come.
     listed: OnceLock<Parts>,
+    asking: Mutex<Asking>,
+    anew: Option<Anew>,
     first: Mutex<First>,
     first_cv: Arc<Condvar>,
     prime: Mutex<Prime>,
@@ -521,15 +567,86 @@ impl Session {
     /// As [`Self::call_upstream`], for a part of the film. One from which ffmpeg would count wrong
     /// is asked for after an earlier one.
     fn read(&self, path: &str, range: Option<&str>) -> Result<Response<ureq::Body>, Failure> {
-        if let Some(earlier) = self.parts().and_then(|parts| parts.before(path))
-            && let Ok(response) = self.call_upstream(&earlier, None)
+        let Some(part) = tv_parts::number(path) else {
+            return self.call_upstream(path, range);
+        };
+        let (patience, restarts) = {
+            let mut asking = self.asking.lock().unwrap();
+            let last = std::mem::replace(&mut asking.last, part);
+            (patience(last, part), asking.restarts)
+        };
+        // Whether another copy has begun since. Only a part that is still wanted may be asked of it.
+        let begun_anew = || {
+            let asking = self.asking.lock().unwrap();
+            (asking.restarts != restarts).then(|| asking.wants(part))
+        };
+        let earlier = self.parts().and_then(|parts| parts.before(path));
+        if let Some(earlier) = &earlier
+            && let Ok(response) = self.after_a_jump(earlier, None, patience.map(|it| (part, it)))
         {
             // ffmpeg is past it when all of it is here.
             let mut body = response.into_body().into_reader();
             let mut buf = [0; 32768];
             while !self.done.load(Ordering::Acquire) && body.read(&mut buf).is_ok_and(|n| n > 0) {}
         }
-        self.call_upstream(path, range)
+        if earlier.is_some() && begun_anew() == Some(false) {
+            return Err(Failure::Unavailable);
+        }
+        let response = self.after_a_jump(
+            path,
+            range,
+            patience.filter(|_| earlier.is_none()).map(|it| (part, it)),
+        );
+        // The copy that it waited for was ended for another part.
+        let is_lost = !matches!(&response, Ok(response) if response.status().is_success());
+        if is_lost && begun_anew() == Some(true) {
+            return self.call_upstream(path, range);
+        }
+        response
+    }
+
+    /// The answer for a part. If the server lets it wait after a jump, another copy begins there.
+    fn after_a_jump(
+        &self,
+        path: &str,
+        range: Option<&str>,
+        jump: Option<(usize, Duration)>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        let Some((anew, (part, patience))) = self.anew.as_ref().zip(jump) else {
+            return self.call_upstream(path, range);
+        };
+        let (answer, answered) = mpsc::channel();
+        let get = Arc::clone(&self.get);
+        let (wanted, bytes) = (path.to_owned(), range.map(str::to_owned));
+        let asked = thread::Builder::new()
+            .name("tv-hls-jump".into())
+            .spawn(move || {
+                let _ = answer.send(get(&wanted, bytes.as_deref()));
+            });
+        if asked.is_err() {
+            return self.call_upstream(path, range);
+        }
+        let response = match answered.recv_timeout(patience) {
+            Ok(response) => response,
+            Err(_) => {
+                let goes = {
+                    let mut asking = self.asking.lock().unwrap();
+                    let goes = asking.wants(part) && !self.done.load(Ordering::Acquire);
+                    asking.restarts += usize::from(goes);
+                    goes
+                };
+                if goes {
+                    anew();
+                    return self.call_upstream(path, range);
+                }
+                answered.recv().unwrap_or(Err(Failure::Unavailable))
+            }
+        };
+        if self.done.load(Ordering::Acquire) {
+            (self.stop)();
+            return Err(Failure::Unavailable);
+        }
+        response
     }
 
     /// Mark the session closed and wake all waiters (used on Drop and listener exit).
@@ -1177,7 +1294,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     const ORIGIN: &str = "https://media.example.test/sub";
 
@@ -1560,6 +1676,7 @@ mod tests {
         Opening {
             start,
             cuts: Cuts::Unknown,
+            anew: None,
         }
     }
 
@@ -1578,6 +1695,7 @@ mod tests {
             Opening {
                 start: 0.0,
                 cuts: Cuts::Here(parts),
+                anew: None,
             },
             Subtitles::default(),
             move |path, _| {
@@ -1630,6 +1748,7 @@ mod tests {
             Opening {
                 start: 0.0,
                 cuts: Cuts::Here(Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap()),
+                anew: None,
             },
             Subtitles::default(),
             move |path, _| {
@@ -1675,6 +1794,161 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), ["1"]);
     }
 
+    /// The server would let a part within 24 of the last one wait for the copy that runs.
+    #[test]
+    fn a_part_that_waits_after_a_jump_makes_the_server_begin_there() {
+        let id = Uuid::new_v4();
+        let log = Asked::default();
+        let (seen, begun) = (Arc::clone(&log), Arc::clone(&log));
+        let copies = Arc::new((Mutex::new(0), Condvar::new()));
+        let (waits, wakes) = (Arc::clone(&copies), Arc::clone(&copies));
+        // A key frame each 5 s, and two that are close at 60 s and 60.4 s.
+        let mut keys: Vec<f64> = (0..20).map(|part| f64::from(part) * 5.0).collect();
+        keys.insert(13, 60.4);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(Parts::of(keys, 100.0).unwrap()),
+                anew: Some(Box::new(move || {
+                    begun.lock().unwrap().push("anew".to_owned());
+                    *wakes.0.lock().unwrap() += 1;
+                    wakes.1.notify_all();
+                })),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                let part = path.split_once("hls1/main/").map(|(_, part)| part);
+                if let Some(part) = part.and_then(|part| part.split('.').next()) {
+                    seen.lock().unwrap().push(part.to_owned());
+                    // The copy that runs comes no further than the first parts.
+                    let far = part.parse::<i32>().unwrap() > 4;
+                    let (count, wake) = &*waits;
+                    let count = count.lock().unwrap();
+                    if far && *count == 0 {
+                        let long = Duration::from_secs(5);
+                        drop(
+                            wake.wait_timeout_while(count, long, |count| *count == 0)
+                                .unwrap(),
+                        );
+                        return Err(Failure::Unavailable);
+                    }
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let header = list.split('"').nth(1).unwrap();
+        assert!(load(&url, header, "").ends_with("init"));
+        let parts: Vec<_> = list.lines().filter(|line| line.starts_with('/')).collect();
+        for part in &parts[..3] {
+            assert!(load(&url, part, "").ends_with("part"));
+        }
+        assert_eq!(*log.lock().unwrap(), ["-1", "0", "1", "2"], "no jump");
+        log.lock().unwrap().clear();
+        // Part 12 is the first of the two that are close, so the copy begins at the one before.
+        assert!(load(&url, parts[12], "").ends_with("part"));
+        assert_eq!(*log.lock().unwrap(), ["11", "anew", "11", "12"]);
+        log.lock().unwrap().clear();
+        assert!(load(&url, parts[13], "").ends_with("part"));
+        assert!(load(&url, parts[18], "").ends_with("part"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["13", "18"],
+            "what is there begins nothing"
+        );
+    }
+
+    /// Where the server begins another copy by itself, that one gets the time for its first part.
+    #[test]
+    fn a_far_jump_waits_longer_than_a_near_one() {
+        for (last, part, waits) in [
+            (0, 1, None),
+            (0, 2, None),
+            (9, 3, None),
+            (0, 3, Some(600)),
+            (10, 34, Some(600)),
+            (10, 35, Some(1500)),
+        ] {
+            let waits = waits.map(Duration::from_millis);
+            assert_eq!(patience(last, part), waits, "{last} to {part}");
+        }
+    }
+
+    /// A finger on the timeline asks for one place after another.
+    #[test]
+    fn of_many_jumps_only_the_last_one_begins_a_copy() {
+        let id = Uuid::new_v4();
+        let log = Asked::default();
+        let (seen, begun) = (Arc::clone(&log), Arc::clone(&log));
+        let copies = Arc::new((Mutex::new(0), Condvar::new()));
+        let (waits, wakes) = (Arc::clone(&copies), Arc::clone(&copies));
+        let keys = (0..20).map(|part| f64::from(part) * 5.0).collect();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(Parts::of(keys, 100.0).unwrap()),
+                anew: Some(Box::new(move || {
+                    begun.lock().unwrap().push("anew".to_owned());
+                    *wakes.0.lock().unwrap() += 1;
+                    wakes.1.notify_all();
+                })),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                let part = path.split_once("hls1/main/").map(|(_, part)| part);
+                if let Some(part) = part.and_then(|part| part.split('.').next()) {
+                    seen.lock().unwrap().push(part.to_owned());
+                    let far = part.parse::<i32>().unwrap() > 1;
+                    let (count, wake) = &*waits;
+                    let count = count.lock().unwrap();
+                    if far && *count == 0 {
+                        let long = Duration::from_secs(5);
+                        drop(
+                            wake.wait_timeout_while(count, long, |count| *count == 0)
+                                .unwrap(),
+                        );
+                        return Err(Failure::Unavailable);
+                    }
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let header = list.split('"').nth(1).unwrap();
+        assert!(load(&url, header, "").ends_with("init"));
+        let parts: Vec<_> = list.lines().filter(|line| line.starts_with('/')).collect();
+        assert!(load(&url, parts[0], "").ends_with("part"));
+        log.lock().unwrap().clear();
+        thread::scope(|scope| {
+            let mut asked = Vec::new();
+            for part in [5, 9, 13] {
+                let (url, path) = (&url, parts[part]);
+                asked.push(scope.spawn(move || load(url, path, "")));
+                thread::sleep(Duration::from_millis(100));
+            }
+            let last = asked.pop().unwrap().join().unwrap();
+            assert!(last.ends_with("part"), "{last}");
+            for before in asked {
+                assert!(!before.join().unwrap().ends_with("part"));
+            }
+        });
+        assert_eq!(*log.lock().unwrap(), ["5", "9", "13", "anew", "13"]);
+    }
+
     /// The part that is asked for ahead of the player is reached from an earlier one too.
     #[test]
     fn a_film_that_opens_at_a_part_between_close_key_frames_asks_for_an_earlier_one_first() {
@@ -1689,6 +1963,7 @@ mod tests {
                 // The player goes back by the longest part, to the one at 9 s.
                 start: 15.2,
                 cuts: Cuts::Here(Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap()),
+                anew: None,
             },
             Subtitles::default(),
             move |path, _| {

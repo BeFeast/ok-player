@@ -36,6 +36,12 @@ pub(super) struct Parts {
     steady: Vec<bool>,
 }
 
+/// The number of the part that `path` names. None for the header and the lists.
+pub(super) fn number(path: &str) -> Option<usize> {
+    let (_, rest) = path.split_once("hls1/main/")?;
+    rest.split_once('.')?.0.parse().ok()
+}
+
 fn lengths(list: &str) -> impl Iterator<Item = f64> {
     list.lines().filter_map(|line| {
         let length = line.trim().strip_prefix("#EXTINF:")?;
@@ -154,8 +160,7 @@ impl Parts {
     /// What to ask the server for before the part at `path`, if ffmpeg would count wrong from
     /// there. It goes on from this one, and then the numbers fit.
     pub(super) fn before(&self, path: &str) -> Option<String> {
-        let (_, rest) = path.split_once("hls1/main/")?;
-        let part: usize = rest.split_once('.')?.0.parse().ok()?;
+        let part = number(path)?;
         if *self.steady.get(part)? {
             return None;
         }

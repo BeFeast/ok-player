@@ -1130,6 +1130,8 @@ fn a_copied_mp4_film_is_listed_by_its_key_frames() {
             body(&film(container)),
         ];
         if own {
+            // The first answer is lost, and it is asked for once more.
+            replies.push((503, vec![]));
             replies.push((206, index[..16].to_vec()));
             replies.push((206, index[8..].to_vec()));
         }
