@@ -595,21 +595,18 @@ impl Asking {
         // The server answers one part after another, also with one that it has: that waits until the
         // copy gets to the one which the player jumped away from.
         let copy = self.copy?;
-        // Three in a row are a film that plays on. They wait for each other, in whatever order they
+        // Some in a row are a film that plays on. They wait for each other, in whatever order they
         // have come.
-        let row = copy + NEAR + 1;
-        let is_row = (copy + 1..=row).all(|at| self.open.contains(&at));
-        let is_held_up = |open: &usize| {
-            *open > part
-                && (*open > part + NEAR || *open > copy + NEAR)
-                && !(is_row && *open <= row)
-        };
+        let row = (copy + 1..=copy + ROW).take_while(|at| self.open.contains(at));
+        let row = row.last().unwrap_or(copy);
+        let is_held_up =
+            |open: &usize| *open > part.max(row) && (*open > part + NEAR || *open > copy + NEAR);
         // What was asked for after this part waits for it, and not the other way round.
         let mut before = self.open.iter().take_while(|open| **open != part);
         let is_held_up = before.any(is_held_up);
         if ahead <= NEAR && is_held_up {
             Some(JUMP_WAITS)
-        } else if ahead <= NEAR || is_row && part == row {
+        } else if ahead <= NEAR || part <= row {
             None
         } else if ahead <= far {
             Some(JUMP_WAITS)
@@ -621,6 +618,8 @@ impl Asking {
 
 /// So many parts the player asks for ahead of one that has not come yet.
 const NEAR: usize = 2;
+/// So many in a row are playback. More of them are quick steps ahead, which look the same.
+const ROW: usize = 4;
 /// How long a part may take after a jump. One that the server has comes at once. For another one, up
 /// to [`far`] parts ahead whatever their length, it waits until the copy that runs gets there: that
 /// can be minutes of the film (#1832). A new copy takes a second or two.
@@ -2770,18 +2769,20 @@ mod tests {
     /// Each part takes longer than the timer of a jump, and the player asks for three at once.
     #[test]
     fn a_slow_server_that_keeps_up_is_left_alone() {
-        let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
-        assert!(film.plays(0));
-        film.asked();
-        film.odd.lock().unwrap().slow = Some((1, JUMP_WAITS + Duration::from_millis(500)));
-        thread::scope(|scope| {
-            for part in 1..=3 {
-                let film = &film;
-                scope.spawn(move || assert!(film.plays(part)));
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
-        assert_eq!(film.asked(), ["1", "2", "3"]);
+        for order in [vec!["1", "2", "3", "4"], vec!["1", "3", "2"]] {
+            let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
+            assert!(film.plays(0));
+            film.asked();
+            film.odd.lock().unwrap().slow = Some((1, JUMP_WAITS + Duration::from_millis(500)));
+            thread::scope(|scope| {
+                for part in &order {
+                    let (film, part) = (&film, part.parse::<usize>().unwrap());
+                    scope.spawn(move || assert!(film.plays(part)));
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            assert_eq!(film.asked(), order);
+        }
     }
 
     /// The server goes there for it as it does for the player.
@@ -2847,21 +2848,28 @@ mod tests {
         };
         assert!((101..=103).all(|part| asking.patience(part, 24).is_none()));
         // The requests come from threads of their own, so their order is not certain.
-        for open in [
-            [101, 102, 103],
-            [101, 103, 102],
-            [102, 101, 103],
-            [102, 103, 101],
-            [103, 101, 102],
-            [103, 102, 101],
-        ] {
-            let asking = Asking {
-                copy: Some(100),
-                open: open.to_vec(),
-                ..Asking::default()
-            };
-            let waits = (101..=103).all(|part| asking.patience(part, 24).is_none());
-            assert!(waits, "{open:?}");
+        for order in 0..24 {
+            // Each order of four.
+            let (mut left, mut open, mut order) = (vec![101, 102, 103, 104], Vec::new(), order);
+            for size in (1..=4).rev() {
+                open.push(left.remove(order % size));
+                order /= size;
+            }
+            for open in [
+                open.clone(),
+                open.into_iter().filter(|at| *at < 104).collect(),
+            ] {
+                let asking = Asking {
+                    copy: Some(100),
+                    open: open.clone(),
+                    ..Asking::default()
+                };
+                let mut parts = open.iter();
+                assert!(
+                    parts.all(|part| asking.patience(*part, 24).is_none()),
+                    "{open:?}"
+                );
+            }
         }
         // A jump of three parts, and many short steps.
         let steps = |open: Vec<usize>| Asking {
@@ -2870,7 +2878,7 @@ mod tests {
             ..Asking::default()
         };
         assert!(steps(vec![103]).patience(103, 24).is_some());
-        assert!(steps((101..=104).collect()).patience(104, 24).is_some());
+        assert!(steps((101..=105).collect()).patience(105, 24).is_some());
         // Back from far away to where the film was.
         assert!(steps(vec![120, 101, 102, 103]).patience(101, 24).is_some());
     }
