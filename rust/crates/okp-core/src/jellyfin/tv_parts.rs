@@ -17,6 +17,9 @@ pub(super) const LENGTH: &str = "SegmentLength=1";
 /// least so if they are asked for as long as key frames usually are apart.
 pub(super) const LONG: &str = "SegmentLength=6";
 const TICKS: f64 = 1e7;
+/// Seconds before a key frame in which a film may as well open at it: about one picture. To show the
+/// last picture of a part the player reads the whole part and the one before it.
+const NEAR: f64 = 0.05;
 
 /// Who knows the key frames of the film that is copied.
 pub(super) enum Cuts {
@@ -96,6 +99,16 @@ impl Parts {
             end += length;
         }
         Self::of(starts, end)
+    }
+
+    /// Where a film opens that is to go on at `start`. A place right before a part becomes the
+    /// beginning of that part, in whole milliseconds, as the player is told, and never before it.
+    pub(super) fn opening(&self, start: f64) -> f64 {
+        let next = self.starts.iter().find(|at| **at > start);
+        match next {
+            Some(at) if start > 0.0 && at - start <= NEAR => (at * 1000.0 - 1e-6).ceil() / 1000.0,
+            _ => start,
+        }
     }
 
     fn length(&self, part: usize) -> f64 {
@@ -244,6 +257,25 @@ mod tests {
                 .unwrap();
             let line = format!("#EXT-X-TARGETDURATION:{told}\n");
             assert!(list.contains(&line), "{second} of {seconds}: {list}");
+        }
+    }
+
+    #[test]
+    fn a_film_opens_at_a_part_that_is_one_picture_away() {
+        let parts = Parts::of(vec![0.0, 10.427083, 20.005, 30.0], 35.0).unwrap();
+        for (start, opens) in [
+            (20.0, 20.005),
+            (19.96, 20.005),
+            (19.9, 19.9),
+            (20.005, 20.005),
+            (20.1, 20.1),
+            // Not at 10.427, which is before it.
+            (10.42, 10.428),
+            (0.0, 0.0),
+            // Nothing begins there.
+            (34.99, 34.99),
+        ] {
+            assert!((parts.opening(start) - opens).abs() < 1e-9, "{start}");
         }
     }
 
