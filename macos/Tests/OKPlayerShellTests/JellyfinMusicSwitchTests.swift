@@ -211,7 +211,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         let file = folder.appendingPathComponent("album-resume.json")
         try JSONEncoder().encode(album).write(to: file)
         if scenario == .parkedVideo {
-            let video = #"{"version":2,"paths":[{"youtube_id":"SameVideo01"}],"index":0,"position":37}"#
+            let video = #"{"version":2,"paths":[{"youtube_id":"SameVideo01"}],"index":0,"position":37,"playback":{"repeat":"off","auto_advance":true,"order":[]}}"#
             try Data(video.utf8).write(to: folder.appendingPathComponent("queue-resume-youtube.json"))
         }
         var client = try SessionClient(config: config)
