@@ -595,16 +595,21 @@ impl Asking {
         // The server answers one part after another, also with one that it has: that waits until the
         // copy gets to the one which the player jumped away from.
         let copy = self.copy?;
-        let is_held_up =
-            |open: &usize| *open > part && (*open > part + NEAR || *open > copy + NEAR);
+        // Three in a row are a film that plays on. They wait for each other, in whatever order they
+        // have come.
+        let row = copy + NEAR + 1;
+        let is_row = (copy + 1..=row).all(|at| self.open.contains(&at));
+        let is_held_up = |open: &usize| {
+            *open > part
+                && (*open > part + NEAR || *open > copy + NEAR)
+                && !(is_row && *open <= row)
+        };
         // What was asked for after this part waits for it, and not the other way round.
         let mut before = self.open.iter().take_while(|open| **open != part);
         let is_held_up = before.any(is_held_up);
-        // Three in a row are a film that plays on, and the last one waits for the other two.
-        let is_next = ahead == NEAR + 1 && (copy + 1..part).all(|at| self.open.contains(&at));
         if ahead <= NEAR && is_held_up {
             Some(JUMP_WAITS)
-        } else if ahead <= NEAR || is_next {
+        } else if ahead <= NEAR || is_row && part == row {
             None
         } else if ahead <= far {
             Some(JUMP_WAITS)
@@ -2841,6 +2846,23 @@ mod tests {
             ..Asking::default()
         };
         assert!((101..=103).all(|part| asking.patience(part, 24).is_none()));
+        // The requests come from threads of their own, so their order is not certain.
+        for open in [
+            [101, 102, 103],
+            [101, 103, 102],
+            [102, 101, 103],
+            [102, 103, 101],
+            [103, 101, 102],
+            [103, 102, 101],
+        ] {
+            let asking = Asking {
+                copy: Some(100),
+                open: open.to_vec(),
+                ..Asking::default()
+            };
+            let waits = (101..=103).all(|part| asking.patience(part, 24).is_none());
+            assert!(waits, "{open:?}");
+        }
         // A jump of three parts, and many short steps.
         let steps = |open: Vec<usize>| Asking {
             copy: Some(100),
@@ -2849,6 +2871,8 @@ mod tests {
         };
         assert!(steps(vec![103]).patience(103, 24).is_some());
         assert!(steps((101..=104).collect()).patience(104, 24).is_some());
+        // Back from far away to where the film was.
+        assert!(steps(vec![120, 101, 102, 103]).patience(101, 24).is_some());
     }
 
     /// Without the earlier part ffmpeg would begin at the wrong one, and count wrong.
