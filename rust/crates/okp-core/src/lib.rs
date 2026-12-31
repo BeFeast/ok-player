@@ -114,6 +114,7 @@ pub mod signed_updates;
 pub mod sound_kind;
 pub mod srt;
 pub mod subtitle_delay;
+pub mod subtitle_delays;
 pub mod subtitle_format;
 pub mod subtitle_import;
 pub mod subtitle_kind;
