@@ -467,7 +467,8 @@ struct PlayerState {
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
-    subtitle_commands: HashMap<u64, playlist_ops::PendingSubtitleCommand>,
+    pending_subtitles_overruled: bool,
+    subtitle_commands: std::collections::VecDeque<playlist_ops::PendingSubtitleCommand>,
     m3u_opening: playlist_ops::M3uOpening,
     pending_resume: Option<PendingResume>,
     pending_launch_tracks: Option<PendingLaunchTracks>,

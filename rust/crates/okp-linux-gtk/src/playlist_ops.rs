@@ -2852,6 +2852,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.url_history_load_confirmed = false;
     state.source_generation = state.source_generation.wrapping_add(1);
     state.subtitle_commands.clear();
+    state.pending_subtitles_overruled = false;
     state.round.opened();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.started_again();
@@ -3801,27 +3802,45 @@ pub(crate) fn load_subtitle_import(
         state.mpv.is_some() && state.media_load_state == network_media::MediaLoadState::Loading
     };
     if waits {
-        state.borrow_mut().pending_subtitles.push(path);
+        let mut state = state.borrow_mut();
+        state.choices.youtube_captions_mut().forget();
+        state.pending_subtitles_overruled = false;
+        state.pending_subtitles.push(path);
         return true;
     }
 
-    submit_subtitle(&mut state.borrow_mut(), path)
+    submit_subtitle(&mut state.borrow_mut(), path, true)
 }
 
 pub(crate) struct PendingSubtitleCommand {
+    id: u64,
     path: PathBuf,
+    title: String,
+    language: String,
     private: bool,
     private_switches: u64,
+    select: bool,
+    selecting: bool,
 }
 
-fn submit_subtitle(state: &mut PlayerState, path: PathBuf) -> bool {
+/// A later track, Off or another file wins even when the disk has not answered yet.
+pub(crate) fn supersede_subtitle_import(state: &mut PlayerState) {
+    if !state.pending_subtitles.is_empty() {
+        state.pending_subtitles_overruled = true;
+    }
+    if let Some(last) = state.subtitle_commands.back_mut() {
+        last.select = false;
+    }
+}
+
+fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // Screenshots and poster captures have their own ranges of libmpv command IDs.
     static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
-    let Some(mpv) = &state.mpv else {
+    if state.mpv.is_none() {
         return false;
-    };
+    }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let media = state
         .replay_engine_path
@@ -3843,20 +3862,61 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf) -> bool {
                 .map(|(title, language)| (title, language.code(&preferred).to_owned()))
         })
         .unwrap_or_default();
-    if let Err(error) = mpv.add_named_subtitle_path_async(&path, &title, &language, id) {
-        eprintln!("Could not submit subtitles '{}': {error}", path.display());
-        return false;
-    }
     let private = crate::file_choices::in_private(state);
-    state.subtitle_commands.insert(
+    if select {
+        supersede_subtitle_import(state);
+        state.choices.youtube_captions_mut().forget();
+    }
+    state.subtitle_commands.push_back(PendingSubtitleCommand {
         id,
-        PendingSubtitleCommand {
-            path,
-            private,
-            private_switches: state.private_switches,
-        },
-    );
-    true
+        path,
+        title,
+        language,
+        private,
+        private_switches: state.private_switches,
+        select,
+        selecting: false,
+    });
+    state.subtitle_commands.len() > 1 || start_next_subtitle(state)
+}
+
+/// libmpv opens external tracks concurrently. Submit only the head and use auto
+/// so a disk that wakes up cannot change the track behind the viewer's back.
+fn start_next_subtitle(state: &mut PlayerState) -> bool {
+    while let Some(next) = state.subtitle_commands.front_mut() {
+        let Some(mpv) = state.mpv.as_ref() else {
+            state.subtitle_commands.clear();
+            return false;
+        };
+        let path = next.path.to_str().map_or_else(
+            || gtk::gio::File::for_path(&next.path).uri().to_string(),
+            str::to_owned,
+        );
+        let mut args = vec!["sub-add", &path, "auto"];
+        if !next.title.is_empty() {
+            args.extend([next.title.as_str(), next.language.as_str()]);
+        }
+        let known = mpv.observed_tracks().iter().any(|track| {
+            track.kind == TrackKind::Subtitle && track.external_filename.as_deref() == Some(&path)
+        });
+        if known && !next.select {
+            // A repeated request for a track already in the menu lost to another choice.
+            state.subtitle_commands.pop_front();
+            continue;
+        }
+        let result = if known {
+            next.selecting = true;
+            mpv.add_named_subtitle_path_async(&next.path, &next.title, &next.language, next.id)
+        } else {
+            mpv.command_async_with_userdata(&args, next.id)
+        };
+        match result {
+            Ok(()) => return true,
+            Err(error) => eprintln!("Could not submit subtitles: {error}"),
+        }
+        state.subtitle_commands.pop_front();
+    }
+    false
 }
 
 pub(crate) fn complete_subtitle_import(
@@ -3864,17 +3924,38 @@ pub(crate) fn complete_subtitle_import(
     request_id: u64,
     error: i32,
 ) -> Option<bool> {
-    let pending = state.subtitle_commands.remove(&request_id)?;
-    if error < 0 {
-        eprintln!(
-            "Could not add subtitles '{}': libmpv error {error}",
-            pending.path.display()
-        );
-        return Some(false);
+    let pending = state.subtitle_commands.front_mut()?;
+    if pending.id != request_id {
+        return None;
     }
-    let private = pending.private || pending.private_switches != state.private_switches;
-    crate::file_choices::subtitle_added(state, &pending.path, private);
-    Some(true)
+    let mut success = error >= 0;
+    if success && pending.select && !pending.selecting {
+        // The track is already loaded. Selecting it through cached also preserves
+        // the engine's UTF-16 handling, without a synchronous file read.
+        pending.selecting = true;
+        if let Some(mpv) = &state.mpv
+            && mpv
+                .add_named_subtitle_path_async(
+                    &pending.path,
+                    &pending.title,
+                    &pending.language,
+                    pending.id,
+                )
+                .is_ok()
+        {
+            return None;
+        }
+        success = false;
+    }
+    let pending = state.subtitle_commands.pop_front()?;
+    if success {
+        let private = pending.private || pending.private_switches != state.private_switches;
+        crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
+    } else {
+        eprintln!("Could not add subtitles: libmpv error {error}");
+    }
+    start_next_subtitle(state);
+    Some(success)
 }
 
 pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
@@ -3891,8 +3972,9 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
         _ if state.mpv.is_none() => return,
         _ => {}
     }
+    let select = !std::mem::take(&mut state.pending_subtitles_overruled);
     for path in std::mem::take(&mut state.pending_subtitles) {
-        submit_subtitle(&mut state, path);
+        submit_subtitle(&mut state, path, select);
     }
 }
 

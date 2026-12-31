@@ -582,6 +582,41 @@ fn an_imported_youtube_caption_keeps_its_name_and_leaves_the_offers() {
 }
 
 impl Player {
+    fn delayed_subtitle(&self) -> fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = self.root.path().join("slow.srt");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(load_subtitle_path(&self.state, file.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(writer) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&file)
+            {
+                fs::remove_file(&file).unwrap();
+                return writer;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn finish_subtitles(&self, mut writer: fs::File, count: usize) {
+        use std::io::Write;
+        writer
+            .write_all(b"1\n00:00:00,000 --> 00:00:50,000\nSlow\n\n")
+            .unwrap();
+        drop(writer);
+        self.wait_for_imports(count);
+    }
+
     fn wait_for_imports(&self, count: usize) {
         let mut done = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -604,6 +639,34 @@ impl Player {
 }
 
 #[test]
+fn delayed_subtitle_cannot_replace_a_track_or_off() {
+    for choice in [None, Some(1)] {
+        let player = Player::new();
+        player.queue(&[0]);
+        let writer = player.delayed_subtitle();
+        assert!(pick_track(&player.state, TrackSlot::Subtitle, choice));
+        player.finish_subtitles(writer, 1);
+        assert_eq!(player.shown().first, choice);
+        assert_eq!(player.in_history(0).1, choice);
+    }
+}
+
+#[test]
+fn a_subtitle_waiting_for_media_keeps_a_later_off_choice() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.root.path().join("waiting.srt");
+    fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nWaiting\n\n").unwrap();
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+    assert!(load_subtitle_path(&player.state, file));
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    try_pending_subtitles(&player.state);
+    player.wait_for_imports(1);
+    assert_eq!(player.shown().first, None);
+}
+
+#[test]
 fn a_missing_playlist_still_adds_subtitles_to_the_open_film() {
     let player = Player::new();
     player.queue(&[0]);
@@ -618,6 +681,22 @@ fn a_missing_playlist_still_adds_subtitles_to_the_open_film() {
     player.wait_for_imports(1);
     assert_eq!(player.shown().first, Some(3));
     assert_eq!(player.number_of("launch.srt"), Some(3));
+}
+
+#[test]
+fn delayed_subtitle_files_follow_request_order() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let fast = player.root.path().join("fast.srt");
+    fs::write(&fast, "1\n00:00:00,000 --> 00:00:50,000\nFast\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, fast));
+    player.engine_has_answered();
+    thread::sleep(Duration::from_millis(100));
+    player.finish_subtitles(writer, 2);
+    assert_eq!(player.number_of("slow.srt"), Some(3));
+    assert_eq!(player.number_of("fast.srt"), Some(4));
+    assert_eq!(player.shown().first, Some(4));
 }
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
