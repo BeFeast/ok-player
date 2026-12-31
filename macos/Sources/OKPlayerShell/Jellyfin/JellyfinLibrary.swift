@@ -1673,7 +1673,8 @@ final class JellyfinLibrary {
             grid?.holds(page.node) == true
         guard directory === page || grid === page || album else { return }
         if let retry, page.missingPages[retry] == nil { return }
-        if retry != nil, page.reloadFolder, !page.loading {
+        if retry != nil, page.reloadFolder {
+            guard !page.loading, musicSession.playing !== page else { return }
             page.restart(page.sort)
             fetchChildren(page, in: root)
             return

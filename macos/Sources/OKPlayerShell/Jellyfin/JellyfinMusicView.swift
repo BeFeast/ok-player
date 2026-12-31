@@ -136,7 +136,7 @@ private struct MusicGrid: View {
                 .scrollTargetLayout()
                 .padding(.horizontal, layout.inset)
                 .background(WindowDragBackground())
-                if filtering && items.isEmpty && page.error == nil && page.nextOffset == nil && !page.reloadFolder {
+                if filtering && items.isEmpty && page.error == nil && page.nextOffset == nil {
                     Text("No matching albums or artists").foregroundStyle(PaletteRole.textMuted.swiftUI).padding()
                 } else {
                     MusicPageStatus(library: library, page: page, empty: "No albums in this library")
@@ -262,10 +262,6 @@ private struct MusicPageStatus: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if page.reloadFolder {
-                Text("Some music could not be checked. Reopen the library to try again.")
-                    .foregroundStyle(PaletteRole.danger.swiftUI)
-            }
             if page.loading {
                 ProgressView().controlSize(.small)
             } else if let error = page.error {
@@ -273,7 +269,7 @@ private struct MusicPageStatus: View {
                 Button("Try Again") { library.loadMore(page) }.buttonStyle(.bordered)
             } else if page.nextOffset != nil {
                 Button("Load More") { library.loadMore(page) }.buttonStyle(.bordered)
-            } else if page.entries.isEmpty && !page.reloadFolder {
+            } else if page.entries.isEmpty {
                 Text(empty).foregroundStyle(PaletteRole.textMuted.swiftUI)
             }
         }

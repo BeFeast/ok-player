@@ -598,7 +598,7 @@ impl Visibility {
         if self.restricted() && self.physical.is_empty() {
             return Ok(HashSet::new());
         }
-        let mut groups = HashMap::<Place, Vec<(Uuid, &Value)>>::new();
+        let mut groups = HashMap::<(bool, Place), Vec<(Uuid, &Value)>>::new();
         let mut seen = HashSet::new();
         for row in rows {
             let item = id(row)?;
@@ -610,63 +610,72 @@ impl Visibility {
             } else {
                 Place::of(row).ok_or(Failure::InvalidReply)?
             };
-            groups.entry(place).or_default().push((item, row));
+            groups
+                .entry((self.ancestry_unchecked(item), place))
+                .or_default()
+                .push((item, row));
         }
-        let groups: HashMap<_, _> = groups
-            .into_values()
-            .map(|items| (items[0].0, items))
-            .collect();
-        let first: Vec<_> = groups.keys().copied().collect();
+        // A page can time out. Give untried titles a turn before spending
+        // another deadline on the same refusals, even within one folder.
         let missing = std::sync::Mutex::new(HashSet::new());
-        Self::probe_parallel(
-            &first,
-            || self.folders.waiting(),
-            |head, stopped| {
-                for &(item, row) in &groups[&head] {
-                    if stopped.load(Ordering::Acquire) || !self.folders.waiting() {
-                        break;
-                    }
-                    let cached = self
-                        .cached_ancestry(item, row, 0)
-                        .filter(|_| !self.ancestry_unchecked(item));
-                    let open = if let Some(open) = cached {
-                        open
-                    } else {
-                        if turn_is_over() {
-                            return Err(Failure::Unavailable);
+        for retry in [false, true] {
+            let batch: HashMap<_, _> = groups
+                .iter()
+                .filter(|((failed, _), _)| *failed == retry)
+                .map(|(_, items)| (items[0].0, items))
+                .collect();
+            let first: Vec<_> = batch.keys().copied().collect();
+            Self::probe_parallel(
+                &first,
+                || self.folders.waiting(),
+                |head, stopped| {
+                    for &(item, row) in batch[&head] {
+                        if stopped.load(Ordering::Acquire) || !self.folders.waiting() {
+                            break;
                         }
-                        if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
-                            return Err(Failure::InvalidRequest);
-                        }
-                        match server
-                            .ancestors(item)
-                            .and_then(|reply| self.record_ancestry(item, row, 0, &reply, false))
-                        {
-                            Ok(open) => open,
-                            Err(
-                                Failure::AncestryRefused
-                                | Failure::NotListed
-                                | Failure::InvalidReply,
-                            ) => {
-                                self.mark_unchecked(item);
-                                missing
-                                    .lock()
-                                    .map_err(|_| Failure::Unavailable)?
-                                    .insert(item);
-                                continue;
+                        let cached = self
+                            .cached_ancestry(item, row, 0)
+                            .filter(|_| !self.ancestry_unchecked(item));
+                        let open = if let Some(open) = cached {
+                            open
+                        } else {
+                            if turn_is_over() {
+                                return Err(Failure::Unavailable);
                             }
-                            Err(error) => return Err(error),
+                            if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref())
+                            {
+                                return Err(Failure::InvalidRequest);
+                            }
+                            match server
+                                .ancestors(item)
+                                .and_then(|reply| self.record_ancestry(item, row, 0, &reply, false))
+                            {
+                                Ok(open) => open,
+                                Err(
+                                    Failure::AncestryRefused
+                                    | Failure::NotListed
+                                    | Failure::InvalidReply,
+                                ) => {
+                                    self.mark_unchecked(item);
+                                    missing
+                                        .lock()
+                                        .map_err(|_| Failure::Unavailable)?
+                                        .insert(item);
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        if open && self.permits_found(row) {
+                            self.folders.prove(item);
                         }
-                    };
-                    if open && self.permits_found(row) {
-                        self.folders.prove(item);
                     }
-                }
-                Ok(())
-            },
-        )?;
-        if turn_is_over() {
-            return Err(Failure::Unavailable);
+                    Ok(())
+                },
+            )?;
+            if turn_is_over() {
+                return Err(Failure::Unavailable);
+            }
         }
         missing.into_inner().map_err(|_| Failure::Unavailable)
     }
@@ -961,9 +970,9 @@ impl Visibility {
                     absent.insert(item);
                 }
             }
-            Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
+            Err(Failure::Denied) => self.remember(item, None),
             // Not shown now, but never cached as hidden: the next request asks again.
-            Err(Failure::AncestryRefused) => self.mark_unchecked(item),
+            Err(Failure::AncestryRefused | Failure::InvalidReply) => self.mark_unchecked(item),
             Err(error) => return Err(error),
         }
         Ok(())

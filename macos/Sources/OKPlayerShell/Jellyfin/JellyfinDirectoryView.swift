@@ -342,7 +342,8 @@ struct JellyfinDirectoryView: View {
         VStack(spacing: 8) {
             if page.reloadFolder, let offset = page.missingPages.keys.min() {
                 Text("Some items could not be checked.").foregroundStyle(PaletteRole.danger.swiftUI)
-                Button("Reload Folder") { library.loadMore(page, retry: offset) }.disabled(page.loading)
+                Button("Reload Folder") { library.loadMore(page, retry: offset) }
+                    .disabled(page.loading || library.musicSession.playing === page)
             } else {
                 ForEach(page.missingPages.keys.sorted(), id: \.self) { offset in
                     Text(page.missingPages[offset] ?? "").foregroundStyle(PaletteRole.danger.swiftUI)

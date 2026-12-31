@@ -449,6 +449,7 @@ fn visible_set(
                 return Err(Failure::InvalidReply);
             }
             if child == set
+                || member["Type"] == "Playlist"
                 || !visibility.permits_child(member)
                 || field(member, "Name").is_err()
                 || (visibility.folders().hides_some() && visibility.folders().hides_row(member))
@@ -1092,7 +1093,7 @@ impl Libraries {
         let virtual_list =
             |row: &Value| matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist"));
         let mut unchecked = HashSet::new();
-        if folders.waiting() {
+        if !music && folders.waiting() {
             let start = std::time::Instant::now();
             folders.wait_in_flight(server, std::time::Duration::from_secs(2));
             if folders.waiting() {
@@ -1113,8 +1114,9 @@ impl Libraries {
                 }
             }
         }
-        let hidden =
-            |row: &Value| !(virtual_list(row) && folders.waiting()) && folders.hides_row(row);
+        let hidden = |row: &Value| {
+            !((music || virtual_list(row)) && folders.waiting()) && folders.hides_row(row)
+        };
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_members = !visibility.shows_all();
         let mut requested = HashSet::new();
