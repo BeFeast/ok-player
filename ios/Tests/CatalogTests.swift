@@ -67,7 +67,11 @@ final class CatalogTests: XCTestCase {
         var isWhole = false
         let list = PagedList { cursor in
             if isWhole { return self.page(["a", "b"], next: nil) }
-            return cursor == nil ? self.page([], next: "2", missing: "Could not check 2 collections.") : self.page(["b"], next: nil)
+            switch cursor {
+            case nil: return self.page([], next: "2")
+            case "2": return self.page([], next: "3", missing: "Could not check 2 collections.")
+            default: return self.page(["b"], next: nil)
+            }
         }
         await list.reload()
         XCTAssertEqual(list.items.map(\.id), ["b"])
