@@ -16,8 +16,13 @@ extension VerifyRun {
         var controls: [String: HistoryControl] = [:]
         library.directoryControls = { controls = $0 }
         defer { library.directoryControls = nil }
-        func activate(_ key: String) async throws {
-            try await wait("mounted library control " + key) { controls[key]?.activate != nil }
+        /// `node`: the control must already belong to this very node. After a reload the row of the node before
+        /// can still be there under the same id, and the library rightly refuses what it does.
+        func activate(_ key: String, of node: JellyfinNode? = nil) async throws {
+            try await wait("mounted library control " + key + (node == nil ? "" : " of the current node")) {
+                controls[key]?.activate != nil &&
+                    (node == nil || controls[key]?.owner == node.map(ObjectIdentifier.init))
+            }
             controls[key]?.activate?()
         }
         func roots(_ expected: [String]) async throws {
@@ -29,7 +34,7 @@ extension VerifyRun {
         func open(_ title: String, first: String) async throws -> JellyfinDirectory {
             let nodes = library.directory?.entries ?? library.libraries
             guard let node = nodes.first(where: { $0.title == title }) else { throw VerifyError("Missing " + title) }
-            try await activate((library.directory == nil ? "root:" : "entry:") + node.id)
+            try await activate((library.directory == nil ? "root:" : "entry:") + node.id, of: node)
             try await wait("open " + title) {
                 library.directory?.node === node && library.directory?.entries.first?.title == first
             }
@@ -142,7 +147,7 @@ extension VerifyRun {
         window.setContentSize(CGSize(width: 930, height: 650))
         let movies = try await open("Cinema", first: "Midnight")
         guard let film = movies.entries.first else { throw VerifyError("Missing scoped movie") }
-        try await activate("entry:" + film.id)
+        try await activate("entry:" + film.id, of: film)
         try await wait("a scoped movie opens its details without replacing the original reader") {
             library.selection?.id == film.id && library.details != nil && library.chosen != nil
         }
@@ -156,7 +161,7 @@ extension VerifyRun {
             self.swaps > before + 4 && (self.snapshot.timePos ?? 0) > start + 0.5
         }
         guard app.jellyfinHost?.window === window, app.video === video, video.window === window,
-              !video.isHiddenOrHasHiddenAncestor, !video.videoLayer.isHidden, app.navigation.inCorner,
+              !video.isHiddenOrHasHiddenAncestor, video.isSeen, app.navigation.inCorner,
               app.navigation.openCount == opens, snapshot.source == source, snapshot.status == .playing,
               snapshot.tracks.first(where: { $0.kind == .audio && $0.selected })?.id == audio,
               app.osc.seekDetails?.sourceGeneration == generation
@@ -172,11 +177,22 @@ extension VerifyRun {
             throw VerifyError("A stale library control survived refresh")
         }
         try await capture("libraries-renamed")
+        _ = try await open("Cinema", first: "Midnight")
+        let entered = swaps
+        guard let position = snapshot.timePos else { throw VerifyError("No clock before Private Session") }
         app.history.page.setPrivate(true)
-        try await wait("private mode closes the movie and hides the previous screen") {
-            client.store.privateSession && library.privateSession && self.snapshot.source == nil &&
+        try await wait("private mode keeps the movie and hides the previous screen") {
+            client.store.privateSession && library.privateSession && self.swaps > entered + 4 &&
+                (self.snapshot.timePos ?? 0) > position && library.directory == nil && library.selection == nil &&
                 self.app.navigation.section == .home && self.app.history.welcome.entries.isEmpty
         }
+        func playsOn() -> Bool {
+            snapshot.source == source && snapshot.status == .playing &&
+                app.osc.seekDetails?.sourceGeneration == generation &&
+                snapshot.tracks.first(where: { $0.kind == .audio && $0.selected })?.id == audio
+        }
+        guard playsOn() else { throw VerifyError("Private Session interrupted the playing movie") }
+        guard library.historyCandidates.isEmpty && !library.syncEnabled else { throw VerifyError("Private history leak") }
         app.browse(.library)
         try await roots(["Vinyl", "Concerts", "Studio Releases", "Cinema"])
         _ = try await open("Vinyl", first: "Studio")
@@ -186,6 +202,7 @@ extension VerifyRun {
         try await wait("privacy change drops the private folder") {
             !client.store.privateSession && !library.privateSession && library.directory == nil
         }
+        guard playsOn() else { throw VerifyError("Leaving Private Session interrupted the playing movie") }
         app.browse(.library)
         try await roots(["Vinyl", "Concerts", "Studio Releases", "Cinema"])
         library.signOut()

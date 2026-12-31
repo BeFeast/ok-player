@@ -33,12 +33,16 @@ impl Player {
     fn starts_without_a_queue(&self, signed_in: bool) -> (Session, Arc<FakeState>) {
         let (session, engine) = session_at(self.root.path());
         if signed_in {
-            let library = Arc::clone(&self.library);
-            session.set_jellyfin_authorizer(Some(Arc::new(move |refs| {
-                library.lock().unwrap().client.authorize_resume_pins(refs)
-            })));
+            self.signs_in(&session);
         }
         (session, engine)
+    }
+
+    fn signs_in(&self, session: &Session) {
+        let library = Arc::clone(&self.library);
+        session.set_jellyfin_authorizer(Some(Arc::new(move |refs| {
+            library.lock().unwrap().client.authorize_resume_pins(refs)
+        })));
     }
 
     fn opens_a_file(&self, session: &Session, engine: &FakeState) {
