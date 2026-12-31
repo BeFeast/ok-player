@@ -15,6 +15,10 @@ final class SavedPlaylistController {
     private var keepsFilm = false
     /// The profile is gone only until the server answers the new content policy.
     private var awaitsPolicy = false
+    /// The last policy that the session was told of. It holds the titles of Play Next until the library
+    /// has looked at them, so it must not be told once more after that.
+    private var toldPolicy = 0
+    private var toldEnds = 0
     private var preview: Task<Void, Never>?
     private var action: Task<Void, Never>?
     weak var saveSheet: NSWindow?
@@ -67,17 +71,27 @@ final class SavedPlaylistController {
         let active = guest || library.applyingVisibility || library.user == nil ? nil : library.playlistProfile
         let stays = !guest && library.user != nil
         // Once another title plays, the row of that film goes with the next policy of the viewer.
-        let anew = library.applyingVisibility || library.payingPolicy
-        let revokes = (profile != nil && profile != active) || (keepsFilm && (anew || !stays))
+        let anew = (library.applyingVisibility || library.payingPolicy) && toldPolicy != library.policyTurn
+        if anew { toldPolicy = library.policyTurn }
+        // Also in a private session, which has no profile.
+        let left = library.accountEnds != toldEnds
+        toldEnds = library.accountEnds
+        let entersPrivate = guest && !model.isPrivate
+        let revokes = left || (profile != nil && profile != active) || (keepsFilm && !stays)
+            || (anew && library.user != nil && guest == model.isPrivate)
         if revokes { keepsFilm = stays }
-        if revokes, let queue = app.upNext.revokeJellyfinStreams(keepsFilm: stays, onStop: app.navigation.clear) {
+        // The films from before a private session wait for an account of their own there.
+        let ofPrivate = entersPrivate || (left && guest && library.detachesInPrivate)
+        let change: LibraryChange = ofPrivate ? .privateSession : left ? .signedOut : .policy
+        if revokes, let queue = app.upNext.libraryChanged(change,
+                                                          onStop: app.navigation.clear) {
             app.client?.store.replace(playlist: queue)
             app.playlist.state = queue
             app.browser.chrome.playlist = queue
         }
         let guestQueue = library.musicTrack == nil && app.client?.store.playlist.guest == true
         let canSave = !guest && !guestQueue && (app.client?.store.playlist.items.isEmpty == false
-            || library.musicTrack != nil || !library.queued.isEmpty)
+            || library.musicTrack != nil)
         if canSave != (model.save != nil) {
             if canSave { model.save = { [weak self] in self?.beginSave() } }
             else { model.save = nil }

@@ -134,9 +134,11 @@ pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
     if saved::is_music(location) || music::song(location).is_some() {
         return vec![("vid", "no".into())];
     }
-    pending()
+    let waiting = pending()
         .get(location)
-        .map(|entry| entry.initial.options.clone())
+        .map(|entry| entry.initial.options.clone());
+    waiting
+        .or_else(|| saved::chosen_tracks(location))
         .unwrap_or_default()
 }
 
@@ -255,8 +257,11 @@ pub fn is_withdrawn_song(location: &str) -> bool {
 }
 
 /// Whether a film goes on when the client applies a new content policy: the decoder has it, and
-/// its address was given for one opening. The policy withdraws a song and a saved row.
+/// its address was given for one opening, or by Play Next. The policy withdraws a song and a saved row.
 pub fn outlives_policy(location: &str) -> bool {
+    if saved::added_row_lives(location) {
+        return true;
+    }
     is_direct_play(location)
         && !saved::is_saved_playlist_stream(location)
         && !is_resume_placeholder(location)

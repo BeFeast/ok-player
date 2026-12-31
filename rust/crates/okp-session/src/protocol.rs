@@ -45,7 +45,9 @@ pub use crate::lyrics::{
     LyricsState, LyricsView,
 };
 pub use crate::open_paths::{OpenFormats, OpenPlan};
-pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
+pub use crate::playlist::{
+    LibraryChange, PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode,
+};
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };

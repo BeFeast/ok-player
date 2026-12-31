@@ -22,11 +22,11 @@ struct SavedPlaylistQueue: Equatable {
     let suggestedName: String
 
     /// Jellyfin replies contain only stable references, in the same order
-    /// as the requested grants followed by the separate Play Next tail.
-    init(playlist: PlaylistState, jellyfin: [SavedPlaylistEntry], queued: Int) throws {
+    /// as the requested grants.
+    init(playlist: PlaylistState, jellyfin: [SavedPlaylistEntry]) throws {
         guard playlist.guest != true else { throw Failure.privacy }
         guard !playlist.scanning else { throw Failure.scanning }
-        guard jellyfin.count == playlist.items.filter({ $0.source.isJellyfinStream }).count + queued,
+        guard jellyfin.count == playlist.items.filter({ $0.source.isJellyfinStream }).count,
               jellyfin.allSatisfy({ if case .jellyfin = $0.source { return true }; return false })
         else { throw Failure.jellyfin }
         var refs = jellyfin.makeIterator()
@@ -53,7 +53,6 @@ struct SavedPlaylistQueue: Equatable {
                 rows.append(SavedPlaylistEntry(label: title, source: .youtube(url: source.location)))
             }
         }
-        rows.append(contentsOf: IteratorSequence(refs))
         guard let first = rows.first else { throw Failure.unavailable }
         entries = rows
         originalURL = playlist.originalUrl
@@ -118,18 +117,17 @@ extension PlayerApp {
         guard case .playlist(let queue)? = client.query(.playlist) else { throw SavedPlaylistQueue.Failure.unavailable }
         guard queue.guest != true else { throw SavedPlaylistQueue.Failure.privacy }
         let streams = queue.items.compactMap { $0.source.isJellyfinStream ? $0.source.location : nil }
-        let tail = library.queued
         var refs: [SavedPlaylistEntry] = []
-        if !streams.isEmpty || !tail.isEmpty {
+        if !streams.isEmpty {
             let reply = try await library.playlistRequest(["action": "captureplaylist", "streams": streams])
-            guard !client.store.privateSession, library.musicTrack == nil, library.queued == tail,
+            guard !client.store.privateSession, library.musicTrack == nil,
                   case .playlist(let current)? = client.query(.playlist), current == queue else {
                 throw SavedPlaylistQueue.Failure.changed
             }
             guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
             refs = entries
         }
-        return try SavedPlaylistQueue(playlist: queue, jellyfin: refs, queued: tail.count)
+        return try SavedPlaylistQueue(playlist: queue, jellyfin: refs)
     }
 
     @MainActor
@@ -142,7 +140,6 @@ extension PlayerApp {
         let section = navigation.section
         let destination = browser.chrome.destination
         let previousSong = library.musicTrack
-        let tail = library.queued
         var batch: UUID?
         var streams: [String] = []
         if case .snapshot(let entries) = playlist.content {
@@ -162,16 +159,13 @@ extension PlayerApp {
         try Task.checkCancellation()
         guard self.client === client, !client.store.privateSession, !library.privateSession,
               navigation.openCount == previous, navigation.section == section, browser.chrome.destination == destination,
-              library.musicTrack === previousSong, tail == library.queued else { throw CancellationError() }
+              library.musicTrack === previousSong else { throw CancellationError() }
         let command = try SavedPlaylistQueue.command(playlist, at: index, streams: streams)
         let result = client.dispatch(command)
         statusLayer.opened(result)
         switch result {
         case .accepted, .applied:
             if let batch { library.activateSavedPlaylist(batch) }
-            // This is a new queue. Appending the old tail again would duplicate
-            // the Jellyfin rows already included in a saved copy.
-            for item in tail { library.unqueue(item) }
             showOpening(playlist.label)
         default:
             throw SavedPlaylistQueue.Failure.playback

@@ -952,7 +952,7 @@ impl Session {
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
                 playlist,
-                relaunch: relaunch::Relaunch::new(settings.as_ref()),
+                relaunch: relaunch::Relaunch::new(settings.as_ref(), Arc::clone(&signal)),
                 fit: window::SourceFit::default(),
                 video_transform: VideoTransform::default(),
                 video_signal: VideoSignal::default(),
@@ -1438,7 +1438,15 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let page = state.page_to_play(command);
         let result = match command.route() {
-            _ if page.is_some() => state.play_page(engine, page.unwrap_or_default()),
+            _ if page.is_some() => {
+                let place = page.unwrap_or_default();
+                let whole = matches!(command, Command::SetPaused { .. } | Command::TogglePause {});
+                if whole {
+                    state.play_waiting(engine, place)
+                } else {
+                    state.play_page(engine, place)
+                }
+            }
             Route::Playlist(action) => {
                 let opens = matches!(
                     action,
@@ -1458,7 +1466,7 @@ impl Session {
                 if may_read {
                     state.relaunch.gives_way();
                 } else if opens {
-                    state.relaunch.replaced(public);
+                    state.replaced(public);
                 }
                 if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
@@ -1471,7 +1479,7 @@ impl Session {
                         DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
                     )
                 {
-                    state.relaunch.replaced(public);
+                    state.has_replaced(public);
                 }
                 if steps {
                     state.step_replaces_queue(from, &result);
@@ -3363,7 +3371,7 @@ impl State {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
             if matches!(command, Command::Open { .. }) {
                 let again = self.retries_restored(command);
-                self.relaunch.replaced(!private);
+                self.replaced(!private);
                 self.retry_restored(again);
             } else if quitting {
                 self.relaunch.cancel();
@@ -3385,6 +3393,7 @@ impl State {
         } else if matches!(command, Command::Close {}) {
             if !quitting {
                 self.page_waits_again();
+                self.films_wait();
             }
             self.sync_url_privacy_with_engine(engine);
         }
@@ -3845,6 +3854,7 @@ impl State {
                     .url_posters
                     .source_removed(&source.to_item(), self.history.store()),
                 HistoryAction::Clear {} => self.url_posters.history_cleared(),
+                HistoryAction::RemoveMissing { sources } => self.missing_removed(sources),
                 _ => {}
             }
         }
@@ -4517,6 +4527,7 @@ impl State {
         let result = self
             .history
             .commit_trashed(&item, unload_current, &mut self.queue);
+        let next = self.playlist.next_film();
         if self.playlist.file_left(&item)
             && let Some(playlist) = self.changed_playlist()
         {
@@ -4529,6 +4540,10 @@ impl State {
             let _ = self.forward(engine, &Command::Close {});
             hand_picked.file_gone();
             self.hand_picked = hand_picked;
+        }
+        self.waits_after_trash(next);
+        if let Some(playlist) = self.changed_playlist() {
+            self.queue.set_playlist(playlist);
         }
         result
     }
@@ -7988,7 +8003,7 @@ impl State {
                 if let Some(place) = self.page_to_play(&command) {
                     return self.play_page(engine, place);
                 }
-                self.relaunch.replaced(!self.history.is_private());
+                self.replaced(!self.history.is_private());
                 let result = self.forward(engine, &command);
                 if matches!(result, DispatchResult::Accepted { .. }) {
                     if parsed.audio == Some(TrackSelection::Off) {
@@ -8070,7 +8085,7 @@ impl State {
                     if let Some(place) = self.page_to_play(&command) {
                         self.play_page(engine, place);
                     } else {
-                        self.relaunch.replaced(!self.history.is_private());
+                        self.replaced(!self.history.is_private());
                         let result = self.forward(engine, &command);
                         self.playlist.follow(&command, &result);
                         self.new_queue_open(&result);
@@ -8470,6 +8485,7 @@ impl State {
             ..
         } = &*command
             && engine.offers_subtitle_text_direction()
+            && !page_names_tracks(&source.to_item()).1
         {
             let mut hand_picked = self.hand_picked.clone();
             hand_picked.opening(opens, is_private);
@@ -9302,6 +9318,7 @@ impl State {
                     self.status.failed(&request.source, &diagnostic);
                     self.end_failed = true;
                     self.failed_at = request.resume_from;
+                    self.keep_failed_row();
                 }
                 self.queue.push(Event::Error {
                     kind: if matches!(core, PlayerCommand::Open(_)) {
@@ -9341,12 +9358,23 @@ impl State {
         let open = self.machine.machine().snapshot().source.clone();
         let current = open.or_else(|| self.waiting_row());
         let mut saved_count = None;
-        let result = match self.playlist.dispatch(action, current.as_ref()) {
-            Step::Reply(result) => result,
-            Step::Open(open) => self.open_planned(engine, open, opening),
-            Step::SavedM3u { count } => {
-                saved_count = Some(count);
-                DispatchResult::Applied {}
+        let result = if self.has_no_room(action) {
+            DispatchResult::Rejected {
+                reason: RejectReason::Unavailable,
+                message: "Up Next is full. Remove something and try again.".to_owned(),
+            }
+        } else if let PlaylistAction::LibraryChanged { change } = action {
+            self.library_leaves(engine, *change)
+        } else if self.films_wait_first(action) || self.removes_front(action) {
+            DispatchResult::Applied {}
+        } else {
+            match self.playlist.dispatch(action, current.as_ref()) {
+                Step::Reply(result) => result,
+                Step::Open(open) => self.open_planned(engine, open, opening),
+                Step::SavedM3u { count } => {
+                    saved_count = Some(count);
+                    DispatchResult::Applied {}
+                }
             }
         };
         if matches!(
@@ -9359,6 +9387,10 @@ impl State {
         if opening {
             self.new_queue_open(&result);
         }
+        if matches!(action, PlaylistAction::Queue { .. }) {
+            self.added_again();
+        }
+        self.follow_waiting();
         if let Some(count) = saved_count {
             self.queue.push(Event::Notice {
                 text: status::saved_playlist_notice(count),
@@ -9369,6 +9401,15 @@ impl State {
         self.sync_round(engine);
         self.sync_queue_prefetch();
         result
+    }
+
+    /// A queue that is longer than this would be lost at the next quit, all of it.
+    fn has_no_room(&self, action: &PlaylistAction) -> bool {
+        let PlaylistAction::Queue { sources, .. } = action else {
+            return false;
+        };
+        let new = self.playlist.new_rows(sources);
+        new > 0 && self.playlist.list().len() + new > okp_core::queue_resume::MAX_ENTRIES
     }
 
     /// Speculatively resolve the next queued YouTube watch URL while the
@@ -9453,7 +9494,7 @@ impl State {
                     if open.opens_new_queue() {
                         // Whose open it is does not depend on what was forgotten since.
                         let own = fresh || !self.playlist.is_guest();
-                        self.relaunch.replaced(own && !self.history.is_private());
+                        self.replaced(own && !self.history.is_private());
                     }
                     self.retry_restored(None); // another row, also of the same film
                     let result = self.open_planned(engine, open, fresh);
@@ -9586,6 +9627,9 @@ impl State {
     /// What its own open named still wins.
     fn give_hand_picked_tracks(&mut self, engine: &dyn Engine, now: Instant) {
         let tracks = &self.machine.machine().snapshot().tracks;
+        // A film of Play Next brings those that were chosen on its page.
+        let source = self.machine.machine().snapshot().source.as_ref();
+        let page = source.map_or((false, false), page_names_tracks);
         let without_named = |mut picks: PickedTracks| {
             for (kind, _) in &self.pending_tracks {
                 match kind {
@@ -9593,12 +9637,19 @@ impl State {
                     TrackKind::Subtitle => picks.subtitle = None,
                 }
             }
+            if page.0 {
+                picks.audio = None;
+            }
+            if page.1 {
+                picks.subtitle = None;
+            }
             picks
         };
         let known = self.history.own_tracks(tracks).map(without_named);
         let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
         let mut named = self.pending_tracks.iter().map(|(kind, _)| *kind);
         if known.is_none()
+            && !page.1
             && !named.any(|kind| kind == TrackKind::Subtitle)
             && self.hand_picked.subtitles_stay_off()
         {
@@ -10192,6 +10243,7 @@ impl State {
                 if broke && let Some(place) = self.failed_at {
                     self.history.cut_short(place);
                 }
+                self.keep_failed_row();
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()
@@ -10754,6 +10806,13 @@ impl State {
             seeking: loaded && observation.seeking,
         }
     }
+}
+
+/// Whether the sound and the subtitles of this row were chosen on the page of the film.
+fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
+    source
+        .url()
+        .map_or((false, false), okp_core::jellyfin::names_tracks)
 }
 
 fn is_loaded(status: PlaybackStatus) -> bool {
