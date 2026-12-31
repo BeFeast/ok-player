@@ -283,11 +283,11 @@ final class JellyfinMusicSession {
 
     var recoveryTurn: Int { request }
 
-    func restore(_ album: AlbumReturn, root grid: JellyfinDirectory, page: JellyfinDirectory,
+    func restore(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory, page: JellyfinDirectory,
                  library: JellyfinLibrary, turn: Int) {
         guard let decoder = decoder as? MusicResuming, request == turn, playing == nil, !loading,
-              page.entries.indices.contains(album.index) else { return }
-        let song = page.entries[album.index]
+              page.entries.indices.contains(index) else { return }
+        let song = page.entries[index]
         library.requestSong(root: grid, album: page.node, track: song) { [weak self, weak library] reply in
             guard let self, let stream = reply.stream else { return }
             guard let library, request == turn, playing == nil, !loading,
@@ -296,7 +296,7 @@ final class JellyfinMusicSession {
             // Reserve the decoder so stop() also cancels an open still on its worker.
             playing = page
             level = volume()
-            decoder.openPaused(stream, index: album.index, count: page.entries.count,
+            decoder.openPaused(stream, index: index, count: page.entries.count,
                                position: album.position, volume: level)
             let epoch = generation
             confirmingOpen = true
@@ -305,25 +305,25 @@ final class JellyfinMusicSession {
                 guard let self, generation == epoch, confirmingOpen else { return }
                 stop()
             }
-            confirmOpen(album, root: grid, library: library, epoch: epoch)
+            confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
         }
     }
 
     /// loadfile is asynchronous. Even a parked track needs a state read before
     /// it can consume the checkpoint, since it has no regular transport poll.
-    private func confirmOpen(_ album: AlbumReturn, root grid: JellyfinDirectory,
+    private func confirmOpen(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory,
                              library: JellyfinLibrary, epoch: Int) {
         decoder.send(["op": "state"]) { [weak self, weak library] state in
             guard let self, let library, generation == epoch, let playing else { return }
             guard let state, !state.failed, !state.finished, state.broken == nil,
-                  state.index == album.index, library.pendingAlbum() == album else {
+                  state.index == index, library.pendingAlbum() == album else {
                 stop()
                 return
             }
             guard state.paused, state.codec?.isEmpty == false else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak library] in
                     guard let self, let library, generation == epoch else { return }
-                    confirmOpen(album, root: grid, library: library, epoch: epoch)
+                    confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
                 }
                 return
             }
@@ -332,7 +332,7 @@ final class JellyfinMusicSession {
             paused = true
             root = grid
             canReturn = album.canReturn
-            let song = playing.entries[album.index]
+            let song = playing.entries[index]
             if album.parked { parkedTrack = song } else { track = song }
             library.forgetAlbum()
             if !album.parked { poll(library) }

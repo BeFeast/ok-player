@@ -133,7 +133,8 @@ final class JellyfinMusicSwitchTests: XCTestCase {
 
     @MainActor
     private func recoveryLibrary(_ client: SessionClient, folder: URL, ids: [String], decoder: Decoder,
-                                 profile: @escaping () -> String?) throws -> JellyfinLibrary {
+                                 profile: @escaping () -> String?,
+                                 removedID: @escaping () -> String? = { nil }) throws -> JellyfinLibrary {
         let root = try node(ids[0], kind: "CollectionFolder")
         let album = try node(ids[1], kind: "MusicAlbum")
         let otherAlbum = try node(String(repeating: "6", count: 32), kind: "MusicAlbum")
@@ -149,7 +150,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 switch request["parent"] as? String {
                 case root.id: reply(JellyfinReply(entries: [album, otherAlbum]))
                 case otherAlbum.id: reply(JellyfinReply(entries: [otherSong]))
-                default: reply(JellyfinReply(entries: songs))
+                default: reply(JellyfinReply(entries: songs.filter { $0.id != removedID() }))
                 }
             case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
             default: reply(JellyfinReply(items: []))
@@ -312,8 +313,20 @@ final class JellyfinMusicSwitchTests: XCTestCase {
     }
 
     @MainActor
+    func testPrivateReturnSkipsMissingPredecessorAndPreservesSongOrderAndPosition() throws {
+        try musicReturn(relaunch: false, missing: .predecessor)
+    }
+
+    @MainActor
+    func testNormalQuitMissingCurrentSongClearsResumeWithoutRequestingAnotherStream() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current)
+    }
+
+    private enum MissingSong { case predecessor, current }
+
+    @MainActor
     private func musicReturn(relaunch: Bool, clear: Bool = false, busy: Bool = false,
-                             normalQuit: Bool = false) throws {
+                             normalQuit: Bool = false, missing: MissingSong? = nil) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -324,8 +337,10 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         let decoder = Decoder()
         let ids = (1...5).map { String(repeating: String($0), count: 32) }
         let profile = String(repeating: "a", count: 64)
+        var removedID: String?
         func signedIn(_ client: SessionClient) throws -> JellyfinLibrary {
-            let library = try recoveryLibrary(client, folder: folder, ids: ids, decoder: decoder, profile: { profile })
+            let library = try recoveryLibrary(client, folder: folder, ids: ids, decoder: decoder, profile: { profile },
+                                              removedID: { removedID })
             library.connect(password: "fixture")
             return library
         }
@@ -368,6 +383,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 XCTAssertNil(library.musicTrack)
                 XCTAssertNil(library.pendingAlbum())
             }
+            if let missing { removedID = missing == .current ? ids[4] : ids[3] }
             if relaunch {
                 client.dispatch(.closeForQuit())
                 client.close()
@@ -376,6 +392,15 @@ final class JellyfinMusicSwitchTests: XCTestCase {
             } else {
                 client.dispatch(.history(action: .setPrivate(enabled: false)))
                 library.observePlayback(client.store.snapshot, privateSession: false)
+            }
+            if missing == .current {
+                XCTAssertTrue(decoder.grants.isEmpty)
+                XCTAssertTrue(decoder.returns.isEmpty)
+                XCTAssertTrue(library.musicQueue.isEmpty)
+                XCTAssertNil(library.musicTrack)
+                XCTAssertNil(library.pendingAlbum())
+                XCTAssertEqual(library.problem, "The saved song is no longer available in this album.")
+                return
             }
             if clear {
                 client.dispatch(.history(action: .clear))
@@ -386,14 +411,16 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 return
             }
             try decoder.allow(ids[4])
-            XCTAssertEqual(library.musicQueue.map(\.id), [ids[3], ids[4], ids[2]])
+            let expected = missing == .predecessor ? [ids[4], ids[2]] : [ids[3], ids[4], ids[2]]
+            XCTAssertEqual(library.musicQueue.map(\.id), expected)
             XCTAssertEqual(library.musicTrack?.id, ids[4])
             XCTAssertTrue(library.musicPaused)
             XCTAssertEqual(library.musicPosition, 17.25)
-            XCTAssertEqual(decoder.returns.last?.0, 1)
-            XCTAssertEqual(decoder.returns.last?.1, 3)
+            XCTAssertEqual(decoder.returns.last?.0, missing == .predecessor ? 0 : 1)
+            XCTAssertEqual(decoder.returns.last?.1, expected.count)
             XCTAssertEqual(decoder.returns.last?.2, 17.25)
             XCTAssertNil(library.pendingAlbum())
+            if missing != nil { return }
         }
     }
 
