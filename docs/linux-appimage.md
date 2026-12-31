@@ -70,7 +70,7 @@ to a build that was refused or that you went back from.
 
 `.appimage.lock` says that a player is open. Each player holds it for itself, and nothing that it starts or
 leaves behind does. Builds before this one left it to the process that mounts the AppImage, which can outlive
-the player. When only such leftovers hold it, the updater puts a new file in its place. It does not end them,
+the player. When only such leftovers hold it, an update goes in all the same. The updater does not end them,
 and it keeps a build whose files they still have mounted.
 
 For a manual update with the player closed, run `ok-player --update beta` or

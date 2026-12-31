@@ -5,41 +5,56 @@
 //! has mounted the AppImage, and in programs that they have started. That process ends itself with SIGTERM,
 //! and stays for good where the player was started with SIGTERM blocked.
 //!
-//! Nobody can take a lock away from another process. So when only such leftovers have it, a new file takes
-//! the place of the old one, and theirs says nothing any more. They are not ended.
+//! Nobody can take a lock away from another process. So when only such leftovers have it, an updater goes on
+//! without it. They are not ended, and the file stays the same one for everybody: a player that came to
+//! another file in between would be seen by nobody.
 
 use super::*;
 
-pub const LOCK: &str = ".appimage.lock";
+const LOCK: &str = ".appimage.lock";
+/// Only one updater at a time, also when it goes on without the other lock. `ok-player --update` and the
+/// installer of a downloaded AppImage know only that one, and do nothing while anybody has it: an updater, or
+/// a leftover.
+const UPDATERS: &str = ".updater.lock";
 
-/// Wait until no player is open, and keep every other one from opening as long as this is held.
-pub fn lock_out(directory: &Path, limit: Duration) -> Result<File> {
+/// No player is open. None opens as long as this is held, unless leftovers have the lock: then one can, and
+/// it stays the build that it is. A program that is started meanwhile gets neither lock, so both end with
+/// this process at the latest.
+pub struct LockedOut {
+    _players: Option<File>,
+    _updaters: File,
+}
+
+/// Wait until no player is open.
+pub fn lock_out(directory: &Path, limit: Duration) -> Result<LockedOut> {
     const LOOK_AGAIN: Duration = Duration::from_secs(1);
-    let path = directory.join(LOCK);
+    let players = lock_file(&directory.join(LOCK))?;
+    let updaters = lock_file(&directory.join(UPDATERS))?;
     let deadline = Instant::now() + limit;
     let mut looked: Option<Instant> = None;
     loop {
-        // Opened each time, because another updater can have put a new one there.
-        let lock = lock_file(&path)?;
-        if try_lock(&lock) {
-            if is_same(&lock.metadata()?, &path) {
-                return Ok(lock);
+        // Nobody waits for the one while they have the other.
+        if try_lock(&updaters) {
+            if try_lock(&players) {
+                return Ok(LockedOut {
+                    _players: Some(players),
+                    _updaters: updaters,
+                });
             }
-            continue;
-        }
-        if looked.is_none_or(|it| it.elapsed() >= LOOK_AGAIN) {
-            looked = Some(Instant::now());
-            if only_leftovers_have(&lock)
-                && let Some(new) = put_a_new_one(directory, &lock)?
-            {
-                return Ok(new);
+            if looked.is_none_or(|it| it.elapsed() >= LOOK_AGAIN) {
+                looked = Some(Instant::now());
+                if only_leftovers_have(&players) {
+                    return Ok(LockedOut {
+                        _players: None,
+                        _updaters: updaters,
+                    });
+                }
             }
+            unsafe { libc::flock(updaters.as_raw_fd(), libc::LOCK_UN) };
         }
         if Instant::now() >= deadline {
             return Err("Another OK Player process is using the installation.".into());
         }
-        // Another updater that waits is not to take this one for a player.
-        drop(lock);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -49,43 +64,8 @@ fn is_same(file: &fs::Metadata, path: &Path) -> bool {
         .is_ok_and(|it| (it.dev(), it.ino()) == (file.dev(), file.ino()))
 }
 
-/// None when a player has come meanwhile, or when this disk cannot exchange two files: then this waits, as
-/// for a player.
-fn put_a_new_one(directory: &Path, old: &File) -> Result<Option<File>> {
-    let stage = stage_in(directory)?;
-    let (path, aside) = (directory.join(LOCK), stage.path().join(LOCK));
-    let new = lock_file(&aside)?;
-    if !try_lock(&new) || exchange(&aside, &path).is_err() {
-        return Ok(None);
-    }
-    // A launcher may have opened the old one right before. Its player would hold a lock that nobody asks.
-    if is_same(&old.metadata()?, &aside) && only_leftovers_have(old) {
-        return Ok(Some(new));
-    }
-    exchange(&aside, &path)?;
-    Ok(None)
-}
-
-fn exchange(one: &Path, other: &Path) -> Result<()> {
-    let one = std::ffi::CString::new(one.as_os_str().as_bytes())?;
-    let other = std::ffi::CString::new(other.as_os_str().as_bytes())?;
-    let here = libc::AT_FDCWD;
-    let done = unsafe {
-        libc::renameat2(
-            here,
-            one.as_ptr(),
-            here,
-            other.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if done != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// Somebody has `lock` open, and each of them is a leftover. Whatever cannot be told counts as a player.
+/// Somebody has `lock` open, and each of them is a leftover. Whatever cannot be told counts as a player. One
+/// that /proc does not show, from another sandbox, is missed: then a build goes in beside it, and it keeps its own.
 fn only_leftovers_have(lock: &File) -> bool {
     let Ok(lock) = lock.metadata() else {
         return false;
@@ -93,21 +73,33 @@ fn only_leftovers_have(lock: &File) -> bool {
     let mut some = false;
     for process in processes() {
         // The name first: to ask for the file itself can take long on a network disk.
-        let has_it = open_files(&process)
-            .any(|(at, file)| file.file_name().is_some_and(is_lock) && is_same(&lock, &at));
-        if has_it {
-            some = true;
-            if !is_leftover(&process) {
-                return false;
-            }
+        let Some((at, _)) = open_files(&process).find(|(at, file)| {
+            file.file_name().is_some_and(|name| name == LOCK) && is_same(&lock, at)
+        }) else {
+            continue;
+        };
+        if is_updater_that_waits(&process, &at) {
+            continue;
         }
+        if !is_leftover(&process) {
+            return false;
+        }
+        some = true;
     }
     some
 }
 
-/// The kernel adds a word to the name of a file that is gone.
-fn is_lock(name: &std::ffi::OsStr) -> bool {
-    name == LOCK || name == ".appimage.lock (deleted)"
+/// Another updater has the file open, and no lock on it.
+fn is_updater_that_waits(process: &Path, at: &Path) -> bool {
+    let is_updater = fs::read_link(process.join("exe")).is_ok_and(|program| {
+        program
+            .file_name()
+            .is_some_and(|name| name == "okp-updater")
+    });
+    let file = at.file_name().unwrap_or_default();
+    is_updater
+        && fs::read_to_string(process.join("fdinfo").join(file))
+            .is_ok_and(|info| !info.contains("FLOCK"))
 }
 
 /// Every other process.

@@ -26,7 +26,8 @@ if [ -d "$root/first-start" ]; then
     *) exit "$code" ;;
   esac
 fi
-if command -v flock >/dev/null; then
+# An updater has this lock while it tries a build, for a minute at most. One that hangs keeps nobody from the player.
+if command -v flock >/dev/null && flock --shared --timeout "${OKP_UPDATER_LIMIT:-90}" "$root/.appimage.lock" -c :; then
   exec flock --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
 fi
 exec "$root/OK-Player.AppImage" "$@"

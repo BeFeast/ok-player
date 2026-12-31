@@ -282,7 +282,7 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
     };
     let mut command = Command::new(directory.join(candidate.image()));
     command.args(args);
-    let (mut child, leader) = match candidate.open(&directory, &claim, &players, command)? {
+    let (mut child, leader) = match candidate.open(&directory, &claim, players, command)? {
         Outcome::Opened(child) => {
             let leader = child.id() as libc::pid_t;
             (child, leader)
@@ -298,7 +298,6 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
             return Ok(NOT_OPENED);
         }
     };
-    drop(players);
     drop(claim); // the others that wait open their files in it
     loop {
         if let Some(status) = child.try_wait()? {
@@ -341,33 +340,20 @@ impl Candidate {
 
     /// Start it, and wait for its window. Then the link moves to it. This has the claim, and `players` is
     /// locked for this alone: whoever has looked for the note too early waits there for what the link is
-    /// then. The candidate gets that lock, and like every player it has one of its own after that.
+    /// then. The candidate does not get that lock. It waits for one of its own, like whoever else waits.
     pub fn open(
         &self,
         directory: &Path,
         claim: &File,
-        players: &File,
+        players: players::LockedOut,
         command: Command,
     ) -> Result<Outcome> {
-        let outcome = self.watch(directory, claim, players, command);
-        let lock = match &outcome {
-            // The link has moved, so whoever waits may go on. The player takes one of its own now, and gives
-            // this one back.
-            Ok(Outcome::Opened(_)) => libc::LOCK_SH,
-            // Also for whatever it has left behind.
-            _ => libc::LOCK_UN,
-        };
-        unsafe { libc::flock(players.as_raw_fd(), lock) };
+        let outcome = self.watch(directory, claim, command);
+        drop(players);
         outcome
     }
 
-    fn watch(
-        &self,
-        directory: &Path,
-        claim: &File,
-        players: &File,
-        mut command: Command,
-    ) -> Result<Outcome> {
+    fn watch(&self, directory: &Path, claim: &File, mut command: Command) -> Result<Outcome> {
         let known = Verdict::read(directory, &self.sha256);
         let before = match known {
             Verdict::Opening(times) => times,
@@ -391,9 +377,9 @@ impl Candidate {
         let _ = fs::remove_file(&answer);
         listen_for_signals();
         command.process_group(0).env(ANSWER, &answer);
-        let (claim, players) = (claim.as_raw_fd(), players.as_raw_fd());
+        let claim = claim.as_raw_fd();
         // SAFETY: `begin` makes system calls only.
-        unsafe { command.pre_exec(move || begin(claim, players)) };
+        unsafe { command.pre_exec(move || begin(claim)) };
         // The last thing before it runs, whoever has started this.
         if !self.is_whole(directory) {
             does_not_count();
@@ -501,7 +487,7 @@ fn settle_opened(directory: &Path, candidate: &Candidate) -> Result<bool> {
 
 /// In the process of the candidate, before that is the candidate: write down which one it is. So there is
 /// never one that nobody can end. The time when it began tells it from another one with its number later.
-fn begin(claim: RawFd, players: RawFd) -> io::Result<()> {
+fn begin(claim: RawFd) -> io::Result<()> {
     let mut known = [0_u8; 1024];
     unsafe {
         let stat = libc::open(
@@ -513,7 +499,6 @@ fn begin(claim: RawFd, players: RawFd) -> io::Result<()> {
         if length <= 0
             || libc::ftruncate(claim, 0) < 0
             || libc::pwrite(claim, known.as_ptr().cast(), length as usize, 0) != length
-            || libc::fcntl(players, libc::F_SETFD, 0) < 0
         {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }

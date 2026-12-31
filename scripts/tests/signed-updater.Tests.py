@@ -81,25 +81,14 @@ class Fixture(unittest.TestCase):
 #include <string.h>
 #include <unistd.h>
 
-// A player has a lock of its own, and gives back the one that it was started with.
+// A player has a lock of its own. While an updater tries it, that has the lock, and this waits.
 static void take_the_lock(void) {
-    for (int at = 3; at < 64; at++) {
-        char link[64], file[4096];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", at);
-        ssize_t size = readlink(link, file, sizeof file - 1);
-        if (size < 0) continue;
-        file[size] = 0;
-        if (!strstr(file, "/.appimage.lock")) continue;
-        int own = open(link, O_RDONLY | O_CLOEXEC);
-        // The updater that tries this build gives it back when the link has moved, or was ended.
-        for (int times = 0; flock(own, LOCK_SH | LOCK_NB); times++) {
-            if (times == 100) flock(at, LOCK_SH | LOCK_NB);
-            usleep(50000);
-        }
-        flock(at, LOCK_UN);
-        close(at);
-        return;
-    }
+    char file[4096];
+    ssize_t size = readlink("/proc/self/exe", file, sizeof file - 32);
+    for (int up = 0; up < 3; up++) while (size > 0 && file[--size] != '/');
+    strcpy(file + size, "/.appimage.lock");
+    int own = open(file, O_RDONLY | O_CLOEXEC);
+    if (own < 0 || flock(own, LOCK_SH)) exit(6);
 }
 
 int main(int count, char **arguments) {
@@ -140,6 +129,14 @@ int main(int count, char **arguments) {
         for (int at = 1; at < count; at++) fprintf(list, "|%s", arguments[at]);
         fprintf(list, "\\n");
         fclose(list);
+    }
+    // The runtime has started this process before the player, so it has all that the player was given.
+    const char *leaves = getenv("OKP_TEST_LEAVES");
+    if (leaves && !fork()) {
+        open(leaves, O_RDWR | O_CREAT, 0600);
+        setsid();
+        sleep(20);
+        return 0;
     }
     const char *how = BUILD > OLD_BUILD ? getenv("OKP_TEST_REAL_START") : 0;
     const char *blocked = getenv("OKP_TEST_BLOCKS");
@@ -627,6 +624,14 @@ class SignedAppImage(Fixture):
         self.assert_candidate(NEW_BUILD)
 
     def test_two_players_that_close_together_install_once(self):
+        self.two_players_close_together()
+
+    def test_two_players_that_close_together_beside_what_another_has_left(self):
+        left = self.left_behind("mount process")
+        self.two_players_close_together()
+        self.assertIsNone(left.poll())
+
+    def two_players_close_together(self):
         release = self.release()
         players = [self.open_player(), self.open_player()]
         self.assertEqual(self.keep(release)[0], 0)
@@ -1288,6 +1293,33 @@ class FirstStart:
                 self.assertEqual(self.opened(), [f"{build}|film.mkv"])
                 self.assertEqual(self.target.readlink().parent.name, str(build))
                 self.assertEqual([it.poll() for it in left], [None, None])
+                self.assert_settled()
+
+    def test_updater_that_hangs_keeps_nobody_from_the_player(self):
+        self.goes_in(self.release(), "1500")
+        first = self.launch("first.mkv", wait=False, OKP_TEST_REAL_START="hangs")
+        self.until(self.opened, "the first start")
+        updaters = [int(pid) for pid in Path(f"/proc/{first.pid}/task/{first.pid}/children").read_text().split()]
+        for pid in updaters:
+            os.kill(pid, signal.SIGSTOP)
+            self.addCleanup(lambda pid=pid: Path(f"/proc/{pid}").exists() and os.kill(pid, signal.SIGKILL))
+        self.assertEqual(self.launch("film.mkv", OKP_UPDATER_LIMIT="1"), 0)
+        self.assertEqual(self.opened(), [f"{NEW_BUILD}|first.mkv", f"{OLD_BUILD}|film.mkv"])
+
+    def test_updater_that_is_ended_leaves_no_lock_that_a_click_waits_for(self):
+        # Also when the candidate has closed at once, and the process that mounts it is still there.
+        for at, step in enumerate(("started", "opened")):
+            with self.subTest(step=step):
+                self.opened_list().unlink(missing_ok=True)
+                self.running, self.previous = int(self.target.readlink().parent.name), self.target.readlink()
+                build = NEW_BUILD + at
+                self.goes_in(self.release(build=build))
+                self.launch("cut.mkv", OKP_TEST_DIES_AFTER=step, OKP_TEST_LEAVES=str(self.work / "fuse"))
+                self.until(self.opened, "the first start")
+                started = time.monotonic()
+                self.assertEqual(self.launch("next.mkv"), 0)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertEqual(self.opened(), [f"{build}|cut.mkv", f"{build}|next.mkv"])
                 self.assert_settled()
 
     def test_candidate_has_the_lock_of_every_open_player(self):

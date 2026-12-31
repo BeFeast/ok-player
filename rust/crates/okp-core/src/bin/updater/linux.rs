@@ -367,6 +367,12 @@ fn starts(image: &Path, release: &Release, stage: &Path, fixture: bool) -> Resul
     let deadline = Instant::now() + limit;
     let status = loop {
         let mut check = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
+        if check.is_none() && Instant::now() < deadline {
+            // The player has closed, and what ended the start ends this process too.
+            drop(check);
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         // It leaves `CHECK` in the step that reaps it, so nobody ends another process in its place.
         if let Some(status) = child.try_wait()? {
             *check = None;
@@ -484,17 +490,7 @@ fn remove_stage_of_another(stage: &Path) -> Result<()> {
     let is_ours = |entry: &fs::DirEntry| {
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
-        [
-            PROFILE,
-            SAID,
-            BUILD,
-            LINK,
-            GONE,
-            WAITING,
-            "first-start",
-            players::LOCK,
-        ]
-        .contains(&name)
+        [PROFILE, SAID, BUILD, LINK, GONE, WAITING, "first-start"].contains(&name)
             || name.starts_with("OK-Player-") && name.ends_with(".AppImage")
     };
     if !entries.iter().all(is_ours) {
@@ -829,7 +825,7 @@ impl Installation {
         let claim = candidate.leave(directory, stage, &package(&payload, release, stage)?)?;
         let command = a_player(&directory.join(candidate.image()));
         let build = &release.build;
-        match candidate.open(directory, &claim, &players, command)? {
+        match candidate.open(directory, &claim, players, command)? {
             Outcome::Opened(_) | Outcome::Ended(_) => Ok(()),
             Outcome::NotThisTime(why) => Err(format!("Build {build} did not open. {why}").into()),
             Outcome::Refused(why) => Err(why.into()),
@@ -843,22 +839,10 @@ impl Installation {
         {
             return Ok(());
         }
-        let players = lock_file(&self.directory.join(players::LOCK))?;
         let mut command = a_player(&previous_image);
         command
             .process_group(0)
             .env("OKP_UPDATE_RESTART_ERROR", error);
-        let lock = players.as_raw_fd();
-        if unsafe { libc::flock(lock, libc::LOCK_SH) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        // The player takes one of its own when it opens.
-        unsafe {
-            command.pre_exec(move || match libc::fcntl(lock, libc::F_SETFD, 0) {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            })
-        };
         command.spawn()?;
         Ok(())
     }

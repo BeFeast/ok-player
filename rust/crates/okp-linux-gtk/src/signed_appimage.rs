@@ -51,75 +51,66 @@ pub(crate) fn lacks_a_display_for_the_updater() -> bool {
 }
 
 /// The launcher hands a lock over to this process, and it says that a player is open. The process that has
-/// mounted the AppImage got the same one, and a browser that is opened from here would get it too. Both can
-/// be there long after this. So this has a lock of its own, and gives that one back for all of them.
-pub(crate) fn keep_install_lock_to_ourselves() {
-    keep_to_ourselves(Path::new("/"));
+/// mounted the AppImage got the same one, and it can be there long after this. So this has a lock of its own,
+/// and gives that one back for both. For the first thing in `main`: nobody else opens a file yet.
+pub(crate) fn hold_install_lock() {
+    let image = env::var_os("APPIMAGE").and_then(|image| std::fs::canonicalize(image).ok());
+    if let Some(root) = image.as_deref().and_then(installation_of) {
+        hold_lock_of(root);
+    }
 }
 
-/// The locks below `root`. Only the tests have others. False while an updater has one for itself.
-fn keep_to_ourselves(root: &Path) -> bool {
-    let mut all = true;
-    for lock in install_locks(root) {
-        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
-        let same = std::ffi::CString::new(format!("/proc/self/fd/{lock}")).unwrap_or_default();
+/// The installation that `image` is a build of.
+fn installation_of(image: &Path) -> Option<&Path> {
+    let builds = image.parent()?.parent()?;
+    let is_installed = builds.file_name()? == "builds";
+    is_installed.then(|| builds.parent()).flatten()
+}
+
+fn hold_lock_of(root: &Path) {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::fs::MetadataExt;
+    let own = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".appimage.lock"));
+    let own = match own {
+        Ok(own) => own,
+        Err(error) => return eprintln!("Could not open the install lock: {error}"),
+    };
+    // Its own first, so there is no moment without one.
+    if unsafe { libc::flock(own.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        // An updater tries this build, and has the lock until the link names it. It ends with the updater.
+        let waits = std::thread::Builder::new().name("okp-install-lock".to_owned());
+        let _ = waits.spawn(move || {
+            let own = own.into_raw_fd();
+            while unsafe { libc::flock(own, libc::LOCK_SH) } != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        });
+        return;
+    }
+    let is_same = |file: std::fs::Metadata| {
+        own.metadata()
+            .is_ok_and(|own| (own.dev(), own.ino()) == (file.dev(), file.ino()))
+    };
+    let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
+    let handed_over: Vec<libc::c_int> = open
+        .flatten()
+        .filter(|entry| std::fs::metadata(entry.path()).is_ok_and(is_same))
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|file| *file != own.as_raw_fd())
+        .collect();
+    for lock in handed_over {
         unsafe {
-            let own = libc::open(same.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            if own < 0 {
-                all = false;
-                continue;
-            }
-            // Its own first, so there is no moment without one. An updater that tries this build has the
-            // other for itself until this has opened.
-            if libc::flock(own, libc::LOCK_SH | libc::LOCK_NB) == 0 {
-                libc::flock(lock, libc::LOCK_UN);
-                libc::close(lock);
-            } else {
-                libc::close(own);
-                all = false;
-            }
+            libc::flock(lock, libc::LOCK_UN);
+            libc::close(lock);
         }
     }
-    all
-}
-
-/// The updater that tries this build has the lock for itself until the link names this one: whoever waits for
-/// it opens the build that the link names. When that updater was ended, this lets them go on.
-fn take_install_lock_after_the_updater() {
-    const UPDATER: Duration = Duration::from_secs(5);
-    let began = std::time::Instant::now();
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        if keep_to_ourselves(Path::new("/")) {
-            return glib::ControlFlow::Break;
-        }
-        if began.elapsed() < UPDATER {
-            return glib::ControlFlow::Continue;
-        }
-        share_install_lock(Path::new("/"));
-        glib::ControlFlow::Break
-    });
-}
-
-fn share_install_lock(root: &Path) {
-    for lock in install_locks(root) {
-        unsafe { libc::flock(lock, libc::LOCK_SH | libc::LOCK_NB) };
-    }
-    keep_to_ourselves(root);
-}
-
-fn install_locks(root: &Path) -> Vec<libc::c_int> {
-    let open = std::fs::read_dir("/proc/self/fd");
-    let open = open.into_iter().flatten().flatten();
-    open.filter(|entry| {
-        std::fs::read_link(entry.path()).is_ok_and(|file| {
-            file.starts_with(root)
-                && file
-                    .file_name()
-                    .is_some_and(|name| name == ".appimage.lock")
-        })
-    })
-    .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-    .collect()
+    // As long as this process lives. What it starts does not get it.
+    let _ = own.into_raw_fd();
 }
 
 pub(crate) struct AppImageUpdates {
@@ -619,11 +610,7 @@ impl AppImageUpdates {
         let build = self.build.clone();
         when_opened(window, ANSWERS, is_out_of_sight, move || {
             let (build, source) = (build.as_str(), UPDATE_SOURCE);
-            let told = tell_updater(Answer::Opened { build, source });
-            if told {
-                take_install_lock_after_the_updater();
-            }
-            told
+            tell_updater(Answer::Opened { build, source })
         });
     }
 }
@@ -887,82 +874,93 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         });
     }
 
+    /// Whether somebody else gets the lock of `root` in this way now.
+    fn locks(root: &Path, how: &str) -> bool {
+        let mut flock = Command::new("flock");
+        flock.args([how, "--nonblock"]);
+        flock.arg(root.join(".appimage.lock")).arg("true");
+        flock.status().unwrap().success()
+    }
+
     #[test]
-    fn a_program_that_the_player_opens_does_not_keep_the_install_lock() {
+    fn a_player_has_a_lock_of_its_own_and_nothing_that_it_leaves_behind_has_it() {
         use std::os::fd::IntoRawFd;
-        let root = tempfile::tempdir().unwrap();
-        let lock = std::fs::File::create(root.path().join(".appimage.lock")).unwrap();
-        // As the launcher hands it over.
-        unsafe { libc::fcntl(lock.into_raw_fd(), libc::F_SETFD, 0) };
-        let inherits = || {
-            let list = Command::new("/bin/ls")
-                .args(["-l", "/proc/self/fd"])
-                .output();
-            let list = String::from_utf8(list.unwrap().stdout).unwrap();
-            list.contains(root.path().to_str().unwrap())
+        let folder = tempfile::tempdir().unwrap();
+        let (root, other) = (folder.path().join("one"), folder.path().join("other"));
+        // As the launcher hands it over, and a lock of another installation beside it.
+        let handed_over = |root: &Path| {
+            std::fs::create_dir_all(root).unwrap();
+            let lock = std::fs::File::create(root.join(".appimage.lock")).unwrap();
+            let mounts = lock.try_clone().unwrap();
+            let lock = lock.into_raw_fd();
+            unsafe {
+                assert_eq!(libc::flock(lock, libc::LOCK_SH), 0);
+                libc::fcntl(lock, libc::F_SETFD, 0);
+            }
+            mounts
         };
-        assert!(inherits());
-        keep_to_ourselves(root.path());
-        assert!(!inherits());
-    }
-
-    #[test]
-    fn a_player_that_has_opened_does_not_keep_the_next_one_waiting() {
-        use std::os::fd::{AsRawFd, IntoRawFd};
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(".appimage.lock");
-        let lock = std::fs::File::create(&path).unwrap();
-        // As an updater holds it that tries this build.
-        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let _ = lock.into_raw_fd();
-        // Not among the open files of this process, which the player takes for its own.
-        let locks = |how: &str| {
-            let mut flock = Command::new("flock");
-            flock.args([how, "--nonblock"]).arg(&path).arg("true");
-            flock.status().unwrap().success()
+        let (mounts, _other) = (handed_over(&root), handed_over(&other));
+        // The process that has mounted the AppImage.
+        let sleeps = |file: std::process::Stdio| {
+            let mut sleep = Command::new("sleep");
+            sleep.arg("60").stdin(file).spawn().unwrap()
         };
-        assert!(!locks("--shared"));
-        assert!(!keep_to_ourselves(root.path()));
-        assert!(!locks("--shared"), "the updater still has it for itself");
-        share_install_lock(root.path());
-        assert!(locks("--shared"));
-        assert!(!locks("--exclusive"), "it is still open");
-    }
-
-    #[test]
-    fn the_install_lock_ends_with_the_player_and_not_with_the_mount_process() {
-        use std::os::fd::{FromRawFd, IntoRawFd};
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(".appimage.lock");
-        let lock = std::fs::File::create(&path).unwrap();
-        // The launcher has it, and the runtime of the AppImage starts the process that mounts it.
-        let mounts = lock.try_clone().unwrap();
-        let mut mounts = Command::new("sleep")
-            .arg("60")
-            .stdin(mounts)
-            .spawn()
-            .unwrap();
-        let lock = lock.into_raw_fd();
-        assert_eq!(unsafe { libc::flock(lock, libc::LOCK_SH) }, 0);
-        let is_free = || {
-            let mut flock = Command::new("flock");
-            flock
-                .args(["--exclusive", "--nonblock"])
-                .arg(&path)
-                .arg("true");
-            flock.status().unwrap().success()
-        };
-        assert!(!is_free());
-        keep_to_ourselves(root.path());
-        assert!(!is_free(), "the player is open");
+        let mounts = sleeps(mounts.into());
+        hold_lock_of(&root);
+        assert!(!locks(&root, "--exclusive"), "the player is open");
+        assert!(!locks(&other, "--exclusive"), "that is not its own");
+        let browser = sleeps(std::process::Stdio::null());
         // The player ends, and with it what it has open.
-        for own in install_locks(root.path()) {
-            drop(unsafe { std::fs::File::from_raw_fd(own) });
+        for file in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            let is_lock = std::fs::read_link(file.path()).is_ok_and(|it| it.starts_with(&root));
+            if is_lock {
+                let file = file.file_name().to_str().unwrap().parse().unwrap();
+                unsafe { libc::close(file) };
+            }
         }
-        let is_free = is_free();
-        let _ = mounts.kill();
-        let _ = mounts.wait();
-        assert!(is_free, "the mount process still has it");
+        let is_free = locks(&root, "--exclusive");
+        for mut left in [mounts, browser] {
+            let _ = left.kill();
+            let _ = left.wait();
+        }
+        assert!(is_free, "what it has left behind still has it");
+    }
+
+    #[test]
+    fn a_player_without_a_lock_from_its_launcher_takes_one() {
+        let root = tempfile::tempdir().unwrap();
+        hold_lock_of(root.path());
+        assert!(!locks(root.path(), "--exclusive"));
+        assert!(locks(root.path(), "--shared"));
+    }
+
+    #[test]
+    fn a_player_that_an_updater_tries_waits_for_its_lock() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let updater = std::fs::File::create(root.path().join(".appimage.lock")).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(updater.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        hold_lock_of(root.path());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!locks(root.path(), "--shared"), "a click still waits");
+        drop(updater);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while locks(root.path(), "--exclusive") {
+            assert!(std::time::Instant::now() < deadline, "it has no lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(locks(root.path(), "--shared"));
+    }
+
+    #[test]
+    fn only_an_installed_build_has_an_install_lock() {
+        let root = |image: &str| installation_of(Path::new(image)).map(Path::to_owned);
+        let installed = root("/data/ok-player/builds/185/OK-Player.AppImage");
+        assert_eq!(installed, Some(PathBuf::from("/data/ok-player")));
+        assert_eq!(root("/home/me/Downloads/OK-Player.AppImage"), None);
     }
 
     #[test]

@@ -86,10 +86,16 @@ mod tests {
     fn before(current: &str) -> String {
         let begin = current.find("# A build that went in").unwrap();
         let end = begin + current[begin..].find("\nfi\n").unwrap() + 4;
-        let rest = current[end..].replace(
-            "if command -v flock >/dev/null; then\n  exec flock --shared \"$root/.appimage.lock\" \"$root/OK-Player.AppImage\" \"$@\"\nfi\nexec \"$root",
-            "exec flock --shared \"$root/.appimage.lock\" \"$root",
-        );
+        // Nor did they have a limit for an updater that hangs.
+        let limit = " --shared --timeout \"${OKP_UPDATER_LIMIT:-90}\" \"$root/.appimage.lock\"";
+        let note = "# An updater has this lock while it tries a build, for a minute at most. One that hangs keeps nobody from the player.\n";
+        let rest = current[end..]
+            .replace(note, "")
+            .replace(&format!("        \"$flock\"{limit} -c : || break\n"), "")
+            .replace(
+                &format!("if command -v flock >/dev/null && flock{limit} -c :; then\n  exec flock --shared \"$root/.appimage.lock\" \"$root/OK-Player.AppImage\" \"$@\"\nfi\nexec \"$root"),
+                "exec flock --shared \"$root/.appimage.lock\" \"$root",
+            );
         format!("{}{rest}", &current[..begin])
     }
 
