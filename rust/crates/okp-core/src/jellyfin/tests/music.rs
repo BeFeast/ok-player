@@ -647,6 +647,30 @@ fn queued_album_reports_closed_hours_and_clears_them_on_retry() {
 
 #[test]
 fn private_jellyfin_album_rechecks_the_original_before_return() {
+    restore_album(0, "missing");
+}
+
+#[test]
+fn private_jellyfin_album_keeps_a_multi_edition_middle_song() {
+    restore_album(0, "Audio");
+}
+
+#[test]
+fn private_jellyfin_album_keeps_the_playing_edition_after_reordering() {
+    restore_album(1, "Audio");
+}
+
+#[test]
+fn private_jellyfin_album_skips_a_middle_song_that_became_a_movie() {
+    restore_album(1, "Movie");
+}
+
+#[test]
+fn private_jellyfin_album_does_not_substitute_a_different_recording() {
+    restore_album(1, "replaced");
+}
+
+fn restore_album(active: usize, middle: &str) {
     use crate::playlist::{Playlist, PlaylistItem};
     use crate::queue_handoff::{FrontQueue, ShellQueueResume};
     let dir = tempfile::tempdir().unwrap();
@@ -655,9 +679,34 @@ fn private_jellyfin_album_rechecks_the_original_before_return() {
         "User":{"Id":item(91),"Name":"Viewer"},"ServerId":item(92),"AccessToken":"private-token"
     }))
     .unwrap();
-    replies.push(page(vec![
-        json!({"Id":item(4),"Name":"Finale","Type":"Audio","MediaSources":[source()]}),
-    ]));
+    let tracks = (3..=5).map(
+        |n| json!({"Id":item(n),"Name":item(n),"Type":"Audio","ParentId":item(2),"IndexNumber":n}),
+    );
+    replies[3] = page(tracks.collect());
+    let mut mp3 = source();
+    mp3["Id"] = "second".into();
+    mp3["Container"] = "mp3".into();
+    let playing = if middle == "replaced" {
+        vec![source(), mp3.clone()]
+    } else {
+        vec![source()]
+    };
+    replies.extend([info(playing), (206, vec![1], PROBE)]);
+    let mut listed = vec![
+        json!({"Id":item(5),"Name":"Last","Type":"Audio","MediaSources":[source()]}),
+        json!({"Id":item(3),"Name":"First","Type":"Audio","MediaSources":[source()]}),
+    ];
+    if middle == "replaced" {
+        listed.push(json!({"Id":item(4),"Name":"Middle","Type":"Audio","MediaSources":[mp3]}));
+    } else if middle != "missing" {
+        listed.push(
+            json!({"Id":item(4),"Name":"Middle","Type":middle,"MediaSources":[mp3,source()]}),
+        );
+    }
+    replies.push(page(listed));
+    if middle == "Audio" {
+        replies.extend([info(vec![source(), mp3]), (206, vec![1], PROBE)]);
+    }
     let (address, calls) = serve_with_headers(replies);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -670,7 +719,7 @@ fn private_jellyfin_album_rechecks_the_original_before_return() {
     browse(&mut client, 2);
     let tracks = request(
         &mut client,
-        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(4),item(3)]}),
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(3),item(4),item(5)]}),
     );
     let rows = tracks["streams"]
         .as_array()
@@ -678,7 +727,9 @@ fn private_jellyfin_album_rechecks_the_original_before_return() {
         .iter()
         .map(|s| PlaylistItem::Url(s.as_str().unwrap().to_owned()))
         .collect::<Vec<_>>();
-    let list = Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+    let current = tracks["streams"][active].as_str().unwrap();
+    let _reader = DirectStream::open(current).unwrap();
+    let list = Playlist::from_items(rows.clone(), Some(&rows[active]), false);
     let mut side = ShellQueueResume::default();
     assert!(side.hold_local(&FrontQueue {
         playlist: Some(&list),
@@ -704,8 +755,39 @@ fn private_jellyfin_album_rechecks_the_original_before_return() {
         json!({"action":"prepareplaylist","sources":sources}),
     );
     let streams = &prepared["playlistStreams"];
-    assert!(streams[0].as_str().unwrap().contains("/Music."));
-    assert_ne!(streams[0], tracks["streams"][0]);
-    assert!(streams[1].as_str().unwrap().ends_with("/Unavailable"));
-    calls.join().unwrap();
+    assert_eq!(queue.index, active);
+    assert_eq!(streams.as_array().map(Vec::len), Some(3), "{prepared}");
+    request(
+        &mut client,
+        json!({"action":"activateplaylist","batch":prepared["playlistBatch"]}),
+    );
+    let stream = |i: usize| streams[i].as_str().unwrap();
+    let grants = (0..3).map(|i| stream(i).to_owned()).collect::<Vec<_>>();
+    let mut restored = Playlist::default();
+    assert!(queue.restore_rows(&mut restored, grants));
+    assert_eq!(restored.current_index(), Some(active));
+    assert_ne!(stream(active), current);
+    assert_eq!(direct_play_title(stream(0)).as_deref(), Some("First"));
+    assert_eq!(direct_play_title(stream(2)).as_deref(), Some("Last"));
+    if middle == "Audio" {
+        assert_eq!(direct_play_title(stream(1)).as_deref(), Some("Middle"));
+        assert!(DirectStream::open(stream(1)).is_some());
+        let expected = if active == 1 { ID } else { "second" };
+        assert!(
+            calls
+                .join()
+                .unwrap()
+                .last()
+                .unwrap()
+                .line
+                .contains(&format!("mediaSourceId={expected}"))
+        );
+    } else {
+        assert!(is_unavailable_playlist_stream(stream(1)));
+        let next = restored.auto_advance_matching(
+            |row| matches!(row, PlaylistItem::Url(url) if !is_unavailable_playlist_stream(url)),
+        );
+        assert_eq!(next, Some(2));
+        calls.join().unwrap();
+    }
 }

@@ -594,7 +594,12 @@ pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
         return None;
     }
     let pin = &entry.pin;
-    Some((entry.profile.clone(), pin.item, pin.edition.clone()))
+    let edition = if entry.music && valid_media_source_id(&pin.edition) {
+        format!("{ALBUM_FILE}{}", pin.edition)
+    } else {
+        pin.edition.clone()
+    };
+    Some((entry.profile.clone(), pin.item, edition))
 }
 
 /// How the engine loads a row whose tracks were chosen on the page of the film.
@@ -623,9 +628,6 @@ fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>
         _ => return Err(Failure::NoDirectPlay),
     };
     let versions = versions(row)?;
-    if music && versions.len() > 1 {
-        return Err(Failure::NoDirectPlay);
-    }
     let mut selected = None;
     for source in versions {
         let id = field(source, "Id")?;
@@ -692,17 +694,23 @@ struct Batch {
 // Resolve the album item only after the account and visibility checks. Bind
 // the new ticket to the concrete edition so PlaybackInfo must still match.
 fn listed_edition<'a>(row: Option<&'a Value>, edition: &'a str) -> Result<&'a str, Failure> {
-    if edition != ALBUM_ORIGINAL {
+    if !album_edition(edition) {
         return Ok(edition);
     }
     let Some(row) = row else { return Ok(edition) };
     if row["Type"] != "Audio" {
         return Err(Failure::NoDirectPlay);
     }
-    let [source] = versions(row)? else {
-        return Err(Failure::NoDirectPlay);
-    };
-    file_source_id(source).ok_or(Failure::NoDirectPlay)
+    if let Some(id) = edition.strip_prefix(ALBUM_FILE) {
+        return Ok(id);
+    }
+    versions(row)?
+        .iter()
+        .find_map(|source| {
+            music::container(source["Container"].as_str()?)?;
+            file_source_id(source)
+        })
+        .ok_or(Failure::NoDirectPlay)
 }
 
 impl Batch {
@@ -722,14 +730,24 @@ impl Batch {
         let mut artwork = HashMap::new();
         let mut discs = 0;
         for (item, edition) in pins {
-            let edition = listed_edition(rows.get(&item), edition)?;
-            let found = match resolve(rows.get(&item), edition) {
+            let row = rows.get(&item);
+            let listed = listed_edition(row, edition)
+                .and_then(|id| resolve(row, id).map(|found| (id, found)));
+            // Keep one occurrence per pin so the playhead and later rows stay aligned.
+            let (edition, found) = match listed {
+                Ok((id, Some(found))) => (id, Some(found)),
+                Ok((_, None)) => (edition.as_str(), None),
+                Err(Failure::NoDirectPlay | Failure::DiscImage | Failure::InvalidReply)
+                    if album_edition(edition) =>
+                {
+                    (edition.as_str(), None)
+                }
                 // Automatic advance skips a disc; the other rows still play.
                 Err(Failure::DiscImage) => {
                     discs += 1;
-                    None
+                    (edition.as_str(), None)
                 }
-                other => other?,
+                Err(error) => return Err(error),
             };
             let (title, music, suffix, state) = match found {
                 Some(m) => (m.title, m.music, m.suffix, State::Ready),

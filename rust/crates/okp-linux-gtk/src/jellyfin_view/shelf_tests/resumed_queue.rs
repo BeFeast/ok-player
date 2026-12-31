@@ -4043,7 +4043,15 @@ fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
 fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
     on_gtk_thread(|| {
         for music in [false, true] {
-            for action in ["toggle", "replace", "close", "sign out", "clear", "crash"] {
+            for action in [
+                "toggle",
+                "replace",
+                "close",
+                "sign out",
+                "switch account",
+                "clear",
+                "crash",
+            ] {
                 let server = two_films_and_an_album();
                 server
                     .host
@@ -4099,9 +4107,14 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                     "replace" => {
                         player.play_song("guest.wav");
                     }
-                    "sign out" => {
+                    "sign out" | "switch account" => {
                         player.library.sign_out();
                         player.settle();
+                        if action == "switch account" {
+                            server.host.account.store(2, Ordering::SeqCst);
+                            player.sign_in(&server);
+                            assert!(player.state.borrow().private_session);
+                        }
                     }
                     "clear" => {
                         crate::playback::clear_history_state(&mut player.state.borrow_mut())
@@ -4121,7 +4134,14 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                         assert_eq!(player.stream(), original);
                         assert!(!player.playback().paused);
                     }
-                    "sign out" | "clear" => assert!(player.state.borrow().current_url.is_none()),
+                    "sign out" | "switch account" | "clear" => {
+                        assert!(player.state.borrow().current_url.is_none());
+                        player.close();
+                        let restarted = Player::plain_start(folder.path());
+                        restarted.sign_in(&server);
+                        assert!(restarted.state.borrow().current_url.is_none());
+                        assert!(!restarted.document().exists());
+                    }
                     _ => {
                         player.until("paused return", || {
                             player.playback().paused && player.playback().time_pos.is_some()
@@ -4136,6 +4156,51 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                         );
                     }
                 }
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_jellyfin_playback_seek_and_quit_send_no_places_with_sync_enabled() {
+    on_gtk_thread(|| {
+        for music in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player
+                .library
+                .send(json!({"action":"consent","enabled":true}), |_, reply| {
+                    assert_eq!(reply["sync"], true, "{reply}");
+                });
+            player.settle();
+            let original = if music {
+                player.play_album()
+            } else {
+                player.open(FILM)
+            };
+            let toast = crate::StatusToast::new();
+            player.plays_on(&toast, 0.2);
+            player.poll_at(15.0);
+            let before = server.host.lines.lock().unwrap().len();
+            assert!(crate::playback::switch_private_session(&player.state));
+            player.plays_on(&toast, 0.6);
+            player.poll_at(30.0);
+            assert!(crate::playback::seek_absolute(&player.state, 45.0));
+            player.plays_on(&toast, 45.2);
+            player.poll_at(45.2);
+            assert_eq!(player.stream(), original);
+            if let Some(writer) = player.library.finish_viewing() {
+                writer.join().unwrap();
+            }
+            player.close();
+            for line in &server.host.lines.lock().unwrap()[before..] {
+                assert!(
+                    !line.contains("/Sessions/Playing") && !line.contains("/UserData"),
+                    "{line}"
+                );
             }
         }
     });

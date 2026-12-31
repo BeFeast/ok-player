@@ -180,7 +180,7 @@ impl PlaylistSource {
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
                     && !item.is_nil()
                     && (jellyfin::valid_media_source_id(edition)
-                        || (allow_album && edition == jellyfin::ALBUM_ORIGINAL))
+                        || (allow_album && jellyfin::album_edition(edition)))
             }
         }
     }

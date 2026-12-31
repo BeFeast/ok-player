@@ -437,6 +437,32 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, answer.Start);
     }
 
+    [Fact]
+    public void Changing_accounts_in_private_discards_the_first_accounts_checkpoint()
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        LeaveInJellyfin();
+        using var player = Start();
+        var list = Taken(player)!.Playlist;
+        string row = list.Current!;
+        Assert.Single(player.JellyfinRows(list, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], list));
+        Assert.True(list.Rename(row, stream));
+        player.Cancel(); // The authorized row opened.
+        Assert.True(player.HoldLocal(Playing(list), resume: true));
+        Assert.True(SpinWait.SpinUntil(() => File.Exists(Waiting), Limit));
+        player.PrivateChanged(true);
+        player.Cancel();
+        Assert.True(player.ReturnsLocal);
+        player.JellyfinSignedOut();
+        Assert.Null(player.PrivateChanged(false));
+        Assert.Empty(player.JellyfinRows(list, new string('b', 64), []));
+        player.Finish();
+        Assert.False(File.Exists(Waiting));
+        using var restarted = Start();
+        Assert.Null(Taken(restarted));
+    }
+
     [Theory]
     [InlineData(MediaLane.Video, "okpjellyfin://1/Jellyfin.mkv")]
     [InlineData(MediaLane.Music, "okpjellyfin://1/Music.audio")]

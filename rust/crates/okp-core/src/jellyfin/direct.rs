@@ -212,8 +212,16 @@ fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
 }
 
 // Album browsing gives item IDs, not editions. The colon cannot occur in a
-// media source ID. Only a freshly listed Audio row with one original can match.
-pub(crate) const ALBUM_ORIGINAL: &str = "audio:original";
+// media source ID. Keep the Audio constraint even after learning the file ID.
+const ALBUM_ORIGINAL: &str = "audio:original";
+const ALBUM_FILE: &str = "audio:file:";
+
+pub(crate) fn album_edition(edition: &str) -> bool {
+    edition == ALBUM_ORIGINAL
+        || edition
+            .strip_prefix(ALBUM_FILE)
+            .is_some_and(valid_media_source_id)
+}
 
 type ResumeRef = (String, Uuid, String);
 

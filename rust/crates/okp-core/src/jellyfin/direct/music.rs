@@ -18,6 +18,7 @@ pub(in crate::jellyfin) struct Music {
 #[derive(Clone)]
 pub(super) struct Song {
     pub(super) account_closed: bool,
+    edition: Option<String>,
     profile: Option<String>,
     scope: Weak<()>,
     server: Weak<Server>,
@@ -37,7 +38,11 @@ pub(super) fn resume_pin(location: &str) -> Option<ResumeRef> {
     if song.account_closed || song.scope.upgrade().is_none() || song.server.upgrade()?.stopped() {
         return None;
     }
-    Some((song.profile?, song.item, ALBUM_ORIGINAL.to_owned()))
+    let edition = song.edition.map_or_else(
+        || ALBUM_ORIGINAL.to_owned(),
+        |id| format!("{ALBUM_FILE}{id}"),
+    );
+    Some((song.profile?, song.item, edition))
 }
 
 impl Drop for Music {
@@ -52,10 +57,13 @@ impl Drop for Music {
 pub(super) fn open(location: &str) -> Option<Pending> {
     let song = song(location)?;
     let server = song.server.upgrade()?;
-    let result = original(&server, song.item, None, song.scope);
+    let result = original(&server, song.item, song.edition.as_deref(), song.scope);
     let closed = matches!(result, Err(Failure::AccountClosed));
-    SONGS.lock().ok()?.get_mut(location)?.account_closed = closed;
+    let mut songs = SONGS.lock().ok()?;
+    let queued = songs.get_mut(location)?;
+    queued.account_closed = closed;
     let (source, _) = result.ok()?;
+    queued.edition = Some(source.version.clone());
     Some(recording(source, &song.title))
 }
 
@@ -127,10 +135,12 @@ impl Music {
                 .queued
                 .entry((album, item))
                 .or_insert_with(|| format!("{PREFIX}{}/Music.audio", Uuid::new_v4().simple()));
+            let edition = songs.get(key).and_then(|song| song.edition.clone());
             songs.insert(
                 key.clone(),
                 Song {
                     account_closed: false,
+                    edition,
                     profile: profile.clone(),
                     scope: scope.clone(),
                     server: Arc::downgrade(server),
@@ -177,11 +187,12 @@ fn original(
         .as_array()
         .ok_or(Failure::InvalidReply)?;
     // Do not silently substitute a different edition or play a transcode.
-    let [original] = sources.as_slice() else {
-        return Err(Failure::NoDirectPlay);
-    };
-    let version = direct_source_id(original).ok_or(Failure::NoDirectPlay)?;
-    if edition.is_some_and(|expected| expected != version) {
+    let version = edition
+        .or_else(|| sources.iter().find_map(direct_source_id))
+        .ok_or(Failure::NoDirectPlay)?;
+    let mut matching = sources.iter().filter(|source| source["Id"] == version);
+    let original = matching.next().ok_or(Failure::NoDirectPlay)?;
+    if matching.next().is_some() || direct_source_id(original).is_none() {
         return Err(Failure::NoDirectPlay);
     }
     let extension = original["Container"]
