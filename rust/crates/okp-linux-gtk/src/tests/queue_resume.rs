@@ -498,6 +498,28 @@ fn late_private_album_start_is_not_kept_in_the_return_pill() {
 }
 
 #[test]
+fn a_late_private_lane_start_marks_its_waiting_place_private() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    run.private(true);
+    run.private(false);
+
+    run.state.borrow_mut().queue_resume.wait(page.clone(), 23.0);
+    assert!(crate::playlist_ops::opens_late_after(
+        &run.state,
+        true,
+        || {
+            crate::music_lane::start_lane(&run.state, MediaLane::Video, vec![page.clone()], 0, 23.0)
+        }
+    ));
+    let state = run.state.borrow();
+    assert!(!state.private_session);
+    assert_eq!(state.queue_resume.place_of(&page), Some(23.0));
+    assert!(state.queue_resume.is_private_place(&page));
+}
+
+#[test]
 fn private_local_held_eof_does_not_finish_public_history() {
     let folder = Folder::new();
     let run = folder.playing();

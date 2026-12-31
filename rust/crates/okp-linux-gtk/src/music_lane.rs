@@ -268,7 +268,7 @@ pub(crate) fn start_lane(
         }
         std::mem::replace(&mut state.playlist, queue)
     };
-    let private = state.borrow().private_session;
+    let private = state.borrow().private_session || state.borrow().opening_from_private;
     // Those of the queue it takes the place of: the engine may refuse it.
     let before = std::mem::take(&mut state.borrow_mut().choices);
     let loaded = open_current(state, start, private);
