@@ -2700,6 +2700,8 @@ impl Session {
                         };
                     }
                 }
+                // Also when the engine has it so for this moment, before a handoff gives its own back.
+                state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                 if current_secondary == *id {
                     if remembered {
                         let private = state.history.is_private() || state.playlist.is_guest();
@@ -4760,6 +4762,48 @@ impl State {
         }
         if let Some(files) = &mut self.pending_handoff_subtitles {
             files.subtitle_delay = seconds;
+        }
+    }
+
+    /// The copy has loaded and waits for the files that were added. What the viewer chooses now goes to the
+    /// engine at once, and the choice from before the handoff is not to come back over it, nor with the stream
+    /// when the copy fails.
+    fn handoff_remembers_subtitle(&mut self, place: SubtitlePlace, id: Option<i64>) {
+        let intent = self.tracks.subtitle_intent(id);
+        if let Some(files) = &mut self.pending_handoff_subtitles {
+            match place {
+                SubtitlePlace::First => files.subtitle_intent = intent.clone(),
+                SubtitlePlace::Second => files.secondary_subtitle_intent = intent.clone(),
+            }
+        }
+        if let Some(commit) = &mut self.pending_commit_handoff {
+            match place {
+                SubtitlePlace::First => commit.preserved.subtitle_intent = intent,
+                SubtitlePlace::Second => commit.preserved.secondary_subtitle_intent = intent,
+            }
+        }
+    }
+
+    /// The same for a file that is added now. It comes on by itself.
+    fn handoff_remembers_file(&mut self, path: &str) {
+        if let Some(files) = &mut self.pending_handoff_subtitles {
+            files.subtitle_intent = SelectedTrackIntent::Auto;
+        }
+        if let Some(commit) = &mut self.pending_commit_handoff {
+            let known = &mut commit.preserved.external_subtitles;
+            if !known.iter().any(|it| it == path) {
+                known.push(path.to_owned());
+            }
+            commit.preserved.subtitle_intent =
+                SelectedTrackIntent::Match(okp_core::replay_handoff::TrackDescriptor {
+                    id: 0,
+                    external: true,
+                    external_filename: Some(path.to_owned()),
+                    default: false,
+                    title: None,
+                    lang: None,
+                    codec: None,
+                });
         }
     }
 
@@ -8939,8 +8983,24 @@ impl State {
                         cached.speed = clamped;
                     }
                 }
-                if let Command::SetSubtitleDelay { seconds } = *command {
-                    self.handoff_remembers_delay(seconds);
+                match &*command {
+                    Command::SetSubtitleDelay { seconds } => self.handoff_remembers_delay(*seconds),
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id,
+                    } => {
+                        self.handoff_remembers_subtitle(SubtitlePlace::First, *id);
+                        if cleared_secondary {
+                            self.handoff_remembers_subtitle(SubtitlePlace::Second, None);
+                        }
+                    }
+                    Command::AddSubtitle { path } => self.handoff_remembers_file(path),
+                    Command::SetSubtitleScale { scale } => {
+                        if let Some(commit) = &mut self.pending_commit_handoff {
+                            commit.preserved.subtitle_scale = Some(*scale);
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(cached) = &mut self.cached_playback_state {
                     match &*command {

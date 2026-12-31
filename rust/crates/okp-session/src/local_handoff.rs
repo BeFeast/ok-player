@@ -233,7 +233,7 @@ fn is_stream_uri(path: &str) -> bool {
     path.starts_with("okpyt://") || path.starts_with("http://") || path.starts_with("https://")
 }
 
-fn to_descriptor(track: &okp_mpv::Track) -> TrackDescriptor {
+pub(crate) fn to_descriptor(track: &okp_mpv::Track) -> TrackDescriptor {
     TrackDescriptor {
         id: track.id,
         external: track.external,

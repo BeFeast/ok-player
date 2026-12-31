@@ -1139,6 +1139,98 @@ fn a_delay_that_is_moved_during_a_handoff_is_not_put_back() {
     assert_eq!(delays.last(), Some(&delay(1.25)));
 }
 
+/// The same with a choice: the subtitle from before the handoff does not come on again over it.
+#[test]
+fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    for case in ["nothing", "off", "another", "second", "second off"] {
+        let dir = unique_temp_dir("okp-session-choice-handoff");
+        let path = dir.path().join("extra.srt");
+        fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let (session, handle) = session_with_profile(dir.path());
+        let tracks = |on: Option<i64>, with_file: bool| {
+            let mut tracks = vec![
+                mpv_sub(1, "en", "subrip", false, None, on == Some(1)),
+                mpv_sub(2, "he", "subrip", false, None, on == Some(2)),
+                mpv_sub(3, "ru", "subrip", false, None, on == Some(3)),
+            ];
+            if with_file {
+                tracks.push(mpv_sub(4, "und", "subrip", true, path.to_str(), false));
+            }
+            tracks
+        };
+        load_file(&session, &handle, "/media/test.mkv", tracks(Some(1), false));
+        let of = |id, lang: &str| {
+            SelectedTrackIntent::Match(TrackDescriptor {
+                id,
+                external: false,
+                external_filename: None,
+                default: false,
+                title: None,
+                lang: Some(lang.to_owned()),
+                codec: None,
+            })
+        };
+        lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+            expected_external_paths: vec![path.to_string_lossy().into_owned()],
+            subtitle_intent: of(1, "en"),
+            secondary_subtitle_intent: of(3, "ru"),
+            subtitle_delay: 0.0,
+            strict: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        let second = |id| {
+            subtitle_action(&session, SubtitleAction::SelectSecondary { id });
+        };
+        let (mut first_on, mut second_on) = (Some(1), Some(3));
+        match case {
+            "off" => first_on = None,
+            "another" => first_on = Some(2),
+            "second" => second_on = Some(2),
+            "second off" => second_on = None,
+            _ => {}
+        }
+        if first_on != Some(1) {
+            session.dispatch(&primary_command(first_on));
+        }
+        if second_on != Some(3) {
+            // The engine has the second one of before by now.
+            handle.publish(|obs| obs.secondary_subtitle_id = Some(3), vec![]);
+            second(second_on);
+        }
+        let asked = handle.forwarded().len();
+        let seconds = lock(&handle.secondary_subtitles).len();
+        handle.publish(
+            |obs| {
+                obs.tracks = tracks(first_on, true);
+                obs.secondary_subtitle_id = if second_on == Some(3) {
+                    None
+                } else {
+                    second_on
+                };
+            },
+            vec![],
+        );
+        assert!(wait_for(|| {
+            lock(&session.shared.state)
+                .pending_handoff_subtitles
+                .is_none()
+        }));
+        let mut picks = handle.forwarded().split_off(asked);
+        picks.retain(|it| matches!(it, Command::SelectTrack { .. }));
+        assert_eq!(picks, [], "{case}: the first one is on as it is");
+        let put_back = lock(&handle.secondary_subtitles).split_off(seconds);
+        let expected: &[_] = if second_on == Some(3) {
+            &[Some(3)]
+        } else {
+            &[]
+        };
+        assert_eq!(put_back, expected, "{case}: the second one");
+    }
+}
+
 #[test]
 fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     let dir = unique_temp_dir("okp-session-replay-off");

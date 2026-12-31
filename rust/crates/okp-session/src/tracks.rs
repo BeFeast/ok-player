@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use okp_core::replay_handoff::SelectedTrackIntent;
 use okp_core::subtitle_delay::{self, MAX_ENTRY_SECONDS};
 use okp_core::{media_formats, subtitle_style, subtitle_tracks, track_label};
 use serde::{Deserialize, Serialize};
@@ -207,6 +208,19 @@ impl TrackState {
 
     pub(crate) fn set_asked_scale(&mut self, scale: f64) {
         self.asked_scale = Some(normalized(scale));
+    }
+
+    /// How a handoff knows this subtitle again.
+    pub(crate) fn subtitle_intent(&self, id: Option<i64>) -> SelectedTrackIntent {
+        let Some(id) = id else {
+            return SelectedTrackIntent::Off;
+        };
+        let mut tracks = self.details.iter();
+        let track =
+            tracks.find(|track| track.kind == okp_mpv::TrackKind::Subtitle && track.id == id);
+        track.map_or(SelectedTrackIntent::Auto, |track| {
+            SelectedTrackIntent::Match(crate::local_handoff::to_descriptor(track))
+        })
     }
 
     /// The subtitle that the player has from this file.
