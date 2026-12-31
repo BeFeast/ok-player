@@ -351,6 +351,35 @@ final class SavedPlaylistScopeTests: XCTestCase {
     }
 
     @MainActor
+    func testPickerAndQueueKeepEveryVideoWhenSomeTitlesNeedReplacement() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let model = fixture.app.browser.chrome.saved
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let original = SavedPlaylistEntry(label: "Original", source: .local(path: "/Videos/Original.mp4"))
+        _ = try await store.saveSnapshot(label: "Copy", entries: [original])
+        model.reload()
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+
+        let url = "https://www.youtube.com/watch?v=fixture0001"
+        let titles = ["Normal", "What does https:// mean?", "The TOKEN= argument", "What is password=?", String(repeating: "x", count: 513)]
+        let picks = titles.enumerated().map { index, title in
+            PlaylistVideoPick(id: String(index), title: title, source: .saved(.youtube(url: url)))
+        }
+        let selection = model.youTubeSelection
+        for row in picks { selection.pick(row, through: false, in: picks) }
+        model.addVideos(selection, selection.ordered(in: picks), "YouTube", try XCTUnwrap(model.copies.first))
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let queue = try SavedPlaylistQueue(playlist: PlaylistState(items: titles.map {
+            PlaylistEntry(source: MediaSource(kind: .url, location: url), title: $0)
+        }), jellyfin: [], queued: 0)
+        XCTAssertEqual(queue.entries.map(\.label), ["Normal", "YouTube video 2", "YouTube video 3", "YouTube video 4", "YouTube video 5"])
+        let saved = try await store.load()
+        XCTAssertEqual(saved.first?.content, .snapshot(entries: [original] + queue.entries))
+        XCTAssertFalse(selection.picking)
+    }
+
+    @MainActor
     func testSharedPickerAppendsLocalLinkedAndYouTubeVideosInSurfaceOrder() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }

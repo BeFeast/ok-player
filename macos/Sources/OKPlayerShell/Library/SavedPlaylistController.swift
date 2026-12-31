@@ -248,7 +248,7 @@ final class SavedPlaylistController {
         let summary = count == 1 ? "Add 1 video." : "Add \(count) videos."
         let warning = jellyfin ? SavedPlaylist.jellyfinAdditionWarning(to: nil) : nil
         alert.informativeText = [summary, warning].compactMap { $0 }.joined(separator: "\n\n")
-        let field = Self.nameField(suggestedName)
+        let field = Self.nameField(SavedPlaylistEntry.validLabel(suggestedName) ? suggestedName : "New Playlist")
         alert.accessoryView = field
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
@@ -309,7 +309,7 @@ final class SavedPlaylistController {
                 reportVersions(versions, summary: "No videos added.", otherSkipped: picks.count - versions.count)
                 return
             }
-            try await save(store, entries)
+            try await save(store, entries.enumerated().map { $0.element.withSafeLabel(at: $0.offset) })
             try Task.checkCancellation()
             actionKind = .edit
             // A choice made meanwhile is the viewer's next one.

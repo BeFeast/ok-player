@@ -1,7 +1,7 @@
 //! Blocking projection of the per-profile playlist library. The core owns
 //! validation, canonical identities, concurrent edits and atomic persistence.
 use okp_core::playlist_library::{
-    PlaylistEntry, PlaylistLibrary, preview_original, refused_entries,
+    PlaylistEntry, PlaylistLibrary, preview_original, refused_entries, valid_label,
 };
 use okp_core::url_resolver::ResolveControl;
 use serde_json::Value;
@@ -62,6 +62,18 @@ fn perform(library: &PlaylistLibrary, bytes: &[u8]) -> io::Result<Vec<u8>> {
         }
         _ => Err(invalid.into()),
     }
+}
+
+/// Whether a candidate display label can be saved in the playlist library.
+///
+/// # Safety
+/// `label` must be null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_playlist_valid_label(label: *const c_char) -> bool {
+    !label.is_null()
+        && unsafe { CStr::from_ptr(label) }
+            .to_str()
+            .is_ok_and(valid_label)
 }
 
 /// Execute one explicit playlist operation on a background worker. Load returns
@@ -212,5 +224,21 @@ mod tests {
                 crate::okp_string_free(reply);
             }
         }
+    }
+
+    #[test]
+    fn playlist_label_check_uses_the_storage_rules() {
+        for rejected in [
+            c"What does https:// mean?",
+            c"token=example",
+            c"Password=example",
+            c"title\nnext",
+        ] {
+            assert!(!unsafe { okp_playlist_valid_label(rejected.as_ptr()) });
+        }
+        let long = CString::new("x".repeat(513)).unwrap();
+        assert!(!unsafe { okp_playlist_valid_label(long.as_ptr()) });
+        assert!(!unsafe { okp_playlist_valid_label(ptr::null()) });
+        assert!(unsafe { okp_playlist_valid_label(c"First video".as_ptr()) });
     }
 }
