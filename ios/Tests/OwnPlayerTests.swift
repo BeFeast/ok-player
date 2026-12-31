@@ -294,6 +294,21 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertTrue(wait.isTold(isWaiting: true, hadPicture: true, isOutOfSight: false, controlsShown: false, at: start + 4.5))
     }
 
+    func testWhatStandsBelowTheStatusBarDoesNotMoveWithIt() {
+        // A small iPhone: the bar goes with the buttons of AVKit, and there is none on the side.
+        var small = VideoTopBar()
+        XCTAssertEqual(small.height(inset: nil, isOnItsSide: false), 0)
+        XCTAssertEqual(small.height(inset: 20, isOnItsSide: false), 20)
+        XCTAssertEqual(small.height(inset: 0, isOnItsSide: false), 20, "the buttons are hidden")
+        XCTAssertEqual(small.height(inset: nil, isOnItsSide: false), 20, "the next film, before it is on the screen")
+        XCTAssertEqual(small.height(inset: 0, isOnItsSide: true), 0)
+        XCTAssertEqual(small.height(inset: 0, isOnItsSide: false), 20, "turned back while they are hidden")
+        // One with a Dynamic Island, first opened on its side.
+        var large = VideoTopBar()
+        XCTAssertEqual(large.height(inset: 0, isOnItsSide: true), 0)
+        XCTAssertEqual(large.height(inset: 62, isOnItsSide: false), 62)
+    }
+
     func testOutOfSightOnlySoundNeedsNoTime() {
         XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: false), .takesTime, "Play on the lock screen after a rest")
         XCTAssertEqual(VideoErrand(isPaused: true, isOpening: false, isAsleep: false), .takesTime)
