@@ -23,6 +23,9 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+mod play_next;
+pub use play_next::forget_play_next;
+
 const STATE: &str = "queue-resume.json";
 const JELLYFIN_STATE: &str = "queue-resume-jellyfin.json";
 const YOUTUBE_STATE: &str = "queue-resume-youtube.json";
@@ -30,7 +33,8 @@ const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
 const NETWORK_VERSION: u32 = 3;
 const WATCH: &str = "https://www.youtube.com/watch?v=";
-const MAX_ENTRIES: usize = 10_000;
+/// A longer queue is not kept over a quit.
+pub const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.
@@ -45,7 +49,8 @@ pub enum Slot {
     /// its own. Such a shell from before #1476 would take it from the shared
     /// document and then drop it, so it never sees this one.
     Jellyfin,
-    /// A queue that stops at a YouTube page (#1313). The page opens only when the viewer
+    /// A queue that waits for Play: it stops at a YouTube page (#1313), or nothing was open and films
+    /// of Play Next were left (#1827). It opens only when the viewer
     /// presses Play, and until then the document stays. An earlier version would take it
     /// from the shared document and drop it.
     YouTube,
@@ -114,6 +119,9 @@ impl JellyfinRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JellyfinEntry {
     jellyfin: JellyfinRef,
+    /// A film of Play Next that has not played. Kept beside the document, see [`play_next`].
+    #[serde(skip)]
+    waits: bool,
 }
 
 impl JellyfinEntry {
@@ -130,6 +138,7 @@ impl JellyfinEntry {
         };
         reference.valid().then_some(Self {
             jellyfin: reference,
+            waits: false,
         })
     }
 }
@@ -567,6 +576,7 @@ impl<'de> Deserialize<'de> for Entry {
                         }
                         Entry::Jellyfin(JellyfinEntry {
                             jellyfin: reference,
+                            waits: false,
                         })
                     }
                     "smb" => {
@@ -846,6 +856,12 @@ impl ResumeQueue {
         Self::capture_rows(list, position).filter(Self::current_waits)
     }
 
+    /// The queue that waits for Play with nothing open, whatever is in front. It goes into
+    /// [`Slot::YouTube`].
+    pub fn capture_for_play(list: &Playlist, position: f64) -> Option<Self> {
+        Self::capture_rows(list, position)
+    }
+
     fn capture_rows(list: &Playlist, position: f64) -> Option<Self> {
         if list.len() > MAX_ENTRIES {
             return None;
@@ -1070,8 +1086,13 @@ impl ResumeQueue {
         if self.index >= self.entries.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        // Whoever reads another document would open the page, or drop it with the queue.
-        if (slot == Slot::YouTube) != self.current_is_youtube()
+        // Whoever reads another document would open the page, or drop it with the queue. Any row can
+        // wait for Play (#1827). A version from before that finds nothing it can use.
+        let fits = match slot {
+            Slot::YouTube => true,
+            Slot::Shared | Slot::Jellyfin => !self.current_is_youtube(),
+        };
+        if !fits
             || self.entries.len() > MAX_ENTRIES
             || (self.playback.is_none() && self.version() != LOCAL_VERSION)
             || self
@@ -2766,6 +2787,7 @@ pub(crate) mod tests {
                 Entry::Local(local.clone()),
                 Entry::Jellyfin(JellyfinEntry {
                     jellyfin: reference.clone(),
+                    waits: false,
                 }),
             ],
             index: 0,

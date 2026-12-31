@@ -45,7 +45,9 @@ pub use crate::lyrics::{
     LyricsState, LyricsView,
 };
 pub use crate::open_paths::{OpenFormats, OpenPlan};
-pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
+pub use crate::playlist::{
+    LibraryChange, PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode,
+};
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };
@@ -236,6 +238,12 @@ pub enum Command {
     /// Load a subtitle file for the current media and select it.
     AddSubtitle {
         path: String,
+    },
+    /// Read these subtitles of the open YouTube video, one of the query `captions`, and select them
+    /// once they are there. What was on stays until then.
+    SelectCaption {
+        language: String,
+        automatic: bool,
     },
     /// Subtitle size as a factor (1 = 100 %), kept within 0.25-4.
     SetSubtitleScale {
@@ -491,6 +499,8 @@ pub enum Query {
     QueueView {},
     /// The Chapters & Bookmarks panel and OSC chapter arrows.
     Chapters {},
+    /// The subtitles that YouTube has for the open video and that are no tracks yet.
+    Captions {},
     /// Request the current page's previews while the Chapters pane is shown.
     ChapterFrames {},
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
@@ -688,6 +698,9 @@ pub enum QueryResult {
     Chapters {
         view: ChaptersView,
     },
+    Captions {
+        captions: Vec<crate::youtube_captions::CaptionOffer>,
+    },
     /// A complete local replay for precise frames and/or small in-memory
     /// storyboard JPEGs. No signed URL, cookies or headers cross the ABI.
     ChapterFrames {
@@ -873,6 +886,8 @@ pub enum Event {
     ReplayCacheChanged {},
     /// An open Chapters pane can query for newly available preview frames.
     ChapterFramesChanged {},
+    /// The subtitles that YouTube offers, or the state of one, changed (query `captions` again).
+    CaptionsChanged {},
     /// Observed audio routing, processing, or file-local delay changed.
     AudioSettingsChanged {},
     /// A–B loop, source generation, or seek details changed (query `seek_details` again).
@@ -1111,6 +1126,10 @@ pub(crate) enum Route<'a> {
     Lyrics(&'a LyricsAction),
     Karaoke(&'a KaraokeAction),
     Chapters(&'a ChaptersAction),
+    Caption {
+        language: &'a str,
+        automatic: bool,
+    },
     SeekDetails(&'a SeekDetailsAction),
     Screenshot(&'a ScreenshotAction),
     ClipExport(&'a ClipExportAction),
@@ -1182,6 +1201,15 @@ impl Command {
             Self::Lyrics { action } => return Route::Lyrics(action),
             Self::Karaoke { action } => return Route::Karaoke(action),
             Self::Chapters { action } => return Route::Chapters(action),
+            Self::SelectCaption {
+                language,
+                automatic,
+            } => {
+                return Route::Caption {
+                    language,
+                    automatic: *automatic,
+                };
+            }
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),

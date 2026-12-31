@@ -83,7 +83,7 @@ enum Command: Codable, Equatable {
     case close
     case restoreQueue
     case discardQueueResume
-    /// `queueIncomplete`: an album plays beside what the session has open, or the server holds its next titles.
+    /// `queueIncomplete`: the shell knows that the open queue is not all of it. This one never says so.
     case closeForQuit(queueIncomplete: Bool? = nil)
     case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)
@@ -861,6 +861,13 @@ enum QueueMode: String, Codable, CaseIterable {
     case playNext = "play_next"
 }
 
+/// What the viewer has done to the Jellyfin library. The session decides which of its rows stay.
+enum LibraryChange: String, Codable, CaseIterable {
+    case policy
+    case privateSession = "private_session"
+    case signedOut = "signed_out"
+}
+
 /// A playlist command. Indexes count from 0 in the order of `PlaylistState.items`.
 enum PlaylistAction: Codable, Equatable {
     case openTitle(source: MediaSource, resumeFrom: Double? = nil)
@@ -875,10 +882,11 @@ enum PlaylistAction: Codable, Equatable {
     case playNext(index: Int)
     /// Move the item at `from` to `to` (a position after its removal).
     case move(from: Int, to: Int)
-    /// Never the current item or the last one.
+    /// Never the last item, and the current one only while it waits for Play.
     case remove(index: Int)
     /// Remove every item except the current one.
     case clearQueue
+    case libraryChanged(change: LibraryChange)
     case setRepeat(mode: RepeatMode)
     /// A `seed` makes the order reproducible.
     case setShuffle(enabled: Bool, seed: UInt64? = nil)
@@ -905,7 +913,8 @@ struct PlaylistState: Codable, Equatable {
     var shuffle = false
     /// A folder or playlist file is being read.
     var scanning = false
-    /// The current entry is the YouTube video of the last launch. It waits for Play, which starts it at this second.
+    /// Nothing is open, and the current entry waits for Play, which starts it at this second: the YouTube
+    /// video of the last launch, or whatever is in front of films that were added with Play Next.
     var waitingAt: Int?
 }
 
@@ -922,6 +931,20 @@ extension PlaylistState {
         guard let waitingAt, let currentIndex, items.indices.contains(currentIndex) else { return nil }
         let entry = items[currentIndex]
         let title = entry.source.playbackTitle(entry.title)
-        return WaitingVideo(title: title == "OK Player" ? "YouTube video" : title, place: waitingAt)
+        let unnamed = entry.source.isJellyfinStream ? "Jellyfin title" : "YouTube video"
+        return WaitingVideo(title: title == "OK Player" ? unnamed : title, place: waitingAt)
+    }
+
+    /// The entry that plays next: the one that waits, or else the one after what plays.
+    var next: MediaSource? {
+        guard let currentIndex else { return nil }
+        let index = waitingAt == nil ? currentIndex + 1 : currentIndex
+        return items.indices.contains(index) ? items[index].source : nil
+    }
+
+    /// Whether something waits that can be taken out, or played, as the others can.
+    var canRemoveWaiting: Bool {
+        guard waitingAt != nil, let currentIndex else { return false }
+        return items.indices.contains(currentIndex)
     }
 }

@@ -1270,20 +1270,6 @@ impl ReplayCache {
         Ok(file)
     }
 
-    /// O(1) convenience wrapper for [`Self::pin_for_verification`] with `None` format selector.
-    pub fn acquire_pinned(&self, source_url: &str) -> io::Result<Option<PinnedReplayCandidate>> {
-        self.pin_for_verification(source_url, None)
-    }
-
-    /// O(1) convenience wrapper for [`Self::pin_for_verification`].
-    pub fn acquire_pinned_for_format(
-        &self,
-        source_url: &str,
-        format_selector: Option<&str>,
-    ) -> io::Result<Option<PinnedReplayCandidate>> {
-        self.pin_for_verification(source_url, format_selector)
-    }
-
     /// Record LRU `last_used` for a verified [`PinnedReplayCandidate`] and convert
     /// it into [`VerifiedReplay`] while keeping its active cache pin.
     pub fn confirm_verified(

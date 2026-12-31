@@ -36,11 +36,11 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
             XCTAssertEqual(client.dispatch(.playlist(action: .move(from: 3, to: 2))), .applied)
             let edited = try currentQueue(client)
             XCTAssertEqual(edited.items.map(\.source), [a, b, a, c])
-            let copy = try SavedPlaylistQueue(playlist: edited, jellyfin: [], queued: 0)
+            let copy = try SavedPlaylistQueue(playlist: edited, jellyfin: [])
             mixID = try await store.saveSnapshot(label: "Mix", entries: copy.entries)
             XCTAssertEqual(try currentQueue(client), edited)
             XCTAssertEqual(client.dispatch(.playlist(action: .clearQueue)), .applied)
-            let single = try SavedPlaylistQueue(playlist: currentQueue(client), jellyfin: [], queued: 0)
+            let single = try SavedPlaylistQueue(playlist: currentQueue(client), jellyfin: [])
             singleID = try await store.saveSnapshot(label: "Solo", entries: single.entries)
         }
 
@@ -189,7 +189,7 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
             let queue = try currentQueue(client)
             XCTAssertEqual(queue.guest, true)
             XCTAssertEqual(client.store.playlist.guest, true)
-            XCTAssertThrowsError(try SavedPlaylistQueue(playlist: queue, jellyfin: [], queued: 0)) { error in
+            XCTAssertThrowsError(try SavedPlaylistQueue(playlist: queue, jellyfin: [])) { error in
                 XCTAssertEqual(error as? SavedPlaylistQueue.Failure, .privacy)
             }
             client.dispatch(.closeForQuit())
@@ -251,7 +251,7 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
             XCTAssertEqual(client.dispatch(.playlist(action: .move(from: 2, to: 1))), .applied)
             guard case .queueView(let view)? = client.query(.queueView) else { return XCTFail("Missing Up Next") }
             XCTAssertEqual(view.rows.dropFirst().map(\.title), [last.label, first.label, first.label])
-            let copy = try SavedPlaylistQueue(playlist: currentQueue(client), jellyfin: [], queued: 0)
+            let copy = try SavedPlaylistQueue(playlist: currentQueue(client), jellyfin: [])
             XCTAssertEqual(copy.entries, [local, last, first, first])
             try await store.replaceSnapshot(id: id, entries: copy.entries)
         }

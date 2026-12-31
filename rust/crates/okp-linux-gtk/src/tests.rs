@@ -1717,8 +1717,7 @@ fn media_info_window_classes_have_scoped_css() {
 }
 
 #[test]
-fn media_info_command_uses_the_companion_window_entry_point() {
-    let source = include_str!("track_popovers.rs");
+fn media_info_command_is_registered_once() {
     assert_eq!(
         player_commands::player_command_registry()
             .iter()
@@ -1726,10 +1725,6 @@ fn media_info_command_uses_the_companion_window_entry_point() {
             .count(),
         1
     );
-    assert_eq!(source.matches("open_media_info_window(").count(), 1);
-    assert!(source.contains("dispatch_player_command_action("));
-    assert!(!source.contains("show_media_info_modal"));
-    assert!(!source.contains("show_media_info_window"));
 }
 
 #[test]

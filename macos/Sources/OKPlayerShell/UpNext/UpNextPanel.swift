@@ -55,6 +55,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var fullLayout: [NSLayoutConstraint] = []
     private var compactLayout: [NSLayoutConstraint] = []
     private var compact = false
+    private lazy var footerHeight = footerBar.heightAnchor.constraint(equalToConstant: 44)
     private(set) var rowMenu: NSView?
     var drag: (row: Int, list: UpNextList)?
 
@@ -190,14 +191,29 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         // At minimum window height the card or the heading would push the
         // queue or the Add Files action behind the footer.
         let needsCompact = bounds.height < 270
-        if compact != needsCompact {
+        let rowsResize = compact != needsCompact
+        if rowsResize {
             compact = needsCompact
             tableView.rowHeight = compact ? 40 : 48
             NSLayoutConstraint.deactivate(compact ? fullLayout : compactLayout)
             NSLayoutConstraint.activate(compact ? compactLayout : fullLayout)
             updateSummaryVisibility()
         }
+        // 48 for the tabs, 42 for a row including spacing, 6 above the footer.
+        let hideFooter = bounds.height < 140 && list.heading != nil
+        if footerBar.isHidden != hideFooter {
+            footerBar.isHidden = hideFooter
+            footerHeight.constant = hideFooter ? 0 : 44
+        }
+        let previousHeight = scrollView.bounds.height
         super.layout()
+        queue.layoutSubtreeIfNeeded()
+        if selectedTab == .upNext, rowsResize || scrollView.bounds.height < previousHeight,
+           let row = list.currentIndex, row < tableView.numberOfRows {
+            // The table still has its rows at their former height, and would scroll to the wrong place.
+            if rowsResize { tableView.tile() }
+            tableView.scrollRowToVisible(row)
+        }
     }
 
     /// The card says what is playing where there is no list to say it.
@@ -238,6 +254,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         nowPlayingCard.toolTip = now?.toolTip
         headingLabel.stringValue = list.heading ?? ""
         scrollView.isHidden = list.heading == nil
+        needsLayout = true
         emptyLabel.isHidden = list.heading != nil
         addFilesButton.isHidden = list.heading != nil
         emptyLabel.stringValue = list.scanning ? "Scanning folder…" : "Just this file"
@@ -492,7 +509,6 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         nowPlayingHeight.priority = .dragThatCannotResizeWindow
         let scrollBottom = scrollView.bottomAnchor.constraint(equalTo: footerBar.topAnchor, constant: -6)
         scrollBottom.priority = .dragThatCannotResizeWindow
-        let footerHeight = footerBar.heightAnchor.constraint(equalToConstant: 44)
         footerHeight.priority = .dragThatCannotResizeWindow
         scrollView.setContentCompressionResistancePriority(.dragThatCannotResizeWindow, for: .vertical)
         queue.clipsToBounds = true

@@ -1443,6 +1443,9 @@ impl Engine for MpvEngine {
             | Command::ReplayCache { .. } => {
                 return Err("integration handoffs are carried out by the session".to_owned());
             }
+            Command::SelectCaption { .. } => {
+                return Err("the text of a caption is read by the session".to_owned());
+            }
             Command::Chapters { .. } => {
                 return Err("a chapters action is not an engine command".to_owned());
             }

@@ -268,6 +268,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         upNext.onVisibilityChange = { [weak self] visible in
             guard let self, !["panel_pin_disabled", "queue_pin_disabled"].contains(self.verification?.control ?? "") else { return }
+            self.statusLayer.overlay.queuePanel = visible && !self.music.isActive ? self.upNext.panel : nil
             self.osc.showPanel(visible ? self.upNext.panel.selectedTab : nil)
             if visible { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             if self.music.isActive {
@@ -792,7 +793,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
-    /// Start the YouTube video of the last launch where it was left, with its queue.
+    /// Start what waits: the YouTube video of the last launch where it was left, or a film of Play Next.
     func playWaiting() {
         guard let client, let waiting = client.store.playlist.waiting else { return }
         let result = client.dispatch(.setPaused(paused: false))
@@ -1068,6 +1069,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         playlist.state = client.store.playlist
         history.showWaiting(client.store.privateSession ? nil : client.store.playlist.waiting)
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
+        jellyfinLibrary.queueChanged(playing: client.store.snapshot.source, next: client.store.playlist.next)
         system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration { MainActor.assumeIsolated { scribeJobs.playbackChanged() } }
         if shouldRunSystemIntegration {
@@ -1099,7 +1101,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let snapshot = client.store.snapshot
         browser.chrome.youTube?.observe(snapshot, guestQueue: client.store.playlist.guest == true)
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
-            if advanceServerQueue(snapshot) { return }
             jellyfinLibrary.offerNextEpisode(for: snapshot)
             video?.hasVideo = false
             // Drop the previous playback readout here. A later notice in
@@ -1171,10 +1172,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let verification { verification.finish(status: "blocked_environment", error: message) }
         if smoke { shutdown(); exit(1) }
     }
-    /// The session keeps a video that waits for Play whatever an album or the server's queue does.
-    static func quitCommand(queueComplete: Bool) -> Command {
-        .closeForQuit(queueIncomplete: queueComplete ? nil : true)
-    }
     /// Play Next starts at once only when it has nothing to follow, not even a video that waits.
     static func playNextStarts(_ store: SessionStore) -> Bool {
         store.snapshot.source == nil && store.playlist.waitingAt == nil
@@ -1187,9 +1184,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
-        // The primary session owns this handoff. Never substitute a parked
-        // movie for the active, independently decoded Music queue.
-        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
+        // The session keeps the queue of the film under an album. The album has a decoder of its
+        // own and does not come back: the next launch says so.
+        if usesQueueResume {
+            MusicAtQuit.note(playing: jellyfinLibrary.musicIsOpen, privateSession: client?.store.privateSession ?? true)
+            client?.dispatch(.closeForQuit())
+        }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {

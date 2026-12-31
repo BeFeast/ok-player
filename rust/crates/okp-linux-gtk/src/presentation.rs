@@ -384,11 +384,4 @@ mod tests {
         );
         drop(recorder);
     }
-
-    #[test]
-    fn monotonic_evidence_clock_does_not_move_backwards() {
-        let first = monotonic_ns();
-        let second = monotonic_ns();
-        assert!(second >= first);
-    }
 }

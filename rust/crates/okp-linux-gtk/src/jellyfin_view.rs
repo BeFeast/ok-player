@@ -108,6 +108,9 @@ pub(crate) struct RemoteMusicTrack {
     pub(crate) duration: Option<f64>,
 }
 
+type AlbumRead = (u64, String, String);
+type TracksReady = Box<dyn FnOnce(Result<Vec<RemoteMusicTrack>, &str>)>;
+
 pub(crate) type HomeMoviesHandler = Rc<dyn Fn(&[HomeMovieItem], &HashMap<String, gdk::Texture>)>;
 pub(crate) type MusicAlbumsHandler =
     Rc<dyn Fn(&[RemoteMusicAlbum], &HashMap<String, gdk::Texture>)>;
@@ -927,6 +930,8 @@ pub(crate) struct LibrarySurface {
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
+    /// The page and Play share one cursor per policy, library and album.
+    album_reads: RefCell<HashMap<AlbumRead, Vec<TracksReady>>>,
     incoming: RefCell<Option<IncomingQueue>>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
@@ -1200,6 +1205,7 @@ impl LibrarySurface {
             plain_roots: RefCell::default(),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
+            album_reads: RefCell::default(),
             incoming: RefCell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
@@ -1636,13 +1642,41 @@ impl LibrarySurface {
         done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
         let Some(me) = self.me() else { return };
-        self.track_page(root_id, album_id, 0, Vec::new(), move |result| {
+        self.read_tracks(root_id, album_id, move |result| {
             if let Err(reason) = result.as_ref()
                 && *reason != CHOOSE_ALBUM_AGAIN
             {
                 me.show_toast(reason);
             }
             done(result.ok());
+        });
+    }
+
+    fn read_tracks(
+        &self,
+        root_id: String,
+        album_id: String,
+        done: impl FnOnce(Result<Vec<RemoteMusicTrack>, &str>) + 'static,
+    ) {
+        let Some(me) = self.me() else { return };
+        let key = (self.policy_turn.get(), root_id.clone(), album_id.clone());
+        {
+            let mut reads = self.album_reads.borrow_mut();
+            let waiting = reads.entry(key.clone()).or_default();
+            waiting.push(Box::new(done));
+            if waiting.len() > 1 {
+                return;
+            }
+        }
+        self.track_page(root_id, album_id, 0, Vec::new(), move |result| {
+            // A callback can draw the page and ask for songs again.
+            let mut waiting = me.album_reads.borrow_mut().remove(&key).unwrap_or_default();
+            if let Some(last) = waiting.pop() {
+                for notify in waiting {
+                    notify(result.clone());
+                }
+                last(result);
+            }
         });
     }
 
@@ -1726,8 +1760,16 @@ impl LibrarySurface {
     fn choose_album(&self) -> Choice {
         self.returning.take();
         let choice = crate::playlist_ops::choose(&self.state);
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Music)));
+        let private = self.state.borrow().private_session;
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Music,
+            private,
+        );
+        if let Some(message) = failure {
+            self.show_toast(&message);
+        }
         choice
     }
 
@@ -1780,33 +1822,27 @@ impl LibrarySurface {
             self.choose_album()
         };
         self.plays_asked.set(self.plays_asked.get() + 1);
-        self.track_page(
-            root_id.clone(),
-            album_id.clone(),
-            0,
-            Vec::new(),
-            move |tracks| {
-                read(tracks.as_ref().ok());
-                match tracks {
-                    _ if !enqueue_only && !me.is_last(choice) => {
-                        me.settled(choice);
-                    }
-                    Ok(tracks) => me.play_chosen_album(
-                        root_id,
-                        album_id,
-                        tracks,
-                        start_index,
-                        shuffle,
-                        enqueue_only,
-                        private,
-                        choice,
-                    ),
-                    Err(reason) => me.album_failed(choice, reason),
+        self.read_tracks(root_id.clone(), album_id.clone(), move |tracks| {
+            read(tracks.as_ref().ok());
+            match tracks {
+                _ if !enqueue_only && !me.is_last(choice) => {
+                    me.settled(choice);
                 }
-                // Not before the album itself is asked for: a policy waits for that too.
-                me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-            },
-        );
+                Ok(tracks) => me.play_chosen_album(
+                    root_id,
+                    album_id,
+                    tracks,
+                    start_index,
+                    shuffle,
+                    enqueue_only,
+                    private,
+                    choice,
+                ),
+                Err(reason) => me.album_failed(choice, reason),
+            }
+            // Not before the album itself is asked for: a policy waits for that too.
+            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+        });
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1886,10 +1922,9 @@ impl LibrarySurface {
         };
         if let Some(root) = target {
             self.enter_library(&root);
-        } else if self.sends_owed_policy() {
+        } else if self.send_owed_policy() {
             // Its answer lists the libraries anew, and then this one opens.
             *self.pending_collection.borrow_mut() = Some(collection.to_owned());
-            self.resume_queue(None);
         } else {
             self.open_root("");
         }
@@ -1974,10 +2009,7 @@ impl LibrarySurface {
     pub(crate) fn shown(&self) {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
-            if self.sends_owed_policy() {
-                if self.policy_sent.get() != Some(false) {
-                    self.resume_queue(None);
-                }
+            if self.send_owed_policy() {
                 return; // its answer opens the collection
             }
             self.read_rest_of_albums();
@@ -2533,6 +2565,7 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
+        self.album_reads.borrow_mut().clear();
         self.incoming.take();
         self.chosen_title.take();
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
@@ -2618,12 +2651,22 @@ impl LibrarySurface {
     /// The client opens nothing until the policy that is due gets through. The viewer does not wait
     /// for its next turn: it goes now, and what is asked for after it is answered under it.
     fn send_owed_policy(&self) -> bool {
-        // One of a private session that is over does not count.
-        let sends = self.policy_sent.get() != Some(false) && self.sends_owed_policy();
-        if sends {
-            self.resume_queue(None);
+        if !self.sends_owed_policy() {
+            return false;
         }
-        sends
+        let private = self.state.borrow().private_session;
+        if self.policy_sent.get() != Some(private) {
+            if private {
+                // A private session may browse, but must never resume the public queue.
+                let user = self.model.borrow().user.clone();
+                if let Some(user) = user {
+                    self.apply_visibility_mode(user, false, true);
+                }
+            } else {
+                self.resume_queue(None);
+            }
+        }
+        true
     }
 
     /// The same for what is inside a library. The client has to list the library anew before that
@@ -2631,7 +2674,7 @@ impl LibrarySurface {
     /// waits for the same answer.
     fn policy_goes_first(&self, collection: &str) -> bool {
         self.send_owed_policy();
-        let waits = self.policy_sent.get() == Some(false);
+        let waits = self.policy_sent.get().is_some();
         *self.pending_collection.borrow_mut() = waits.then(|| collection.to_owned());
         waits
     }
@@ -4263,8 +4306,13 @@ impl LibrarySurface {
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
         }
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Video,
+            private,
+        );
+        self.show_toast(failure.as_deref().unwrap_or("Opening…"));
         self.open_chosen_video(film, start, phone, private, choice);
     }
 
@@ -4307,7 +4355,6 @@ impl LibrarySurface {
         if !private && folder.len() > 1 {
             request["folder"] = json!(folder);
         }
-        self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);

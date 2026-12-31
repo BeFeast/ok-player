@@ -225,3 +225,66 @@ fn the_search_of_the_menu_finds_av1_and_enter_takes_it() {
         window.destroy();
     });
 }
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_remembered_av1_choice_survives_hls_and_is_explained_once() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        let resolve = |page: &str| {
+            route_open_url_text(&state, page.to_owned());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(completion) = state.borrow_mut().url_resolver.poll() {
+                    break completion;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let hls = |page: &str| {
+            let mut completion = resolve(page);
+            let stream = completion.outcome.as_mut().unwrap();
+            stream.av1 = None;
+            stream.media_url.push_str(".m3u8");
+            stream.audio_url = None;
+            let h264 = stream.media_url.clone();
+            let mut player = state.borrow_mut();
+            let notice = crate::av1_choice::resolved(&mut player, &mut completion);
+            assert_eq!(completion.outcome.as_ref().unwrap().media_url, h264);
+            assert_eq!(row(&player), None);
+            assert_eq!(
+                crate::av1_choice::resolved(&mut player, &mut completion),
+                None
+            );
+            notice
+        };
+        assert_eq!(hls(OTHER), None);
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state).0, "h264");
+        toggle(&state, &StatusToast::new());
+        assert_eq!(plays(&state).0, "av1");
+        assert_eq!(hls(OTHER), None);
+        assert_eq!(
+            hls(PAGE).as_deref(),
+            Some("AV1 is unavailable. Playing in H.264.")
+        );
+        assert_eq!(remembered(&state, PAGE), Some(true));
+        assert_eq!(hls(OTHER), None);
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state), ("av1", None));
+
+        // The viewer's own selector can supply VP9 or even AV1 without an AV1 alternative.
+        assert_eq!(hls(OTHER), None);
+        let mut custom = resolve(PAGE);
+        custom.outcome.as_mut().unwrap().av1 = None;
+        let mut player = state.borrow_mut();
+        player
+            .settings
+            .set_raw_mpv_config("--ytdl-format=best[vcodec^=vp9]\n");
+        assert_eq!(crate::av1_choice::resolved(&mut player, &mut custom), None);
+        drop(player);
+        assert_eq!(remembered(&state, PAGE), Some(true));
+    });
+}

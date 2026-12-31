@@ -448,7 +448,8 @@ extension Command {
     var leavesFilm: Bool {
         switch self {
         case .close, .closeForQuit, .invokeCommand("close-media"), .restoreQueue, .handleLink, .handleLaunchArgs,
-             .playlist(.next), .playlist(.previous), .playlist(.jump), .history(.setPrivate(true)): return true
+             .playlist(.next), .playlist(.previous), .playlist(.jump), .history(.setPrivate(true)),
+             .playlist(.libraryChanged(.signedOut)), .playlist(.libraryChanged(.privateSession)): return true
         default: return chosen != nil
         }
     }
