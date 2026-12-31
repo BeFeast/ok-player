@@ -498,7 +498,7 @@ impl Visibility {
             &items,
             || true,
             |item| {
-                if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
                     return Err(Failure::InvalidRequest);
                 }
                 let path = format!("/Items/{}/Ancestors", item.simple());
@@ -729,7 +729,7 @@ impl Visibility {
     }
 
     fn check(&self, server: &Server, item: Uuid) -> Result<(), Failure> {
-        if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+        if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
             return Err(Failure::InvalidRequest);
         }
         let path = format!("/Items/{}/Ancestors", item.simple());

@@ -182,6 +182,8 @@ pub(super) struct Server {
     /// How long a request for a list may take.
     pub(super) patience: Duration,
     stopped: AtomicBool,
+    /// The sign-in that this is of.
+    pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
 }
 
@@ -288,6 +290,7 @@ impl Server {
             user: None,
             patience: Duration::from_secs(12),
             stopped: AtomicBool::new(false),
+            term: Default::default(),
             visibility: RwLock::default(),
         })
     }
@@ -392,7 +395,7 @@ impl Server {
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         let bytes = match self.get_bytes(path, params) {
             Err(refusal @ (Failure::Expired | Failure::Denied))
-                if params.iter().any(|(name, _)| *name == "parentId") && !self.stopped() =>
+                if params.iter().any(|(name, _)| *name == "parentId") && !self.closed() =>
             {
                 self.refused_folder(&refusal, || self.get_bytes(path, params))?
             }
@@ -560,7 +563,13 @@ impl Server {
         self.stopped.store(true, Ordering::Release);
     }
 
+    /// Nothing opens or goes on: the viewer has signed out, or the client has left this server.
     pub(super) fn stopped(&self) -> bool {
+        self.closed() || self.term.is_over()
+    }
+
+    /// The client has left it. Before that it still saves what the account has to save.
+    pub(super) fn closed(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 

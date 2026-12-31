@@ -82,7 +82,12 @@ fn films() -> MutexGuard<'static, VecDeque<Film>> {
 
 impl Film {
     fn is_live(&self) -> bool {
-        self.leave.scope.strong_count() > 0 && self.server.upgrade().is_some_and(|s| !s.stopped())
+        self.is_known() && self.server.upgrade().is_some_and(|s| !s.stopped())
+    }
+
+    /// Its place may be saved, a little longer than it opens.
+    fn is_known(&self) -> bool {
+        self.leave.scope.strong_count() > 0 && self.server.upgrade().is_some_and(|s| !s.closed())
     }
 }
 
@@ -112,7 +117,7 @@ pub(super) fn opened(location: &str, entry: &Pending) {
     let Some(leave) = entry.leave.clone() else {
         return;
     };
-    films.retain(Film::is_live);
+    films.retain(Film::is_known);
     if leave.scope.strong_count() == 0 {
         return;
     }
@@ -420,7 +425,9 @@ pub(super) fn start(location: &str, start: Option<f64>) -> Option<f64> {
 
 /// Whether the places of `stream` are to be followed anew: it is open for the second time at least.
 fn followed(server: &Arc<Server>, stream: &str) -> Option<Film> {
-    film(stream).filter(|it| it.opened > 1 && it.server.ptr_eq(&Arc::downgrade(server)))
+    let film = films().iter().find(|it| it.location == stream).cloned()?;
+    let known = film.is_known() && film.opened > 1;
+    (known && film.server.ptr_eq(&Arc::downgrade(server))).then_some(film)
 }
 
 pub(in crate::jellyfin) fn can_follow(server: &Arc<Server>, stream: &str) -> bool {

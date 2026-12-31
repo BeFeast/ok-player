@@ -293,7 +293,7 @@ fn read(server: &Server, asks: &Arc<HiddenFolders>) -> Result<HashSet<Uuid>, Fai
     let mut folders = HashMap::new();
     let (mut start, mut all, mut page) = (0, None, PAGE);
     loop {
-        if server.stopped() || !Arc::ptr_eq(server.visibility()?.folders(), asks) {
+        if server.closed() || !Arc::ptr_eq(server.visibility()?.folders(), asks) {
             return Err(Failure::InvalidRequest); // nobody would use it
         }
         let reply = server.get_short(

@@ -604,7 +604,9 @@ pub(super) fn chosen_tracks(location: &str) -> Option<Vec<(&'static str, String)
 }
 
 pub(in crate::jellyfin) fn is_music(location: &str) -> bool {
-    ticket(location).is_some_and(|entry| entry.music)
+    let map = registry();
+    let entry = map.get(location);
+    entry.is_some_and(|entry| entry.music && !entry.held && entry.is_known())
 }
 
 struct Match<'a> {
@@ -1137,11 +1139,16 @@ fn allowed_rows(
 
 impl Ticket {
     fn lives(&self) -> bool {
-        self.scope.strong_count() > 0
-            && self
-                .server
-                .upgrade()
-                .is_some_and(|server| !server.stopped())
+        let server = self.server.upgrade();
+        self.is_known() && server.is_some_and(|server| !server.stopped())
+    }
+
+    /// Its place may be saved. That is so a little longer than it opens: see [`SignOut`].
+    ///
+    /// [`SignOut`]: crate::jellyfin::SignOut
+    fn is_known(&self) -> bool {
+        let server = self.server.upgrade();
+        self.scope.strong_count() > 0 && server.is_some_and(|server| !server.closed())
     }
 
     /// The tracks of the page, whether the server has told their addresses or not.
@@ -1167,8 +1174,11 @@ impl Ticket {
 
 /// The film of a saved row that `server` opened, or will open.
 fn film(server: &Arc<Server>, stream: &str) -> Option<Ticket> {
-    ticket(stream).filter(|entry| {
-        !entry.music
+    let entry = registry().get(stream).cloned()?;
+    let known = !entry.held && entry.is_known();
+    Some(entry).filter(|entry| {
+        known
+            && !entry.music
             && entry.state != State::Unavailable
             && entry.server.ptr_eq(&Arc::downgrade(server))
     })

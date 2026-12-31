@@ -1470,6 +1470,13 @@ number is over, all earlier numbers are over too, so a request that is dropped
 after its turn here needs no message. A shell that never calls
 `okp_jellyfin_ahead` sends every request as it is.
 
+At a sign-out, and when the viewer goes to another account, what the last account gave
+out opens nothing from that moment, also while the client waits for its server. A shell that
+sends its requests through `okp_jellyfin_ahead` has nothing to do for that. Any other
+calls `okp_jellyfin_sign_out` before it sends `logout`, `connect` or `login`, and adds the
+number it returns as `after` to every `connect`, `login` and `restore` from then on.
+What the account still has to save is saved until its request has its turn.
+
 Call `okp_jellyfin_cancel_reports` immediately on sign-out, revocation or
 a privacy boundary. It can overlap a blocking client request. The core
 checks the reader's grant again after server validation, before sending

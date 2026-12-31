@@ -208,6 +208,8 @@ private final class JellyfinConnection: JellyfinClient {
     private let handle = okp_jellyfin_new()
     private let lock = NSLock()
     private var viewingEpoch = 0
+    /// The last sign-out, as the core has numbered it. A sign-in says after which one it was asked for.
+    private var lastSignOut: UInt64 = 0
 
     deinit { if let handle { okp_jellyfin_free(handle) } }
 
@@ -235,7 +237,19 @@ private final class JellyfinConnection: JellyfinClient {
         if let handle { okp_remote_set_jellyfin(server, handle) }
     }
 
+    /// What the last account gave out ends here, not when the queue comes to this request: the server
+    /// may say nothing for long.
+    private func leavesAccount(_ request: [String: Any]) -> [String: Any] {
+        guard let action = request["action"] as? String, let handle else { return request }
+        return lock.withLock {
+            if ["logout", "connect", "login"].contains(action) { lastSignOut = okp_jellyfin_sign_out(handle) }
+            guard ["connect", "login", "restore"].contains(action) else { return request }
+            return request.merging(["after": lastSignOut]) { _, new in new }
+        }
+    }
+
     func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+        let request = leavesAccount(request)
         let sample = request["action"] as? String == "observe"
         let epoch = lock.withLock { viewingEpoch }
         queue.async { [self] in
