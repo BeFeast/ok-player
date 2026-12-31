@@ -9623,7 +9623,7 @@ impl State {
             return;
         }
         if matches!(command, Command::Open { .. } | Command::Close {}) {
-            self.replaced_load = self.seen_load.max(self.load);
+            self.replaced_load = self.replaced_load.max(self.seen_load).max(self.load);
         }
         match command {
             Command::Open {
@@ -9661,9 +9661,13 @@ impl State {
         }
     }
 
-    /// Whether `entry` was there before this source was opened.
+    /// Whether `entry` was there before this source was opened. While the stream of this source is
+    /// looked for, or its copy is checked, nothing of it is loaded, so every entry is from before: one
+    /// that a playlist file has expanded into can have an id that nobody has seen.
     fn is_replaced_load(&self, entry: Option<i64>) -> bool {
-        entry.is_some() && entry <= self.replaced_load
+        let waits = self.load.is_none()
+            && (self.url_resolver.is_resolving() || self.pending_open_replay_verify.is_some());
+        entry.is_some() && (waits || entry <= self.replaced_load)
     }
 
     /// Select the tracks the open asked for, now that the file has loaded. A
@@ -14740,13 +14744,14 @@ exit 1"#,
             let (session, engine) = session_with_cache(&tmp.path().join("cache"));
             engine.report_loads.store(true, Ordering::SeqCst);
             configure_fake(&session, fake);
+            // Nothing is heard of the film before it is closed.
             let _ = session.dispatch(&open("/media/red.mkv"));
-            engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(1))]);
-            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let _ = session.dispatch(&Command::Close {});
             let _ = session.dispatch(&open_url_cmd("https://vimeo.com/123457"));
             assert_eq!(lock(&session.shared.state).load, None);
-            let restart = MpvEvent::PlaybackRestart { path: None };
-            engine.publish_for_loads(|_| {}, vec![(restart, Some(1))]);
+            // The second one is an entry of a playlist file.
+            let restart = || MpvEvent::PlaybackRestart { path: None };
+            engine.publish_for_loads(|_| {}, vec![(restart(), Some(1)), (restart(), Some(2))]);
             publish_and_settle(&engine, |_| {});
             {
                 let mut state = lock(&session.shared.state);

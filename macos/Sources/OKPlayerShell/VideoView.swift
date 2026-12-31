@@ -130,8 +130,11 @@ final class VideoLayer: CAOpenGLLayer {
     private var wiping = false
     /// Waits for the first frame that stays in the layer, whichever draw brings it.
     private var revealed: (() -> Void)?
-    /// How often a `reveal` asks for another draw by itself, when nothing was drawn.
-    private var revealTries = 0
+    /// Waits until the old frame is really gone from the layer.
+    private var wiped: (() -> Void)?
+    /// How often a `reveal` or a `conceal` asks for another draw by itself, when nothing was drawn.
+    private var tries = 0
+    private var cleared = false
     private var drawing = false
     private var drewFrame = false
     private var renderFailed = false
@@ -247,12 +250,27 @@ final class VideoLayer: CAOpenGLLayer {
         renderQueue.async { [self] in
             concealed = true
             revealed = nil
-            (drawing, wiping) = (true, true)
-            display()
-            CATransaction.flush()
-            (drawing, wiping) = (false, false)
-            DispatchQueue.main.async(execute: wiped)
+            self.wiped = wiped
+            tries = 3
+            wipe()
         }
+    }
+
+    private func wipe() {
+        (drawing, wiping, cleared) = (true, true, false)
+        display()
+        CATransaction.flush()
+        (drawing, wiping) = (false, false)
+        guard cleared, let wiped else { drawAgain(); return }
+        self.wiped = nil
+        DispatchQueue.main.async(execute: wiped)
+    }
+
+    /// Core Animation drew nothing, as with a layer that has no size. Later the view asks by itself.
+    private func drawAgain() {
+        guard tries > 0 else { return }
+        tries -= 1
+        if pacer.with({ $0.redrawRequested() }) { startLink?() }
     }
 
     /// Draw the frame that libmpv shows now. `drawn` runs on the main queue once a frame is in the
@@ -260,14 +278,16 @@ final class VideoLayer: CAOpenGLLayer {
     func reveal(_ drawn: @escaping () -> Void) {
         renderQueue.async { [self] in
             concealed = false
+            wiped = nil
             revealed = drawn
-            revealTries = 3
+            tries = 3
             present()
         }
     }
 
     private func drawFrame() {
         defer { pacer.with { $0.drawFinished() } }
+        if wiped != nil { wipe() }
         present()
     }
 
@@ -281,10 +301,7 @@ final class VideoLayer: CAOpenGLLayer {
         drawing = false
         if renderFailed { reportError("Video rendering failed", transient: true) }
         guard drewFrame else {
-            if revealed != nil, revealTries > 0 {
-                revealTries -= 1
-                if pacer.with({ $0.redrawRequested() }) { startLink?() }
-            }
+            if revealed != nil { drawAgain() }
             return
         }
         if let revealed {
@@ -346,6 +363,7 @@ final class VideoLayer: CAOpenGLLayer {
             glDisable(GLenum(GL_SCISSOR_TEST))
             glClearColor(0, 0, 0, 0)
             glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+            cleared = true
         }
         // The default implementation flushes the context.
         super.draw(inCGLContext: ctx, pixelFormat: pf, forLayerTime: t, displayTime: ts)
@@ -587,7 +605,8 @@ final class VideoView: NSView {
         linkAttached = true
         linkThread.attach(displayLink(target: FrameLinkTarget(layer: videoLayer),
                                       selector: #selector(FrameLinkTarget.fire(_:))))
-        redraw() // what could not be drawn before
+        linkThread.resume() // for what was asked before there was a link; without work it pauses again
+        redraw()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -601,9 +620,9 @@ final class VideoView: NSView {
         redraw()
     }
 
-    /// Draw the current frame again on the next tick, if there is video.
+    /// Draw the current frame again on the next tick, if there is video or an old frame to be wiped.
     func redraw() {
-        guard hasVideo, !tornDown else { return }
+        guard hasVideo || !isWiped, !tornDown else { return }
         if videoLayer.pacer.with({ $0.redrawRequested() }) {
             linkThread.resume()
         }
