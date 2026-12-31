@@ -235,10 +235,6 @@ struct LibraryScreen: View {
                         }
                         .padding(12)
                     }
-                    Label(session.verifiedLAN ? "Verified LAN · HTTPS" :
-                            (session.address.lowercased().hasPrefix("http://") ? "Connected · HTTP" : "Connected · HTTPS"),
-                          systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(Color(.success)).font(.caption)
                 }
                 .frame(width: 475)
             }
@@ -251,9 +247,6 @@ struct LibraryScreen: View {
                     }
                     Text(session.path.last?.title ?? "Jellyfin").font(.title2).lineLimit(1)
                     Spacer()
-                    if session.status == nil, session.error == nil, !session.path.isEmpty {
-                        Text("\(session.entries.count) loaded").foregroundStyle(Color(.textMuted))
-                    }
                 }
                 if loadsMore {
                     // Told beside the button.
@@ -415,6 +408,7 @@ struct LibraryScreen: View {
 
     private var activeEpisode: TVItem? {
         if case let .row(id) = focus, let item = session.entries.first(where: { $0.id == id }) { return item }
+        if let lastPlayed, let item = session.entries.first(where: { $0.id == lastPlayed }) { return item }
         return session.entries.first { $0.kind == "Episode" }
     }
 
