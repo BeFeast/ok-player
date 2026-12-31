@@ -72,14 +72,23 @@ struct UpcomingStream: Equatable {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    /// The title and the channel in the page of the video. oEmbed has neither before the start.
+    static func about(_ video: String, inPage page: String) -> (title: String?, channel: String?) {
+        guard let found = page.range(of: "\"videoDetails\":{\"videoId\":\"\(video)\"") else { return (nil, nil) }
+        let details = page[found.lowerBound...].prefix(40_000)
+        func value(_ name: String) -> String? {
+            guard let field = details.range(of: #""\#(name)":"(?:[^"\\]|\\.)*""#, options: .regularExpression) else { return nil }
+            let text = details[field].dropFirst(name.count + 3)
+            let read = try? JSONDecoder().decode(String.self, from: Data(text.utf8))
+            return read.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        return (value("title"), value("author"))
+    }
+
     func details(_ session: URLSession) async -> Details {
-        async let page = text(at: self.page, session)
-        var about = URLComponents(string: "https://www.youtube.com/oembed")!
-        about.queryItems = [.init(name: "url", value: self.page.absoluteString), .init(name: "format", value: "json")]
-        async let info = text(at: about.url!, session)
-        struct Info: Decodable { let title: String?; let author_name: String? }
-        let read = await info.flatMap { try? JSONDecoder().decode(Info.self, from: Data($0.utf8)) }
-        return await Details(title: read?.title, channel: read?.author_name, start: page.flatMap(Self.start(inPage:)))
+        guard let page = await text(at: page, session) else { return Details() }
+        let about = Self.about(video, inPage: page)
+        return Details(title: about.title, channel: about.channel, start: Self.start(inPage: page))
     }
 
     private func text(at url: URL, _ session: URLSession) async -> String? {

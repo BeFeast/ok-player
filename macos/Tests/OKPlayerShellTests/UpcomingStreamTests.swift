@@ -31,6 +31,14 @@ final class UpcomingStreamTests: XCTestCase {
         XCTAssertNil(left(0))
     }
 
+    func testTheTitleAndTheChannelAreReadFromThePage() {
+        let page = #"{"title":"Another","videoDetails":{"videoId":"abcdefghijk","title":"A \"film\" \u0026 more","lengthSeconds":"0","author":"The channel","isPrivate":false}}"#
+        let about = UpcomingStream.about("abcdefghijk", inPage: page)
+        XCTAssertEqual(about.title, "A \"film\" & more")
+        XCTAssertEqual(about.channel, "The channel")
+        XCTAssertNil(UpcomingStream.about("zyxwvutsrqp", inPage: page).title)
+    }
+
     @MainActor func testItIsTriedOnceAMinuteFromTheStartOn() {
         let overlay = StatusOverlay(frame: .init(x: 0, y: 0, width: 900, height: 700))
         let start = Date(timeIntervalSince1970: 1_798_963_200)
