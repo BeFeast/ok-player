@@ -385,7 +385,8 @@ struct LibraryScreen: View {
                                     Color(.surfaceRaised)
                                     Image(systemName: symbol(item)).font(.title)
                                     TVPicture(artwork: artwork, id: item.id,
-                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil)
+                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
+                                              tag: item.kind == "BoxSet" ? item.artworkTag : nil)
                                 }
                                 .frame(height: episodes ? 272 : 354)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))

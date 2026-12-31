@@ -8,6 +8,7 @@ struct TVItem: Decodable, Identifiable, Equatable {
     let folder: Bool
     let collection: String?
     var video: TVVideo?
+    var artworkTag: String?
 }
 
 /// A folder that a refusal has closed, under the library that listed it.
