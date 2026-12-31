@@ -61,6 +61,7 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
             forgetVideo: { [weak player] in await player?.scribeJobs.forget(source.location) ?? false },
             send: { await service.request($0) }
         )
+        model.comes = { [weak player] in player?.jellyfinStoredSubtitles.comes($0, from: $1, language: $2) }
         let directory = URL(fileURLWithPath: SessionConfig.forApp().configDir, isDirectory: true)
         model.trustedRoute = ScribeRoute.load(from: directory)
         model.server = model.trustedRoute?.server ?? ""

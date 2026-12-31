@@ -107,6 +107,9 @@ final class SubtitleServicesModel {
     private let playbackFiles: JellyfinSubtitleFiles
     private let playbackStore: SessionStore?
     private let cancelTranscription: () -> Void
+    /// Told before a file is added to a Jellyfin film: it is kept under this name.
+    var comes: (URL, JellyfinStoredSubtitles.Origin, String) -> Void = { _, _, _ in }
+    private var origin = JellyfinStoredSubtitles.Origin.scribe
     /// Scribe has the audio of this YouTube video. The player follows the job, not this window.
     private let sent: (_ server: String, _ token: String) -> Void
     private let forgetVideo: () async -> Bool
@@ -321,6 +324,7 @@ final class SubtitleServicesModel {
         guard releases?.contains(where: { $0.id == release.id }) == true else { return }
         guard let reply = await perform("download", "Checking subtitle timing…", ["id": release.id],
                                         online: true) else { return }
+        origin = .found
         preview = reply
     }
 
@@ -338,6 +342,7 @@ final class SubtitleServicesModel {
 
     func local(_ url: URL) async {
         guard let reply = await perform("local", "Reading subtitles…", ["path": url.path]) else { return }
+        origin = .added
         preview = reply
     }
 
@@ -350,6 +355,7 @@ final class SubtitleServicesModel {
         guard let reply = await perform("fetch", "Fetching timed text…",
                                         ["server": server, "token": token, "reference": reference,
                                          "offset": seconds], online: true) else { return }
+        origin = .scribe
         preview = reply
     }
 
@@ -359,8 +365,9 @@ final class SubtitleServicesModel {
         preview = nil
         if isStream, let srt = reply.srt {
             let track = playbackFiles.newTrack(language: reply.language ?? "und")
-            guard let file = await JellyfinSubtitleFile.write(srt, for: track, name: reply.name), active, !privateSession,
-                  attach(file.url) else {
+            let file = await JellyfinSubtitleFile.write(srt, for: track, name: reply.name)
+            if let file { comes(file.url, origin, track.language) }
+            guard let file, active, !privateSession, attach(file.url) else {
                 problem = "Could not load the subtitles. Try another release."
                 return
             }
