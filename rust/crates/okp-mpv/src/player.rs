@@ -4976,7 +4976,7 @@ mod tests {
         Some(missing.to_str().unwrap())
     }
 
-    fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
+    pub(super) fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
         if std::env::var(REAL_MPV_CASE_ENV).as_deref() == Ok(case) {
             return true;
         }
