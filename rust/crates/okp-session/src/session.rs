@@ -3636,8 +3636,9 @@ impl State {
             self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);
             self.add_pending_subtitles(engine);
-            self.follow_file_delays(engine, now);
         }
+        // Not only now: an added file comes on by itself, some time later.
+        self.follow_file_delays(engine, now);
         // After what the viewer had chosen: a track that the film turned on by itself may go again
         // at once, and must not change the layout on its way (#1809).
         if engine.offers_subtitle_text_direction() && is_loaded(self.machine.machine().status()) {

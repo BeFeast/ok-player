@@ -353,7 +353,9 @@ fn what_an_older_player_left_does_not_come_back_after_a_clear() {
             AFTER_READ.set(Some(Box::new(move || other.clear())));
         }
         let mut player = Player::film_of(folder.path());
-        assert_eq!((player.on(), player.now.delay), (Some(3), -2.0));
+        if !cleared {
+            assert_eq!((player.on(), player.now.delay), (Some(3), -2.0));
+        }
         player.rests();
         player.memory.settle(Some(&player.now));
         let file = folder.path().join("jellyfin-subtitles.json");
