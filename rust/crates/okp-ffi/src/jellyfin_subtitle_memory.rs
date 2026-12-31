@@ -608,10 +608,14 @@ mod tests {
                 wire["now"]["playback"]["selected"] = Value::Null;
                 assert_eq!(
                     memory.ask(&wire)["actions"],
-                    json!([
-                        {"kind":"delay","seconds":-2.0}, {"kind":"select","id":9}
-                    ]),
+                    json!([{"kind":"select","id":9}]),
                     "the film's own remembered subtitle takes precedence over carried Off"
+                );
+                wire["now"]["playback"]["selected"] = json!(9);
+                assert_eq!(
+                    memory.ask(&wire)["actions"],
+                    json!([{"kind":"delay","seconds":-2.0}]),
+                    "the film's delay belongs to the subtitle the engine confirmed"
                 );
             }
 
