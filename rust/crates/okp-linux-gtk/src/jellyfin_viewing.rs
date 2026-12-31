@@ -315,6 +315,7 @@ impl Tracking {
             .filter(|head| {
                 head.seeking
                     .is_some_and(|seek| seek.is_place_on_leaving(Instant::now()))
+                    && !okp_core::jellyfin::broke_off(&self.stream)
             })
             .or(self.last)
     }

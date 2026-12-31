@@ -657,6 +657,7 @@ fn a_seek_counts_only_on_leaving_the_film_while_the_server_can_still_answer() {
         ("quit", 1900.0),
         ("late", 400.0),
         ("broken", 410.0),
+        ("failed read", 400.0),
         ("arrived", 1899.0),
     ] {
         let folder = tempfile::tempdir().unwrap();
@@ -664,6 +665,14 @@ fn a_seek_counts_only_on_leaving_the_film_while_the_server_can_still_answer() {
         let (stream, _) = player.play(false);
         player.poll(Some(&stream), 400.0, true, false);
         player.poll(Some(&stream), 400.0, false, false);
+        if leave == "failed read" {
+            // The fixture answers only the initial probe. A later range fails before
+            // the engine has exhausted its buffer and called cut_short.
+            let mut reader = okp_core::jellyfin::DirectStream::open(&stream).unwrap();
+            assert!(reader.seek_to(1_048_576));
+            assert!(reader.read_chunk(4096).is_err());
+            assert!(okp_core::jellyfin::broke_off(&stream));
+        }
         let mut since = Instant::now();
         if leave == "late" {
             since -= SeekUnderWay::ANSWERS_WITHIN;
