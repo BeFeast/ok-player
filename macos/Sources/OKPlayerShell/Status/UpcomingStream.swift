@@ -86,7 +86,7 @@ struct UpcomingStream: Equatable {
     }
 
     func details(_ session: URLSession) async -> Details {
-        guard let page = await text(at: page, session) else { return Details() }
+        guard let page = await text(at: self.page, session) else { return Details() }
         let about = Self.about(video, inPage: page)
         return Details(title: about.title, channel: about.channel, start: Self.start(inPage: page))
     }
