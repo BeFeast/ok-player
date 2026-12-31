@@ -17,6 +17,52 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionTest {
     @Test
+    fun aPhoneChoiceFromBeforeSignOutCannotOpenAfterSigningInAgain() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        val release = CompletableDeferred<Unit>()
+        core.beforeReply = { if (it.getString("action") == "row") release.await() }
+        val choice = launch {
+            assertEquals(Session.REPLACED, session.playChosen("film", 0.0) { true })
+        }
+        advanceUntilIdle()
+        assertEquals("row", core.actions.last())
+        session.signOut()
+        session.pair()
+        release.complete(Unit)
+        choice.join()
+        assertNull(session.presentation)
+    }
+
+    @Test
+    fun signOutClearsPlaybackBeforeLogoutReturns() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.play(FakeCore.FILM)
+        val film = session.presentation!!
+        assertNotNull(session.stream(film))
+        session.attach(FakeTransport(), film)
+        session.showing(film)
+        val release = CompletableDeferred<Unit>()
+        core.beforeReply = { if (it.getString("action") == "logout") release.await() }
+        val logout = launch { session.signOut() }
+        advanceUntilIdle()
+        assertFalse(logout.isCompleted)
+        assertNull(session.user)
+        assertNull(core.store.grant)
+        assertTrue(session.entries.isEmpty())
+        assertNull(session.presentation)
+        assertNull(session.transport)
+        assertFalse(session.awake)
+        assertNull(session.stream(film))
+        assertEquals(1, core.actions.count { it == "tvstop" })
+        release.complete(Unit)
+        logout.join()
+    }
+
+    @Test
     fun quickConnectShowsTheCodeUntilItIsApprovedAndOpensTheFirstLibrary() = runTest {
         val core = FakeCore(this)
         var polls = 0

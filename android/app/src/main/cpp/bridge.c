@@ -71,6 +71,14 @@ EXPORT(jlong, jellyfinNew)(JNIEnv *env, jclass self) {
     return (jlong)(intptr_t)okp_jellyfin_new();
 }
 
+EXPORT(jbyteArray, jellyfinAhead)(JNIEnv *env, jclass self, jlong client, jbyteArray request) {
+    (void)self;
+    char *text = copy_in(env, request);
+    char *reply = okp_jellyfin_ahead(HANDLE(OkpJellyfin, client), text);
+    free(text);
+    return take(env, reply);
+}
+
 EXPORT(jbyteArray, jellyfinRequest)(JNIEnv *env, jclass self, jlong client, jbyteArray request) {
     (void)self;
     char *text = copy_in(env, request);

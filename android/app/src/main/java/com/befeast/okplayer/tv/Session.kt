@@ -495,8 +495,9 @@ class Session(
     suspend fun playChosen(id: String, start: Double, wanted: () -> Boolean): String? {
         if (user == null) return SIGN_IN
         val before = opens
+        val library = policy
         val reply = send(action("row", "id" to id))
-        if (!wanted() || before != opens || user == null) return REPLACED
+        if (!wanted() || before != opens || library != policy || user == null) return REPLACED
         val row = reply.rows?.firstOrNull()
         if (reply.error != null || row == null) return "This list is out of date. Open it again."
         present(row, if (start.isFinite()) maxOf(0.0, start) else 0.0)
