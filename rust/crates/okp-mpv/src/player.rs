@@ -2127,9 +2127,16 @@ impl Mpv {
     /// event pump has observed is from before a command that has just returned. None when the
     /// engine is busy: a window that hangs is worse than an answer that is a poll late.
     pub fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+        let ([first, _], delay) = self.subtitles_and_delay_now()?;
+        Some((first, delay))
+    }
+
+    /// The same with the second subtitle.
+    pub fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
         let asks = |reader: &RawReader| {
-            let subtitle = reader.get_i64("sid").ok()?.filter(|id| *id > 0);
-            Some((subtitle, reader.subtitle_delay().ok()?))
+            let subtitle = |slot| Some(reader.get_i64(slot).ok()?.filter(|id| *id > 0));
+            let subtitles = [subtitle("sid")?, subtitle("secondary-sid")?];
+            Some((subtitles, reader.subtitle_delay().ok()?))
         };
         self.pump.as_ref()?.ask(self.answer_patience, asks)?
     }
@@ -5259,13 +5266,13 @@ mod tests {
 
         // Once libmpv has seen a swap it waits for one after every frame it
         // presents (up to 0.2 s each), so only swaps that really reached it keep
-        // the frame rate up. Stopping them must slow the video right down.
+        // the frame rate up. Without them every frame takes those 0.2 s, on a quick
+        // and on a slow machine. With them it takes as long as the machine needs to
+        // draw it, which is no matter as long as it is clearly less.
         render.stop_reporting_swaps();
         let silent = render.median_frame_gap(false);
         assert!(
-            reporting <= Duration::from_millis(83)
-                && silent > reporting * 2
-                && silent >= Duration::from_millis(142),
+            silent >= Duration::from_millis(180) && silent >= reporting + Duration::from_millis(30),
             "median time between frames: {reporting:?} while reporting swaps, {silent:?} after stopping"
         );
 
@@ -6723,7 +6730,7 @@ mod tests {
         let options = [("ao".to_owned(), "null".to_owned())];
         let mut mpv = Mpv::new_headless_with_options(&options)
             .expect("libmpv must be loadable for okp-mpv tests");
-        assert_eq!(mpv.subtitle_and_delay_now(), None, "there is no pump yet");
+        assert_eq!(mpv.subtitles_and_delay_now(), None, "there is no pump yet");
         mpv.mark_ui_thread();
         mpv.start_event_pump_without_audio_devices();
         mpv.wait_for_answers(Duration::from_secs(20));
@@ -6740,12 +6747,12 @@ mod tests {
         let asked = Instant::now();
         let answer = pump.ask(Duration::from_millis(20), move |_| busy.recv().is_ok());
         assert_eq!(answer, None);
-        assert_eq!(mpv.subtitle_and_delay_now(), None);
+        assert_eq!(mpv.subtitles_and_delay_now(), None);
         assert!(asked.elapsed() < Duration::from_secs(5));
         free.send(()).unwrap();
         let answers_again = || {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while mpv.subtitle_and_delay_now().is_none() {
+            while mpv.subtitles_and_delay_now().is_none() {
                 assert!(Instant::now() < deadline, "it never answers again");
                 std::thread::sleep(Duration::from_millis(5));
             }
