@@ -147,6 +147,8 @@ pub(crate) struct Snapshot {
     web: LastSeen,
     /// How the file that ended last did it, when it was one.
     web_end: WebEnd,
+    /// That file has been closed at what libmpv calls its end, and no other one has started.
+    web_closed: bool,
     /// The hold at the end of a web address: see [`Hold`].
     hold: Hold,
     /// The playlist entry of the file that is held.
@@ -275,15 +277,34 @@ impl Snapshot {
         let web = eof && self.location.as_deref().is_some_and(is_web_address);
         self.web_end = match self.hold {
             _ if !web => WebEnd::Whole,
-            Hold::LetGo { end, .. } | Hold::Stopped { end } => end,
+            Hold::LetGo { end, .. } | Hold::Stopped { end } if end != WebEnd::Whole => end,
+            // The line of a lost connection may have come since the look.
+            Hold::LetGo { .. } | Hold::Stopped { .. } if self.web.end() != WebEnd::Lost => {
+                WebEnd::Whole
+            }
             _ => self.web.end(),
         };
-        self.hold = Hold::None;
-        // libmpv has called the target of the seek a place.
+        (self.hold, self.web_closed) = (Hold::None, web);
+        self.leaves_target();
+    }
+
+    /// libmpv has called the target of a seek a place, and nothing has played there.
+    fn leaves_target(&mut self) {
         if self.web_end != WebEnd::Whole
             && let Some(before) = self.web.landing.before()
         {
             self.place = Some(before);
+        }
+    }
+
+    /// The log says that the connection was lost. libmpv gives its log after everything else, so the file
+    /// may have been closed in this very pass. Nobody has been told of that yet: a pass tells of its
+    /// events when it has read all of them.
+    fn loses_connection(&mut self) {
+        self.web.lost = true;
+        if self.web_closed && self.web_end == WebEnd::Whole && self.web.end() == WebEnd::Lost {
+            self.web_end = WebEnd::Lost;
+            self.leaves_target();
         }
     }
 
@@ -463,6 +484,7 @@ impl Default for Snapshot {
             false_end: None,
             web: LastSeen::default(),
             web_end: WebEnd::Whole,
+            web_closed: false,
             hold: Hold::None,
             held_entry: None,
         }
@@ -1363,7 +1385,7 @@ fn drain_events(
                 }
                 if let Some(message) = log_message(event) {
                     if is_lost_connection(&message) {
-                        lock(&shared.snapshot).web.lost = true;
+                        lock(&shared.snapshot).loses_connection();
                     }
                     {
                         let mut messages = lock(&shared.diagnostic_messages);
@@ -1419,7 +1441,7 @@ fn drain_events(
                     (snapshot.course, snapshot.headed) = (None, None);
                     snapshot.false_end = None;
                     snapshot.web = LastSeen::default();
-                    snapshot.web_end = WebEnd::Whole;
+                    (snapshot.web_end, snapshot.web_closed) = (WebEnd::Whole, false);
                     snapshot.hold = Hold::None;
                 }
                 if let Some(start_file) =
@@ -2439,6 +2461,28 @@ mod tests {
         snapshot.web.lost = true;
         snapshot.ends_web(true, None);
         assert_eq!(snapshot.web_end, WebEnd::Lost);
+    }
+
+    /// Or even after the event of the file that is closed, in the same pass.
+    #[test]
+    fn a_break_that_is_told_after_the_file_is_closed_is_one_too() {
+        let mut snapshot = looked_at_too_early();
+        snapshot.ends_web(true, None);
+        assert_eq!(snapshot.web_end, WebEnd::Whole);
+        snapshot.loses_connection();
+        assert_eq!(snapshot.web_end, WebEnd::Lost);
+
+        // The viewer has left it, or all of it had come: the line changes nothing.
+        let mut left = looked_at_too_early();
+        left.ends_web(false, None);
+        left.loses_connection();
+        assert_eq!(left.web_end, WebEnd::Whole);
+        let mut whole = looked_at_too_early();
+        (whole.web.read, whole.web.position) = (whole.web.size, Some(200.0));
+        whole.web.lost = true;
+        whole.ends_web(true, None);
+        whole.loses_connection();
+        assert_eq!(whole.web_end, WebEnd::Whole);
     }
 
     /// The look came so early that the file still had its size.
