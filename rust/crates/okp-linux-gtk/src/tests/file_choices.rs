@@ -552,6 +552,35 @@ fn adding_a_subtitle_file_reports_completion_through_the_engine_events() {
     }));
 }
 
+#[test]
+fn an_imported_youtube_caption_keeps_its_name_and_leaves_the_offers() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let page = "https://www.youtube.com/watch?v=gtk00000002";
+    okp_core::youtube_captions::remember_for_tests(
+        page,
+        &[("ru", true, "https://www.youtube.com/api/timedtext?lang=ru")],
+    );
+    player
+        .state
+        .borrow_mut()
+        .choices
+        .youtube_captions_mut()
+        .follow(Some(page));
+    let offers = |tracks: &[Track]| crate::youtube_captions::offers(tracks, &player.state.borrow());
+    assert_eq!(offers(&[]).len(), 1);
+    let file = player.add(".okp-youtube-subtitle-fixture.auto.ru.srt");
+    player.engine_has_answered();
+    let tracks = player.mpv(Mpv::observed_tracks);
+    let track = tracks
+        .iter()
+        .find(|track| track.external_filename.as_deref().map(Path::new) == Some(file.as_path()))
+        .unwrap();
+    assert_eq!(track.title.as_deref(), Some("YouTube, automatic"));
+    assert_eq!(track.lang.as_deref(), Some("ru"));
+    assert!(offers(&tracks).is_empty());
+}
+
 impl Player {
     fn wait_for_imports(&self, count: usize) {
         let mut done = 0;

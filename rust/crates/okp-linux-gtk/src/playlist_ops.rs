@@ -3836,10 +3836,13 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf) -> bool {
             .find_map(|(name, value)| name.eq_ignore_ascii_case("slang").then_some(value))
             .unwrap_or_default()
     });
-    let (title, language) = okp_core::subtitle_sidecars::named(media, &path)
-        .map_or_else(Default::default, |(title, language)| {
-            (title, language.code(&preferred).to_owned())
-        });
+    let (title, language) = okp_core::youtube_captions::named(&path)
+        .map(|(title, language)| (title.to_owned(), language))
+        .or_else(|| {
+            okp_core::subtitle_sidecars::named(media, &path)
+                .map(|(title, language)| (title, language.code(&preferred).to_owned()))
+        })
+        .unwrap_or_default();
     if let Err(error) = mpv.add_named_subtitle_path_async(&path, &title, &language, id) {
         eprintln!("Could not submit subtitles '{}': {error}", path.display());
         return false;
