@@ -1207,7 +1207,7 @@ impl Rules {
         if now.selected.is_some() && now.track(now.selected).is_none() {
             return actions;
         }
-        self.prepare(choices, now, &mut actions);
+        self.prepare(choices, now);
         self.restore(choices, now, &mut actions);
         self.confirm(choices, now);
         self.follow_delay(choices, now, &mut actions);
@@ -1264,7 +1264,7 @@ impl Rules {
         playback
     }
 
-    fn prepare(&mut self, choices: &SubtitleChoices, now: &Playing, actions: &mut Vec<Action>) {
+    fn prepare(&mut self, choices: &SubtitleChoices, now: &Playing) {
         let Some(playback) = &mut self.playback else {
             return;
         };

@@ -536,8 +536,11 @@ fn the_choice_on_the_page_goes_before_everything() {
         player.now.listing = Some(listing);
         player.look();
         assert_eq!(player.on(), on);
-        assert_eq!(player.sent, [Action::Delay(-1.0)]);
+        assert_eq!(player.sent, [], "the delay is that of the Hebrew one");
         assert_eq!(player.kept("film"), kept);
+        let hebrew = player.now.tracks.last().map(|track| track.id);
+        player.choose(hebrew);
+        assert_eq!(player.now.delay, -1.0);
     }
     // In a private session it holds as well, and nothing is kept.
     player.now.film = Film::Nobody;
@@ -680,9 +683,9 @@ fn an_event_driven_queue_carries_a_choice_but_not_its_delay() {
 fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
     for chosen_on_page in [false, true] {
         let mut player = Player::new("rus");
-        an_older_player_moves(&mut player.memory.choices, -2.0);
         player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
         player.choose(Some(2));
+        player.set_delay(-2.0);
         assert_eq!(player.now.delay, -2.0);
 
         player.film("next");
@@ -704,9 +707,9 @@ fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
 #[test]
 fn retrying_an_unseen_row_carries_the_queue_language_without_the_delay() {
     let mut player = Player::new("rus");
-    an_older_player_moves(&mut player.memory.choices, -2.0);
     player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
     player.choose(Some(2));
+    player.set_delay(-2.0);
     assert_eq!(player.now.delay, -2.0);
 
     player.film("next");
