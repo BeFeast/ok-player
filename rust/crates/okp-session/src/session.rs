@@ -10109,7 +10109,7 @@ impl State {
                 });
                 let keep = self.with_file_delays(|rules, shown| match &added {
                     Some(path) => {
-                        rules.moved_for_added(path, *seconds);
+                        rules.moved_for_added(path, *seconds, shown.private);
                         None
                     }
                     None => rules.moved(*seconds, shown),

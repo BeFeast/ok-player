@@ -82,8 +82,9 @@ pub struct FileSubtitleDelays {
     given: f64,
     /// All the subtitles of the film when it last showed any.
     present: Vec<Subtitle>,
-    /// A file that was added and is still being read, and where the viewer has moved it meanwhile.
-    comes: Option<(String, f64)>,
+    /// A file that was added and is still being read, where the viewer has moved it meanwhile, and whether that
+    /// was in a private session.
+    comes: Option<(String, f64, bool)>,
 }
 
 /// What a shell does after a look.
@@ -155,11 +156,11 @@ impl FileSubtitleDelays {
         }
         self.on = Some((on, track.clone()));
         // The file is there, or the viewer has turned to something else.
-        if let Some((file, delay)) = self.comes.take()
+        if let Some((file, delay, private)) = self.comes.take()
             && on.is_some_and(|id| shown.has_file(id, &file))
         {
             self.now.moved(track.as_ref(), delay, &subtitles);
-            if !shown.private {
+            if !shown.private && !private {
                 self.kept.moved(track.as_ref(), delay, &subtitles);
             }
             keep = self.to_keep(track.as_ref(), shown, &subtitles);
@@ -213,9 +214,9 @@ impl FileSubtitleDelays {
     /// The same right after the viewer added `file`, which the engine still reads: it is the one that comes on
     /// next, and the one that is meant. Nobody reads the file for this, as its drive may not answer. When it does
     /// not come, the shell says so with `moved`.
-    pub fn moved_for_added(&mut self, file: &str, delay: f64) {
+    pub fn moved_for_added(&mut self, file: &str, delay: f64, private: bool) {
         self.given = delay;
-        self.comes = Some((file.to_owned(), delay));
+        self.comes = Some((file.to_owned(), delay, private));
     }
 
     /// The film has the same subtitles while the engine shows none for a moment. Without them those of one
@@ -613,7 +614,7 @@ mod tests {
             delays.look(&shown(&tracks, before, 0.0), false);
             // Its drive may not answer yet, so nobody reads it now. What counts is the text that comes.
             std::fs::write(file, "still being copied").unwrap();
-            delays.moved_for_added(file, 0.25);
+            delays.moved_for_added(file, 0.25, false);
             std::fs::write(file, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
             // The engine has one delay for all, and nothing has to be asked of it when the file comes on.
             let with_file = vec![track(1, "eng", None), track(2, "und", Some(file))];
@@ -718,5 +719,30 @@ mod tests {
         delays.moved(1.5, &shown(&[], None, 1.0));
         let has = |id| delays.delay_of(id, &shown(&tracks, Some(id), 0.0));
         assert_eq!((has(1), has(2)), (1.5, 2.0));
+    }
+
+    /// The viewer moves a file in a private session, and that is over before the file comes on.
+    #[test]
+    fn a_delay_of_a_private_session_is_not_kept_with_a_file_that_comes_after_it() {
+        let file = "/subtitles/extra.srt";
+        let tracks = vec![track(1, "eng", None), track(2, "und", Some(file))];
+        let shown = |first, delay| Shown {
+            film: None,
+            tracks: &tracks,
+            first: Some(first),
+            second: None,
+            is_off: false,
+            delay,
+            private: false,
+        };
+        for private in [false, true] {
+            let mut delays = FileSubtitleDelays::loaded(&Preferences::default(), &shown(1, 0.0));
+            delays.look(&shown(1, 0.0), false);
+            delays.moved_for_added(file, 0.25, private);
+            let answer = delays.look(&shown(2, 0.25), true);
+            assert_eq!(answer.delay, None, "it is seen all the same");
+            let kept = answer.keep.unwrap().subtitle_delays.unwrap();
+            assert_eq!(kept.is_empty(), private);
+        }
     }
 }
