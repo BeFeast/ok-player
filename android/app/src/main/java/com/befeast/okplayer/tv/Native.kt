@@ -15,6 +15,7 @@ internal object Native {
     fun wake() = onWake()
 
     @JvmStatic external fun jellyfinNew(): Long
+    @JvmStatic external fun jellyfinAhead(client: Long, request: ByteArray): ByteArray?
     @JvmStatic external fun jellyfinRequest(client: Long, request: ByteArray): ByteArray?
     @JvmStatic external fun remoteNew(config: ByteArray): Long
     @JvmStatic external fun remoteStart(remote: Long): ByteArray?
