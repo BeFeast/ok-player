@@ -315,6 +315,26 @@ impl Visibility {
         self.show_adult && !self.restricted()
     }
 
+    pub(super) const ANCESTOR_PROBES: usize = MAX_PROBES;
+    pub(super) const ANCESTOR_TURN: Duration = CONFIRMATION;
+
+    pub(super) fn has_physical_roots(&self) -> bool {
+        !self.physical.is_empty()
+    }
+
+    /// Whether `reply` from `/Items/{item}/Ancestors` is a complete chain that browsing shows.
+    pub(super) fn allows_ancestry(&self, item: Uuid, reply: &Value) -> Result<bool, Failure> {
+        let chain = reply.as_array().ok_or(Failure::InvalidReply)?;
+        if chain.iter().any(|row| id(row).is_err()) {
+            return Err(Failure::InvalidReply);
+        }
+        Ok(if self.restricted() {
+            self.public_ancestry(item, reply).is_some()
+        } else {
+            self.open_ancestry(item, reply)
+        })
+    }
+
     // Keep posters visible for ordinary cinema (including R-rated and unrated
     // films) while still hiding artwork for explicitly adult-labelled titles.
     pub(super) fn permits_poster(&self, row: &Value) -> bool {
