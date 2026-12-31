@@ -179,6 +179,9 @@ pub(crate) struct ServerFilm {
     /// So often it was asked and did not answer.
     asked: u32,
     stored: Option<StoredOpening>,
+    /// The copy in the store of a file that the viewer added, by the film and that file. A film that
+    /// loads again still has the file itself, and does not get the copy beside it.
+    copies: std::collections::HashMap<(String, PathBuf), PathBuf>,
     known_items: VecDeque<(String, SubtitleEdition)>,
     stored_suppressed: Option<u64>,
 }
@@ -859,7 +862,6 @@ struct StoredOpening {
     cancelled: Arc<AtomicBool>,
     imports: Sender<StoreImport>,
     results: Receiver<StoredResult>,
-    saved_paths: std::collections::HashMap<PathBuf, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -887,6 +889,7 @@ impl StoredOpening {
         now: &Playing,
         edition: SubtitleEdition,
         private_switches: u64,
+        already: Vec<(PathBuf, PathBuf)>,
     ) -> Self {
         let choices = choices.storage_handle();
         let (imports, work) = mpsc::channel::<StoreImport>();
@@ -899,7 +902,7 @@ impl StoredOpening {
             if !current() {
                 return;
             }
-            let (open, files) = match choices.open_subtitle_edition(&wanted, false) {
+            let (open, mut files) = match choices.open_subtitle_edition_while(&wanted, current) {
                 Ok(Some(open)) => open,
                 Ok(None) => return,
                 Err(error) => {
@@ -907,6 +910,12 @@ impl StoredOpening {
                     return;
                 }
             };
+            // The film gets these from where the viewer has them, unless they are gone from there.
+            files.retain(|file| {
+                !already
+                    .iter()
+                    .any(|(source, copy)| *copy == file.path && source.is_file())
+            });
             if answer.send(StoredResult::Restored(files)).is_err() {
                 return;
             }
@@ -945,7 +954,6 @@ impl StoredOpening {
             cancelled,
             imports,
             results,
-            saved_paths: Default::default(),
         }
     }
 }
@@ -979,11 +987,18 @@ fn start_stored(state: &mut PlayerState, now: &Playing) {
     }) {
         return;
     }
+    let key = edition.key();
+    let added = state.choices.file.added.files.iter();
+    let already = added.filter_map(|source| {
+        let copy = film.copies.get(&(key.clone(), source.clone()))?;
+        Some((source.clone(), copy.clone()))
+    });
     film.stored = Some(StoredOpening::start(
         &film.memory.choices,
         now,
         edition,
         state.private_switches,
+        already.collect(),
     ));
 }
 
@@ -999,7 +1014,8 @@ fn restore_stored(state: &mut PlayerState, now: &mut Playing) {
                 }
             }
             Ok(StoredResult::Saved { source, stored }) => {
-                open.saved_paths.insert(source.clone(), stored.clone());
+                let copy = (open.edition.key(), source.clone());
+                state.server_film.copies.insert(copy, stored.clone());
                 // The import reply recorded the viewer's choice. The track list can
                 // still show the previous selection while the engine publishes its update.
                 if crate::playlist_ops::pending_subtitle_choice(state).is_none()
@@ -1225,9 +1241,10 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
                 let mut track = open_track(track);
                 if let Some(open) = &state.server_film.stored
                     && let Some(source) = track.file.as_deref()
-                    && let Some(stored) = open
-                        .saved_paths
-                        .get(Path::new(source))
+                    && let Some(stored) = state
+                        .server_film
+                        .copies
+                        .get(&(open.edition.key(), PathBuf::from(source)))
                         .and_then(|it| it.to_str())
                 {
                     track.file = Some(stored.to_owned());

@@ -140,6 +140,44 @@ fn kept_copies(folder: &Path) -> Vec<String> {
     kept
 }
 
+/// #1879: the film loads again and still has the file that was added. The copy of it in the store is no
+/// second subtitle beside it, and it is the one to come when the file itself has gone.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_loads_again_has_an_added_file_once() {
+    for gone in [false, true] {
+        on_gtk_thread(move || {
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            let toast = crate::StatusToast::new();
+            let kept = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                kept_copies(folder.path()).len() == 1
+            };
+            after_polls(&player, "it is kept", kept);
+            if gone {
+                fs::remove_file(&file).unwrap();
+            }
+            retry(&player);
+            let once = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                let files = files(&player);
+                files.len() == 1 && (Path::new(&files[0]) == file) != gone
+            };
+            after_polls(&player, &format!("it is there once, gone: {gone}"), once);
+        });
+    }
+}
+
 /// #1879: a file that the viewer adds to a film of the library is kept, but none that has to do with a
 /// private session: added in one, or before it or in it with the answer of the engine on the other side.
 #[test]

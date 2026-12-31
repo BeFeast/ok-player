@@ -1,7 +1,9 @@
 //! User-imported subtitles for one Jellyfin edition.
 
 use super::SubtitleChoices;
-use super::subtitle_choices::{LOCK_TRIES, lock, now, persist_bounded, persist_films, read_store};
+use super::subtitle_choices::{
+    LOCK_TRIES, LOCK_TRIES_TO_CLEAR, lock, now, persist_bounded, persist_films, read_store,
+};
 use crate::sha256sums::sha256_hex;
 use crate::subtitle_sidecars::Language;
 use crate::track_label::subtitle_language;
@@ -12,6 +14,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const MAX_FILE_BYTES: u64 = 5 << 20;
 pub const MAX_FILM_FILES: usize = 20;
@@ -133,6 +136,21 @@ fn root(file: &Path) -> PathBuf {
     file.with_file_name("jellyfin-subtitle-files")
 }
 
+/// For work on a thread of its own. Another player holds the lock for as long as its disk takes, and a file
+/// that is not kept for that would be gone at the next opening. None when nobody wants it any more.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+fn lock_while(file: &Path, current: &impl Fn() -> bool) -> io::Result<Option<File>> {
+    let until = Instant::now() + LOCK_WAIT;
+    while current() {
+        match lock(file, LOCK_TRIES) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {}
+            result => return result.map(Some),
+        }
+    }
+    Ok(None)
+}
+
 fn private_dir(path: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -202,10 +220,21 @@ impl SubtitleChoices {
         edition: &SubtitleEdition,
         private: bool,
     ) -> io::Result<Option<(OpenSubtitleEdition, Vec<StoredSubtitle>)>> {
-        let Some(file) = self.file.as_deref().filter(|_| !private && edition.valid()) else {
+        self.open_subtitle_edition_while(edition, || !private)
+    }
+
+    /// Waits for another player that writes, for as long as the opening is `current`.
+    pub fn open_subtitle_edition_while(
+        &self,
+        edition: &SubtitleEdition,
+        current: impl Fn() -> bool,
+    ) -> io::Result<Option<(OpenSubtitleEdition, Vec<StoredSubtitle>)>> {
+        let Some(file) = self.file.as_deref().filter(|_| edition.valid()) else {
             return Ok(None);
         };
-        let _lock = lock(file, LOCK_TRIES)?;
+        let Some(_lock) = lock_while(file, &current)? else {
+            return Ok(None);
+        };
         let mut films = read_store(file, self.legacy.as_deref())?;
         let root = root(file);
         private_dir(&root)?;
@@ -314,7 +343,9 @@ impl SubtitleChoices {
         let Some(bytes) = read_bytes(path)? else {
             return Ok(None);
         };
-        let _lock = lock(file, LOCK_TRIES)?;
+        let Some(_lock) = lock_while(file, &current)? else {
+            return Ok(None);
+        };
         let key = open.edition.key();
         let folder = open.root.join(&key);
         if !current() || lease(&folder.join(".open")).is_none_or(|info| info.token != open.token) {
@@ -415,7 +446,8 @@ impl SubtitleChoices {
         let Some(file) = self.file.as_deref() else {
             return Ok(());
         };
-        let _lock = lock(file, LOCK_TRIES)?;
+        // This is not made up for later.
+        let _lock = lock(file, LOCK_TRIES_TO_CLEAR)?;
         let mut films = read_store(file, self.legacy.as_deref())?;
         let root = root(file);
         let matches = |edition: &SubtitleEdition| {
@@ -537,8 +569,12 @@ fn reconcile(root: &Path, films: &Map<String, Value>) -> io::Result<()> {
             .flat_map(assets)
             .map(|asset| (asset.name(), asset.bytes))
             .collect();
-        if expected.is_empty() && !busy(&folder) {
-            absent_ok(fs::remove_dir_all(folder))?;
+        if expected.is_empty() {
+            // An older player makes room without a look at who has the film open. What plays keeps its
+            // files, and they go once it is closed.
+            if !busy(&folder) {
+                absent_ok(fs::remove_dir_all(folder))?;
+            }
             continue;
         }
         for item in fs::read_dir(folder)? {
