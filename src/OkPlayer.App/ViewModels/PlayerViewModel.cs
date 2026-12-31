@@ -19,11 +19,9 @@ public partial class PlayerViewModel : ObservableObject
 {
     private MpvContext? _engine;
     private DispatcherQueue? _dispatcher;
-    private bool _awaitingSeek; // drop stale time-pos until the post-seek PlaybackRestart
-
-    private readonly SeekPlace _place = new();
+    private SeekPlace _place = new("");
     public double PlayedPosition => _place.Played;
-    public double LeavingPosition => _place.Leaving(Position);
+    public double LeavingPosition => _place.Leaving;
 
     /// <summary>True while the user is scrubbing — suppresses time-pos echo so the thumb doesn't fight the drag.</summary>
     public bool IsScrubbing { get; set; }
@@ -167,7 +165,7 @@ public partial class PlayerViewModel : ObservableObject
         engine.PropertyChanged += OnEngineProperty;
         foreach (var (name, fmt) in new (string, MpvFormat)[]
         {
-            ("time-pos", MpvFormat.Double), ("duration", MpvFormat.Double), ("pause", MpvFormat.Flag),
+            ("seeking", MpvFormat.Flag), ("time-pos", MpvFormat.Double), ("duration", MpvFormat.Double), ("pause", MpvFormat.Flag),
             ("volume", MpvFormat.Double), ("mute", MpvFormat.Flag), ("speed", MpvFormat.Double),
             ("media-title", MpvFormat.String), ("sid", MpvFormat.String), ("aid", MpvFormat.String),
             ("secondary-sid", MpvFormat.String), ("metadata", MpvFormat.None), ("lavfi-complex", MpvFormat.None),
@@ -182,6 +180,7 @@ public partial class PlayerViewModel : ObservableObject
         engine.FileLoaded += OnFileLoaded;
         engine.EndFile += OnEndFile;
         engine.PlaybackRestart += OnPlaybackRestart;
+        engine.LogMessageReceived += OnDiagnostic;
         engine.CommandReply += OnVmCommandReply;
 
         // Capture libmpv's version once, off the UI thread (a constant property — safe to read off-thread,
@@ -207,6 +206,7 @@ public partial class PlayerViewModel : ObservableObject
             e.FileLoaded -= OnFileLoaded;
             e.EndFile -= OnEndFile;
             e.PlaybackRestart -= OnPlaybackRestart;
+            e.LogMessageReceived -= OnDiagnostic;
             e.CommandReply -= OnVmCommandReply;
         }
         _engine = null;
@@ -233,7 +233,6 @@ public partial class PlayerViewModel : ObservableObject
         {
             if (Opens.EngineIsWaiting || open != Opens.Current)
                 return; // the previous file, reported after another one replaced it
-            _awaitingSeek = false;
             if (duration is > 0)
                 Duration = duration.Value; // the engine does not repeat a value it has reported for the file before
             if (!string.IsNullOrEmpty(title))
@@ -262,9 +261,9 @@ public partial class PlayerViewModel : ObservableObject
             MediaTitle = t;
     }
 
-    public void OnOpening()
+    public void OnOpening(string location)
     {
-        _place.Reached(0);
+        _place = new(location);
         Position = 0;
         Duration = 0;
         // Clear the outgoing file's video dimensions. mpv reports dwidth/dheight only when a video track is
@@ -282,7 +281,6 @@ public partial class PlayerViewModel : ObservableObject
         // Re-arm even when replacing an already-playing file, so the next FileLoaded flips HasMedia
         // false->true and re-fires the ready-time chrome reveal / idle countdown.
         HasMedia = false;
-        _awaitingSeek = false;
         EndAbLoop();
         ResetVideoAdjustments(force: false); // a rotation/aspect/fill tweak shouldn't carry into the next file
     }
@@ -322,22 +320,31 @@ public partial class PlayerViewModel : ObservableObject
         });
     }
 
-    private void OnPlaybackRestart(object? sender, System.EventArgs e)
+    private void OnDiagnostic(MpvLogLevel level, string prefix, string message)
     {
         int open = Opens.Current;
-        // A paused seek may not send another time-pos after restart. Read the actual
-        // landing point on the pump thread, since a keyframe can be far from the target.
-        double? landed = _engine?.GetPropertyDouble("time-pos");
         _dispatcher?.TryEnqueue(() =>
         {
-            if (open != Opens.Current || !_awaitingSeek)
-                return;
-            _awaitingSeek = false;
-            if (landed is double seconds)
-            {
-                _place.Reached(seconds);
-                Position = seconds;
-            }
+            if (open == Opens.Current)
+                _place.Diagnostic(prefix + ": " + message);
+        });
+    }
+
+    private void OnPlaybackRestart(object? sender, System.EventArgs e) => ReadClock(restart: true);
+
+    // Take all three properties together on the pump. A restart for the previous
+    // seek can arrive while the next command is already seeking.
+    private void ReadClock(bool restart)
+    {
+        int open = Opens.Current;
+        if (_engine is not { } engine || engine.GetPropertyDouble("time-pos") is not double at)
+            return;
+        bool seeking = engine.GetPropertyBool("seeking") != false;
+        bool? eof = engine.GetPropertyBool("eof-reached");
+        _dispatcher?.TryEnqueue(() =>
+        {
+            if (open == Opens.Current && HasMedia && !IsScrubbing && _place.Observe(at, seeking, eof, restart))
+                Position = at;
         });
     }
 
@@ -366,22 +373,19 @@ public partial class PlayerViewModel : ObservableObject
             return;
         }
 
+        if (name is "time-pos" or "seeking")
+        {
+            ReadClock(restart: false);
+            return;
+        }
         int open = Opens.Current;
-        // Scalars: the value is parsed from the event — never call Get*Property here.
         d.TryEnqueue(() =>
         {
             switch (name)
             {
-                case "time-pos":
-                    if (open == Opens.Current && !IsScrubbing && !_awaitingSeek && value is double tp)
-                    {
-                        _place.Reached(tp);
-                        Position = tp;
-                    }
-                    break;
                 case "duration": if (value is double du && open == Opens.Current) Duration = du; break; // else of the file before
                 case "pause": if (value is bool pa) IsPaused = pa; break;
-                case "eof-reached": if (value is bool eof && eof) EndReached?.Invoke(); break; // natural EOF (keep-open)
+                case "eof-reached": if (open == Opens.Current && value is true && _place.Ended()) EndReached?.Invoke(); break; // natural EOF (keep-open)
                 case "volume": if (value is double vo) Volume = vo; break;
                 case "mute": if (value is bool mu) IsMuted = mu; break;
                 case "speed": if (value is double sp) Speed = sp; break;
@@ -826,7 +830,7 @@ public partial class PlayerViewModel : ObservableObject
         HasMedia = false;
         MediaTitle = string.Empty;
         _nfoTitle = null; // drop the closed file's curated title so a late media-title can't write it back
-        _place.Reached(0);
+        _place = new("");
         Position = 0;
         Duration = 0;
         CurrentChapterIndex = -1;
@@ -846,42 +850,34 @@ public partial class PlayerViewModel : ObservableObject
 
     /// <summary>Seek to an absolute time in seconds (mpv clamps to the media bounds). Unlike
     /// <see cref="SeekToFraction"/> this needs no known duration, so it's safe before/while duration settles.</summary>
-    public void SeekToSeconds(double seconds)
+    public void SeekToSeconds(double seconds) => SeekToSeconds(seconds, resume: false);
+
+    public void SeekToSeconds(double seconds, bool resume, bool repeat = false)
     {
-        if (_engine is null)
-            return;
-        double s = System.Math.Max(0, seconds);
-        if (!SeekCmd("seek", Inv(s), "absolute"))
-            return;
-        _awaitingSeek = true;
-        _place.Asked();
-        Position = s;
+        double target = System.Math.Max(0, seconds);
+        Seek(target, target, "absolute", resume, repeat);
     }
 
     public void SeekRelative(double seconds)
     {
-        _awaitingSeek = true;
-        if (!SeekCmd("seek", Inv(seconds), "relative"))
-        {
-            _awaitingSeek = false;
-            return;
-        }
-        double target = Duration > 0 ? System.Math.Clamp(Position + seconds, 0, Duration) : Position + seconds;
-        ToastRequested?.Invoke(FormatTime(target));
+        double target = System.Math.Clamp(Position + seconds, 0, Duration > 0 ? Duration : double.MaxValue);
+        if (Seek(seconds, target, "relative"))
+            ToastRequested?.Invoke(FormatTime(target));
     }
 
-    // Distinct from MpvVideoPanel.ScreenshotReply (1) — both subscribe to the engine's CommandReply, so a
-    // shared id would make every seek reply look like a finished screenshot ("Screenshot saved" on any seek).
-    private const ulong SeekReply = 2; // tags seek commands so a rejected seek (non-seekable stream) can be caught
+    // The low ids belong to screenshots and subtitles. Only the newest seek can end the wait.
+    private const ulong SeekReply = 1UL << 63;
+    private ulong _seekId = SeekReply;
 
-    /// <summary>Dispatch a seek async, tagged so <see cref="OnVmCommandReply"/> can clear the time-pos
-    /// suppression if mpv later rejects it (success arrives via PlaybackRestart). Returns false only if the
-    /// submit itself is refused (no engine).</summary>
-    private bool SeekCmd(params string[] args)
+    private bool Seek(double seconds, double target, string mode, bool resume = false, bool repeat = false)
     {
-        if (_engine is not { } e)
+        if (_engine is not { } engine)
             return false;
-        try { e.CommandAsync(SeekReply, args); return true; } catch (MpvException) { return false; }
+        try { engine.CommandAsync(++_seekId, "seek", Inv(seconds), mode); }
+        catch (MpvException) { return false; }
+        _place.Asked(_seekId, target, resume, repeat);
+        Position = target;
+        return true;
     }
 
     // Separate from the panel's replies for files the viewer adds. Keep server text
@@ -898,14 +894,11 @@ public partial class PlayerViewModel : ObservableObject
     {
         if (id == ServerSubtitleReply && success)
             RefreshTracksFromPump();
-        // A rejected seek never fires PlaybackRestart, so it would otherwise leave _awaitingSeek stuck and
-        // freeze the time-pos echo (e.g. seeking a non-seekable live stream). Clear it on failure.
-        if (id == SeekReply && !success)
+        if (id >= SeekReply)
             _dispatcher?.TryEnqueue(() =>
             {
-                _awaitingSeek = false;
-                _place.Reached(PlayedPosition);
-                Position = PlayedPosition;
+                if (_place.Rejected(id, success))
+                    Position = PlayedPosition;
             });
     }
 

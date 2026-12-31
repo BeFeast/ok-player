@@ -23,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libc::{c_char, c_void};
+use okp_core::seek_place::{is_on_disk, is_settled};
 use okp_core::web_stream::{LastSeen, is_lost_connection, is_web_address};
 
 use crate::ffi;
@@ -196,8 +197,7 @@ impl Snapshot {
         if !self.clock.is_some_and(same) {
             let before = self.clock.replace((now, at));
             let from = before.filter(|(then, last)| {
-                let most = now.saturating_duration_since(*then).as_secs_f64().min(1.0) * 4.0 + 0.5;
-                at > *last && at - last <= most
+                okp_core::seek_place::playing_step(*last, at, now.saturating_duration_since(*then))
             });
             self.run = from.map(|(then, _)| {
                 let (since, _, steps) = self.run.unwrap_or((then, then, 0));
@@ -216,7 +216,7 @@ impl Snapshot {
         // One step can also be the last picture that libmpv looks for at a false end. A web server that
         // was lost once can be so again, and then a seek arrives where nothing ever plays.
         let doubtful = self.broke_off() || self.web.lost;
-        if !doubtful || self.run.is_some_and(|(_, _, steps)| steps > 1) {
+        if okp_core::seek_place::may_report(doubtful, self.run.map_or(0, |(_, _, steps)| steps)) {
             self.place = Some(at);
             if let Some(location) = &self.location {
                 let second = self.secondary_subtitle_id;
@@ -1429,20 +1429,6 @@ impl CacheTrace {
             self.percent,
         ));
     }
-}
-
-/// Whether the clock says where the file is. While the file is being closed there is no answer to
-/// `eof-reached`, and the clock can still name the target of a seek.
-fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
-    !seeking && eof_reached == Some("no")
-}
-
-/// Whether libmpv reads this file from the computer itself. Its own protocols are not taken apart: what
-/// they lead to can be on a server.
-fn is_on_disk(location: &str) -> bool {
-    location
-        .split_once("://")
-        .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 /// Whether the file closes before its last seek has arrived. `arriving`: the seek was under way at the

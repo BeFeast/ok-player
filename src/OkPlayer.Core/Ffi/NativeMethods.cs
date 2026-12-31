@@ -13,6 +13,18 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial double okp_seek_place(byte* location, double played, double target, long elapsedMs, byte startsAgain);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial byte okp_seek_lost(byte* location, byte* message);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int okp_seek_sample(byte seeking, byte eof, double last, double at, ulong elapsedMs, uint steps);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void okp_string_free(nint text);
 
     [LibraryImport(Library)]

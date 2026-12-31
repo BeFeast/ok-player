@@ -67,7 +67,7 @@ public sealed partial class PlayerView
     /// <summary>Whether History keeps the place in what plays, which is so for every file but not for every video on
     /// YouTube. Also tells the YouTube lists how far the video is.</summary>
     /// <param name="title">The name of a video. A file is named after itself.</param>
-    private bool KeepsPlace(string path, out string? title)
+    private bool KeepsPlace(string path, double place, out string? title)
     {
         title = null;
         if (!IsYouTube(path))
@@ -76,7 +76,7 @@ public sealed partial class PlayerView
             return false;
         title = video.Title;
         if (_history.Records(path))
-            _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _reachedEnd);
+            _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : place, Vm.Duration, _reachedEnd);
         return true;
     }
 

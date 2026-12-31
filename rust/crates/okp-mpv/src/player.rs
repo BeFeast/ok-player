@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use std::os::unix::ffi::OsStrExt;
 
 use libc::{c_char, c_int, c_void};
+pub use okp_core::seek_place::SeekUnderWay;
+use okp_core::seek_place::place_before_seek;
 use okp_core::subtitle_kind::{self, SubtitleKind};
 use thiserror::Error;
 
@@ -288,44 +290,8 @@ impl PlaybackDiagnostics {
     #[must_use]
     pub fn arriving(&self) -> Option<SeekUnderWay> {
         let waits = !self.on_disk && (self.seeking || self.never_arrived);
-        waits.then_some(SeekUnderWay {
-            since: self.seek_since,
-        })
+        waits.then(|| self.seek_since.map(SeekUnderWay::since).unwrap_or_default())
     }
-}
-
-/// A seek whose target a server has still to send.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SeekUnderWay {
-    since: Option<Instant>,
-}
-
-impl SeekUnderWay {
-    /// A server that is there answers a seek within half a second or so, and a slow line takes longer.
-    /// After this long it has most likely gone away, and nobody will ever be at the target.
-    pub const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
-
-    /// `since`: when the viewer asked for the last seek.
-    #[must_use]
-    pub fn since(since: Instant) -> Self {
-        Self { since: Some(since) }
-    }
-
-    /// Whether the target is the place of a viewer who leaves the film now: they see it on the clock
-    /// and do not wait for the picture. Not for what is written while the film stays open, nor for a
-    /// film whose connection broke.
-    #[must_use]
-    pub fn is_place_on_leaving(self, now: Instant) -> bool {
-        let waited = |since| now.saturating_duration_since(since);
-        self.since
-            .is_some_and(|since| waited(since) < Self::ANSWERS_WITHIN)
-    }
-}
-
-/// `gone`: a seek waits for a server that does not answer. `starts_again`: a film that repeats is on its
-/// way to its start, and was watched to its end before.
-fn place_before_seek(gone: bool, starts_again: bool, played: Option<f64>) -> Option<f64> {
-    played.filter(|_| gone && !starts_again)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]

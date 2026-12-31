@@ -1443,7 +1443,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (_awaitingPlay && Vm.IsPaused)
             return; // brought back from the last start and not played since: History stays as it was
-        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0 && KeepsPlace(path, out string? title))
+        double place = leaving ? Vm.LeavingPosition : Vm.PlayedPosition;
+        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0 && KeepsPlace(path, place, out string? title))
         {
             // "Finished" latches only when the file played through to a natural EOF (_reachedEnd), never from a
             // sampled position — so seeking into the final stretch, or seeking back after the credits, can't flip
@@ -1451,7 +1452,6 @@ public sealed partial class PlayerView : UserControl
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            double place = leaving ? Vm.LeavingPosition : Vm.PlayedPosition;
             bool atEnd = _reachedEnd || place >= completeAt;
             double position = atEnd ? 0 : place;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
@@ -1573,7 +1573,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration, Vm.Position) is not { } place)
             return;
-        Vm.SeekToSeconds(place);
+        Vm.SeekToSeconds(place, resume: true);
         ShowToast($"Resumed at {FormatPreviewTime(place)}");
     }
 
@@ -2824,7 +2824,7 @@ public sealed partial class PlayerView : UserControl
                 _awaitingPlay = false;
                 Vm.Play();         // the pause was for the entry that came back, not for this file
             }
-            Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
+            Vm.OnOpening(pathOrUrl);        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
                 returning: _returning is not null, _returning?.ReturnsPrivate ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
@@ -3435,7 +3435,7 @@ public sealed partial class PlayerView : UserControl
         {
             if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {
-                Vm.SeekToFraction(0); // Repeat One: restart the loaded file, not reload+resume into an EOF loop
+                Vm.SeekToSeconds(0, resume: false, repeat: true); // Repeat One: restart the loaded file, not reload+resume into an EOF loop
                 Vm.Play();
             }
             else

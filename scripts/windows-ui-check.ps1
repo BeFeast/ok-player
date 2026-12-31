@@ -7645,6 +7645,7 @@ Scenario 'media-panel-youtube' {
 
 # A fast-start file has the index up front. The server never sends the part we jump to (#1826).
 Scenario 'unanswered-seek' -Group 'clear-while-loading' {
+  if (-not $StandIn) { Skip 'unanswered seek' $NoStandIn; return }
   $server = [FakeServer]::new()
   try {
     Step 'after three seconds the queue and History keep the last picture played' {
