@@ -269,7 +269,22 @@ int main(void) {
         build, error = self.opened(record)
         self.assertEqual(build, OLD_BUILD)
         self.assertIn("exited before confirming startup", error)
-        self.assertEqual(self.target.readlink(), link)
+        # The icon on the desktop opens the one that works as well.
+        self.assertNotEqual(link, self.previous)
+        self.assertEqual(self.target.readlink(), self.previous)
+
+    def test_a_build_damaged_before_the_restart_leaves_the_open_one(self):
+        release = self.release()
+        record = self.work / "opened"
+
+        def damage():
+            link = self.install_while_open(NEW_BUILD + 1)
+            (self.work / link).with_name("release.json").write_text(json.dumps({"sha256": "0" * 64}))
+
+        self.confirmed_then_quit(release, record, damage)
+        build, error = self.opened(record)
+        self.assertEqual(build, OLD_BUILD)
+        self.assertNotEqual(error, "")
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()

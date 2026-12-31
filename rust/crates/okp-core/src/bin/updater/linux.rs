@@ -150,11 +150,34 @@ impl Installation {
             })
         });
         if let Err(error) = opened {
-            let running = self.directory.join(image_link(&self.running));
-            image_identity(&running)?;
-            self.launch(&running, None, Some(&error.to_string()))?;
+            self.go_back_to_running(stage)?;
+            self.reopen_running(&error.to_string())?;
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// The build that the open player came from, when its image is as it was installed.
+    fn running(&self) -> Result<PathBuf> {
+        let link = image_link(&self.running);
+        managed_build(&self.directory, &link)?;
+        image_identity(&self.directory.join(&link))?;
+        require_as_installed(&self.directory.join(&link))?;
+        Ok(link)
+    }
+
+    /// The next click on the launcher must not open the build that did not start.
+    fn go_back_to_running(&self, stage: &Path) -> Result<()> {
+        let link = self.running()?;
+        let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
+        self.set_current(&link, stage)?;
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+
+    fn reopen_running(&self, error: &str) -> Result<()> {
+        let image = self.directory.join(self.running()?);
+        self.launch(&image, None, Some(error))?;
         Ok(())
     }
 
@@ -246,10 +269,16 @@ impl Installation {
         Ok(())
     }
 
-    /// The player has quit, so whatever build is installed now has to open again.
+    /// The player has quit, so whatever build is installed now has to open again. When that is not to
+    /// be used, the build that was open does.
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
-        let (_, image) = self.installed()?;
-        self.launch(&image, None, Some(error))?;
+        match self.installed() {
+            Ok((_, image)) => self.launch(&image, None, Some(error)).map(drop)?,
+            Err(reason) => {
+                eprintln!("{reason}");
+                self.reopen_running(error)?;
+            }
+        }
         Ok(())
     }
 

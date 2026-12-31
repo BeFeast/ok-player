@@ -100,7 +100,7 @@ impl AppImageUpdates {
             glib::ControlFlow::Continue
         });
         if let Ok(message) = env::var("OKP_UPDATE_RESTART_ERROR") {
-            toast.show(&message);
+            toast.show(&plain(&message, UPDATE_UNDONE));
         }
         if state.borrow().settings.auto_check_updates() {
             self.check(true, Some(Rc::clone(toast)));
@@ -111,7 +111,6 @@ impl AppImageUpdates {
         let section = settings_section("Updates");
         section.append(&settings_value_row("Current version", APP_BUILD_VERSION));
         section.append(&settings_value_row("Current build", &self.build));
-        section.append(&settings_value_row("Install", "Managed AppImage"));
         let result = gtk::Label::new(None);
         result.set_xalign(0.0);
         result.set_wrap(true);
@@ -244,7 +243,10 @@ impl AppImageUpdates {
             move || {
                 let output = command.output().map_err(|error| error.to_string())?;
                 if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+                    return Err(plain(
+                        &String::from_utf8_lossy(&output.stderr),
+                        CHECK_FAILED,
+                    ));
                 }
                 serde_json::from_slice::<Option<Release>>(&output.stdout)
                     .map_err(|error| error.to_string())
@@ -393,6 +395,30 @@ impl AppImageUpdates {
     }
 }
 
+const CHECK_FAILED: &str = "Could not check for updates. Try again later.";
+const NOT_INSTALLED: &str = "The update was not installed. Press Install & Relaunch to try again.";
+const UPDATE_UNDONE: &str = "The new version did not open, so the one before is back. Press Install & Relaunch to try again.";
+
+/// What the viewer reads of a refusal of the updater (#1927): what to do, and nothing of how it works
+/// inside. The reason goes to the log.
+fn plain(reason: &str, otherwise: &str) -> String {
+    let reason = reason.trim();
+    eprintln!("Updater: {reason}");
+    let last = reason.lines().last().unwrap_or_default();
+    let said = [
+        "OK Player on this computer was replaced by a file that is not its own",
+        "Another update was installed just now",
+        "This build is already current",
+        "The channel changed. Check for updates again",
+        "OK Player did not quit in time",
+    ];
+    if said.iter().any(|start| last.starts_with(start)) {
+        last.to_owned()
+    } else {
+        otherwise.to_owned()
+    }
+}
+
 /// Wait for the updater to stage the verified download, then ask it to check
 /// the signed channel again. Only `confirmed` lets the caller go on to `commit`
 /// and close the player; the updater installs once the player has quit after
@@ -408,7 +434,10 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
         let output = child
             .wait_with_output()
             .map_err(|error| error.to_string())?;
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err(plain(
+            &String::from_utf8_lossy(&output.stderr),
+            NOT_INSTALLED,
+        ));
     }
     child
         .stdin
