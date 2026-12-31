@@ -2932,8 +2932,8 @@ public sealed partial class PlayerView : UserControl
         // entry. A Jellyfin title that got a new location is still the entry it was.
         bool anew = _returning is null && !OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl)
             && _queueResume.BeginsAnew(_queueStep);
-        int? stepIndex = _openingQueueRow is { } row && ReferenceEquals(row.List, _playlist) ? row.Index : null;
-        if (!anew && _playlist?.SetCurrent(key, stepIndex) == true)
+        var step = ReferenceEquals(_openingQueueRow?.List, _playlist) ? _openingQueueRow : null;
+        if (!anew && _playlist?.SetCurrent(key, step?.Index, step?.Direction ?? 0) == true)
             return;
         _queueReturn.QueueOpened(_lanes.Active, _returning);
         _privateQueues.Opened();
@@ -3393,14 +3393,14 @@ public sealed partial class PlayerView : UserControl
     public void PlayNext()
     {
         if (_playlist is { } list && _queueResume.PlayableSteps(list).Next is int next)
-            PlayFromPlaylist(list.Items[next], keepPage: true, row: (list, next));
+            PlayFromPlaylist(list.Items[next], keepPage: true, row: (list, next, +1));
     }
 
     /// <summary>Open the previous playable item without moving the cursor before the open.</summary>
     public void PlayPrevious()
     {
         if (_playlist is { } list && _queueResume.PlayableSteps(list).Previous is int previous)
-            PlayFromPlaylist(list.Items[previous], keepPage: true, row: (list, previous));
+            PlayFromPlaylist(list.Items[previous], keepPage: true, row: (list, previous, -1));
     }
 
     private void OnEndReached()

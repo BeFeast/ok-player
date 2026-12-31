@@ -173,7 +173,7 @@ public sealed partial class PlayerView
 
     private void PlayJellyfin(JellyfinPlayback playback) => PlayJellyfin(playback, keepPage: false);
 
-    private void PlayJellyfin(JellyfinPlayback playback, bool keepPage, (Playlist List, int Index)? row = null)
+    private void PlayJellyfin(JellyfinPlayback playback, bool keepPage, (Playlist List, int Index, int Direction)? row = null)
     {
         _jellyfinQueue.Remember(playback); // before the queue shows it
         if (keepPage)
@@ -192,7 +192,7 @@ public sealed partial class PlayerView
 
     /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it
     /// says no, the queue stays and the viewer is told why.</summary>
-    private async Task ReopenJellyfinAsync(string location, bool keepPage, (Playlist List, int Index)? row = null)
+    private async Task ReopenJellyfinAsync(string location, bool keepPage, (Playlist List, int Index, int Direction)? row = null)
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way

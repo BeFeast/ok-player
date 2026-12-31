@@ -313,6 +313,35 @@ public sealed class QueueChangesRandomTests
         Assert.False(failed, report);
     }
 
+    [Theory]
+    [InlineData("a", "b", 0, +1, false)]
+    [InlineData("b", "a", 1, -1, false)]
+    [InlineData("b", "a", 1, +1, true)]
+    public void SetCurrent_PlayableStepReshufflesOnlyWhenNextWraps(
+        string current, string target, int targetIndex, int direction, bool wraps)
+    {
+        var p = new Playlist(["b", "a", "hidden"], "a", new ScriptedRandom(0, 1, 2, 1), sort: false)
+        {
+            Shuffle = true,
+            Repeat = RepeatMode.All,
+        };
+        if (current == "b")
+            Assert.True(p.SetCurrent("b", stepIndex: 0));
+        Assert.Equal(new[] { 1, 2, 0 }, p.ShuffledOrder); // A, hidden, B
+
+        Assert.True(p.SetCurrent(target, targetIndex, direction));
+
+        Assert.Equal(target, p.Current);
+        Assert.Equal(wraps ? new[] { 1, 0, 2 } : new[] { 1, 2, 0 }, p.ShuffledOrder);
+    }
+
+    private sealed class ScriptedRandom(params int[] values) : Random
+    {
+        private readonly Queue<int> _values = new(values);
+
+        public override int Next(int maxValue) => _values.Dequeue();
+    }
+
     /// <summary>What changes a queue, and how a random step does it. Names are of the list by then.</summary>
     private static readonly Dictionary<string, Action<Playlist, Random, Dictionary<string, string>>> Changes = new()
     {
@@ -343,7 +372,7 @@ public sealed class QueueChangesRandomTests
             rows[to] = rows.GetValueOrDefault(from, from);
             queue.Rename(from, to);
         },
-        ["SetCurrent(String)"] = (queue, random, _) => queue.SetCurrent(One(queue, random)), // only what plays
+        ["SetCurrent(String, Nullable`1, Int32)"] = (queue, random, _) => queue.SetCurrent(One(queue, random)), // only what plays
         ["Next()"] = (queue, _, _) => queue.Next(),
         ["Prev()"] = (queue, _, _) => queue.Prev(),
     };
@@ -355,7 +384,7 @@ public sealed class QueueChangesRandomTests
     [
         "get_ShuffledOrder()", "get_Items()", "get_Count()", "get_CurrentIndex()", "get_Repeat()", "get_Follower()",
         "set_Follower(QueueChanges)", "get_Origin()", "set_Origin(QueueOrigin)", "get_Shuffle()", "get_Current()",
-        "get_PeekNext()", "get_PeekPrev()", "get_HasNext()", "get_HasPrev()", "get_AutoAdvanceTarget()",
+        "get_PeekNext()", "get_PeekNextIndex()", "get_PeekPrev()", "get_HasNext()", "get_HasPrev()", "get_AutoAdvanceTarget()",
         "AutoAdvanceOver(Func`2)", "Contains(String)", "NextWithout(IReadOnlySet`1)", "get_OfFolder()",
         "set_OfFolder(Boolean)",
         "PlayLike(RepeatMode, Boolean, Playlist)", // on purpose: the viewer has not done it, and the other one plays so already

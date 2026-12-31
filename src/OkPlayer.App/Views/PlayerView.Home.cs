@@ -17,7 +17,7 @@ public sealed partial class PlayerView
 
     private readonly HomeNavigation _navigation = new();
     private bool _queueStep;    // OpenMedia opens an entry of the queue in front
-    private (Playlist List, int Index)? _openingQueueRow;
+    private (Playlist List, int Index, int Direction)? _openingQueueRow;
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
     public ObservableCollection<HomeLeadEntry> HomeLeads { get; } = new();
@@ -153,7 +153,7 @@ public sealed partial class PlayerView
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
     /// <param name="keepPage">The playlist chose it, not a click on it.</param>
-    private void PlayFromPlaylist(string path, bool keepPage, (Playlist List, int Index)? row = null)
+    private void PlayFromPlaylist(string path, bool keepPage, (Playlist List, int Index, int Direction)? row = null)
     {
         if (JellyfinPlayback.IsStream(path))
         {
@@ -174,7 +174,7 @@ public sealed partial class PlayerView
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
-    private void OpenFromPlaylist(string path, double? startAt = null, (Playlist List, int Index)? row = null)
+    private void OpenFromPlaylist(string path, double? startAt = null, (Playlist List, int Index, int Direction)? row = null)
     {
         _queueStep = true;
         _openingQueueRow = row;

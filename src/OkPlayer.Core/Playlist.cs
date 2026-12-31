@@ -416,8 +416,8 @@ public sealed class Playlist
 
     /// <summary>Re-point the cursor at <paramref name="path"/> if present (case-insensitive). A sequential
     /// step keeps the order; jumping elsewhere while shuffled re-shuffles the remaining order (new current
-    /// first) so a click never skips the files between, and a wrap reshuffles the next cycle.</summary>
-    public bool SetCurrent(string path, int? stepIndex = null)
+    /// first) so a click never skips the files between, and a forward wrap reshuffles the next cycle.</summary>
+    public bool SetCurrent(string path, int? stepIndex = null, int direction = 0)
     {
         int index = stepIndex.GetValueOrDefault(-1);
         bool stepped = index >= 0 && index < Count && SamePath(path, _items[index]);
@@ -431,8 +431,10 @@ public sealed class Playlist
             bool sequential = stepped || i == steppedTo || oldPos >= 0 &&
                 ((oldPos + 1 < _order.Count && _order[oldPos + 1] == i) ||
                  (oldPos - 1 >= 0 && _order[oldPos - 1] == i));
+            bool wrapsForward = stepped && direction > 0 && Repeat == RepeatMode.All &&
+                oldPos > 0 && _order.LastIndexOf(i, oldPos - 1) >= 0;
             CurrentIndex = i;
-            if (!sequential)
+            if (!sequential || wrapsForward)
                 RebuildOrder();
         }
         else
