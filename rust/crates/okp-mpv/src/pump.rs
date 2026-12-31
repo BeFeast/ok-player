@@ -268,6 +268,8 @@ impl Snapshot {
         // PlaybackRestart distinguishes a decoded landing from the target that time-pos can
         // report while a seek is still waiting. For HTTP, a packet must have arrived too.
         // A restart on the tail that libmpv plays after an interruption is not a landing.
+        // libmpv can report a packet from the old position after a failed seek, but
+        // by then it no longer reports the size of a stream that had one.
         let landing = &self.web.landing;
         let confirmed = restarted
             && !landing.is_asked()
@@ -275,7 +277,9 @@ impl Snapshot {
                 self.is_near(at, target)
                     && self.location.as_deref().is_some_and(|location| {
                         if is_web_address(location) {
-                            bytes.is_some_and(|[read, _]| read.is_some())
+                            bytes.is_some_and(|[read, size]| {
+                                read.is_some() && (size.is_some() || self.web.size.is_none())
+                            })
                         } else {
                             okp_core::jellyfin::is_direct_play(location)
                                 && (!self.broke_off() || !self.is_in_tail(at))
@@ -2948,6 +2952,26 @@ mod tests {
             start + Duration::from_millis(105),
         );
         snapshot.web.landing.seeks(snapshot.place);
+        // A failed seek can restart with a packet left over from the old position
+        // after the demuxer has stopped reporting the size.
+        let mut lost = snapshot.clone();
+        lost.loses_connection();
+        lost.follow_clock(
+            PlaybackState {
+                time_pos: Some(800.0),
+                duration: Some(900.0),
+                ..PlaybackState::default()
+            },
+            Some([Some(6_500_000), None]),
+            Some("no"),
+            true,
+            true,
+            start + Duration::from_millis(110),
+        );
+        lost.ends_web(true, Some(900.0));
+        assert_eq!(lost.web_end, WebEnd::Lost);
+        assert_eq!(lost.place, Some(57.5));
+
         // Even a restart without a packet from the new place cannot confirm the seek.
         sample(&mut snapshot, 800.0, false, None, true, 110);
         snapshot
