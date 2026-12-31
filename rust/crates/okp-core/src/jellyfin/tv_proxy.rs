@@ -521,6 +521,12 @@ impl Asking {
     /// `begins`: the part that a copy for `part` begins with, itself or an earlier one.
     fn ask(&mut self, part: usize, begins: usize, far: usize) {
         self.last = part;
+        self.goes_to(part, begins, far);
+    }
+
+    /// The server is about to be asked for `part`, by the player or once more after its copy was
+    /// replaced.
+    fn goes_to(&mut self, part: usize, begins: usize, far: usize) {
         // The server begins there by itself, for the first part and for one that is far ahead of
         // the copy, or of where that goes on after a jump that has not been answered yet.
         if self
@@ -888,9 +894,7 @@ impl Session {
             }
             self.begin(asking, anew, part, begins);
         }
-        if asking.copy.is_none() {
-            (asking.copy, asking.from) = (Some(part), begins);
-        }
+        asking.goes_to(part, begins, far);
         Some(self.in_line(asking, part, far))
     }
 
@@ -2584,6 +2588,20 @@ mod tests {
             assert!(wanted.join().unwrap(), "the player hears nothing of it");
         });
         assert_eq!(film.asked(), ["39", "39", "40"]);
+    }
+
+    /// The server goes there for it as it does for the player.
+    #[test]
+    fn a_part_that_is_asked_for_again_far_ahead_moves_the_copy_too() {
+        let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        let session = &film._proxy.session;
+        session.lose(&mut session.asking.lock().unwrap());
+        let first = session.first_attempt(1, 1, 24).unwrap();
+        let again = session.attempt(31, 31, 24).unwrap();
+        assert_eq!(again.restarts, first.restarts);
+        let behind = session.first_attempt(30, 30, 24).unwrap();
+        assert_eq!(behind.restarts, first.restarts + 1);
     }
 
     /// Failures and new copies are counted apart: the last try may be the one that begins a copy.
