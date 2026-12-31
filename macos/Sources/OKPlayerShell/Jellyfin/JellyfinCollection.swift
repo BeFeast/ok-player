@@ -206,7 +206,7 @@ extension JellyfinView {
                         Label("Play Next", systemImage: "text.insert")
                     }
                     .disabled(library.busy || (library.multipleSources && library.chosen == nil))
-                    if library.queued.first?.id == item.id { Text("Up next").foregroundStyle(.secondary) }
+                    if library.isUpNext(item) { Text("Up next").foregroundStyle(.secondary) }
                 }
             }
             if let catalog, let inspectLocal, !library.privateSession, item.kind == "Movie", item.filmHint != nil {

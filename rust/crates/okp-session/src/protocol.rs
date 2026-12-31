@@ -45,7 +45,9 @@ pub use crate::lyrics::{
     LyricsState, LyricsView,
 };
 pub use crate::open_paths::{OpenFormats, OpenPlan};
-pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
+pub use crate::playlist::{
+    LibraryChange, PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode,
+};
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };
@@ -596,6 +598,11 @@ pub enum Query {
     SubtitleSettings {},
     /// Resolve the primary external subtitle for a local, in-memory scene search.
     SceneSelection {},
+    /// Tracks and load identity for the shared server subtitle rules.
+    JellyfinSubtitlePlayback {
+        #[serde(default)]
+        at_engine: bool,
+    },
     /// The primary subtitle and the delay, asked of the engine itself: right after a command its
     /// reports are still from before it. Waits a moment at most. While an earlier question is not
     /// answered there is no answer at once.
@@ -787,6 +794,9 @@ pub enum QueryResult {
         /// The subtitle language, or Off, goes on from one opening to the next while this stays the
         /// same: along the rows of one queue, and never into or out of a private session.
         subtitle_run: u64,
+    },
+    JellyfinSubtitlePlayback {
+        playback: Option<okp_core::jellyfin::SubtitlePlayback>,
     },
     SubtitleNow {
         /// None when the engine is busy, or something else has opened meanwhile.

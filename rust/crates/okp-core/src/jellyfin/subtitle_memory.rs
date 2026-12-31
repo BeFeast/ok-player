@@ -22,10 +22,12 @@
 use super::subtitle_choices::{Choice, LockToClear, Pick, Place, SubtitleChoices, now as time};
 use crate::subtitle_kind::SubtitleKind;
 use crate::subtitle_sidecars::Language;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Whose choices these are.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum Film {
     /// Not known yet, so nothing is decided.
     Unknown,
@@ -143,7 +145,8 @@ impl Listing {
 }
 
 /// What the viewer asked the player for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum Request {
     /// A track, or Off.
     Track(Option<i64>),
@@ -167,7 +170,7 @@ pub enum Action {
 }
 
 /// A subtitle track that the engine has.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct OpenTrack {
     pub id: i64,
     pub language: Option<String>,
@@ -178,13 +181,34 @@ pub struct OpenTrack {
 }
 
 /// Whether the files of the server are being handed to the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum Loads {
     Yes,
     /// Not in a private session. The others come when it is over.
     NotNow,
     /// Settings turn it off.
     No,
+}
+
+/// One consistent engine observation, before the shell attaches the server's file list and account.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SubtitlePlayback {
+    pub location: String,
+    pub opening: u64,
+    pub again: bool,
+    pub active: bool,
+    pub run: u64,
+    pub private_session: bool,
+    pub tracks: Vec<OpenTrack>,
+    pub selected: Option<i64>,
+    pub other: Option<i64>,
+    pub carried: bool,
+    pub carried_second: bool,
+    pub carried_second_id: Option<i64>,
+    pub delay: f64,
+    pub asked_delay: f64,
+    pub preferred: Option<String>,
 }
 
 /// What plays now. The film has loaded.
@@ -502,6 +526,7 @@ pub struct SubtitleMemory {
     pub choices: SubtitleChoices,
     first: Rules,
     second: Rules,
+    run: Option<u64>,
 }
 
 impl Default for SubtitleMemory {
@@ -521,6 +546,7 @@ impl SubtitleMemory {
             choices,
             first: Rules::default(),
             second,
+            run: None,
         }
     }
 
@@ -541,6 +567,47 @@ impl SubtitleMemory {
     pub fn breaks_off(&mut self) {
         self.first.breaks_off();
         self.second.breaks_off();
+    }
+
+    /// On event-driven shells, carry choices along the same queue or to an explicitly
+    /// requested next episode. Other new queues start with a clean slate.
+    pub fn enters_run(&mut self, run: u64, now: &Playing) {
+        let previous = self.run.replace(run);
+        let follows = self
+            .first
+            .following
+            .as_ref()
+            .is_some_and(|(next, _)| next == &now.location);
+        let again = self
+            .first
+            .playback
+            .as_ref()
+            .is_some_and(|before| before.is_retried_by(now));
+        if follows || again {
+            return;
+        }
+        if previous == Some(run) {
+            if self
+                .first
+                .playback
+                .as_ref()
+                .is_some_and(|before| !before.is_of(now))
+            {
+                self.follow(&now.location);
+            }
+        } else if previous.is_some() {
+            self.breaks_off();
+        }
+    }
+
+    /// Whether an event-driven shell should take another sample while playback is paused.
+    pub fn delay_pending(&self) -> bool {
+        self.first.moved.is_some()
+            || self
+                .first
+                .playback
+                .as_ref()
+                .is_some_and(|it| it.asked_delay.is_some())
     }
 
     /// Whether something that the viewer chose is not on the disk yet.
@@ -571,21 +638,41 @@ impl SubtitleMemory {
         self.choices.clear(lock)
     }
 
+    /// For hosts that clear subtitle choices in one call.
+    pub fn clear_now(&mut self) -> std::io::Result<()> {
+        let lock = self.lock_to_clear()?;
+        self.clear(lock)
+    }
+
     /// The viewer asked for something, and the engine was told. Subtitles end the wait for the
     /// files of the server, each in its own place.
     pub fn asked(&mut self, request: Request, now: &Playing) -> Vec<Action> {
+        self.asked_at(request, now, true)
+    }
+
+    pub fn asked_event(&mut self, request: Request, now: &Playing) -> Vec<Action> {
+        self.asked_at(request, now, false)
+    }
+
+    fn asked_at(&mut self, request: Request, now: &Playing, sample_delay: bool) -> Vec<Action> {
         if let Request::Second(id) = request {
-            let first = self.first.observe(&mut self.choices, now);
+            let first = self.first.observe(&mut self.choices, now, sample_delay);
             let request = Request::Track(id);
             let now_second = now.of_second();
-            let second = self.second.asked(&mut self.choices, request, &now_second);
+            let second = self
+                .second
+                .asked(&mut self.choices, request, &now_second, sample_delay);
             return self.both(now, first, second);
         }
         if request != Request::Delay {
             self.second.gives_way();
         }
-        let first = self.first.asked(&mut self.choices, request, now);
-        let second = self.second.observe(&mut self.choices, &now.of_second());
+        let first = self
+            .first
+            .asked(&mut self.choices, request, now, sample_delay);
+        let second = self
+            .second
+            .observe(&mut self.choices, &now.of_second(), sample_delay);
         self.both(now, first, second)
     }
 
@@ -614,8 +701,20 @@ impl SubtitleMemory {
 
     /// With every poll of the engine.
     pub fn observe(&mut self, now: &Playing) -> Vec<Action> {
-        let first = self.first.observe(&mut self.choices, now);
-        let second = self.second.observe(&mut self.choices, &now.of_second());
+        self.observe_at(now, true)
+    }
+
+    /// An event can confirm a delay but is not a timed sample. Bursts of reports must not make
+    /// a held key look idle.
+    pub fn observe_event(&mut self, now: &Playing) -> Vec<Action> {
+        self.observe_at(now, false)
+    }
+
+    fn observe_at(&mut self, now: &Playing, sample_delay: bool) -> Vec<Action> {
+        let first = self.first.observe(&mut self.choices, now, sample_delay);
+        let second = self
+            .second
+            .observe(&mut self.choices, &now.of_second(), sample_delay);
         self.both(now, first, second)
     }
 
@@ -739,6 +838,7 @@ impl Rules {
         choices: &mut SubtitleChoices,
         request: Request,
         now: &Playing,
+        sample_delay: bool,
     ) -> Vec<Action> {
         let playback = self.begin(choices, now);
         if request == Request::Delay {
@@ -770,10 +870,15 @@ impl Rules {
             playback.asked = Some(request);
             playback.asked_in_private = false;
         }
-        self.observe(choices, now)
+        self.observe(choices, now, sample_delay)
     }
 
-    fn observe(&mut self, choices: &mut SubtitleChoices, now: &Playing) -> Vec<Action> {
+    fn observe(
+        &mut self,
+        choices: &mut SubtitleChoices,
+        now: &Playing,
+        sample_delay: bool,
+    ) -> Vec<Action> {
         self.begin(choices, now);
         let mut actions = Vec::new();
         // The tracks can be a moment older than the selection.
@@ -783,7 +888,7 @@ impl Rules {
         self.prepare(choices, now, &mut actions);
         self.restore(choices, now, &mut actions);
         self.confirm(choices, now);
-        if let Some(moved) = &mut self.moved {
+        if sample_delay && let Some(moved) = &mut self.moved {
             moved.looks += 1;
             if moved.looks >= Self::RESTS {
                 self.write_delay(choices);
@@ -799,17 +904,18 @@ impl Rules {
                 return self.playback.insert(playback);
             }
             self.write_delay(choices);
+            let again = playback.is_retried_by(now);
             let delay = playback.asked_delay;
-            let delay = delay.filter(|_| now.again && !playback.delay_of_added);
+            let delay = delay.filter(|_| again && !playback.delay_of_added);
             let waits = playback.owed || playback.asked.is_some() && !playback.asked_in_private;
-            let own = playback.own.filter(|_| now.again);
+            let own = playback.own.filter(|_| again);
             let own_rank = playback.own_rank;
-            let habit = playback.habit.filter(|_| now.again);
-            let begun = playback.begun.filter(|_| now.again);
-            let begun_delay = playback.begun_delay.filter(|_| now.again);
-            let gave_way = playback.gave_way && now.again;
+            let habit = playback.habit.filter(|_| again);
+            let begun = playback.begun.filter(|_| again);
+            let begun_delay = playback.begun_delay.filter(|_| again);
+            let gave_way = playback.gave_way && again;
             self.playback = Some(Playback {
-                cleared: playback.cleared && now.again,
+                cleared: playback.cleared && again,
                 delayed: delay.is_some(),
                 asked_delay: delay,
                 owed: waits && own.is_some(),
@@ -1106,6 +1212,11 @@ impl Rules {
 impl Playback {
     fn is_of(&self, now: &Playing) -> bool {
         self.location == now.location && self.opening == now.opening
+    }
+
+    fn is_retried_by(&self, now: &Playing) -> bool {
+        // The engine can retry a film that never reached a subtitle observation.
+        now.again && self.location == now.location
     }
 
     /// The wish is for this file. When that could not be read, another takes its place, and the

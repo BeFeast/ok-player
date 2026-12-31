@@ -95,6 +95,11 @@ pub enum SubtitleAction {
         #[serde(default)]
         id: Option<i64>,
     },
+    /// Restore a server film's second subtitle without treating it as a new viewer pick.
+    RestoreSecondary {
+        #[serde(default)]
+        id: Option<i64>,
+    },
     /// Persist and apply scoped subtitle defaults in Settings → Subtitles.
     UpdateSettings {
         #[serde(default)]
