@@ -172,7 +172,8 @@ pub(super) fn get(
         Some("Backdrop/0") => "Backdrop/0",
         _ => "Primary",
     };
-    load(server, id, kind, path)
+    let source = row.and_then(|r| r["coverSource"].as_str()).unwrap_or(id);
+    load(server, source, kind, path)
 }
 
 fn load(

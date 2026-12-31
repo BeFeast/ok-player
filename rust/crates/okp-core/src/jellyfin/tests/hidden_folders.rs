@@ -376,7 +376,9 @@ impl World {
             }
             let all = folders.into_iter().chain(films());
             all.filter(|row| {
-                row["ParentId"] == parent || (parent == hex(FILMS_DISK) && row["AtRoot"] == true)
+                row["ParentId"] == parent
+                    || row["InSet"] == parent
+                    || (parent == hex(FILMS_DISK) && row["AtRoot"] == true)
             })
             .collect()
         } else {
@@ -1699,4 +1701,34 @@ fn restricted_virtual_view_cannot_prove_its_own_films() {
     assert_eq!(page["entries"], json!([]), "{page}");
     assert!(page["error"].is_null());
     assert!(!has_cover(&mut client, 0x700));
+}
+
+#[test]
+fn collection_uses_a_visible_movie_without_granting_the_movie() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let set = 0x500;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
+    let mut films = vec![film(0x501, DEEP), film(0x502, TRIPS)];
+    for row in &mut films {
+        row["InSet"] = hex(set).into();
+    }
+    *fake.world.films.lock().unwrap() = films;
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let list = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let page = request(&mut client, list.clone());
+    assert!(ids(&page["entries"]).contains(&set), "{page}");
+    assert!(has_cover(&mut client, set), "{page}");
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(0x501))), 0);
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(0x502))), 1);
+    assert!(!has_cover(&mut client, 0x502));
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["ImageTags"] =
+        json!({"Primary":"custom"});
+    request(&mut client, list);
+    assert!(has_cover(&mut client, set));
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(set))), 1);
 }

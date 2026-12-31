@@ -459,6 +459,40 @@ fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), 
     Ok((rows, end, next))
 }
 
+enum SetCheck {
+    Empty,
+    Visible(Option<(Uuid, String, u64)>),
+}
+
+impl SetCheck {
+    // Reuse the member already checked for display. This grants neither
+    // playback nor a separate artwork request for the member.
+    fn visible(row: &Value, id: Uuid, policy: &Visibility, generation: u64) -> Self {
+        let cover = field(&row["ImageTags"], "Primary")
+            .ok()
+            .filter(|_| row["Type"] == "Movie" && policy.permits_poster(row))
+            .map(|tag| {
+                (
+                    id,
+                    crate::sha256sums::sha256_hex(format!("{id}:{tag}").as_bytes()),
+                    generation,
+                )
+            });
+        Self::Visible(cover)
+    }
+
+    fn cover(&self, node: &mut Value) {
+        if node["artwork"] != true
+            && let Self::Visible(Some((id, tag, generation))) = self
+        {
+            node["artwork"] = true.into();
+            node["artworkTag"] = tag.clone().into();
+            node["coverSource"] = id.simple().to_string().into();
+            node["coverGeneration"] = (*generation).into();
+        }
+    }
+}
+
 /// A BoxSet has no physical library of its own. Read its members by page, without
 /// issuing grants, and stop at the first title whose ancestry permits display.
 fn visible_set(
@@ -468,7 +502,7 @@ fn visible_set(
     seen: &mut HashSet<Uuid>,
     depth: usize,
     stopped: &AtomicBool,
-) -> Result<bool, Failure> {
+) -> Result<SetCheck, Failure> {
     if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
         return Err(Failure::InvalidReply);
     }
@@ -489,11 +523,14 @@ fn visible_set(
             ("limit", &PAGE_SIZE.to_string()),
             ("enableTotalRecordCount", "true"),
             ("enableUserData", "false"),
-            ("enableImages", "false"),
+            ("enableImages", "true"),
+            ("enableImageTypes", "Primary"),
+            ("imageTypeLimit", "1"),
             ("fields", "Genres,Tags,CustomRating,ParentId"),
         ])?;
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
+            let generation = visibility.folders().set();
             let Some(child) = id(member) else { continue };
             if child == set && member["Type"] == "BoxSet" {
                 return Err(Failure::InvalidReply);
@@ -506,8 +543,10 @@ fn visible_set(
                 continue;
             }
             if member["Type"] == "BoxSet" {
-                if visible_set(server, visibility, child, seen, depth + 1, stopped)? {
-                    return Ok(true);
+                if let proof @ SetCheck::Visible(_) =
+                    visible_set(server, visibility, child, seen, depth + 1, stopped)?
+                {
+                    return Ok(proof);
                 }
                 continue;
             }
@@ -524,14 +563,14 @@ fn visible_set(
                 && visibility.folders().set() > 0
                 && !visibility.folders().hides_some()
             {
-                return Ok(true);
+                return Ok(SetCheck::visible(member, child, visibility, generation));
             }
             if stopped.load(Ordering::Acquire) {
                 return Err(Failure::Unavailable);
             }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
             if visibility.permits_found(member) {
-                return Ok(true);
+                return Ok(SetCheck::visible(member, child, visibility, generation));
             }
             if visibility.ancestry_unchecked(child) {
                 unchecked = true;
@@ -542,7 +581,7 @@ fn visible_set(
             return if unchecked {
                 Err(Failure::AncestryRefused)
             } else {
-                Ok(false)
+                Ok(SetCheck::Empty)
             };
         };
         offset = start;
@@ -555,7 +594,7 @@ fn check_sets(
     server: &Server,
     visibility: &Visibility,
     ids: &[Uuid],
-) -> Result<HashMap<Uuid, bool>, Failure> {
+) -> Result<HashMap<Uuid, SetCheck>, Failure> {
     let answers = std::sync::Mutex::new(HashMap::new());
     let checked = super::in_turn(server.patience, || {
         Visibility::probe_parallel(
@@ -956,11 +995,13 @@ impl Libraries {
                 continue;
             }
             match checked.get(id) {
-                Some(true) => {
+                Some(proof @ SetCheck::Visible(_)) => {
                     grants.push(*id);
-                    entries.push(node.clone());
+                    let mut node = node.clone();
+                    proof.cover(&mut node);
+                    entries.push(node);
                 }
-                Some(false) => {}
+                Some(SetCheck::Empty) => {}
                 None => remaining.push((*id, node.clone())),
             }
         }
@@ -1308,7 +1349,9 @@ impl Libraries {
                         .proven_root(child)
                         .is_some_and(|matched| matched == root || aggregate))
                 || !seen.insert(child)
-                || (check_members && row["Type"] == "BoxSet" && sets.get(&child) == Some(&false))
+                || (check_members
+                    && row["Type"] == "BoxSet"
+                    && matches!(sets.get(&child), Some(SetCheck::Empty)))
             {
                 continue;
             }
@@ -1324,6 +1367,11 @@ impl Libraries {
                 if check_members && row["Type"] == "BoxSet" && !sets.contains_key(&child) {
                     missing.push((child, node));
                     continue;
+                }
+                if row["Type"] == "BoxSet"
+                    && let Some(proof) = sets.get(&child)
+                {
+                    proof.cover(&mut node);
                 }
                 if let Some(&count) = counts.get(&child) {
                     node["itemCount"] = count.into();
