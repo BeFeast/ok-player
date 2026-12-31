@@ -1383,6 +1383,39 @@ fn an_apple_tv_goes_on_at_the_last_place_of_its_own_and_the_servers() {
     assert_eq!(server.told(), Vec::<String>::new());
 }
 
+/// The film was begun again. What counts is when, and not how far.
+#[test]
+fn an_apple_tv_goes_on_at_a_later_place_that_is_nearer() {
+    let film = |seconds, date| begun(row(1, FILM, "Low Tide", "Movie"), seconds, date);
+    // On another device, after it was watched further here.
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.movies");
+    let opened = tv.goes_on(FILM, 0.0);
+    tv.watches(&opened["place"], 2400.0, true, false);
+    *server.titles.lock().unwrap() = vec![film(1200, "2020-01-01T00:00:00Z")];
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 2400.0);
+    *server.titles.lock().unwrap() = vec![film(1200, LATER)];
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 1200.0);
+
+    // Here, after it was watched further on another device.
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), vec![film(2400, "2020-01-01T00:00:00Z")]);
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.continue");
+    let opened = tv.goes_on(FILM, 2400.0);
+    assert_eq!(opened["start"], 2400.0);
+    tv.watches(&opened["place"], 2300.0, true, false);
+    let opened = tv.goes_on(FILM, 2400.0);
+    assert_eq!(opened["start"], 2300.0);
+    // A short look at a place far before it does not move it. That takes three minutes of watching.
+    tv.watches(&opened["place"], 1200.0, true, false);
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 2300.0);
+    server.busy.lock().unwrap().push("/UserData".into());
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 2300.0);
+}
+
 #[test]
 fn an_apple_tv_goes_on_after_a_new_launch_and_not_after_the_end() {
     let folder = tempfile::tempdir().unwrap();
