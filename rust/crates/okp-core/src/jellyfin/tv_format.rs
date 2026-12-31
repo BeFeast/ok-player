@@ -104,8 +104,8 @@ pub(super) struct Format {
 impl Format {
     /// Short parts, for a list that is made here.
     pub(super) fn cut_at_every_key_frame(&mut self) {
-        let parts = super::tv_parts::LENGTH;
-        self.query = self.query.replace("SegmentLength=6", parts);
+        use super::tv_parts::{LENGTH, LONG};
+        self.query = self.query.replace(LONG, LENGTH);
     }
 
     /// What the times of its segments count from.

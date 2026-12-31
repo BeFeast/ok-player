@@ -3,7 +3,7 @@
 //! The authenticated transport, query strings and upstream errors stay here.
 use super::{
     Failure,
-    tv_parts::{Cuts, Parts},
+    tv_parts::{self, Cuts, Parts},
     tv_subtitles::{Asked, Report, Subtitles},
 };
 use crate::sha256sums::sha256_hex;
@@ -409,6 +409,14 @@ struct Session {
     get: Arc<Get>,
 }
 
+/// The text of a list. None if it is larger than any list is.
+fn manifest(response: Response<ureq::Body>) -> io::Result<Option<String>> {
+    let mut body = String::new();
+    let mut reader = response.into_body().into_reader().take(MAX_MANIFEST + 1);
+    reader.read_to_string(&mut body)?;
+    Ok((body.len() as u64 <= MAX_MANIFEST).then_some(body))
+}
+
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
     write!(
         stream,
@@ -446,6 +454,10 @@ impl Session {
         {
             // ffmpeg is past it when all of it is here.
             let _ = io::copy(&mut response.into_body().into_reader(), &mut io::sink());
+            // The server was told to stop meanwhile, and another request would begin anew.
+            if self.done.load(Ordering::Acquire) {
+                return Err(Failure::Expired);
+            }
         }
         (self.get)(path, range)
     }
@@ -619,14 +631,21 @@ impl Session {
             _ => return reject(&mut stream, "502 Bad Gateway"),
         }
         if playlist {
-            let mut body = String::new();
-            response
-                .into_body()
-                .into_reader()
-                .take(MAX_MANIFEST + 1)
-                .read_to_string(&mut body)?;
-            if body.len() as u64 > MAX_MANIFEST {
+            let Some(mut body) = manifest(response)? else {
                 return reject(&mut stream, "502 Bad Gateway");
+            };
+            if matches!(self.cuts, Cuts::Listed)
+                && !name.ends_with("/master.m3u8")
+                && tv_parts::made_up(&body)
+                && path.contains(tv_parts::LENGTH)
+            {
+                let longer = path.replace(tv_parts::LENGTH, tv_parts::LONG);
+                let response = self.read(&longer, None).ok();
+                let response = response.filter(|response| response.status() == 200);
+                let Some(list) = response.map(manifest).transpose()?.flatten() else {
+                    return reject(&mut stream, "502 Bad Gateway");
+                };
+                body = list;
             }
             if !name.ends_with("/master.m3u8") {
                 match &self.cuts {
@@ -1123,6 +1142,60 @@ mod tests {
             assert_eq!(get(&format!("{origin}{}", paths[part])), "part");
             assert_eq!(*asked.lock().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_player_that_is_gone_asks_for_no_part_after_the_earlier_one() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let (reached, at_earlier) = std::sync::mpsc::channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap()),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                if let Some((_, part)) = path.split_once("hls1/main/") {
+                    let part = part.split('.').next().unwrap().to_owned();
+                    seen.lock().unwrap().push(part.clone());
+                    if part == "1" {
+                        reached.send(()).unwrap();
+                        held.lock().unwrap().recv().unwrap();
+                    }
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call()?;
+            response.body_mut().read_to_string()
+        };
+        let origin = proxy.url()[..proxy.url()[7..].find('/').unwrap() + 7].to_owned();
+        let master = get(proxy.url()).unwrap();
+        let list = get(&format!("{origin}{}", master.lines().last().unwrap())).unwrap();
+        let path = list.lines().filter(|line| line.starts_with('/')).nth(2);
+        let part = format!("{origin}{}", path.unwrap());
+        std::thread::scope(|scope| {
+            let player = scope.spawn(|| get(&part));
+            at_earlier.recv().unwrap();
+            drop(proxy);
+            go_on.send(()).unwrap();
+            assert!(player.join().unwrap().is_err());
+        });
+        assert_eq!(*asked.lock().unwrap(), ["1"]);
     }
 
     /// What Jellyfin 12.4 answers for a copied HDR film.

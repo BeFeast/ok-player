@@ -13,6 +13,9 @@
 /// Seconds of a part, as the server is asked for them. The least there is: ffmpeg then cuts at
 /// each key frame, and the list does not depend on where it began.
 pub(super) const LENGTH: &str = "SegmentLength=1";
+/// For a film whose key frames nobody knows. Its parts are longer than the list says, and the
+/// least so if they are asked for as long as key frames usually are apart.
+pub(super) const LONG: &str = "SegmentLength=6";
 const TICKS: f64 = 1e7;
 
 /// Who knows the key frames of the film that is copied.
@@ -31,6 +34,24 @@ pub(super) struct Parts {
     /// Whether ffmpeg, begun at this part, cuts at every key frame after it. It counts whole
     /// seconds from where it began, and passes over a key frame that comes before its count.
     steady: Vec<bool>,
+}
+
+fn lengths(list: &str) -> impl Iterator<Item = f64> {
+    list.lines().filter_map(|line| {
+        let length = line.trim().strip_prefix("#EXTINF:")?;
+        length.split(',').next()?.trim().parse::<f64>().ok()
+    })
+}
+
+/// Whether the parts are just as long as they were asked for with [`LENGTH`]: the server could not
+/// read the key frames. So it is with a Matroska film that has its tracks described at the end. A
+/// film that does have a key frame each second loses nothing by longer parts.
+pub(super) fn made_up(list: &str) -> bool {
+    let lengths: Vec<_> = lengths(list).collect();
+    let Some((_, rest)) = lengths.split_last() else {
+        return false;
+    };
+    !rest.is_empty() && rest.iter().all(|length| (length - 1.0).abs() < 1e-6)
 }
 
 impl Parts {
@@ -63,12 +84,8 @@ impl Parts {
 
     /// The parts of a list that the server has made from the key frames.
     pub(super) fn listed(server: &str) -> Option<Self> {
-        let lengths = server.lines().filter_map(|line| {
-            let length = line.trim().strip_prefix("#EXTINF:")?;
-            length.split(',').next()?.trim().parse::<f64>().ok()
-        });
         let (mut starts, mut end) = (Vec::new(), 0.0);
-        for length in lengths {
+        for length in lengths(server) {
             starts.push(end);
             end += length;
         }

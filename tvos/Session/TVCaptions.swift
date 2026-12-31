@@ -14,9 +14,13 @@ struct TVCaptions: Decodable, Equatable {
     /// the empty parts until the track is chosen again.
     var late = 0
 
+    /// Not offered yet. On an Apple TV the film with a drawn track had grey blacks and was softer than
+    /// the film itself, and the menu does not say so.
+    static let offersPictures = false
+
     /// What the menu offers when the film has no text at all. A drawn track costs the server an
     /// encoder and the film its 4K and HDR, so a film with text keeps to that.
-    var drawable: [TVPictureTrack] { tracks == 0 ? pictureTracks ?? [] : [] }
+    var drawable: [TVPictureTrack] { Self.offersPictures && tracks == 0 ? pictureTracks ?? [] : [] }
 
     /// What the menu says when there is nothing to choose.
     var absence: String? {

@@ -1114,7 +1114,15 @@ fn a_copied_mp4_film_is_listed_by_its_key_frames() {
     };
     let equal = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhls1/main/0.mp4?runtimeTicks=0\n\
         #EXTINF:6,\nhls1/main/1.mp4?runtimeTicks=60000000\n#EXT-X-ENDLIST\n";
-    for (container, own) in [("mov,mp4,m4a,3gp,3g2,mj2", true), ("mkv", false)] {
+    // What the server lists when it cannot read the key frames of a Matroska film.
+    let made_up = "#EXTM3U\n#EXTINF:1.000000, nodesc\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:1.000000, nodesc\nhls1/main/1.mp4?runtimeTicks=10000000\n\
+        #EXTINF:0.5, nodesc\nhls1/main/2.mp4?runtimeTicks=20000000\n#EXT-X-ENDLIST\n";
+    for (container, own, unread) in [
+        ("mov,mp4,m4a,3gp,3g2,mj2", true, false),
+        ("mkv", false, false),
+        ("mkv", false, true),
+    ] {
         let mut replies = vec![
             body(LOGIN),
             page(vec![root(1, "Clips", "homevideos")]),
@@ -1126,8 +1134,11 @@ fn a_copied_mp4_film_is_listed_by_its_key_frames() {
             replies.push((206, index[8..].to_vec()));
         }
         replies.push(body(
-            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1\n",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1&SegmentLength=1&y=1\n",
         ));
+        if unread {
+            replies.push(body(made_up));
+        }
         replies.push(body(equal));
         replies.push((204, vec![]));
         let (origin, calls) = serve(replies);
@@ -1169,6 +1180,10 @@ fn a_copied_mp4_film_is_listed_by_its_key_frames() {
             .unwrap();
         // Also Matroska: after a seek the parts have to be the same as from the beginning.
         assert!(master.line.contains("SegmentLength=1&"), "{}", master.line);
+        let lists = asked.iter().filter(|c| c.line.contains("main.m3u8"));
+        let long: Vec<_> = lists.map(|c| c.line.contains("SegmentLength=6&")).collect();
+        let expected: &[bool] = if unread { &[false, true] } else { &[false] };
+        assert_eq!(long, expected, "{container}");
     }
 }
 
