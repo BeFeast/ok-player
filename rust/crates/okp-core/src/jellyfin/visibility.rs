@@ -855,6 +855,9 @@ impl Visibility {
     }
 
     pub(super) fn retry_absent(&self) {
+        if super::server::is_replay() {
+            return;
+        }
         if let Ok(mut absent) = self.absent.write()
             && let Ok(mut known) = self.membership.write()
         {

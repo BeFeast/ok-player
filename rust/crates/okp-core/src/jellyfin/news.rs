@@ -6,6 +6,8 @@
 //!
 //! The access key goes in the `Authorization` header. It is not in the address, where a proxy could
 //! write it down.
+mod lists;
+
 use super::Failure;
 use super::server::Server;
 use serde_json::{Value, json};
@@ -38,6 +40,8 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+pub(super) use lists::{FolderNews, Lists, News as ListNews};
 
 type Watcher = Arc<dyn Fn() + Send + Sync>;
 
@@ -97,6 +101,12 @@ pub(super) struct Change {
 impl Change {
     pub(super) fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Something became of one of these.
+    fn touches<'a>(&self, rows: impl IntoIterator<Item = &'a Uuid>) -> bool {
+        let mut rows = rows.into_iter();
+        rows.any(|row| self.updated.contains(row) || self.removed.contains(row))
     }
 
     fn everything() -> Self {
@@ -249,6 +259,8 @@ struct Listener {
     server: Weak<Server>,
     news: News,
     read: Read,
+    /// The lists may be older than the first connection.
+    missed: bool,
 }
 
 impl Listener {
@@ -263,7 +275,7 @@ impl Listener {
         // A title that came before the first connection is in the lists that are read meanwhile: the
         // server collects its changes for longer than it takes to connect. After that they can be
         // missed.
-        let mut missed = false;
+        let mut missed = self.missed;
         while let Some(server) = self.server() {
             let begun = Instant::now();
             match open(&server, &self.line) {
@@ -317,13 +329,19 @@ impl Listener {
                     }
                     Err(_) => {
                         failures += 1;
-                        due = Some(Instant::now() + BEAT.min(Duration::from_secs(1 << failures.min(5))));
+                        let wait = Duration::from_secs(1 << failures.min(9));
+                        due = Some(Instant::now() + wait.min(LONGEST_PAUSE));
                     }
                 }
                 continue;
             }
             if beat <= now {
-                if socket.send(Message::text(json!({"MessageType":"KeepAlive"}).to_string())).is_err() {
+                if socket
+                    .send(Message::text(
+                        json!({"MessageType":"KeepAlive"}).to_string(),
+                    ))
+                    .is_err()
+                {
                     return;
                 }
                 beat = now + every;
@@ -332,7 +350,9 @@ impl Listener {
                 return;
             }
             let until = due.map_or(beat, |due| due.min(beat));
-            let wait = until.saturating_duration_since(now).max(Duration::from_millis(1));
+            let wait = until
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
             if tcp(&socket).is_none_or(|stream| stream.set_read_timeout(Some(wait)).is_err()) {
                 return;
             }
@@ -379,7 +399,13 @@ impl Listener {
 
 impl News {
     /// Listen for the account of `server` until the connection is dropped or the viewer signs out.
-    pub(super) fn listen(&self, server: &Arc<Server>, read: Read) -> Option<Connection> {
+    /// `missed`: something was read before.
+    pub(super) fn listen(
+        &self,
+        server: &Arc<Server>,
+        missed: bool,
+        read: Read,
+    ) -> Option<Connection> {
         let line = Arc::new(Line::default());
         server.term.ends_with(&line);
         *lock(&self.0.line) = Arc::downgrade(&line);
@@ -388,6 +414,7 @@ impl News {
             server: Arc::downgrade(server),
             news: self.clone(),
             read,
+            missed,
         };
         let connection = Connection(line);
         std::thread::Builder::new()
@@ -395,6 +422,23 @@ impl News {
             .spawn(move || listener.run())
             .ok()
             .map(|_| connection)
+    }
+}
+
+impl News {
+    /// Follow `lists` as long as the connection lives.
+    pub(super) fn follow(
+        &self,
+        server: &Arc<Server>,
+        missed: bool,
+        lists: &Lists,
+    ) -> Option<Connection> {
+        let lists = lists.clone();
+        self.listen(
+            server,
+            missed,
+            Box::new(move |server, change| lists.refresh(server, change)),
+        )
     }
 }
 

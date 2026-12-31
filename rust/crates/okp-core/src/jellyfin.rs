@@ -23,8 +23,8 @@ mod posters;
 mod queue;
 pub(crate) mod remote;
 mod scenes;
-pub use scenes::{local_scene_movie, scene_at};
 pub use news::News;
+pub use scenes::{local_scene_movie, scene_at};
 pub use sign_out::SignOut;
 #[cfg(feature = "faces")]
 mod scout;
@@ -186,6 +186,16 @@ enum Action {
         /// Start the folder check alongside the first shelf request.
         #[serde(default)]
         check_folders: bool,
+        /// Listen for what changes on the server: see [`News`]. Not on a phone or a TV, which sleep,
+        /// and not in a private session.
+        #[serde(default)]
+        live: bool,
+    },
+    /// What changed since the lists of the shell were read. It is here already, so this waits for no
+    /// server. `folders` are those whose rows the shell has.
+    News {
+        #[serde(default)]
+        folders: Vec<OpenFolder>,
     },
     Children(libraries::Page),
     QueueMusic {
@@ -376,6 +386,15 @@ enum Action {
     Logout,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenFolder {
+    root: Uuid,
+    parent: Uuid,
+    /// The `news` of the last reply that the shell took for this folder.
+    since: u64,
+}
+
 #[derive(Default)]
 enum Session {
     #[default]
@@ -546,6 +565,12 @@ pub struct Jellyfin {
     /// That of the request that is being answered.
     term: sign_out::Term,
     remote: remote::Remote,
+    news: News,
+    /// Whether the shell wants to be told, and the connection for that.
+    live: bool,
+    connection: Option<news::Connection>,
+    /// News that did not fit were asked for once more.
+    refitted: bool,
     /// The stream for which the server said last that the account is outside its hours.
     out_of_hours: Option<(String, Instant)>,
 }
@@ -559,6 +584,11 @@ impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.
     pub fn report_cancellation(&self) -> ReportCancellation {
         self.viewing.places.reports()
+    }
+
+    /// How a shell learns of new titles. It stays valid across sign-ins and needs no turn.
+    pub fn news(&self) -> News {
+        self.news.clone()
     }
 
     /// How a shell ends what an account has given out without waiting for its turn.
@@ -831,7 +861,15 @@ impl Jellyfin {
                         viewing,
                         libraries,
                         check_folders,
+                        live,
                     } => {
+                        self.connection = None;
+                        self.live = live
+                            && !cfg!(any(
+                                target_os = "ios",
+                                target_os = "tvos",
+                                target_os = "android"
+                            ));
                         self.policy_refused = false;
                         self.out_of_hours = None;
                         if self.viewing.private != private_session {
@@ -845,7 +883,7 @@ impl Jellyfin {
                         self.rows = Default::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
-                        self.libraries = libraries::Libraries::default();
+                        self.libraries = libraries::Libraries::telling(&self.news, self.live);
                         self.remote = remote::Remote::default();
                         self.page_preview = None;
                         self.page_focus = None;
@@ -911,6 +949,10 @@ impl Jellyfin {
                         if check_folders {
                             server.visibility()?.folders().start(server);
                         }
+                        if self.live && !private_session {
+                            self.connection =
+                                self.news.follow(server, false, &self.libraries.lists);
+                        }
                         direct::saved::rows_changed();
                         return Ok(reply);
                     }
@@ -935,6 +977,94 @@ impl Jellyfin {
                             self.tell_refused(&mut reply);
                         } else {
                             self.opens_again(folder);
+                        }
+                        return Ok(reply);
+                    }
+                    Action::News { folders } => {
+                        // What comes from now on has a later number.
+                        let number = self.news.number();
+                        let mut reply = json!({"news":number});
+                        let before = self.catalogue.home(&self.viewing);
+                        let ready = self.libraries.lists.take();
+                        for item in &ready.gone {
+                            let id = item.simple().to_string();
+                            self.catalogue.withdraw_title(&id);
+                            self.remote.catalogue.withdraw_title(&id);
+                        }
+                        let mut fits = true;
+                        if let Some((browse, tape)) = ready.home {
+                            let page = server::replay(tape, || {
+                                recent(server, visibility, browse, &self.viewing)
+                            });
+                            match page {
+                                Ok((page, identities)) => {
+                                    self.catalogue.update_with_identities(
+                                        Shelf::Recent,
+                                        page,
+                                        identities,
+                                        &self.viewing,
+                                    )?;
+                                    self.catalogue.fills_recent(visibility.folders().set());
+                                }
+                                Err(_) => fits = false,
+                            }
+                        }
+                        let home = self.catalogue.home(&self.viewing);
+                        if home != before {
+                            reply["home"] = home;
+                        }
+                        if let Some((browse, films)) = ready.movies {
+                            let took = match films {
+                                news::ListNews::Again => Err(Failure::InvalidRequest),
+                                news::ListNews::Patch(patch) => server::replay(patch.tape, || {
+                                    let mut rows = Vec::new();
+                                    let mut identities = std::collections::HashMap::new();
+                                    for ids in patch.fresh.chunks(PAGE_SIZE) {
+                                        let page = movies_by_ids(server, ids, browse)?;
+                                        let page = page["Items"]
+                                            .as_array()
+                                            .ok_or(Failure::InvalidReply)?;
+                                        visibility.prepare(server, page)?;
+                                        rows.extend(films_of(
+                                            page,
+                                            browse,
+                                            visibility,
+                                            &mut identities,
+                                        ));
+                                    }
+                                    self.catalogue
+                                        .reorder_movies(&patch.order, rows, identities)
+                                }),
+                            };
+                            reply["movies"] = true.into();
+                            if took.is_err() {
+                                reply["moviesFrom"] = 0.into();
+                            }
+                        }
+                        let (mut changed, mut again) = (Vec::new(), Vec::new());
+                        for folder in folders {
+                            let key = (folder.root, folder.parent);
+                            match self.libraries.news(
+                                (server, visibility),
+                                &self.viewing,
+                                &mut self.catalogue,
+                                key,
+                                (folder.since, number),
+                            ) {
+                                Some(Value::Null) => {}
+                                Some(patch) => changed.push(patch),
+                                None => again.push(json!({
+                                    "root":key.0.simple().to_string(),
+                                    "parent":key.1.simple().to_string(),
+                                })),
+                            }
+                        }
+                        reply["folders"] = changed.into();
+                        reply["reread"] = again.into();
+                        if !fits && !std::mem::replace(&mut self.refitted, true) {
+                            self.news.network_changed(); // which compares everything
+                        } else if fits {
+                            self.refitted = false;
                         }
                         return Ok(reply);
                     }
@@ -1351,6 +1481,9 @@ impl Jellyfin {
                         // A private session is over.
                         self.rows = Default::default();
                         self.viewing.hold(false);
+                        if self.live && self.connection.is_none() {
+                            self.connection = self.news.follow(server, true, &self.libraries.lists);
+                        }
                         return Ok(self.viewing.configure(Some(viewing), false));
                     }
                     Action::ClearViewing => {
@@ -1380,15 +1513,8 @@ impl Jellyfin {
                     }
                     Action::Recent { browse } => {
                         let set = visibility.folders().set();
-                        let (page, identities) = catalogue(
-                            server,
-                            visibility,
-                            None,
-                            false,
-                            None,
-                            browse,
-                            &self.viewing,
-                        )?;
+                        let (page, identities) = recent(server, visibility, browse, &self.viewing)?;
+                        self.libraries.lists.read_recent(browse, &page);
                         self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
@@ -1398,7 +1524,7 @@ impl Jellyfin {
                                 json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
                             );
                         }
-                        let (page, identities) = movies(
+                        let (mut page, identities) = movies(
                             server,
                             visibility,
                             None,
@@ -1406,6 +1532,11 @@ impl Jellyfin {
                             browse,
                             self.viewing.private,
                         )?;
+                        let rows = page.as_object_mut().and_then(|page| page.remove("rows"));
+                        let rows: Vec<Uuid> = rows
+                            .and_then(|rows| serde_json::from_value(rows).ok())
+                            .unwrap_or_default();
+                        self.libraries.lists.read_movies(browse, &page, &rows);
                         (Shelf::Movies(offset), browse, page, identities)
                     }
                     Action::Search { query, browse } => {
@@ -1750,6 +1881,8 @@ impl Jellyfin {
     }
 
     fn clear_playback(&mut self) {
+        self.connection = None;
+        self.live = false;
         self.scope = Scope::Legacy;
         self.credential = None;
         self.viewing.reset();
@@ -2033,6 +2166,109 @@ fn catalogue(
     Ok((json!({"items":items}), identities))
 }
 
+/// The newest films and episodes.
+#[expect(
+    clippy::type_complexity,
+    reason = "the rows and who they are, as in `catalogue`"
+)]
+fn recent(
+    server: &Server,
+    visibility: &Visibility,
+    browse: bool,
+    viewing: &viewing::Viewing,
+) -> Result<
+    (
+        Value,
+        std::collections::HashMap<String, discover::MovieIdentity>,
+    ),
+    Failure,
+> {
+    catalogue(server, visibility, None, false, None, browse, viewing)
+}
+
+/// These titles, as far as they are films, as the pages of all films list them.
+fn movies_by_ids(server: &Server, ids: &[Uuid], browse: bool) -> Result<Value, Failure> {
+    let ids: Vec<_> = ids.iter().map(|id| id.simple().to_string()).collect();
+    let limit = PAGE_SIZE.to_string();
+    server.get(
+        "/Items",
+        &[
+            ("ids", ids.join(",").as_str()),
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie"),
+            ("collapseBoxSetItems", "false"),
+            ("enableUserData", "true"),
+            ("fields", fields(browse)),
+            ("limit", limit.as_str()),
+        ],
+    )
+}
+
+/// All films in their order.
+fn movie_order(server: &Server, start: usize, count: usize) -> Result<(Vec<Uuid>, usize), Failure> {
+    let query = [
+        ("recursive", "true"),
+        ("includeItemTypes", "Movie"),
+        ("collapseBoxSetItems", "false"),
+        ("sortBy", "SortName"),
+        ("sortOrder", "Ascending"),
+    ];
+    order(server, &query, start, count)
+}
+
+/// Which titles a list has, in its order, and how many there are.
+fn order(
+    server: &Server,
+    query: &[(&str, &str)],
+    start: usize,
+    count: usize,
+) -> Result<(Vec<Uuid>, usize), Failure> {
+    let (start, count) = (start.to_string(), count.to_string());
+    let mut query = query.to_vec();
+    query.extend([
+        ("startIndex", start.as_str()),
+        ("limit", count.as_str()),
+        ("enableTotalRecordCount", "true"),
+        ("enableUserData", "false"),
+        ("enableImages", "false"),
+    ]);
+    let reply = server.get("/Items", &query)?;
+    let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+    let total = reply["TotalRecordCount"]
+        .as_u64()
+        .and_then(|total| usize::try_from(total).ok())
+        .ok_or(Failure::InvalidReply)?;
+    let id = |row: &Value| Uuid::parse_str(row["Id"].as_str()?).ok();
+    let ids: Option<Vec<_>> = rows.iter().map(id).collect();
+    Ok((ids.ok_or(Failure::InvalidReply)?, total))
+}
+
+/// What a shell may show of these films of the server.
+fn films_of(
+    rows: &[Value],
+    browse: bool,
+    visibility: &Visibility,
+    identities: &mut std::collections::HashMap<String, discover::MovieIdentity>,
+) -> Vec<Value> {
+    let mut items = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
+    {
+        let Some((item, identity)) = discover::project_with_identity(row, browse, visibility)
+        else {
+            continue;
+        };
+        if let Some(identity) = identity
+            && let Some(id) = item["id"].as_str()
+        {
+            identities.entry(id.to_owned()).or_insert(identity);
+        }
+        items.push(item);
+    }
+    items
+}
+
 fn movies(
     server: &Server,
     visibility: &Visibility,
@@ -2096,31 +2332,17 @@ fn movies(
     // Preserve the server total so the UI can disclose a truncated collection.
     let count = count.min(end.saturating_sub(offset));
     visibility.prepare(server, &rows[..count as usize])?;
-    let mut items = Vec::new();
     let mut identities = std::collections::HashMap::new();
-    for row in rows
-        .iter()
-        .take(count as usize)
-        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
-    {
-        let Some((item, identity)) = discover::project_with_identity(row, browse, visibility)
-        else {
-            continue;
-        };
-        if let Some(identity) = identity
-            && let Some(id) = item["id"].as_str()
-        {
-            identities.entry(id.to_owned()).or_insert(identity);
-        }
-        items.push(item);
-    }
+    let listed = &rows[..count as usize];
+    let items = films_of(listed, browse, visibility, &mut identities);
+    let ids: Vec<_> = listed.iter().map(|row| &row["Id"]).collect();
     // Offsets count server rows, so an invalid row cannot shift subsequent pages.
     let first = if count == 0 { 0 } else { offset + 1 };
     let last = if count == 0 { 0 } else { offset + count };
     let previous = offset.checked_sub(limit);
     let next = (offset + limit < end).then_some(offset + limit);
     Ok((
-        json!({"items":items,"page":{
+        json!({"items":items,"rows":ids,"page":{
             "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
         }}),
         identities,

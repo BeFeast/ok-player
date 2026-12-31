@@ -1,10 +1,86 @@
 //! User views are ordered, account-scoped navigation grants. A shell can ask
 //! for one page under an issued folder, never for an arbitrary server item.
+use super::news::{FolderNews, Lists, News};
 use super::{Catalogue, Failure, PAGE_SIZE, Server, Shelf, Visibility, discover, field, viewing};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
+
+const FIELDS: &str =
+    "Overview,Genres,MediaSourceCount,RecursiveItemCount,Tags,CustomRating,ParentId,ProviderIds";
+
+/// These rows of a folder, as its pages list them.
+fn by_ids(
+    server: &Server,
+    parent: Uuid,
+    sort: Option<Sort>,
+    ids: &[Uuid],
+) -> Result<Value, Failure> {
+    let ids: Vec<_> = ids.iter().map(|id| id.simple().to_string()).collect();
+    let (ids, parent) = (ids.join(","), parent.simple().to_string());
+    let limit = PAGE_SIZE.to_string();
+    let mut query = vec![
+        ("parentId", parent.as_str()),
+        ("ids", ids.as_str()),
+        ("collapseBoxSetItems", "false"),
+        ("limit", limit.as_str()),
+        ("enableTotalRecordCount", "true"),
+        ("enableUserData", "true"),
+        ("fields", FIELDS),
+    ];
+    if let Some((by, order)) = sort.map(Sort::query) {
+        query.extend([("sortBy", by), ("sortOrder", order)]);
+    }
+    server.get("/Items", &query)
+}
+
+/// The rows of a folder in their order, and how many there are, without anything about them.
+pub(super) fn order(
+    server: &Server,
+    parent: Uuid,
+    sort: Option<Sort>,
+    start: usize,
+    count: usize,
+) -> Result<(Vec<Uuid>, usize), Failure> {
+    let parent = parent.simple().to_string();
+    let mut query = vec![
+        ("parentId", parent.as_str()),
+        ("recursive", "false"),
+        ("collapseBoxSetItems", "false"),
+    ];
+    if let Some((by, order)) = sort.map(Sort::query) {
+        query.extend([("sortBy", by), ("sortOrder", order)]);
+    }
+    super::order(server, &query, start, count)
+}
+
+/// Read these new rows of a folder, and all that [`Libraries::children`] wants to know of them.
+/// Nothing when a set among them has to be looked into first.
+pub(super) fn warm(
+    server: &Server,
+    visibility: &Visibility,
+    (_, parent): (Uuid, Uuid),
+    sort: Option<Sort>,
+    ids: &[Uuid],
+) -> Result<Option<super::server::Tape>, Failure> {
+    let (read, tape) = super::server::record(|| {
+        for ids in ids.chunks(PAGE_SIZE) {
+            let page = by_ids(server, parent, sort, ids)?;
+            let (rows, ..) = page_rows(&page, 0)?;
+            if !visibility.shows_all() && rows.iter().any(|row| row["Type"] == "BoxSet") {
+                return Ok(false);
+            }
+            visibility.prepare_rows(server, rows)?;
+            if !visibility.restricted() && !visibility.shows_all() {
+                visibility.prepare_found(server, rows)?;
+            }
+            folder_counts(server, visibility, &parent.simple().to_string(), rows)?;
+        }
+        Ok(true)
+    });
+    Ok(read?.then_some(tape))
+}
 
 /// Contents read to count what a folder holds. A larger tree gets no numbers.
 const MAX_COUNTED: usize = 1000;
@@ -145,6 +221,11 @@ pub(super) struct Libraries {
     shut: HashSet<Uuid>,
     /// What refusals have closed for the window and for phones since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
+    /// What the shell has read, for as long as it wants to hear what changes there.
+    pub(super) lists: Lists,
+    pub(super) news: News,
+    /// How many pages came through [`Libraries::news`].
+    patches: u32,
 }
 
 #[derive(serde::Deserialize)]
@@ -163,6 +244,9 @@ pub(super) struct Page {
     /// `albums` only with `music`.
     #[serde(default)]
     reader: Reader,
+    /// Only these rows, for a list that was read. It goes on as before.
+    #[serde(skip)]
+    only: Option<Vec<Uuid>>,
 }
 
 impl Page {
@@ -587,6 +671,18 @@ fn folder_counts(
 }
 
 impl Libraries {
+    /// Empty. With `live` it remembers what is read, to tell what becomes of it.
+    pub(super) fn telling(news: &News, live: bool) -> Self {
+        Self {
+            lists: match live {
+                true => Lists::live(),
+                false => Lists::default(),
+            },
+            news: news.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn load(&mut self, visibility: &Visibility) -> Value {
         self.folders.clear();
         self.inside.clear();
@@ -753,6 +849,7 @@ impl Libraries {
             music: false,
             sort,
             reader: Reader::Phone,
+            only: None,
         })
     }
 
@@ -890,6 +987,7 @@ impl Libraries {
             self.folders[&(root, parent)].next[Reader::Viewer as usize].map(|cursor| cursor.0);
         let mut reply = json!({"entries":entries,"nextOffset":next});
         describe_missing(&mut reply, remaining.len());
+        self.lists.read_sets((root, parent), &reply);
         if remaining.is_empty() {
             self.pending.remove(&key);
         } else if let Some(page) = self.pending.get_mut(&key) {
@@ -913,6 +1011,7 @@ impl Libraries {
             music,
             sort,
             reader,
+            only,
         }: Page,
     ) -> Result<Value, Failure> {
         let key = (root, parent);
@@ -939,7 +1038,7 @@ impl Libraries {
         // A page continues only the cursor issued for the same order. A reply
         // for an order the shell has since replaced cannot extend its list.
         if !visibility.not_denied(parent)
-            || (offset != 0 && Some((offset, music, sort)) != scope.next[reader as usize])
+            || (offset != 0 && only.is_none() && Some((offset, music, sort)) != scope.next[reader as usize])
             || (music && !scope.music)
             || (reader == Reader::Albums && !music)
             // The other reader has begun the list anew, and is not here yet.
@@ -970,7 +1069,7 @@ impl Libraries {
                 if music {
                     "Overview,Genres,Tags,CustomRating,ParentId"
                 } else {
-                    "Overview,Genres,MediaSourceCount,RecursiveItemCount,Tags,CustomRating,ParentId,ProviderIds"
+                    FIELDS
                 },
             ),
         ];
@@ -986,7 +1085,10 @@ impl Libraries {
         } else if let Some((by, order)) = sort.map(Sort::query) {
             query.extend([("sortBy", by), ("sortOrder", order)]);
         }
-        let page = server.get("/Items", &query);
+        let page = match &only {
+            Some(ids) => by_ids(server, parent, sort, ids),
+            None => server.get("/Items", &query),
+        };
         let page = match page {
             Err(Failure::Denied) => {
                 // Retire the grants even if a later request reaches the core before the shell has
@@ -1000,7 +1102,10 @@ impl Libraries {
             self.shut.remove(&root);
             visibility.retry_absent();
         }
-        let (rows, end, next) = page_rows(&page, offset)?;
+        let (rows, end, next) = match only {
+            Some(_) => (page_rows(&page, 0)?.0, offset, None),
+            None => page_rows(&page, offset)?,
+        };
         // A CollectionFolder exposes the children of one or more storage
         // directories. Their display ParentId can be the physical directory,
         // not the user view. A different known library is never such an alias.
@@ -1123,7 +1228,7 @@ impl Libraries {
             let Some(mut node) = entry(row, is_folder) else {
                 continue;
             };
-            if !music && reader == Reader::Viewer {
+            if !music && reader == Reader::Viewer && only.is_none() {
                 node["folderIndex"] = (offset + index as u32).into();
             }
             if is_folder {
@@ -1187,6 +1292,9 @@ impl Libraries {
             }
             entries.push(node);
         }
+        if only.is_some() && !missing.is_empty() {
+            return Err(Failure::Unavailable);
+        }
         let pending_bytes = if reader == Reader::Viewer && !music && !missing.is_empty() {
             let bytes = serde_json::to_vec(&missing)
                 .map_err(|_| Failure::InvalidReply)?
@@ -1235,7 +1343,11 @@ impl Libraries {
             let listings = self.inside.entry(key).or_default();
             let listed = listings.entry(Listing::Read(reader, music)).or_default();
             let inside = grants.iter().map(|((_, child), _)| *child);
-            listed.read(offset, end, next.is_none(), inside);
+            if only.is_some() {
+                listed.now.extend(inside);
+            } else {
+                listed.read(offset, end, next.is_none(), inside);
+            }
         }
         for (key, grant) in grants {
             self.folders
@@ -1246,6 +1358,9 @@ impl Libraries {
                     old.ordered |= grant.ordered;
                 })
                 .or_insert(grant);
+        }
+        if only.is_some() {
+            return Ok(json!({"entries":entries}));
         }
         let mut places = scope.next;
         places[reader as usize] = next.map(|n| (n, music, sort));
@@ -1285,6 +1400,107 @@ impl Libraries {
         if scope.gathered && !music {
             reply["filterLocally"] = true.into();
         }
+        if reader == Reader::Viewer {
+            if music {
+                self.lists.forget_folder(key);
+            } else {
+                let rows = rows.iter().filter_map(id);
+                let number = self.news.number();
+                self.lists
+                    .read_folder(key, (offset, sort), rows, &mut reply, number);
+            }
+        }
         Ok(reply)
+    }
+
+    /// What is new in a folder whose rows a shell has as they were at `since`. Nothing when it has to
+    /// be read again. The server is not asked.
+    pub(super) fn news(
+        &mut self,
+        (server, visibility): (&Server, &Visibility),
+        viewing: &viewing::Viewing,
+        catalogue: &mut Catalogue,
+        (root, parent): (Uuid, Uuid),
+        (since, number): (u64, u64),
+    ) -> Option<Value> {
+        let key = (root, parent);
+        let (patch, sort, rows, mut shown) = match self.lists.take_folder(key, since) {
+            FolderNews::Nothing => {
+                self.lists.gave_folder(key, number, None);
+                return Some(Value::Null);
+            }
+            FolderNews::Again => return None,
+            FolderNews::Patch {
+                patch,
+                sort,
+                rows,
+                shown,
+            } => (patch, sort, rows, shown),
+        };
+        let here: HashSet<_> = patch.order.iter().copied().collect();
+        let fresh: HashSet<_> = patch.fresh.iter().copied().collect();
+        let left = rows
+            .iter()
+            .filter(|row| !here.contains(row) || fresh.contains(row));
+        let mut removed = Vec::new();
+        for row in left {
+            let name = row.simple().to_string();
+            catalogue.remove_child((root, parent), &name);
+            if shown.remove(row) {
+                removed.push(name);
+            }
+        }
+        let entries = super::server::replay(patch.tape, || {
+            let mut entries = HashMap::new();
+            for ids in patch.fresh.chunks(PAGE_SIZE) {
+                self.patches += 1;
+                let page = Page {
+                    root,
+                    parent,
+                    // Pages of their own, behind all that the server numbers.
+                    offset: i32::MAX as u32 + self.patches,
+                    retry: false,
+                    music: false,
+                    sort,
+                    reader: Reader::Viewer,
+                    only: Some(ids.to_vec()),
+                };
+                let reply = self.children(server, visibility, viewing, catalogue, page)?;
+                for entry in reply["entries"].as_array().into_iter().flatten() {
+                    if let Some(row) = entry["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+                    {
+                        entries.insert(row, entry.clone());
+                    }
+                }
+            }
+            Ok::<_, Failure>(entries)
+        });
+        let Ok(mut entries) = entries else {
+            self.lists.forget_folder(key);
+            return None;
+        };
+        let (mut added, mut after) = (Vec::new(), None);
+        for row in &patch.order {
+            if let Some(entry) = entries.remove(row) {
+                added.push(json!({"after":after, "entry":entry}));
+                shown.insert(*row);
+            }
+            if shown.contains(row) {
+                after = Some(row.simple().to_string());
+            }
+        }
+        let next = (!patch.whole).then_some(patch.order.len() as u32);
+        let before = self.folders.get(&key)?.next[Reader::Viewer as usize].map(|it| it.0);
+        if let Some(folder) = self.folders.get_mut(&key) {
+            folder.next[Reader::Viewer as usize] = next.map(|next| (next, false, sort));
+        }
+        self.lists
+            .gave_folder(key, number, Some((patch.order, patch.whole, shown)));
+        let nothing = removed.is_empty() && added.is_empty() && next == before;
+        Some(match nothing {
+            true => Value::Null,
+            false => json!({"root":root.simple().to_string(), "parent":parent.simple().to_string(),
+                "removed":removed, "added":added, "nextOffset":next}),
+        })
     }
 }

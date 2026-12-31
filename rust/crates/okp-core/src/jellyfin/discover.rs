@@ -1216,6 +1216,74 @@ impl Catalogue {
         }
     }
 
+    /// This row is not in the folder any more, or is given anew.
+    pub(super) fn remove_child(&mut self, (root, parent): (uuid::Uuid, uuid::Uuid), id: &str) {
+        for (shelf, page) in &mut self.pages {
+            if matches!(shelf, Shelf::Children(r, p, _) | Shelf::Tracks(r, p, _) if (*r, *p) == (root, parent))
+            {
+                page.rows.retain(|row| row["id"] != id);
+                page.identities.remove(id);
+            }
+        }
+    }
+
+    /// All films were read, and the list is another one now: these, in this order. The new ones
+    /// among them are `fresh`.
+    pub(super) fn reorder_movies(
+        &mut self,
+        order: &[uuid::Uuid],
+        fresh: Vec<Value>,
+        fresh_identities: HashMap<String, MovieIdentity>,
+    ) -> Result<(), Failure> {
+        let (mut rows, mut identities) = (HashMap::new(), HashMap::new());
+        for (_, page) in self
+            .pages
+            .iter()
+            .filter(|(shelf, _)| matches!(shelf, Shelf::Movies(_)))
+        {
+            identities.extend(page.identities.clone());
+            let known = page.rows.iter();
+            rows.extend(
+                known.filter_map(|row| Some((row["id"].as_str()?.to_owned(), row.clone()))),
+            );
+        }
+        identities.extend(fresh_identities);
+        rows.extend(
+            fresh
+                .into_iter()
+                .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row))),
+        );
+        let rows: Vec<_> = order
+            .iter()
+            .filter_map(|id| rows.remove(&id.simple().to_string()))
+            .take(MAX_MOVIES)
+            .collect();
+        let bytes = serde_json::to_vec(&rows)
+            .map_err(|_| Failure::InvalidReply)?
+            .len();
+        let others = self.pages.iter();
+        let others = others.filter(|(shelf, _)| !matches!(shelf, Shelf::Movies(_)));
+        if bytes + others.map(|(_, page)| page.bytes).sum::<usize>() > MAX_METADATA_BYTES {
+            return Err(Failure::InvalidReply);
+        }
+        let kept: HashSet<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        identities.retain(|id, _| kept.contains(id.as_str()));
+        self.pages
+            .retain(|shelf, _| !matches!(shelf, Shelf::Movies(_)));
+        self.generation += 1;
+        self.pages.insert(
+            Shelf::Movies(0),
+            Page {
+                generation: self.generation,
+                rows,
+                identities,
+                bytes,
+                complete: true,
+            },
+        );
+        Ok(())
+    }
+
     /// The server does not list this title any more.
     pub(super) fn forget_copy(&mut self, id: &str) {
         self.copies.remove(id);

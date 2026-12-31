@@ -34,7 +34,9 @@ impl Desk {
         let news = News::default();
         let (tell, changes) = channel();
         let (grow, grown) = channel();
-        news.on_change(move || drop(grow.send(Instant::now())));
+        news.on_change(move || {
+            let _ = grow.send(Instant::now());
+        });
         let answers = Mutex::new(answers.into_iter());
         let read = Box::new(move |_: &Arc<Server>, change: &Change| {
             let copy = Change {
@@ -47,7 +49,7 @@ impl Desk {
             let _ = tell.send(copy);
             lock(&answers).next().unwrap_or(Ok(true))
         });
-        let connection = news.listen(&server, read);
+        let connection = news.listen(&server, false, read);
         Self {
             listener,
             server,
@@ -80,7 +82,10 @@ impl Desk {
         let (mut address, mut key) = (String::new(), String::new());
         let look = |request: &Request, response: Response| {
             address = request.uri().to_string();
-            key = request.headers()["Authorization"].to_str().unwrap().to_owned();
+            key = request.headers()["Authorization"]
+                .to_str()
+                .unwrap()
+                .to_owned();
             Ok(response)
         };
         let peer = tungstenite::accept_hdr(self.stream(), look).unwrap();
@@ -160,8 +165,10 @@ fn other_messages_and_an_empty_change_say_nothing() {
 fn the_server_is_answered_so_that_it_keeps_the_connection() {
     let desk = Desk::new(Vec::new());
     let (mut peer, ..) = desk.accept();
-    peer.send(Message::text(r#"{"MessageType":"ForceKeepAlive","Data":2}"#))
-        .unwrap();
+    peer.send(Message::text(
+        r#"{"MessageType":"ForceKeepAlive","Data":2}"#,
+    ))
+    .unwrap();
     for _ in 0..2 {
         let text = peer.read().unwrap().into_text().unwrap();
         assert_eq!(text.as_str(), r#"{"MessageType":"KeepAlive"}"#);

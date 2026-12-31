@@ -1,0 +1,480 @@
+//! What a shell has read of the shelves and folders, and what became of that on the server.
+//!
+//! The thread of the connection reads the new state and keeps the answers of the server. The request
+//! `news` puts these answers through the code that lists a shelf or a folder, so a new title passes
+//! the same checks as a listed one, and nobody waits for the server then.
+use super::super::libraries::{self, Sort};
+use super::super::server::{self, Server, Tape};
+use super::super::viewing::Viewing;
+use super::super::{Failure, PAGE_SIZE, hidden_folders, movies_by_ids, recent};
+use super::{Change, lock};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Rows in one answer when only their order is asked for.
+const ORDER_PAGE: usize = 1000;
+/// A longer list is read again by whoever wants it.
+const LONGEST: usize = 8192;
+/// So many new rows are put into a list. With more it is read again.
+const MOST: usize = 4 * PAGE_SIZE;
+const FOLDERS_WAIT: Duration = Duration::from_secs(10);
+
+pub(in crate::jellyfin) type Key = (Uuid, Uuid);
+
+/// The new state of a list that was read.
+pub(in crate::jellyfin) struct Patch {
+    /// The rows of the part that was read, as the server orders them now.
+    pub(in crate::jellyfin) order: Vec<Uuid>,
+    /// Nothing follows after these.
+    pub(in crate::jellyfin) whole: bool,
+    /// New and changed rows, in the order of the list.
+    pub(in crate::jellyfin) fresh: Vec<Uuid>,
+    pub(in crate::jellyfin) tape: Tape,
+}
+
+pub(in crate::jellyfin) enum News {
+    Patch(Patch),
+    /// It has to be read again.
+    Again,
+}
+
+/// A list that was read, from its start, as far as the shell has it.
+#[derive(Default)]
+struct List {
+    /// The rows of the server, also those that are not shown.
+    rows: Vec<Uuid>,
+    whole: bool,
+    news: Option<News>,
+    /// Which reading of it this is. What was found out for an earlier one does not fit.
+    reading: u64,
+}
+
+impl List {
+    fn begin(&mut self, reading: u64) {
+        *self = Self {
+            reading,
+            ..Self::default()
+        };
+    }
+
+    fn read(&mut self, rows: impl IntoIterator<Item = Uuid>, whole: bool, reading: u64) {
+        let mut known: HashSet<_> = self.rows.iter().copied().collect();
+        self.rows
+            .extend(rows.into_iter().filter(|row| known.insert(*row)));
+        self.whole = whole;
+        self.reading = reading;
+        if self.news.is_some() {
+            // The pages before this one were moved by then.
+            self.news = Some(News::Again);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Folder {
+    list: List,
+    sort: Option<Sort>,
+    /// The rows that the shell has.
+    shown: HashSet<Uuid>,
+    /// Some rows could not be checked, and are shown later or never.
+    unsure: bool,
+    mark: u64,
+}
+
+#[derive(Default)]
+struct State {
+    recent: Option<(bool, HashSet<Uuid>)>,
+    home: Option<Tape>,
+    gone: HashSet<Uuid>,
+    movies: Option<(bool, List)>,
+    folders: HashMap<Key, Folder>,
+    readings: u64,
+}
+
+impl State {
+    fn reading(&mut self) -> u64 {
+        self.readings += 1;
+        self.readings
+    }
+}
+
+/// Shared by the requests of one content policy and the thread that listens. Without a live shell
+/// it stays empty.
+#[derive(Clone, Default)]
+pub(in crate::jellyfin) struct Lists(Option<Arc<Mutex<State>>>);
+
+/// What a request can take.
+#[derive(Default)]
+pub(in crate::jellyfin) struct Ready {
+    pub(in crate::jellyfin) home: Option<(bool, Tape)>,
+    pub(in crate::jellyfin) gone: HashSet<Uuid>,
+    pub(in crate::jellyfin) movies: Option<(bool, News)>,
+}
+
+/// What a request can take for one folder.
+pub(in crate::jellyfin) enum FolderNews {
+    Nothing,
+    Again,
+    Patch {
+        patch: Patch,
+        sort: Option<Sort>,
+        rows: Vec<Uuid>,
+        shown: HashSet<Uuid>,
+    },
+}
+
+fn id(row: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(row[key].as_str()?).ok()
+}
+
+impl Lists {
+    pub(in crate::jellyfin) fn live() -> Self {
+        Self(Some(Arc::default()))
+    }
+
+    fn state(&self) -> Option<MutexGuard<'_, State>> {
+        self.0.as_deref().map(lock)
+    }
+
+    pub(in crate::jellyfin) fn read_recent(&self, browse: bool, page: &Value) {
+        if let Some(mut state) = self.state() {
+            let rows = page["items"].as_array().into_iter().flatten();
+            state.recent = Some((browse, rows.filter_map(|row| id(row, "id")).collect()));
+        }
+    }
+
+    /// One page of all films. `rows` are those of the server.
+    pub(in crate::jellyfin) fn read_movies(&self, browse: bool, page: &Value, rows: &[Uuid]) {
+        if let Some(mut state) = self.state() {
+            let reading = state.reading();
+            let (old, list) = state.movies.get_or_insert_default();
+            if page["page"]["offset"] == 0 {
+                list.begin(reading);
+            }
+            *old = browse;
+            list.read(
+                rows.iter().copied(),
+                page["page"]["next"].is_null(),
+                reading,
+            );
+        }
+    }
+
+    /// One page of a folder. The rows that the shell has already are taken out of `reply`, and it
+    /// learns the number that the folder is right for.
+    pub(in crate::jellyfin) fn read_folder(
+        &self,
+        key: Key,
+        (offset, sort): (u32, Option<Sort>),
+        rows: impl IntoIterator<Item = Uuid>,
+        reply: &mut Value,
+        number: u64,
+    ) {
+        let Some(mut state) = self.state() else {
+            return;
+        };
+        let reading = state.reading();
+        let folder = state.folders.entry(key).or_default();
+        if offset == 0 {
+            *folder = Folder::default();
+            folder.sort = sort;
+        }
+        folder.unsure |= reply["missing"].is_string();
+        folder.mark = number;
+        folder
+            .list
+            .read(rows, reply["nextOffset"].is_null(), reading);
+        if let Some(entries) = reply["entries"].as_array_mut() {
+            entries.retain(|entry| id(entry, "id").is_none_or(|row| folder.shown.insert(row)));
+        }
+        reply["news"] = number.into();
+    }
+
+    /// Sets that could not be checked before are shown now.
+    pub(in crate::jellyfin) fn read_sets(&self, key: Key, reply: &Value) {
+        if let Some(mut state) = self.state()
+            && let Some(folder) = state.folders.get_mut(&key)
+        {
+            let entries = reply["entries"].as_array().into_iter().flatten();
+            folder.shown.extend(entries.filter_map(|row| id(row, "id")));
+        }
+    }
+
+    pub(in crate::jellyfin) fn take(&self) -> Ready {
+        let Some(mut state) = self.state() else {
+            return Ready::default();
+        };
+        let browse = state.recent.as_ref().is_some_and(|(browse, _)| *browse);
+        let movies = state.movies.as_mut();
+        let movies = movies.and_then(|(browse, list)| Some((*browse, list.news.take()?)));
+        if let Some((_, news)) = &movies
+            && let Some((_, list)) = state.movies.as_mut()
+        {
+            match news {
+                News::Patch(patch) => {
+                    list.rows.clone_from(&patch.order);
+                    list.whole = patch.whole;
+                }
+                News::Again => state.movies = None,
+            }
+        }
+        Ready {
+            home: state.home.take().map(|tape| (browse, tape)),
+            gone: std::mem::take(&mut state.gone),
+            movies,
+        }
+    }
+
+    /// What is new in a folder whose rows a shell has as they were at `since`.
+    pub(in crate::jellyfin) fn take_folder(&self, key: Key, since: u64) -> FolderNews {
+        let Some(mut state) = self.state() else {
+            return FolderNews::Again;
+        };
+        let Some(folder) = state.folders.get_mut(&key).filter(|it| it.mark == since) else {
+            return FolderNews::Again;
+        };
+        match folder.list.news.take() {
+            None => FolderNews::Nothing,
+            Some(News::Again) => {
+                state.folders.remove(&key);
+                FolderNews::Again
+            }
+            Some(News::Patch(patch)) => FolderNews::Patch {
+                sort: folder.sort,
+                rows: folder.list.rows.clone(),
+                shown: folder.shown.clone(),
+                patch,
+            },
+        }
+    }
+
+    /// The shell has the folder as it was at `number`. With `patched` it has these rows now, and
+    /// without, a patch did not fit: then nothing is known of it.
+    pub(in crate::jellyfin) fn gave_folder(
+        &self,
+        key: Key,
+        number: u64,
+        patched: Option<(Vec<Uuid>, bool, HashSet<Uuid>)>,
+    ) {
+        if let Some(mut state) = self.state() {
+            let reading = state.reading();
+            let Some(folder) = state.folders.get_mut(&key) else {
+                return;
+            };
+            folder.mark = number;
+            if let Some((rows, whole, shown)) = patched {
+                folder.list.rows = rows;
+                folder.list.whole = whole;
+                folder.list.reading = reading;
+                folder.shown = shown;
+            }
+        }
+    }
+
+    pub(in crate::jellyfin) fn forget_folder(&self, key: Key) {
+        if let Some(mut state) = self.state() {
+            state.folders.remove(&key);
+        }
+    }
+
+    /// Read from the server what `change` did to the lists. True when a shell has to know.
+    pub(super) fn refresh(&self, server: &Arc<Server>, change: &Change) -> Result<bool, Failure> {
+        let Some(state) = &self.0 else {
+            return Ok(false);
+        };
+        let visibility = server.visibility()?;
+        if change.compare || !change.added.is_empty() || !change.updated.is_empty() {
+            // A new film mostly comes in a new folder. In a marked one that is hidden as well, and
+            // only a new list of the folders says so.
+            let folders = visibility.folders();
+            folders.wait_in_flight(server, FOLDERS_WAIT);
+            folders.refresh_in_turn(server, FOLDERS_WAIT)?;
+            if folders.progress() != hidden_folders::Progress::Ready {
+                return Err(Failure::FoldersUnavailable);
+            }
+        }
+        let mut told = false;
+
+        let home = {
+            let state = lock(state);
+            state.recent.as_ref().and_then(|(browse, rows)| {
+                let new = change.compare || !change.added.is_empty() || change.touches(rows);
+                new.then_some(*browse)
+            })
+        };
+        if let Some(browse) = home {
+            let (page, tape) =
+                server::record(|| recent(server, &visibility, browse, &Viewing::default()));
+            let (page, _) = page?;
+            let rows = page["items"].as_array().into_iter().flatten();
+            let rows = rows.filter_map(|row| id(row, "id")).collect();
+            let mut state = lock(state);
+            state.recent = Some((browse, rows));
+            state.home = Some(tape);
+            told = true;
+        }
+        if !change.removed.is_empty() {
+            let mut state = lock(state);
+            state.gone.extend(&change.removed);
+            told |= state.recent.is_some();
+        }
+
+        told |= self.refresh_movies(state, server, &visibility, change)?;
+
+        let affected: Vec<_> = {
+            let state = lock(state);
+            let folders = state.folders.iter().filter(|((root, parent), folder)| {
+                change.compare
+                    || change.folders.contains(root)
+                    || change.folders.contains(parent)
+                    || change.touches(&folder.list.rows)
+            });
+            folders
+                .map(|(key, folder)| {
+                    let (list, sort) = (&folder.list, folder.sort);
+                    let rows = list.rows.clone();
+                    (*key, sort, rows, list.whole, list.reading, folder.unsure)
+                })
+                .collect()
+        };
+        for ((root, parent), sort, rows, whole, reading, unsure) in affected {
+            let news = if unsure {
+                Some(News::Again)
+            } else {
+                let order =
+                    |start: usize, count| libraries::order(server, parent, sort, start, count);
+                let fresh =
+                    |ids: &[Uuid]| libraries::warm(server, &visibility, (root, parent), sort, ids);
+                match compare(&rows, whole, change, order, fresh) {
+                    // The library is closed to the account by now. Reading it says so.
+                    Err(Failure::Denied | Failure::NotListed) => Some(News::Again),
+                    other => other?,
+                }
+            };
+            let Some(news) = news else { continue };
+            if let Some(folder) = lock(state).folders.get_mut(&(root, parent)) {
+                let same = folder.list.reading == reading;
+                folder.list.news = Some(if same { news } else { News::Again });
+                told = true;
+            }
+        }
+        Ok(told)
+    }
+
+    fn refresh_movies(
+        &self,
+        state: &Mutex<State>,
+        server: &Server,
+        visibility: &super::super::Visibility,
+        change: &Change,
+    ) -> Result<bool, Failure> {
+        let (browse, rows, whole, reading) = {
+            let state = lock(state);
+            let Some((browse, list)) = &state.movies else {
+                return Ok(false);
+            };
+            (*browse, list.rows.clone(), list.whole, list.reading)
+        };
+        if !change.compare && !change.touches(&rows) {
+            let added: Vec<_> = change.added.iter().copied().collect();
+            let mut films = false;
+            for ids in added.chunks(PAGE_SIZE) {
+                let page = movies_by_ids(server, ids, browse)?;
+                films |= page["Items"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty());
+            }
+            if !films {
+                return Ok(false);
+            }
+        }
+        let news = if whole {
+            let order = |start: usize, count| super::super::movie_order(server, start, count);
+            let fresh = |ids: &[Uuid]| {
+                let (read, tape) = server::record(|| {
+                    for ids in ids.chunks(PAGE_SIZE) {
+                        let page = movies_by_ids(server, ids, browse)?;
+                        let rows = page["Items"].as_array().ok_or(Failure::InvalidReply)?;
+                        visibility.prepare(server, rows)?;
+                    }
+                    Ok(true)
+                });
+                read.map(|_| Some(tape))
+            };
+            compare(&rows, whole, change, order, fresh)?
+        } else {
+            Some(News::Again) // the next page would leave out a film, or give one twice
+        };
+        let Some(news) = news else { return Ok(false) };
+        if let Some((_, list)) = &mut lock(state).movies {
+            let same = list.reading == reading;
+            list.news = Some(if same { news } else { News::Again });
+        }
+        Ok(true)
+    }
+}
+
+/// What the server has now where `rows` were read. `order` gives a part of the list and its length,
+/// `fresh` reads new rows, unless they cannot be put in one by one.
+fn compare(
+    rows: &[Uuid],
+    whole: bool,
+    change: &Change,
+    order: impl Fn(usize, usize) -> Result<(Vec<Uuid>, usize), Failure>,
+    fresh: impl Fn(&[Uuid]) -> Result<Option<Tape>, Failure>,
+) -> Result<Option<News>, Failure> {
+    let known: HashSet<_> = rows.iter().copied().collect();
+    let enough = rows.len() + change.added.len() + PAGE_SIZE;
+    let (mut now, mut seen, mut total) = (Vec::new(), HashSet::new(), usize::MAX);
+    while now.len() < total && (whole || now.len() < enough) {
+        let (part, all) = order(
+            now.len(),
+            ORDER_PAGE.min(if whole { ORDER_PAGE } else { enough }),
+        )?;
+        if all > LONGEST && whole {
+            return Ok(Some(News::Again));
+        }
+        let before = now.len();
+        now.extend(part.into_iter().filter(|row| seen.insert(*row)));
+        total = all;
+        if now.len() == before && now.len() < total {
+            return Err(Failure::InvalidReply); // it changes right now
+        }
+    }
+    if !whole {
+        // As far as the last row that was read before. The next page goes on from there.
+        let Some(last) = now.iter().rposition(|row| known.contains(row)) else {
+            return Ok(Some(News::Again));
+        };
+        now.truncate(last + 1);
+    }
+    let is_new = |row: &&Uuid| !known.contains(row) || change.updated.contains(row);
+    let new: Vec<_> = now.iter().filter(is_new).copied().collect();
+    if new.is_empty() && now == rows {
+        return Ok(None);
+    }
+    let taken: HashSet<_> = new.iter().copied().collect();
+    let here: HashSet<_> = now.iter().copied().collect();
+    let stay = rows
+        .iter()
+        .filter(|row| here.contains(row) && !taken.contains(row));
+    if new.len() > MOST || !stay.eq(now.iter().filter(|row| !taken.contains(row))) {
+        return Ok(Some(News::Again));
+    }
+    let tape = if new.is_empty() {
+        Some(Tape::default())
+    } else {
+        fresh(&new)?
+    };
+    Ok(Some(tape.map_or(News::Again, |tape| {
+        News::Patch(Patch {
+            whole: now.len() >= total,
+            order: now,
+            fresh: new,
+            tape,
+        })
+    })))
+}
