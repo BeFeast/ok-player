@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import signal
 import subprocess
@@ -1595,6 +1596,871 @@ class DeadlineAndProgressTests(unittest.TestCase):
         passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=140 * 60)
         self.assertTrue(passed, report)
         self.assertEqual(github.cancelled, [])
+
+
+def beta_artifact_zip(*, sha=SHA, source_sha_txt=SHA, build="1925.42", channel="Beta",
+                      signing_txt="mode=self-signed identity=C559D043379C4CB20AB2A1432B593E89AA7706A6\n",
+                      version_txt=None, listed_checksum=None, extra_plist=None, include_plist=True):
+    """Build a GitHub artifact ZIP containing a nested macOS app ZIP with Info.plist."""
+    app_buf = io.BytesIO()
+    with zipfile.ZipFile(app_buf, "w") as app_zip:
+        if include_plist:
+            info = {
+                "CFBundleIdentifier": "uk.oklabs.ok-player",
+                "CFBundleShortVersionString": "0.11.0",
+                "CFBundleVersion": build,
+                "OKPSourceSHA": sha,
+                "OKPPackageKind": "ZIP preview",
+                "OKPUpdateSigningMode": "self-signed",
+            }
+            if channel is not None:
+                info["OKPReleaseChannel"] = channel
+            if extra_plist:
+                info.update(extra_plist)
+            app_zip.writestr("OK Player.app/Contents/Info.plist", plistlib.dumps(info))
+        app_zip.writestr("OK Player.app/Contents/MacOS/ok-player", b"binary")
+    archive = app_buf.getvalue()
+    digest = listed_checksum or hashlib.sha256(archive).hexdigest()
+    bundle_buf = io.BytesIO()
+    with zipfile.ZipFile(bundle_buf, "w") as bundle:
+        bundle.writestr("ok-player-macos-arm64.zip", archive)
+        bundle.writestr("SHA256SUMS.txt", f"{digest}  ok-player-macos-arm64.zip\n")
+        if source_sha_txt is not None:
+            bundle.writestr("source-sha.txt", f"{source_sha_txt}\n")
+        if signing_txt is not None:
+            bundle.writestr("signing.txt", signing_txt)
+        if version_txt is not None:
+            bundle.writestr("version.txt", version_txt)
+        else:
+            bundle.writestr("version.txt",
+                            f"CFBundleShortVersionString=0.11.0 CFBundleVersion={build} OKPSourceSHA={sha}\n")
+    return bundle_buf.getvalue()
+
+
+class NetworkOutageBackoffTests(unittest.TestCase):
+    """#1873: survive transient network outages with growing backoff, while failing fast on 401/403/404."""
+
+    def test_five_minute_network_outage_during_wait_survives_with_growing_backoff(self):
+        clock = Clock()
+        sleeps = []
+
+        def record_sleep(seconds):
+            sleeps.append(seconds)
+            clock.sleep(seconds)
+
+        outage_start = 30.0
+        outage_end = outage_start + 5 * 60.0  # 5-minute full network outage
+        zip_bytes = artifact_zip()
+        run_created = {"pushed": False}
+        ref_with_base = f"{REF}-from-{'c' * 40}"
+
+        class MockRemote(FakeRemote):
+            def push(self, sha, ref):
+                super().push(sha, ref)
+                run_created["pushed"] = True
+
+        def fake_urlopen(request, timeout=120):
+            url = request.full_url
+            if outage_start <= clock.now < outage_end and "/actions/runs/100" in url:
+                raise urllib.error.URLError("Temporary failure in name resolution")
+            if "/workflows/" in url and "/runs" in url:
+                runs = []
+                if run_created["pushed"]:
+                    runs.append({
+                        "id": 100, "status": "in_progress", "conclusion": None,
+                        "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                        "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                    })
+                return io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+            if url.endswith("/actions/runs/100"):
+                completed = clock.now >= outage_end
+                return io.BytesIO(json.dumps({
+                    "id": 100,
+                    "status": "completed" if completed else "in_progress",
+                    "conclusion": "success" if completed else None,
+                    "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                }).encode())
+            if "/actions/runs/100/jobs" in url:
+                completed = clock.now >= outage_end
+                return io.BytesIO(json.dumps({"jobs": [
+                    {"id": 1, "name": bridge.BUILD_JOB,
+                     "status": "completed" if completed else "in_progress",
+                     "conclusion": "success" if completed else None, "runner_id": 10,
+                     "steps": [{"name": "Build app", "status": "completed" if completed else "in_progress",
+                                "conclusion": "success" if completed else None}]},
+                ]}).encode())
+            if "/actions/runs/100/artifacts" in url:
+                return io.BytesIO(json.dumps({"artifacts": [
+                    {"name": f"macos-player-{SHA}-100",
+                     "archive_download_url": "https://github.example/artifacts/100.zip",
+                     "expired": False},
+                ]}).encode())
+            if url == "https://github.example/artifacts/100.zip":
+                return io.BytesIO(zip_bytes)
+            raise AssertionError(f"unexpected HTTP call: {url}")
+
+        remote = MockRemote()
+        lines = []
+        with mock.patch.object(bridge.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(bridge.time, "sleep", clock.sleep):
+            github = bridge.GitHub("o/r", "token")
+            subject = bridge.Bridge(github, remote, out=lines.append, sleep=record_sleep, clock=clock,
+                                    poll_seconds=30, start_timeout=300)
+            passed, report = subject.run(SHA, ref_with_base, 75 * 60, max_timeout_seconds=82 * 60)
+
+        self.assertTrue(passed, report)
+        self.assertGreaterEqual(clock.now, outage_end)
+        # Verify backoff delays grew during the outage (strictly larger than the base 30s poll).
+        self.assertTrue(any(delay > 30 for delay in sleeps), f"expected growing backoff sleeps, got {sleeps}")
+        self.assertIn("Conclusion: success", report)
+
+    def test_consecutive_outage_survives_up_to_sixty_minutes_and_respects_job_deadline(self):
+        # 58-minute outage survives (even past the 55-minute stall timeout) when job deadline allows.
+        clock = Clock()
+        outage_start = 30.0
+        outage_end = outage_start + 58 * 60.0
+
+        class LongOutageGitHub(FakeGitHub):
+            def run(self, run_id):
+                if outage_start <= clock.now < outage_end:
+                    raise bridge.BridgeError("GitHub GET run failed: network unreachable", transient=True)
+                if clock.now >= outage_end:
+                    return {**self._run(100, "completed", "success"), "head_sha": SHA, "run_attempt": 1}
+                return {**self._run(100, "in_progress", None), "head_sha": SHA, "run_attempt": 1}
+
+            def jobs(self, run_id):
+                if outage_start <= clock.now < outage_end:
+                    raise bridge.BridgeError("GitHub GET jobs failed: network unreachable", transient=True)
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": [{"name": "Build app", "status": "in_progress", "conclusion": None}]}]
+
+        github = LongOutageGitHub([("in_progress", None)], artifact_zip())
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 145 * 60, max_timeout_seconds=150 * 60,
+                                     stall_timeout_seconds=55 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
+
+        # Outage exceeding the >= 60-minute limit fails after at least 60 minutes.
+        clock2 = Clock()
+
+        class PermanentOutageGitHub(FakeGitHub):
+            def run(self, run_id):
+                raise bridge.BridgeError("GitHub GET run failed: network unreachable", transient=True)
+
+            def jobs(self, run_id):
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": []}]
+
+        github2 = PermanentOutageGitHub([("in_progress", None)], artifact_zip())
+        subject2 = bridge.Bridge(github2, FakeRemote(), out=lambda _: None, sleep=clock2.sleep, clock=clock2,
+                                 poll_seconds=30, start_timeout=300)
+        passed2, report2 = subject2.run(SHA, REF, 145 * 60, max_timeout_seconds=150 * 60,
+                                        stall_timeout_seconds=55 * 60)
+        self.assertFalse(passed2)
+        self.assertGreaterEqual(clock2.now, 60 * 60)
+        self.assertLess(clock2.now, 70 * 60)
+        self.assertEqual(github2.cancelled, [], "a watcher network outage must not cancel the GitHub run")
+        self.assertTrue(any("Bridge error:" in line for line in report2), report2)
+
+        # Overall job deadline shorter than 60 minutes exits with a connection/outage error
+        # WITHOUT cancelling the GitHub run, so the next rerun can adopt it.
+        clock3 = Clock()
+        github3 = PermanentOutageGitHub([("in_progress", None)], artifact_zip())
+        subject3 = bridge.Bridge(github3, FakeRemote(), out=lambda _: None, sleep=clock3.sleep, clock=clock3,
+                                 poll_seconds=30, start_timeout=300)
+        passed3, report3 = subject3.run(SHA, REF, 20 * 60, max_timeout_seconds=20 * 60,
+                                        stall_timeout_seconds=55 * 60)
+        self.assertFalse(passed3)
+        self.assertEqual(github3.cancelled, [], "timeout during outage must not cancel the GitHub run")
+        self.assertTrue(any("Bridge error:" in line for line in report3), report3)
+        self.assertLessEqual(clock3.now, 21 * 60)
+
+    def test_outage_does_not_advance_active_elapsed_and_wall_timeout_does_not_cancel(self):
+        # Active budget is 30m, wall-clock ceiling is 90m. Run executes actively for 10m,
+        # then endures a 40m network outage (t=10m..50m), then runs actively for 15m more
+        # (t=50m..65m). Total active time is 25m < 30m, so it must finish green.
+        clock = Clock()
+
+        class ActiveThenOutageGitHub(FakeGitHub):
+            def run(self, run_id):
+                if 10 * 60 <= clock.now < 50 * 60:
+                    raise bridge.BridgeError("GitHub GET run failed: network down", transient=True)
+                if clock.now >= 65 * 60:
+                    return {**self._run(100, "completed", "success"), "head_sha": SHA, "run_attempt": 1}
+                return {**self._run(100, "in_progress", None), "head_sha": SHA, "run_attempt": 1}
+
+            def jobs(self, run_id):
+                step = int(clock.now // 180) + 1
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": [{"name": f"step-{step}", "status": "in_progress",
+                                                     "conclusion": None}]}]
+
+        github = ActiveThenOutageGitHub([("in_progress", None)], artifact_zip())
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 30 * 60, max_timeout_seconds=90 * 60,
+                                     stall_timeout_seconds=55 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
+
+    def test_rate_limit_403_is_transient_and_waits_at_least_indicated_time(self):
+        cases = [
+            ("retry_after_header", {"Retry-After": "95"}, b'{"message": "secondary limit"}', 95),
+            ("ratelimit_remaining_zero", {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1120"},
+             b'{"message": "API limit"}', 90),
+            ("rate_limit_body", {}, b'{"message": "API rate limit exceeded for installation"}', 30),
+        ]
+        for label, headers, body, expected_min_wait in cases:
+            with self.subTest(label=label):
+                clock = Clock()
+                sleeps = []
+                ref_with_base = f"{REF}-from-{'c' * 40}"
+                pushed = {"yes": False}
+                run_calls = {"count": 0}
+                cancelled = []
+                zip_bytes = artifact_zip()
+
+                def record_sleep(seconds):
+                    sleeps.append(seconds)
+                    clock.sleep(seconds)
+
+                class TrackingRemote(FakeRemote):
+                    def push(self, sha, ref):
+                        super().push(sha, ref)
+                        pushed["yes"] = True
+
+                def fake_urlopen(request, timeout=120):
+                    url = request.full_url
+                    if "/workflows/" in url and "/runs" in url:
+                        runs = []
+                        if pushed["yes"]:
+                            runs.append({
+                                "id": 100, "status": "in_progress", "conclusion": None,
+                                "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                                "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                            })
+                        return io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+                    if url.endswith("/actions/runs/100"):
+                        run_calls["count"] += 1
+                        if run_calls["count"] == 1:
+                            raise urllib.error.HTTPError(url, 403, "Forbidden", dict(headers), io.BytesIO(body))
+                        return io.BytesIO(json.dumps({
+                            "id": 100, "status": "completed", "conclusion": "success",
+                            "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                            "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                        }).encode())
+                    if "/actions/runs/100/jobs" in url:
+                        return io.BytesIO(json.dumps({"jobs": [
+                            {"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress",
+                             "conclusion": None, "runner_id": 10, "steps": []},
+                        ]}).encode())
+                    if "/actions/runs/100/artifacts" in url:
+                        return io.BytesIO(json.dumps({"artifacts": [
+                            {"name": f"macos-player-{SHA}-100",
+                             "archive_download_url": "https://github.example/artifacts/100.zip",
+                             "expired": False},
+                        ]}).encode())
+                    if url == "https://github.example/artifacts/100.zip":
+                        return io.BytesIO(zip_bytes)
+                    if url.endswith("/cancel"):
+                        cancelled.append(url)
+                        return io.BytesIO(b"{}")
+                    raise AssertionError(f"unexpected URL: {url}")
+
+                # Epoch time tracks 1000 + clock.now so X-RateLimit-Reset=1120 at t=30 gives 90s.
+                with mock.patch.object(bridge.urllib.request, "urlopen", fake_urlopen), \
+                        mock.patch.object(bridge.time, "sleep", clock.sleep), \
+                        mock.patch.object(bridge.time, "time", lambda: 1000.0 + clock.now):
+                    github = bridge.GitHub("o/r", "token")
+                    subject = bridge.Bridge(github, TrackingRemote(), out=lambda _: None,
+                                            sleep=record_sleep, clock=clock,
+                                            poll_seconds=30, start_timeout=300)
+                    passed, report = subject.run(SHA, ref_with_base, 75 * 60, max_timeout_seconds=82 * 60)
+
+                self.assertTrue(passed, report)
+                self.assertEqual(cancelled, [], "rate-limit 403 must not cancel the running build")
+                self.assertGreaterEqual(max(sleeps), expected_min_wait,
+                                        f"expected wait >= {expected_min_wait}s, got sleeps={sleeps}")
+
+    def test_http_401_403_404_fail_immediately_before_start_and_are_tolerated_briefly_while_waiting(self):
+        # Before any run starts, 401/403/404 fail immediately with zero retries.
+        for code in (401, 403, 404):
+            with self.subTest(phase="before_start", code=code):
+                clock = Clock()
+                calls = {"runs": 0}
+                ref_with_base = f"{REF}-from-{'c' * 40}"
+
+                def fake_urlopen_pre(request, timeout=120):
+                    calls["runs"] += 1
+                    raise urllib.error.HTTPError(request.full_url, code, "client error", {}, None)
+
+                with mock.patch.object(bridge.urllib.request, "urlopen", fake_urlopen_pre), \
+                        mock.patch.object(bridge.time, "sleep", clock.sleep):
+                    github = bridge.GitHub("o/r", "token")
+                    subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None,
+                                            sleep=clock.sleep, clock=clock,
+                                            poll_seconds=30, start_timeout=300)
+                    passed, report = subject.run(SHA, ref_with_base, 75 * 60, max_timeout_seconds=82 * 60)
+
+                self.assertFalse(passed)
+                self.assertEqual(calls["runs"], 1, f"pre-start HTTP {code} must not be retried")
+                self.assertEqual(clock.now, 0.0)
+                self.assertTrue(any(f"answered {code}" in line for line in report), report)
+
+        # While waiting on an already-known run, a brief burst of 401 / ordinary 403 / 404
+        # recovers without cancelling the run; persistent refusal fails after ~5 minutes.
+        for code in (401, 403, 404):
+            for persistent in (False, True):
+                with self.subTest(phase="waiting", code=code, persistent=persistent):
+                    clock = Clock()
+                    http_calls = {"run": 0}
+                    cancelled = []
+                    ref_with_base = f"{REF}-from-{'c' * 40}"
+                    pushed = {"yes": False}
+                    zip_bytes = artifact_zip()
+
+                    class TrackingRemote(FakeRemote):
+                        def push(self, sha, ref):
+                            super().push(sha, ref)
+                            pushed["yes"] = True
+
+                    def fake_urlopen(request, timeout=120):
+                        url = request.full_url
+                        if "/workflows/" in url and "/runs" in url:
+                            runs = []
+                            if pushed["yes"]:
+                                runs.append({
+                                    "id": 100, "status": "in_progress", "conclusion": None,
+                                    "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                                    "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                                })
+                            return io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+                        if url.endswith("/actions/runs/100"):
+                            http_calls["run"] += 1
+                            if persistent or http_calls["run"] <= 2:
+                                raise urllib.error.HTTPError(url, code, "client error", {}, None)
+                            return io.BytesIO(json.dumps({
+                                "id": 100, "status": "completed", "conclusion": "success",
+                                "head_branch": ref_with_base, "head_sha": SHA, "event": "push",
+                                "run_attempt": 1, "html_url": "https://github.example/runs/100",
+                            }).encode())
+                        if "/actions/runs/100/jobs" in url:
+                            return io.BytesIO(json.dumps({"jobs": [
+                                {"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress",
+                                 "conclusion": None, "runner_id": 10, "steps": []},
+                            ]}).encode())
+                        if "/actions/runs/100/artifacts" in url:
+                            return io.BytesIO(json.dumps({"artifacts": [
+                                {"name": f"macos-player-{SHA}-100",
+                                 "archive_download_url": "https://github.example/artifacts/100.zip",
+                                 "expired": False},
+                            ]}).encode())
+                        if url == "https://github.example/artifacts/100.zip":
+                            return io.BytesIO(zip_bytes)
+                        if url.endswith("/cancel"):
+                            cancelled.append(url)
+                            return io.BytesIO(b"{}")
+                        raise AssertionError(f"unexpected URL: {url}")
+
+                    with mock.patch.object(bridge.urllib.request, "urlopen", fake_urlopen), \
+                            mock.patch.object(bridge.time, "sleep", clock.sleep):
+                        github = bridge.GitHub("o/r", "token")
+                        subject = bridge.Bridge(github, TrackingRemote(), out=lambda _: None,
+                                                sleep=clock.sleep, clock=clock,
+                                                poll_seconds=30, start_timeout=300)
+                        passed, report = subject.run(SHA, ref_with_base, 75 * 60, max_timeout_seconds=82 * 60)
+
+                    if not persistent:
+                        self.assertTrue(passed, report)
+                        self.assertEqual(cancelled, [], f"brief HTTP {code} must not cancel running build")
+                        self.assertGreater(http_calls["run"], 2)
+                    else:
+                        self.assertFalse(passed)
+                        self.assertGreaterEqual(clock.now, 5 * 60)
+                        self.assertLess(clock.now, 8 * 60)
+                        self.assertTrue(any(f"answered {code}" in line for line in report), report)
+
+    def test_non_network_errors_are_not_transient_and_cancel_unseen_or_mismatched_runs(self):
+        # Default BridgeError without transient=True and without 5xx/429 is NOT transient.
+        self.assertFalse(bridge.is_transient_error(bridge.BridgeError("no workflow run started")))
+        self.assertFalse(bridge.is_transient_error(bridge.BridgeError("SHA mismatch")))
+        self.assertTrue(bridge.is_transient_error(bridge.BridgeError("GitHub GET run answered 502")))
+        self.assertTrue(bridge.is_transient_error(bridge.BridgeError("GitHub GET run answered 429")))
+        self.assertTrue(bridge.is_transient_error(bridge.BridgeError("network drop", transient=True)))
+
+        # GitRemote marks only network git failures as transient.
+        remote = bridge.GitRemote(".", "https://github.example/o/r.git")
+        for stderr, expected in (
+            ("fatal: unable to access 'https://github.example/': Could not resolve host: github.example", True),
+            ("remote: Permission to o/r.git denied to user.", False),
+        ):
+            failed = subprocess.CompletedProcess(["git"], 128, "", stderr)
+            with mock.patch.object(bridge.subprocess, "run", return_value=failed):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    remote.push(SHA, REF)
+            self.assertEqual(bridge.is_transient_error(ctx.exception), expected, stderr)
+
+        # When _wait_for_new_run times out ("no ... run started"), _cancel_unseen MUST still run.
+        clock = Clock()
+        late_run = {"id": 100, "status": "queued", "conclusion": None, "head_branch": REF,
+                    "head_sha": SHA, "event": "push", "html_url": "https://github.example/runs/100"}
+
+        class LateRunGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("queued", None)], artifact_zip())
+                self.timed_out = False
+
+            def runs(self, ref, sha):
+                if clock.now >= 300 and self.timed_out:
+                    return [late_run]
+                if clock.now >= 300:
+                    self.timed_out = True
+                return []
+
+        github = LateRunGitHub()
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 3600)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100], "_cancel_unseen must cancel a late run after start timeout")
+
+        # When run head_sha mismatches expected SHA, the run is NOT treated as a network outage
+        # and is cancelled in finally if still unfinished (non-transient BridgeError).
+        class WrongShaGitHub(FakeGitHub):
+            def run(self, run_id):
+                return {**self._run(100, "in_progress", None), "head_sha": "b" * 40}
+
+            def jobs(self, run_id):
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": []}]
+
+        clock2 = Clock()
+        github2 = WrongShaGitHub([("in_progress", None)], artifact_zip())
+        subject2 = bridge.Bridge(github2, FakeRemote(), out=lambda _: None, sleep=clock2.sleep, clock=clock2,
+                                 poll_seconds=30, start_timeout=300)
+        passed2, report2 = subject2.run(SHA, REF, 600)
+        self.assertFalse(passed2)
+        self.assertEqual(github2.cancelled, [100], "SHA mismatch must cancel the wrong run")
+        self.assertTrue(any("expected" in line for line in report2), report2)
+
+
+class RunAdoptionTests(unittest.TestCase):
+    """#1873: adopt already-running or already-green runs for the exact same (ref/base, sha)."""
+
+    BASE = "c" * 40
+    OTHER_BASE = "d" * 40
+    OTHER_SHA = "b" * 40
+    REF_WITH_BASE = f"{REF}-from-{'c' * 40}"
+
+    class AdoptableGitHub(FakeGitHub):
+        def __init__(self, initial_runs, *, jobs_by_id=None, artifacts_by_id=None,
+                     run_states_by_id=None, fresh_states=(("completed", "success"),),
+                     fresh_jobs=None, fresh_artifact=None):
+            super().__init__(list(fresh_states), fresh_artifact or artifact_zip(), start_after=1)
+            self.initial_runs = list(initial_runs)
+            self.jobs_by_id = dict(jobs_by_id or {})
+            self.artifacts_by_id = dict(artifacts_by_id or {})
+            self.run_states_by_id = {k: list(v) for k, v in (run_states_by_id or {}).items()}
+            self.polls_by_id = {}
+            self.fresh_jobs = fresh_jobs or settled_jobs("success", build="success", helper="completed", runner=3)
+            self.pushed = False
+
+        def mark_pushed(self):
+            self.pushed = True
+
+        def runs(self, ref, sha):
+            found = list(self.initial_runs)
+            if self.pushed:
+                status, conclusion = self.states[min(self.polls, len(self.states) - 1)]
+                found.append({
+                    "id": 200, "status": status, "conclusion": conclusion,
+                    "head_branch": ref, "head_sha": sha, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/200",
+                })
+            return found
+
+        def run(self, run_id):
+            if run_id in self.run_states_by_id:
+                idx = self.polls_by_id.get(run_id, 0)
+                self.polls_by_id[run_id] = idx + 1
+                states = self.run_states_by_id[run_id]
+                status, conclusion = states[min(idx, len(states) - 1)]
+                base = next(r for r in self.initial_runs if r["id"] == run_id)
+                return {**base, "status": status, "conclusion": conclusion}
+            self.polls += 1
+            status, conclusion = self.states[min(self.polls, len(self.states) - 1)]
+            return {
+                "id": 200, "status": status, "conclusion": conclusion,
+                "head_branch": RunAdoptionTests.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                "run_attempt": 1, "html_url": "https://github.example/runs/200",
+            }
+
+        def jobs(self, run_id):
+            if run_id in self.jobs_by_id:
+                return self.jobs_by_id[run_id]
+            return self.fresh_jobs
+
+        def artifacts(self, run_id):
+            if run_id in self.artifacts_by_id:
+                return self.artifacts_by_id[run_id]
+            return [{"name": f"macos-player-{SHA}-{run_id}", "archive_download_url": f"zip-{run_id}",
+                     "expired": False}]
+
+        def download(self, url):
+            return self.artifact
+
+    def _run(self, github, ref=None, sha=SHA, **kwargs):
+        ref = ref or self.REF_WITH_BASE
+        clock, lines = Clock(), []
+
+        class LinkedRemote(FakeRemote):
+            def push(self, push_sha, push_ref):
+                super().push(push_sha, push_ref)
+                github.mark_pushed()
+
+        remote = LinkedRemote()
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(sha, ref, 3600, **kwargs)
+        return passed, report, lines, remote
+
+    def test_restart_while_run_is_in_progress_adopts_it_without_pushing(self):
+        for initial_status in ("in_progress", "queued"):
+            with self.subTest(initial_status=initial_status):
+                existing = {
+                    "id": 150, "status": initial_status, "conclusion": None,
+                    "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/150",
+                }
+                github = self.AdoptableGitHub(
+                    [existing],
+                    jobs_by_id={150: [{"id": 1, "name": bridge.BUILD_JOB, "status": initial_status,
+                                       "conclusion": None, "runner_id": 10 if initial_status == "in_progress" else 0,
+                                       "steps": []}]},
+                    run_states_by_id={150: [("in_progress", None), ("completed", "success")]},
+                )
+                passed, report, _, remote = self._run(github)
+                self.assertTrue(passed, report)
+                self.assertIn("GitHub run: https://github.example/runs/150", report)
+                self.assertNotIn("GitHub run: https://github.example/runs/200", report)
+                self.assertEqual(remote.events, [], "must not delete or push bridge branch when adopting")
+                self.assertEqual(github.cancelled, [])
+
+    def test_adopted_in_progress_run_that_ends_cancelled_with_aggregate_success_is_green(self):
+        existing = {
+            "id": 155, "status": "in_progress", "conclusion": None,
+            "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+            "run_attempt": 1, "html_url": "https://github.example/runs/155",
+        }
+        completed_jobs = settled_jobs("success", build="success", helper="cancelled", runner=0)
+        in_progress_jobs = [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress",
+                             "conclusion": None, "runner_id": 10, "steps": []}]
+
+        class TransitioningGitHub(self.AdoptableGitHub):
+            def jobs(self, run_id):
+                if run_id == 155 and self.polls_by_id.get(155, 0) >= 2:
+                    return completed_jobs
+                return super().jobs(run_id)
+
+        github = TransitioningGitHub(
+            [existing],
+            jobs_by_id={155: in_progress_jobs},
+            run_states_by_id={155: [("in_progress", None), ("completed", "cancelled")]},
+        )
+        passed, report, _, remote = self._run(github)
+        self.assertTrue(passed, report)
+        self.assertIn("GitHub run: https://github.example/runs/155", report)
+        self.assertEqual(remote.events, [])
+        self.assertEqual(github.cancelled, [])
+
+    def test_adopted_run_cancelled_after_adoption_starts_one_fresh_run_within_budget(self):
+        # Prior bridge's guard cancels run 156 while we already adopted it; we must start ONE
+        # fresh run (200) inside the existing overall time budget (not reset the budget).
+        existing = {
+            "id": 156, "status": "in_progress", "conclusion": None,
+            "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+            "run_attempt": 1, "html_url": "https://github.example/runs/156",
+        }
+        in_progress_jobs = [{"id": 9, "name": bridge.BUILD_JOB, "status": "in_progress",
+                             "conclusion": None, "runner_id": 5, "steps": []}]
+        cancelled_jobs = [{"id": 9, "name": bridge.BUILD_JOB, "status": "completed",
+                           "conclusion": "cancelled", "runner_id": 5,
+                           "steps": [{"name": "Build", "conclusion": "cancelled"}]}]
+
+        class GuardCancellingGitHub(self.AdoptableGitHub):
+            def jobs(self, run_id):
+                if run_id == 156:
+                    return cancelled_jobs if self.polls_by_id.get(156, 0) >= 1 else in_progress_jobs
+                return super().jobs(run_id)
+
+        github = GuardCancellingGitHub(
+            [existing],
+            run_states_by_id={156: [("completed", "cancelled")]},
+            fresh_states=[("in_progress", None), ("completed", "success")],
+        )
+        passed, report, _, remote = self._run(github)
+        self.assertTrue(passed, report)
+        self.assertIn("GitHub run: https://github.example/runs/200", report)
+        self.assertEqual([e[0] for e in remote.events], ["push", "delete"])
+
+        # Only ONE fresh run is started: if the fresh run is also cancelled, it fails red
+        # without pushing a second time.
+        github2 = GuardCancellingGitHub(
+            [existing],
+            run_states_by_id={156: [("completed", "cancelled")]},
+            fresh_states=[("completed", "cancelled")],
+            fresh_jobs=cancelled_jobs,
+        )
+        passed2, report2, _, remote2 = self._run(github2)
+        self.assertFalse(passed2)
+        self.assertEqual([e[0] for e in remote2.events], ["push", "delete"])
+
+        # Budget is NOT reset: adopted run spends 4m before being cancelled inside a 10m budget,
+        # so the fresh run times out at the original 10m overall deadline (not 14m).
+        clock3 = Clock()
+
+        class BudgetGitHub(self.AdoptableGitHub):
+            def run(self, run_id):
+                if run_id == 156:
+                    if clock3.now >= 4 * 60:
+                        return {**existing, "status": "completed", "conclusion": "cancelled"}
+                    return {**existing, "status": "in_progress", "conclusion": None}
+                return {
+                    "id": 200, "status": "in_progress", "conclusion": None,
+                    "head_branch": RunAdoptionTests.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/200",
+                }
+
+            def jobs(self, run_id):
+                if run_id == 156 and clock3.now >= 4 * 60:
+                    return cancelled_jobs
+                return [{"id": 9, "name": bridge.BUILD_JOB, "status": "in_progress",
+                         "conclusion": None, "runner_id": 5,
+                         "steps": [{"name": f"step-{int(clock3.now // 60)}", "status": "in_progress",
+                                    "conclusion": None}]}]
+
+        github3 = BudgetGitHub([existing], fresh_states=[("in_progress", None)])
+
+        class LinkedRemote3(FakeRemote):
+            def push(self, push_sha, push_ref):
+                super().push(push_sha, push_ref)
+                github3.mark_pushed()
+
+        subject3 = bridge.Bridge(github3, LinkedRemote3(), out=lambda _: None,
+                                 sleep=clock3.sleep, clock=clock3, poll_seconds=30, start_timeout=300)
+        passed3, report3 = subject3.run(SHA, self.REF_WITH_BASE, 10 * 60, max_timeout_seconds=10 * 60)
+        self.assertFalse(passed3)
+        self.assertIn("Conclusion: timed out (bridge deadline)", report3)
+        self.assertLessEqual(clock3.now, 10 * 60 + 30)
+
+    def test_adopted_run_with_build_or_test_failure_fails_red_without_second_run(self):
+        cases = [
+            ("build_failure", "failure", [
+                {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": "failure",
+                 "runner_id": 10, "run_attempt": 1,
+                 "steps": [{"name": "Build app", "conclusion": "failure"}]},
+            ]),
+            ("cancelled_after_test_failure", "cancelled", [
+                {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": "failure",
+                 "runner_id": 10, "run_attempt": 1,
+                 "steps": [{"name": "Run unit tests", "conclusion": "failure"}]},
+            ]),
+        ]
+        for label, conclusion, failed_jobs in cases:
+            with self.subTest(label=label):
+                existing = {
+                    "id": 157, "status": "in_progress", "conclusion": None,
+                    "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/157",
+                }
+                in_progress_jobs = [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress",
+                                     "conclusion": None, "runner_id": 10, "steps": []}]
+
+                class FailingAdoptedGitHub(self.AdoptableGitHub):
+                    def jobs(self, run_id):
+                        if run_id == 157 and self.polls_by_id.get(157, 0) >= 1:
+                            return failed_jobs
+                        return in_progress_jobs
+
+                github = FailingAdoptedGitHub(
+                    [existing],
+                    run_states_by_id={157: [("completed", conclusion)]},
+                )
+                passed, report, _, remote = self._run(github)
+                self.assertFalse(passed, report)
+                self.assertEqual(remote.events, [], "build/test failure in adopted run must not trigger a second run")
+                self.assertNotIn("GitHub run: https://github.example/runs/200", report)
+
+    def test_restart_when_run_is_already_green_including_cancelled_with_aggregate_success_adopts_it(self):
+        for conclusion in ("success", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                existing = {
+                    "id": 151, "status": "completed", "conclusion": conclusion,
+                    "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/151",
+                }
+                jobs = settled_jobs("success", build="success",
+                                    helper="cancelled" if conclusion == "cancelled" else "completed",
+                                    runner=0 if conclusion == "cancelled" else 3)
+                github = self.AdoptableGitHub([existing], jobs_by_id={151: jobs})
+                passed, report, _, remote = self._run(github)
+                self.assertTrue(passed, report)
+                self.assertIn("GitHub run: https://github.example/runs/151", report)
+                self.assertNotIn("GitHub run: https://github.example/runs/200", report)
+                self.assertEqual(remote.events, [], "must not push when adopting an already-green run")
+                self.assertEqual(github.cancelled, [])
+
+    def test_restart_when_previous_run_failed_or_manually_cancelled_starts_fresh(self):
+        cases = [
+            ("failed", "failure", settled_jobs("failure", build="success", helper="completed", runner=3)),
+            ("manually_cancelled", "cancelled", [
+                {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": "cancelled",
+                 "runner_id": 10, "run_attempt": 1, "steps": [{"name": "Build app", "conclusion": "cancelled"}]},
+                {"id": 4, "name": bridge.AGGREGATE_JOB, "status": "completed", "conclusion": "skipped",
+                 "runner_id": 0, "run_attempt": 1, "steps": []},
+            ]),
+        ]
+        for label, conclusion, jobs in cases:
+            with self.subTest(label=label):
+                existing = {
+                    "id": 152, "status": "completed", "conclusion": conclusion,
+                    "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+                    "run_attempt": 1, "html_url": "https://github.example/runs/152",
+                }
+                github = self.AdoptableGitHub([existing], jobs_by_id={152: jobs})
+                passed, report, _, remote = self._run(github)
+                self.assertTrue(passed, report)
+                self.assertIn("GitHub run: https://github.example/runs/200", report)
+                self.assertNotIn("GitHub run: https://github.example/runs/152", report)
+                self.assertEqual(remote.events[0], ("push", SHA, self.REF_WITH_BASE))
+
+    def test_restart_when_existing_run_has_different_sha_or_different_base_starts_fresh(self):
+        mismatches = [
+            ("different_sha_running", {"head_sha": self.OTHER_SHA, "head_branch": self.REF_WITH_BASE,
+                                       "status": "in_progress", "conclusion": None}),
+            ("different_sha_green", {"head_sha": self.OTHER_SHA, "head_branch": self.REF_WITH_BASE,
+                                     "status": "completed", "conclusion": "success"}),
+            ("different_base_running", {"head_sha": SHA, "head_branch": f"{REF}-from-{self.OTHER_BASE}",
+                                        "status": "in_progress", "conclusion": None}),
+            ("different_base_green", {"head_sha": SHA, "head_branch": f"{REF}-from-{self.OTHER_BASE}",
+                                      "status": "completed", "conclusion": "success"}),
+        ]
+        for label, fields in mismatches:
+            with self.subTest(label=label):
+                existing = {
+                    "id": 153, "event": "push", "run_attempt": 1,
+                    "html_url": "https://github.example/runs/153", **fields,
+                }
+                github = self.AdoptableGitHub(
+                    [existing],
+                    jobs_by_id={153: settled_jobs("success", build="success", helper="completed", runner=3)},
+                )
+                passed, report, _, remote = self._run(github)
+                self.assertTrue(passed, report)
+                self.assertIn("GitHub run: https://github.example/runs/200", report)
+                self.assertNotIn("GitHub run: https://github.example/runs/153", report)
+                self.assertEqual(remote.events[0], ("push", SHA, self.REF_WITH_BASE))
+
+    def test_completed_green_run_with_expired_artifact_is_not_adopted(self):
+        existing = {
+            "id": 154, "status": "completed", "conclusion": "success",
+            "head_branch": self.REF_WITH_BASE, "head_sha": SHA, "event": "push",
+            "run_attempt": 1, "html_url": "https://github.example/runs/154",
+        }
+        github = self.AdoptableGitHub(
+            [existing],
+            jobs_by_id={154: settled_jobs("success", build="success", helper="completed", runner=3)},
+            artifacts_by_id={154: [{"name": f"macos-player-{SHA}-154", "archive_download_url": "old",
+                                    "expired": True}]},
+        )
+        passed, report, _, remote = self._run(github)
+        self.assertTrue(passed, report)
+        self.assertIn("GitHub run: https://github.example/runs/200", report)
+        self.assertEqual(remote.events[0], ("push", SHA, self.REF_WITH_BASE))
+
+
+class BetaArtifactVerificationTests(unittest.TestCase):
+    """#1873: Beta builds verify SHA, build number and channel while keeping checksum and signing checks."""
+
+    BETA_REF = f"mac-ci/main-from-{SHA}"
+
+    def _run_beta(self, artifact, *, run_number=42, conclusion="cancelled", adopt=True):
+        if adopt:
+            existing = [{
+                "id": 160, "status": "completed", "conclusion": conclusion,
+                "head_branch": self.BETA_REF, "head_sha": SHA, "event": "push",
+                "run_attempt": 1, "run_number": run_number,
+                "html_url": "https://github.example/runs/160",
+            }]
+        else:
+            existing = []
+        jobs = settled_jobs("success", build="success", helper="cancelled", runner=0)
+        github = RunAdoptionTests.AdoptableGitHub(existing, jobs_by_id={160: jobs}, fresh_artifact=artifact)
+        clock, lines = Clock(), []
+
+        class LinkedRemote(FakeRemote):
+            def push(self, push_sha, push_ref):
+                super().push(push_sha, push_ref)
+                github.mark_pushed()
+
+        remote = LinkedRemote()
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        with tempfile.TemporaryDirectory() as scratch:
+            passed, report = subject.run(SHA, self.BETA_REF, 3600, download_dir=scratch)
+            extracted = sorted(p.name for p in Path(scratch).iterdir()) if Path(scratch).exists() else []
+        return passed, report, remote, extracted
+
+    def test_valid_beta_artifact_passes_and_preserves_signing_and_checksum(self):
+        passed, report, remote, extracted = self._run_beta(beta_artifact_zip(build="1925.42"))
+        self.assertTrue(passed, report)
+        self.assertEqual(remote.events, [])
+        self.assertIn("signing.txt", extracted)
+        self.assertTrue(any("signing.txt: mode=self-signed" in line for line in report), report)
+        self.assertTrue(any("ok-player-macos-arm64.zip SHA-256:" in line for line in report), report)
+
+    def test_beta_rejects_wrong_sha_in_bundle_or_receipt(self):
+        for label, kwargs, expected_msg in (
+            ("wrong_plist_sha", {"sha": "b" * 40, "source_sha_txt": SHA}, "OKPSourceSHA"),
+            ("missing_source_sha_txt", {"sha": SHA, "source_sha_txt": None}, "source-sha.txt is missing"),
+            ("wrong_source_sha_txt", {"sha": SHA, "source_sha_txt": "b" * 40}, "source-sha.txt is"),
+        ):
+            with self.subTest(label=label):
+                passed, report, _, _ = self._run_beta(beta_artifact_zip(**kwargs))
+                self.assertFalse(passed, report)
+                self.assertTrue(any(expected_msg in line for line in report), report)
+
+    def test_beta_rejects_wrong_channel_or_test_build_markers(self):
+        for label, kwargs, expected_msg in (
+            ("test_build_channel", {"channel": "Test build"}, "OKPReleaseChannel"),
+            ("missing_channel", {"channel": None}, "OKPReleaseChannel"),
+            ("test_base_marker", {"channel": "Beta", "extra_plist": {"OKPTestBase": "main 1925 (aaaaaaaa)"}},
+             "test-build markers"),
+        ):
+            with self.subTest(label=label):
+                passed, report, _, _ = self._run_beta(beta_artifact_zip(**kwargs))
+                self.assertFalse(passed, report)
+                self.assertTrue(any(expected_msg in line for line in report), report)
+
+    def test_beta_rejects_invalid_or_mismatched_build_number(self):
+        for label, kwargs, expected_msg in (
+            ("test_build_number", {"build": "1924.1000042"}, "test build number"),
+            ("zero_leading_build", {"build": "1925.042"}, "invalid CFBundleVersion"),
+            ("malformed_build", {"build": "not-a-build"}, "invalid CFBundleVersion"),
+            ("wrong_run_number", {"build": "1925.99"}, "run_number"),
+        ):
+            with self.subTest(label=label):
+                passed, report, _, _ = self._run_beta(beta_artifact_zip(**kwargs), run_number=42)
+                self.assertFalse(passed, report)
+                self.assertTrue(any(expected_msg in line for line in report), report)
+
+    def test_beta_keeps_checksum_verification(self):
+        passed, report, _, _ = self._run_beta(beta_artifact_zip(listed_checksum="0" * 64))
+        self.assertFalse(passed, report)
+        self.assertTrue(any("does not match" in line for line in report), report)
 
 
 if __name__ == "__main__":
