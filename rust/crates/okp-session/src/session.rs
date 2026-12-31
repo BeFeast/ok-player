@@ -3447,7 +3447,7 @@ impl State {
                 // The shell closes what a private session opened also just after that session.
                 self.relaunch.gives_way();
             } else {
-                self.relaunch.discard();
+                self.relaunch.discard_queue();
             }
         }
         let alone = self.retry_alone(command);

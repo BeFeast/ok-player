@@ -66,6 +66,17 @@ pub fn save_viewers<'a>(
     fs::rename(&fresh, &path)
 }
 
+/// The same beside what is written there already.
+pub fn add_viewers<'a>(
+    config_dir: &Path,
+    profiles: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
+    learn_viewers(config_dir);
+    let mut all: Vec<_> = saved(config_dir).into_keys().collect();
+    all.extend(profiles.map(str::to_owned));
+    save_viewers(config_dir, all.iter().map(String::as_str))
+}
+
 pub fn forget_viewers(config_dir: &Path) -> io::Result<()> {
     match fs::remove_file(config_dir.join(FILE)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -75,18 +86,23 @@ pub fn forget_viewers(config_dir: &Path) -> io::Result<()> {
 
 /// Read what the last run has written. What this run knows by itself stays.
 pub fn learn_viewers(config_dir: &Path) {
-    let path = config_dir.join(FILE);
-    if fs::metadata(&path).is_ok_and(|found| found.len() > MAX_BYTES) {
-        return;
-    }
-    let read = fs::read(&path).ok();
-    let of = read.and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok());
+    let of = saved(config_dir);
     let mut known = known();
-    for (profile, viewer) in of.unwrap_or_default() {
+    for (profile, viewer) in of {
         if is_key(&profile) && is_key(&viewer) {
             known.entry(profile).or_insert(viewer);
         }
     }
+}
+
+fn saved(config_dir: &Path) -> BTreeMap<String, String> {
+    let path = config_dir.join(FILE);
+    if fs::metadata(&path).is_ok_and(|found| found.len() > MAX_BYTES) {
+        return BTreeMap::new();
+    }
+    let read = fs::read(&path).ok();
+    read.and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -113,6 +129,11 @@ mod tests {
         save_viewers(dir.path(), profiles.into_iter()).unwrap();
         let written = fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert_eq!(written, format!("{{\"{profile}\":\"{viewer}\"}}"));
+        let other = "d4".repeat(32);
+        note(&other, &viewer);
+        add_viewers(dir.path(), [&*other].into_iter()).unwrap();
+        let written = fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(written.contains(&profile) && written.contains(&other));
         save_viewers(dir.path(), std::iter::empty()).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }

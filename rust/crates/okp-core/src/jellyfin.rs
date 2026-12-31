@@ -82,7 +82,9 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
-pub use viewers::{forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers};
+pub use viewers::{
+    add_viewers, forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers,
+};
 pub use viewing::{Places, place_kept, place_left};
 
 /// What the listener reads when the server went away in the middle of a song.

@@ -29,11 +29,13 @@ fn allows(player: &Player, session: &Session) {
     })));
 }
 
-/// The queue of the last launch comes back in the next one.
-fn comes_back(player: &Player, said: &str) {
+/// The queue of the last launch comes back in the next one, with what was added beside it.
+fn comes_back(player: &Player, added: &[&str], said: &str) {
     player.library.lock().unwrap().hides("");
     let (session, _) = player.starts(true);
-    assert!(wait_for(|| titles(&session) == ["Film"]), "{said}");
+    let all = [&["Film"], added].concat();
+    let shown = wait_for(|| titles(&session) == all);
+    assert!(shown, "{said}: {:?}", titles(&session));
     assert!(!waits(&session), "{said}: it is the one that played");
 }
 
@@ -74,7 +76,8 @@ fn a_film_that_waits_leaves_the_saved_queue_that_a_private_session_put_off() {
             }
             quits(session);
             assert!(shared(player.root.path()).exists(), "{said}");
-            comes_back(&player, &said);
+            let added: &[&str] = if taken_out { &[] } else { &["Second"] };
+            comes_back(&player, added, &said);
         }
     }
 }
@@ -125,7 +128,7 @@ fn films_of_a_private_session_wait_when_the_one_before_them_is_closed() {
         act(&session, PlaylistAction::SetRepeat { mode });
         assert!(shared(player.root.path()).exists(), "file: {file}");
         quits(session);
-        comes_back(&player, &format!("file: {file}"));
+        comes_back(&player, &[], &format!("file: {file}"));
     }
 }
 
@@ -220,9 +223,275 @@ fn a_film_that_is_added_during_the_read_leaves_the_queue_that_waits() {
                 }
             }
             quits(session);
+            let all: &[&str] = if end == "quit" {
+                &["Second", "Film"]
+            } else {
+                &["Film"]
+            };
             let (session, engine) = player.starts(true);
-            assert!(wait_for(|| titles(&session) == ["Film"]), "{said}");
+            let shown = wait_for(|| titles(&session) == all);
+            assert!(shown, "{said}: {:?}", titles(&session));
             assert!(waits(&session) && !opened(&engine), "{said}");
         }
     }
+}
+
+/// A folder on a drive that can go away, and the queue of the last launch that stands in a file on it.
+struct Drive {
+    folder: PathBuf,
+    file: PathBuf,
+    silence: Option<okp_core::queue_resume::silent_disk::Silence>,
+}
+
+impl Drive {
+    /// `for_play`: the queue waits for Play. Otherwise its file opens by itself, paused.
+    fn new(player: &Player, for_play: bool) -> Self {
+        use okp_core::queue_resume::{Slot, prepare_in};
+        let folder = player.root.path().join("drive");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("away.wav");
+        let last = folder.join("last.wav");
+        for path in [&file, &last] {
+            fs::write(path, b"media").unwrap();
+        }
+        let items: Vec<_> = [&file, &last]
+            .map(|it| PlaylistItem::Local(it.clone()))
+            .into();
+        let mut list = okp_core::playlist::Playlist::default();
+        list.reset(items, &PlaylistItem::Local(file.clone()));
+        let queue = ResumeQueue::capture_for_play(&list, 40.0).unwrap();
+        let slot = if for_play {
+            Slot::YouTube
+        } else {
+            Slot::Shared
+        };
+        let prepared = prepare_in(player.root.path(), slot, &queue).unwrap();
+        prepared.commit().unwrap();
+        Self {
+            folder,
+            file,
+            silence: None,
+        }
+    }
+
+    /// Its disk says nothing at all, or that it cannot be read.
+    fn goes(&mut self, says_so: bool) {
+        if says_so {
+            fs::rename(&self.folder, self.folder.with_extension("away")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&self.folder, &self.folder).unwrap();
+        } else {
+            let silent = okp_core::queue_resume::silent_disk::Silence::of(&self.file);
+            self.silence = Some(silent);
+        }
+    }
+
+    fn comes(&mut self, said_so: bool) {
+        if said_so {
+            fs::remove_file(&self.folder).unwrap();
+            fs::rename(self.folder.with_extension("away"), &self.folder).unwrap();
+        } else {
+            self.silence = None;
+        }
+    }
+}
+
+/// A launch without the drive. With an error the read is over before the viewer does anything.
+fn starts_without_it(player: &Player, says_so: bool) -> (Session, Arc<FakeState>) {
+    let (session, engine) = player.starts(true);
+    if says_so {
+        assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+    }
+    (session, engine)
+}
+
+/// The drive is away for one launch or for two, and films are added in each. The queue and all of them
+/// are there when it is back, the last one that was added first.
+#[test]
+#[cfg(unix)]
+fn a_queue_on_a_drive_that_is_away_and_the_films_added_meanwhile_come_back() {
+    for for_play in [false, true] {
+        for says_so in [false, true] {
+            for films in [&[SECOND][..], &[SECOND, FILM]] {
+                for launches in [1, 2] {
+                    let said = format!("{for_play} {says_so} {} {launches}", films.len());
+                    let player = Player::new();
+                    let mut drive = Drive::new(&player, for_play);
+                    drive.goes(says_so);
+                    let (session, engine) = starts_without_it(&player, says_so);
+                    for film in films {
+                        player.adds(&session, film);
+                    }
+                    assert_eq!(titles(&session).len(), films.len(), "{said}");
+                    assert!(waits(&session) && !opened(&engine), "{said}");
+                    quits(session);
+                    let mut added = vec!["Second"];
+                    if films.len() == 2 {
+                        added.insert(0, "Film");
+                    }
+                    if launches == 2 {
+                        let (session, _) = starts_without_it(&player, says_so);
+                        // They are there again as soon as it is known that the queue is not.
+                        if says_so {
+                            assert!(wait_for(|| titles(&session) == added), "{said}");
+                            assert!(waits(&session), "{said}");
+                        }
+                        player.adds(&session, LABELLED);
+                        added.insert(0, "Labelled");
+                        quits(session);
+                    }
+                    drive.comes(says_so);
+                    let (session, engine) = player.starts(true);
+                    let all = [&["away.wav"][..], &added, &["last.wav"]].concat();
+                    let shown = wait_for(|| titles(&session) == all);
+                    assert!(shown, "{said}: {:?}", titles(&session));
+                    let state = playlist(&session);
+                    assert_eq!(state.current_index, Some(0), "{said}");
+                    assert_eq!(state.waiting_at, for_play.then_some(40), "{said}");
+                    assert!(wait_for(|| opened(&engine) != for_play), "{said}");
+                    // They are in the queue now, and only there.
+                    quits(session);
+                    let (session, _) = player.starts(true);
+                    let shown = wait_for(|| titles(&session) == all);
+                    assert!(shown, "{said}, again: {:?}", titles(&session));
+                }
+            }
+        }
+    }
+}
+
+/// What is taken out while the queue is away, or once it is back, does not come again.
+#[test]
+#[cfg(unix)]
+fn a_film_of_the_last_launch_that_is_taken_out_is_gone() {
+    let player = Player::new();
+    let mut drive = Drive::new(&player, true);
+    drive.goes(true);
+    let (session, _) = starts_without_it(&player, true);
+    player.adds(&session, LABELLED);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    quits(session);
+    let (session, _) = starts_without_it(&player, true);
+    let all = ["Film", "Second", "Labelled"];
+    assert!(wait_for(|| titles(&session) == all));
+    act(&session, PlaylistAction::Remove { index: 0 });
+    quits(session);
+    drive.comes(true);
+    let (session, _) = player.starts(true);
+    let all = ["away.wav", "Second", "Labelled", "last.wav"];
+    assert!(wait_for(|| titles(&session) == all));
+    act(&session, PlaylistAction::Remove { index: 1 });
+    quits(session);
+    let (session, _) = player.starts(true);
+    let all = ["away.wav", "Labelled", "last.wav"];
+    assert!(wait_for(|| titles(&session) == all));
+    for index in [2, 1] {
+        act(&session, PlaylistAction::Remove { index });
+    }
+    quits(session);
+    let (session, _) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["away.wav"]));
+
+    // All of them, and the queue is still away.
+    let player = Player::new();
+    Drive::new(&player, true).goes(true);
+    let (session, _) = starts_without_it(&player, true);
+    player.adds(&session, SECOND);
+    quits(session);
+    let (session, _) = starts_without_it(&player, true);
+    assert!(wait_for(|| titles(&session) == ["Second"]));
+    act(&session, PlaylistAction::Remove { index: 0 });
+    quits(session);
+    let (session, _) = starts_without_it(&player, true);
+    assert_eq!(titles(&session), [] as [&str; 0]);
+}
+
+/// The disk says nothing, so the film of the last launch is not in sight. What plays now replaces the
+/// queue on that disk, and not the film. Only a cleared history takes it.
+#[test]
+#[cfg(unix)]
+fn a_film_that_is_not_in_sight_outlasts_what_plays_and_not_a_cleared_history() {
+    for cleared in [false, true] {
+        let player = Player::new();
+        let mut drive = Drive::new(&player, true);
+        drive.goes(false);
+        let (session, _) = starts_without_it(&player, false);
+        player.adds(&session, SECOND);
+        quits(session);
+        let (session, engine) = starts_without_it(&player, false);
+        player.adds(&session, FILM);
+        if cleared {
+            let action = HistoryAction::Clear {};
+            session.dispatch(&Command::History { action });
+        }
+        session.dispatch(&Command::TogglePause {});
+        report_loaded(&session, &engine);
+        session.dispatch(&Command::Close {});
+        quits(session);
+        drive.comes(false);
+        let (session, _) = player.starts(true);
+        if cleared {
+            assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+            assert_eq!(titles(&session), [] as [&str; 0]);
+        } else {
+            assert!(wait_for(|| titles(&session) == ["Second"]));
+        }
+    }
+}
+
+/// The viewer removes the file of the queue from the history, or moves it to the Trash, while a film
+/// waits and nobody has seen that queue.
+#[test]
+#[cfg(unix)]
+fn a_file_that_leaves_the_history_or_goes_to_the_trash_takes_the_unseen_queue_along() {
+    for for_play in [false, true] {
+        for says_so in [false, true] {
+            for trashed in [false, true] {
+                let said = format!("{for_play} {says_so}, trashed: {trashed}");
+                let player = Player::new();
+                let mut drive = Drive::new(&player, for_play);
+                drive.goes(says_so);
+                let (session, _) = starts_without_it(&player, says_so);
+                player.adds(&session, SECOND);
+                let source = MediaSource::local(&drive.file);
+                if trashed {
+                    trash(&session, source);
+                } else {
+                    let action = HistoryAction::Remove { source };
+                    session.dispatch(&Command::History { action });
+                }
+                let root = player.root.path();
+                assert!(
+                    !shared(root).exists() && !video_document(root).exists(),
+                    "{said}"
+                );
+                assert_eq!(titles(&session), ["Second"], "{said}");
+                quits(session);
+                drive.comes(says_so);
+                let (session, engine) = player.starts(true);
+                assert!(wait_for(|| titles(&session) == ["Second"]), "{said}");
+                assert!(waits(&session) && !opened(&engine), "{said}");
+            }
+        }
+    }
+}
+
+/// Another entry of the history is no business of that queue.
+#[test]
+#[cfg(unix)]
+fn another_file_that_leaves_the_history_costs_the_unseen_queue_nothing() {
+    let player = Player::new();
+    let mut drive = Drive::new(&player, true);
+    drive.goes(true);
+    let (session, _) = starts_without_it(&player, true);
+    player.adds(&session, SECOND);
+    let source = MediaSource::local(&player.root.path().join("other.wav"));
+    let action = HistoryAction::Remove { source };
+    session.dispatch(&Command::History { action });
+    quits(session);
+    drive.comes(true);
+    let (session, _) = player.starts(true);
+    let all = ["away.wav", "Second", "last.wav"];
+    assert!(wait_for(|| titles(&session) == all));
 }

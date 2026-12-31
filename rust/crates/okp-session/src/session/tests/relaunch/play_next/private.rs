@@ -727,6 +727,9 @@ fn a_film_that_is_added_again_leaves_the_saved_queue_that_was_not_shown() {
 
         player.library.lock().unwrap().hides("");
         let (session, _) = player.starts(true);
-        assert!(wait_for(|| titles(&session) == ["Film"]), "told: {told}");
+        assert!(
+            wait_for(|| titles(&session) == ["Film", "Second"]),
+            "told: {told}"
+        );
     }
 }
