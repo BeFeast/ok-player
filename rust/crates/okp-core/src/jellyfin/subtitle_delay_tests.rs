@@ -456,6 +456,28 @@ fn what_an_older_player_moves_goes_to_the_second_that_was_on() {
     }
 }
 
+/// The numbers that a shell tells, one after the other, for a track and for none.
+#[test]
+fn a_delay_after_the_choice_is_kept_and_the_engine_is_told_nothing_more() {
+    for choice in [Some(3), None] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut player = Player::film_of(folder.path());
+        player.now.selected = choice;
+        (player.now.delay, player.now.asked_delay) = (0.0, 0.0);
+        let told = player.memory.asked(Request::Track(choice), &player.now);
+        assert_eq!(told, [], "{choice:?}");
+        (player.now.delay, player.now.asked_delay) = (-2.0, -2.0);
+        assert_eq!(player.memory.asked(Request::Delay, &player.now), []);
+        for _ in 0..3 {
+            assert_eq!(player.memory.observe(&player.now), [], "{choice:?}");
+        }
+        assert_eq!(player.kept_delay("film"), Some(-2.0), "{choice:?}");
+        player.next("next", &["fra"]);
+        assert_eq!(player.now.delay, 0.0, "{choice:?}");
+        assert_eq!(player.kept_delay("next"), None);
+    }
+}
+
 /// The engine has not answered when the next episode opens, which has the same numbers.
 #[test]
 fn a_second_subtitle_that_was_asked_for_is_not_that_of_the_next_film() {
