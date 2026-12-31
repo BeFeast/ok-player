@@ -267,7 +267,9 @@ fn a_sign_in_that_has_its_turn_after_the_sign_out_opens_nothing() {
         };
         if way == "restore" {
             assert!(request(&mut client, sign_in)["user"].is_string());
+            request(&mut client, scope(&dir, false));
             let kept = request(&mut client, json!({"action":"credential"}));
+            assert!(kept["credential"].is_string(), "{kept}");
             sign_in = json!({"action":"restore","server":kept["server"],
                 "credential":kept["credential"]});
             request(&mut client, json!({"action":"disconnect"}));
