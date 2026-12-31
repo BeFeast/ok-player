@@ -44,6 +44,8 @@ struct HomeView: View {
             }
             .navigationDestination(for: BrowseItem.self) { item in
                 FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
+                    .onAppear { model.homeFolders += 1 }
+                    .onDisappear { model.homeFolders -= 1 }
                     // Another player was chosen, or other libraries. This folder belongs to those before.
                     .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
             }

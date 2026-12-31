@@ -25,6 +25,8 @@ final class AppModel {
     /// The app starts at Home.
     var tab = Tab.home
     var homePath = NavigationPath()
+    /// Folders of Home on the screen. One gives way to the next, so for a moment there are two or none.
+    var homeFolders = 0
     /// The screen from which the viewer opened the feedback form.
     @ObservationIgnored private(set) var feedbackScreen: Data?
 

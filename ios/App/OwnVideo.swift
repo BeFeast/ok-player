@@ -38,6 +38,7 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var subtitles: SubtitleButton?
     /// Shown while the first frame is loading so the screen never sits blank.
     @ObservationIgnored private var loadingOverlay: UIView?
+    @ObservationIgnored private var loadingIsCompact = false
     /// Once the current runner has shown a picture, mid-playback buffering uses AVKit's own indicator.
     @ObservationIgnored private var hadPicture = false
 
@@ -317,8 +318,13 @@ final class OwnVideo: NSObject {
             }
             return
         }
-        guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
+        guard let overlay = controller.contentOverlayView else { return }
         let compact = controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
+        // The player can turn after the note was made, and the upright one has no room for its text then.
+        guard loadingOverlay == nil || loadingIsCompact != compact else { return }
+        let isTurned = loadingOverlay != nil
+        loadingOverlay?.removeFromSuperview()
+        loadingIsCompact = compact
         let pill = UIView()
         pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
         pill.layer.cornerRadius = compact ? 12 : 16
@@ -373,7 +379,7 @@ final class OwnVideo: NSObject {
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         loadingOverlay = pill
-        UIAccessibility.post(notification: .announcement, argument: "Opening \(runner.request.item.title)")
+        if !isTurned { UIAccessibility.post(notification: .announcement, argument: "Opening \(runner.request.item.title)") }
     }
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
@@ -416,7 +422,9 @@ final class OwnVideo: NSObject {
     /// the bottom would cover them there, and so would the lines of the subtitles.
     private func addNote(over overlay: UIView, _ controller: AVPlayerViewController) -> UILabel {
         let label = UILabel()
-        label.font = .preferredFont(forTextStyle: .footnote)
+        // Larger ones would cover the middle of the film on a small phone.
+        label.font = .preferredFont(forTextStyle: .footnote, compatibleWith: UITraitCollection(
+            preferredContentSizeCategory: min(overlay.traitCollection.preferredContentSizeCategory, .accessibilityMedium)))
         label.textColor = .white
         label.textAlignment = .center
         label.numberOfLines = 0
