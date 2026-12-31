@@ -252,7 +252,7 @@ fn a_film_that_opens_again_right_after_itself_keeps_its_picture() {
         });
         for _ in 0..5 {
             window.open(&film);
-            window.next_frame();
+            assert_eq!(window.pixel(), RED); // at once: the film is back within a few frames
             window.for_a_while(|window| assert_eq!(window.pixel(), RED));
         }
         // What a private session has shown is not kept after it, and the other way round.
