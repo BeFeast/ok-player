@@ -1,0 +1,270 @@
+use super::*;
+use std::fs;
+
+struct Profile {
+    root: tempfile::TempDir,
+    choices: SubtitleChoices,
+    source: PathBuf,
+}
+
+impl Profile {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let choices = SubtitleChoices::at(root.path().join("jellyfin-subtitles.json"));
+        let source = root.path().join("from-search.srt");
+        fs::write(&source, b"1\n00:00:01,000 --> 00:00:04,000\nHello\n").unwrap();
+        Self {
+            root,
+            choices,
+            source,
+        }
+    }
+
+    fn open(&self, film: &SubtitleEdition) -> (OpenSubtitleEdition, Vec<StoredSubtitle>) {
+        self.choices
+            .open_subtitle_edition(film, false)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn save(&self, open: &OpenSubtitleEdition) -> StoredSubtitle {
+        self.choices
+            .store_subtitle(open, &self.source, SubtitleOrigin::Found, "eng", false)
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn film(item: &str, edition: &str) -> SubtitleEdition {
+    SubtitleEdition {
+        account: "account".into(),
+        item: item.into(),
+        edition: edition.into(),
+    }
+}
+
+#[test]
+fn keeps_a_copy_and_returns_it_only_for_that_film_and_edition() {
+    let mut profile = Profile::new();
+    let film_a = film("a", "theatrical");
+    let saved = profile.save(&profile.open(&film_a).0);
+    assert_eq!(saved.label, "English · Found");
+    fs::remove_file(&profile.source).unwrap();
+    profile.choices = SubtitleChoices::at(profile.root.path().join("jellyfin-subtitles.json"));
+    let (_, restored) = profile.open(&film_a);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, saved.id);
+    assert_eq!(
+        fs::read(&restored[0].path).unwrap(),
+        b"1\n00:00:01,000 --> 00:00:04,000\nHello\n"
+    );
+    assert!(profile.open(&film("a", "extended")).1.is_empty());
+    assert!(profile.open(&film("b", "theatrical")).1.is_empty());
+    let mut another_account = film_a;
+    another_account.account = "other".into();
+    assert!(profile.open(&another_account).1.is_empty());
+}
+
+#[test]
+fn private_playback_neither_reads_nor_writes() {
+    let profile = Profile::new();
+    let film = film("a", "extended");
+    assert!(
+        profile
+            .choices
+            .open_subtitle_edition(&film, true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!profile.root.path().join("jellyfin-subtitle-files").exists());
+    let (open, _) = profile.open(&film);
+    assert!(
+        profile
+            .choices
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "", true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(profile.open(&film).1.is_empty());
+    profile.save(&open);
+    assert!(
+        profile
+            .choices
+            .open_subtitle_edition(&film, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(profile.open(&film).1.len(), 1);
+}
+
+#[test]
+fn clear_remove_and_sign_out_delete_copies_and_end_in_flight_imports() {
+    let mut profile = Profile::new();
+    let original = film("a", "extended");
+    let (open, _) = profile.open(&original);
+    let first = profile.save(&open);
+    let second = profile.save(&profile.open(&film("a", "theatrical")).0);
+    let other = profile.save(&profile.open(&film("b", "extended")).0);
+    profile
+        .choices
+        .remove_subtitle_editions("account", Some("a"))
+        .unwrap();
+    assert!(!first.path.exists());
+    assert!(!second.path.exists());
+    assert!(other.path.exists());
+    assert!(
+        profile
+            .choices
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "", false)
+            .unwrap()
+            .is_none()
+    );
+    profile
+        .choices
+        .remove_subtitle_editions("account", None)
+        .unwrap();
+    assert!(!other.path.exists());
+    let (open, _) = profile.open(&original);
+    let saved = profile.save(&open);
+    let mut memory = super::super::SubtitleMemory::new(profile.choices);
+    memory.clear_now().unwrap();
+    assert!(!saved.path.exists());
+    assert!(
+        memory
+            .choices
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "", false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn oversized_files_are_rejected_and_open_editions_are_protected() {
+    let profile = Profile::new();
+    let (open, _) = profile.open(&film("a", "extended"));
+    fs::File::create(&profile.source)
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
+    assert!(
+        profile
+            .choices
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "", false)
+            .unwrap()
+            .is_none()
+    );
+    for i in 0..MAX_FILM_FILES {
+        fs::write(&profile.source, format!("subtitle {i}")).unwrap();
+        profile.save(&open);
+    }
+    fs::write(&profile.source, "one too many").unwrap();
+    assert!(
+        profile
+            .choices
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "", false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(profile.open(&film("a", "extended")).1.len(), MAX_FILM_FILES);
+}
+
+#[test]
+fn global_budget_evicts_the_oldest_closed_film_across_players() {
+    let profile = Profile::new();
+    let second_player = SubtitleChoices::at(profile.root.path().join("jellyfin-subtitles.json"));
+    let put = |open: &OpenSubtitleEdition, marker| {
+        fs::write(&profile.source, [marker; 10]).unwrap();
+        second_player
+            .store_with_budget(
+                open,
+                &profile.source,
+                SubtitleOrigin::Scribe,
+                "eng",
+                false,
+                30,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let (held, _) = profile.open(&film("held", "one"));
+    let protected = put(&held, 1);
+    let oldest = put(&profile.open(&film("oldest", "one")).0, 2);
+    let recent = put(&profile.open(&film("recent", "one")).0, 3);
+    let new = put(&profile.open(&film("new", "one")).0, 4);
+    assert!(protected.path.is_file());
+    assert!(!oldest.path.exists());
+    assert!(recent.path.is_file());
+    assert!(new.path.is_file());
+    assert!(profile.open(&film("oldest", "one")).1.is_empty());
+}
+
+#[test]
+fn relaunch_discards_orphans_corrupt_and_missing_payloads() {
+    let profile = Profile::new();
+    let edition = film("film", "one");
+    let (open, _) = profile.open(&edition);
+    let damaged = profile.save(&open);
+    fs::write(&profile.source, "another").unwrap();
+    let missing = profile.save(&open);
+    drop(open);
+    fs::write(&damaged.path, "wrong payload").unwrap();
+    fs::remove_file(missing.path).unwrap();
+    let orphan = root(profile.choices.file.as_deref().unwrap()).join(film("orphan", "one").key());
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("old.srt"), "untracked").unwrap();
+    profile.choices.reconcile_stored_subtitles(true).unwrap();
+    assert!(orphan.exists());
+    profile.choices.reconcile_stored_subtitles(false).unwrap();
+    assert!(!orphan.exists());
+    assert!(profile.open(&edition).1.is_empty());
+    assert!(!damaged.path.exists());
+}
+
+#[test]
+fn files_round_trip_with_legacy_choices_and_an_unlocked_legacy_mac_writer() {
+    let profile = Profile::new();
+    let old_mac = profile.root.path().join("jellyfin-subtitles.json");
+    let mut modern = SubtitleChoices::isolated_from_legacy(old_mac.clone());
+    let editions = ["delay", "pick", "off", "empty"].map(|item| film(item, "one"));
+    let old: Map<_, _> = editions
+        .iter()
+        .zip([
+            json!({"used": 4, "delay": -1.25}),
+            json!({"used": 3, "delay": 0, "pick": {"embedded": {"id": 7}}}),
+            json!({"used": 2, "delay": 0, "pick": {"off": {}}}),
+            json!({"used": 1, "delay": 0}),
+        ])
+        .map(|(edition, entry)| (edition.key(), entry))
+        .collect();
+    fs::write(&old_mac, serde_json::to_vec(&old).unwrap()).unwrap();
+    for edition in &editions {
+        let (open, _) = modern
+            .open_subtitle_edition(edition, false)
+            .unwrap()
+            .unwrap();
+        modern
+            .store_subtitle(&open, &profile.source, SubtitleOrigin::Added, "eng", false)
+            .unwrap()
+            .unwrap();
+    }
+    let mut before = old.clone();
+    before.get_mut(&editions[0].key()).unwrap()["delay"] = json!(9.0);
+    fs::write(&old_mac, serde_json::to_vec(&before).unwrap()).unwrap();
+    for edition in &editions {
+        let key = edition.key();
+        let legacy = &old[&key];
+        let new = read_store(modern.file.as_deref().unwrap(), Some(&old_mac)).unwrap();
+        for (field, expected) in legacy.as_object().unwrap() {
+            assert_eq!(&new[&key][field], expected);
+        }
+        assert_eq!(new[&key]["files"][0]["label"], "English · Added");
+    }
+    modern
+        .remove_subtitle_editions("account", Some("pick"))
+        .unwrap();
+    let new = read_store(modern.file.as_deref().unwrap(), Some(&old_mac)).unwrap();
+    assert_eq!(
+        new[&editions[1].key()]["pick"],
+        old[&editions[1].key()]["pick"]
+    );
+}

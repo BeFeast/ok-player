@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 /// Where a local external-subtitle file came from before it entered the player.
-/// The shell deliberately treats every origin identically once the file exists.
+/// Playback uses the same import path for every origin. The origin labels retained copies.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExternalSubtitleOrigin {
     LocalFile,
@@ -24,7 +24,7 @@ impl ExternalSubtitleImport {
         }
     }
 
-    pub(crate) fn scribe(path: impl Into<PathBuf>) -> Self {
+    pub fn scribe(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
             origin: ExternalSubtitleOrigin::Scribe,

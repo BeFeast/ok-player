@@ -1318,6 +1318,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let library = state.library.upgrade();
     let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
     // So are the subtitles chosen for them.
+    state.server_film.suppress_stored(state.source_generation);
     let subtitles = state.server_film.memory.clear(subtitles);
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
