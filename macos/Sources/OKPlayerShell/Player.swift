@@ -606,6 +606,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .subtitleSettings(let view)? = client?.query(.subtitleSettings) else { return nil }
             return view
         }
+        tracks.queryCaptions = { [weak client] in
+            guard case .captions(let offers)? = client?.query(.captions) else { return [] }
+            return offers
+        }
         tracks.searchSubtitles = { [weak client] query in
             guard case .subtitleSearch(let view)? = client?.query(.subtitleSearch(query: query)) else { return nil }
             return view
@@ -1035,6 +1039,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 updateJellyfinSubtitles()
             }
         }
+        if batch.events.contains(.captionsChanged) { tracks.captionsChanged() }
         if subtitleSnapshotChanged {
             if case .sceneSelection(let path?, let trackId?, let generation, _, _)? = client.query(.sceneSelection) {
                 sceneSelection = SceneSelection(path: path, trackId: trackId, sourceGeneration: generation)
