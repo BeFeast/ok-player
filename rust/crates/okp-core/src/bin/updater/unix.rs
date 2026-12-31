@@ -35,14 +35,16 @@ pub fn run() -> Result<()> {
     {
         // Before the others, which are text: the player also opens files whose names are none.
         let args: Vec<_> = env::args_os().skip(1).collect();
-        match args.first().and_then(|operation| operation.to_str()) {
-            // The launcher asks whether this program runs here at all.
-            Some("works") => return Ok(()),
-            Some("first-start") => {
-                let root = args.get(1).ok_or("Missing installation folder.")?;
-                process::exit(adapter::first_start(Path::new(root), &args[2..])?);
-            }
-            _ => {}
+        if args
+            .first()
+            .is_some_and(|operation| operation == "first-start")
+        {
+            let root = args.get(1).ok_or("Missing installation folder.")?;
+            let status = adapter::first_start(Path::new(root), &args[2..]);
+            process::exit(status.unwrap_or_else(|error| {
+                eprintln!("Could not try the new build: {error}");
+                adapter::AS_ALWAYS
+            }));
         }
     }
     let mut args = env::args().skip(1);
@@ -103,6 +105,8 @@ pub fn run() -> Result<()> {
         #[cfg(target_os = "linux")]
         let _ = adapter::remove_abandoned_stages(&target, fixture);
         let release = feed.check(adapter::PLATFORM, channel, &build, &source)?;
+        #[cfg(target_os = "linux")]
+        adapter::follow_channel(&target, fixture, channel, &build, release.as_ref());
         println!("{}", serde_json::to_string(&release)?);
         return Ok(());
     }

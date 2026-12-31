@@ -1199,7 +1199,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     );
     if let Some(updates) = state.borrow().signed_appimage.as_ref() {
         updates.attach(&window, &state, &status_toast, &update_button);
-        updates.confirm_startup();
+        updates.confirm_startup(&window);
     }
     AppRuntime {
         window,

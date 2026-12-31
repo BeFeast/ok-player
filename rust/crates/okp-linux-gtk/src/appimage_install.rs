@@ -38,10 +38,20 @@ fi
 OKP_MANAGED_APPIMAGE=1
 OKP_SKIP_UPDATE_CHECK=1
 export OKP_MANAGED_APPIMAGE OKP_SKIP_UPDATE_CHECK
-# A build that went in when the player closed starts here for the first time. The updater of the build
-# before watches that, and goes back when no window opens.
-if "$root/first-start/okp-updater" works 2>/dev/null; then
-    exec "$root/first-start/okp-updater" first-start "$root" "$@"
+# A build that went in when the player closed has not opened here yet. The updater of the build before tries
+# it, with what is to be opened, and says what is to be done then.
+if [ -d "$root/first-start" ]; then
+  code=0
+  "$root/first-start/okp-updater" first-start "$root" "$@" || code=$?
+  case "$code" in
+    113 | 126 | 127) ;;
+    114)
+      if IFS= read -r OKP_UPDATE_RESTART_ERROR 2>/dev/null <"$root/update-problem"; then
+        export OKP_UPDATE_RESTART_ERROR
+      fi
+      ;;
+    *) exit "$code" ;;
+  esac
 fi
 for flock in /usr/bin/flock /bin/flock; do
     if [ -x "$flock" ]; then
@@ -71,8 +81,8 @@ fn launchers(root: &Path, home: &Path) -> [(PathBuf, &'static str, &'static str)
     ]
 }
 
-/// Bring the launchers up to date. Returns whether each start from now on goes through one that watches
-/// the first start of a new build.
+/// Bring the launchers up to date. Returns whether each start from now on goes through one that tries a new
+/// build that went in at a close.
 pub(crate) fn update_launchers(root: &Path, home: &Path) -> bool {
     let mut watched = false;
     for (path, current, before) in launchers(root, home) {

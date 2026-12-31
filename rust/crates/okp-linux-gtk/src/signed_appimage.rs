@@ -377,16 +377,18 @@ impl AppImageUpdates {
                 drop(input);
                 let problem = String::from_utf8_lossy(&output.stderr).trim().to_owned();
                 match output.stdout.as_slice() {
-                    b"ready\n" if output.status.success() => Ok(None),
-                    b"later\n" => Ok(Some(problem)),
+                    b"ready\n" if output.status.success() => Ok(Kept::Waits),
+                    b"candidate\n" if output.status.success() => Ok(Kept::IsCandidate),
+                    b"later\n" => Ok(Kept::Later(problem)),
                     _ => Err(problem),
                 }
             },
             |updates, result| {
                 let mut lifecycle = updates.lifecycle.borrow_mut();
                 match result {
-                    Ok(Some(problem)) => lifecycle.finish_start(problem),
-                    Ok(None) => lifecycle.finish_download(Ok(())),
+                    Ok(Kept::Later(problem)) => lifecycle.finish_start(problem),
+                    Ok(Kept::IsCandidate) => lifecycle.finish_candidate(),
+                    Ok(Kept::Waits) => lifecycle.finish_download(Ok(())),
                     Err(problem) => lifecycle.finish_download(Err(problem)),
                 }
             },
@@ -530,14 +532,35 @@ impl AppImageUpdates {
         });
     }
 
-    pub(crate) fn confirm_startup(&self) {
+    /// Tell the updater that waits for it that this build opens a window: with the first frame that is
+    /// painted. A window that is minimized or on another workspace has none, and there it is enough that
+    /// the player still answers after a while.
+    pub(crate) fn confirm_startup(&self, window: &gtk::ApplicationWindow) {
+        const ANSWERS: Duration = Duration::from_secs(5);
         let Some(path) = env::var_os("OKP_UPDATE_RESTART_RECEIPT") else {
             return;
         };
-        if let Ok(mut receipt) = std::fs::File::create_new(path) {
-            let _ = writeln!(receipt, "{}\n{}", self.build, UPDATE_SOURCE);
+        let text = format!("{}\n{}\n", self.build, UPDATE_SOURCE);
+        let confirm = move || {
+            if let Ok(mut receipt) = std::fs::File::create_new(&path) {
+                let _ = receipt.write_all(text.as_bytes());
+            }
+        };
+        if let Some(clock) = window.frame_clock() {
+            let confirm = confirm.clone();
+            clock.connect_after_paint(move |_| confirm());
         }
+        glib::timeout_add_local_once(ANSWERS, confirm);
     }
+}
+
+/// What came of a download for the close.
+enum Kept {
+    Waits,
+    /// It has gone in already, and the launcher tries it.
+    IsCandidate,
+    /// Not in this session, and why.
+    Later(String),
 }
 
 fn saved_mode(root: &Path) -> Option<Mode> {

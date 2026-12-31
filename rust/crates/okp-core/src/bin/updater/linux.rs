@@ -1,4 +1,5 @@
 use super::*;
+use candidate::Candidate;
 use okp_core::signed_update_state::Mode;
 use std::ffi::OsString;
 use std::io::Read;
@@ -7,20 +8,29 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
+use verdict::Verdict;
+
+#[path = "candidate.rs"]
+mod candidate;
+#[path = "verdict.rs"]
+mod verdict;
+
+pub use candidate::{AS_ALWAYS, first_start, follow_channel};
 
 pub const PLATFORM: Platform = Platform::Linux;
 const MANAGED_IMAGE: &str = "OK-Player.AppImage";
 /// Where one downloaded build waits for the last player to close.
 const WAITING: &str = "waiting";
-/// The digest of the build that was downloaded last, and how its first start here went.
-const CHECKED: &str = "update-check";
-/// Beside a build that went in at a close and has not opened a window yet: what is needed to go back.
-const FIRST_START_FOLDER: &str = "first-start";
-const NOTE: &str = "note.json";
-/// How long a build that went in at a close may take until its first window.
-const FIRST_WINDOW: Duration = Duration::from_secs(60);
 const STAGE_PREFIX: &str = ".okp-update-";
+/// The mark of the folders that an updater makes and removes. Whoever works in one holds a lock on it.
 const CLAIM: &str = "claim";
+/// In a stage: the folder of a start without a window, what that says, a build, and a link.
+const PROFILE: &str = "profile";
+const SAID: &str = "said";
+const BUILD: &str = "build";
+const LINK: &str = "current";
+/// Something that is being removed.
+const GONE: &str = "gone";
 /// A cold disk and a busy computer are slow, and nobody waits for this.
 const FIRST_START: Duration = Duration::from_secs(60);
 
@@ -133,64 +143,71 @@ pub fn keep(
     }
     let waiting = directory.join(WAITING);
     let place = waiting.join(release.build.to_string());
-    if next_start(&directory)? < number_of(release)? {
-        let went_back = went_back(&directory, release);
-        let tried = Tried::read(&directory, &release.sha256);
-        if tried == Tried::Refused {
-            remove_waiting(&waiting)?;
-            return tried_in_vain(&tried, release);
-        }
-        if went_back {
-            remove_waiting(&waiting)?;
-            say("later");
-            return Err(format!(
-                "Build {} was installed before, and you went back. Choose Install & Relaunch to have it again.",
-                release.build
-            )
-            .into());
-        }
-        let is_there = is_whole(&place, release)?;
-        if !is_there && !has_room_for(&directory, release, fixture)? {
-            say("later");
-            return Err(format!(
-                "There is not enough room on the disk for build {}. OK Player tries again after its next start.",
-                release.build
-            )
-            .into());
-        }
-        let mut preparing = guard.lock().unwrap_or_else(PoisonError::into_inner);
-        let staging = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&directory)?;
-        if let Stage::Preparing(path) = &mut *preparing {
-            *path = Some(staging.path().to_owned());
-        }
-        let _claim = claim(staging.path())?;
-        drop(preparing);
-        if !is_there {
-            let payload = feed.stage(release, staging.path())?;
-            make_runnable(&payload)?;
-            let build = package(&payload, release, staging.path())?;
-            // One that nobody installed is of no use any more.
-            remove_waiting(&waiting)?;
-            fs::DirBuilder::new().mode(0o700).create(&waiting)?;
-            fs::rename(build, &place)?;
-            File::open(&waiting)?.sync_all()?;
-        }
-        if tried != Tried::Passed {
-            let image = place.join(&release.filename);
-            let now = match starts(&image, release, staging.path(), fixture)? {
-                Some(true) => Tried::Passed,
-                Some(false) => Tried::Refused,
-                None => tried.once_more(),
-            };
-            now.write(&directory, &release.sha256, staging.path())?;
-            if now == Tried::Refused {
+    if next_start(&directory)? >= number_of(release)? {
+        say("ready");
+        return Ok(());
+    }
+    let build = &release.build;
+    let known = Verdict::read(&directory, &release.sha256);
+    if known == Verdict::Refused {
+        remove_waiting(&waiting)?;
+        return later(format!(
+            "Build {build} does not start on this computer, so it is not installed. You keep the build you have."
+        ));
+    }
+    if Candidate::waits(&directory, &release.sha256) {
+        say("candidate");
+        return Ok(());
+    }
+    if went_back(&directory, release, known) {
+        remove_waiting(&waiting)?;
+        return later(format!(
+            "Build {build} was installed before, and you went back. Choose Install & Relaunch to have it again."
+        ));
+    }
+    let is_there = is_whole(&place, release)?;
+    if !is_there && !has_room_for(&directory, release, fixture)? {
+        return later(format!(
+            "There is not enough room on the disk for build {build}. OK Player tries again after its next start."
+        ));
+    }
+    let mut preparing = guard.lock().unwrap_or_else(PoisonError::into_inner);
+    let staging = stage_in(&directory)?;
+    if let Stage::Preparing(path) = &mut *preparing {
+        *path = Some(staging.path().to_owned());
+    }
+    drop(preparing);
+    if !is_there {
+        let payload = feed.stage(release, staging.path())?;
+        make_runnable(&payload)?;
+        let new = package(&payload, release, staging.path())?;
+        // One that nobody installed is of no use any more.
+        remove_waiting(&waiting)?;
+        fs::DirBuilder::new().mode(0o700).create(&waiting)?;
+        File::create_new(waiting.join(CLAIM))?;
+        fs::rename(new, &place)?;
+        File::open(&waiting)?.sync_all()?;
+    }
+    if known != Verdict::Passed {
+        let image = place.join(&release.filename);
+        let now = match starts(&image, release, staging.path(), fixture)? {
+            Some(true) => Verdict::Passed,
+            Some(false) => Verdict::Refused,
+            None => known.once_more_in_vain(),
+        };
+        now.write(&directory, &release.sha256)?;
+        match now {
+            Verdict::Passed => {}
+            Verdict::Refused => {
                 remove_waiting(&waiting)?;
+                return later(format!(
+                    "Build {build} does not start on this computer, so it is not installed. You keep the build you have."
+                ));
             }
-            if now != Tried::Passed {
-                return tried_in_vain(&now, release);
+            _ => {
+                return later(format!(
+                    "Build {build} could not be tried on this computer. OK Player tries it again after its next start."
+                ));
             }
         }
     }
@@ -198,69 +215,72 @@ pub fn keep(
     Ok(())
 }
 
+/// The player asks no more for this build until it is opened again.
+fn later(why: String) -> Result<()> {
+    say("later");
+    Err(why.into())
+}
+
 fn remove_waiting(waiting: &Path) -> Result<()> {
-    if waiting.symlink_metadata().is_ok() {
-        require_owned_directory(waiting)?;
-        fs::remove_dir_all(waiting)?;
+    remove_ours(waiting, CLAIM, |entry| {
+        is_our_build(&entry.path()).is_some()
+    })
+}
+
+/// Discard `folder`, when it has the mark of an updater and nothing in it but that and `ours`.
+fn remove_ours(folder: &Path, mark: &str, ours: impl Fn(&fs::DirEntry) -> bool) -> Result<()> {
+    if folder.symlink_metadata().is_err() {
+        return Ok(());
     }
+    require_owned_directory(folder)?;
+    let mut is_marked = false;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_name() == mark {
+            is_marked = true;
+        } else if !ours(&entry) {
+            return Err(
+                format!("{} has a file that is not of an updater.", folder.display()).into(),
+            );
+        }
+    }
+    if !is_marked {
+        return Err(format!("{} was not made by an updater.", folder.display()).into());
+    }
+    let directory = folder.parent().ok_or("A folder without a place.")?;
+    discard(directory, folder)
+}
+
+/// It is gone in one step. Removing it takes longer, and what that leaves when it is cut off can still be
+/// told from the folders of others.
+fn discard(directory: &Path, folder: &Path) -> Result<()> {
+    let stage = stage_in(directory)?;
+    fs::rename(folder, stage.path().join(GONE))?;
     Ok(())
 }
 
-/// The player asks no more for this build until it is opened again.
-fn tried_in_vain(tried: &Tried, release: &Release) -> Result<()> {
-    say("later");
-    let build = &release.build;
-    Err(match tried {
-        Tried::Refused => format!(
-            "Build {build} does not start on this computer, so it is not installed. You keep the build you have."
-        ),
-        _ => format!(
-            "Build {build} could not be tried on this computer. OK Player tries it again after its next start."
-        ),
-    }
-    .into())
+/// A folder to work in, which is removed with this. The mark is there from the first moment, so what is
+/// left when this is ended can be told by the next updater.
+fn stage_in(directory: &Path) -> Result<Workplace> {
+    let folder = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(directory)?;
+    let claim = claim(folder.path())?;
+    Ok(Workplace {
+        folder,
+        _claim: claim,
+    })
 }
 
-/// What is known of the start of one downloaded build here.
-#[derive(Clone, Copy, PartialEq)]
-enum Tried {
-    /// So often it could not be found out.
-    InVain(u8),
-    Passed,
-    /// It fell, or it is another build than it should be. Or nobody could find out three times.
-    Refused,
+struct Workplace {
+    folder: tempfile::TempDir,
+    _claim: File,
 }
 
-impl Tried {
-    const MOST: u8 = 3;
-
-    fn read(directory: &Path, sha256: &str) -> Self {
-        let note = fs::read_to_string(directory.join(CHECKED)).unwrap_or_default();
-        let known = note.strip_prefix(sha256).map_or("", str::trim);
-        match known {
-            "passed" => Self::Passed,
-            "refused" => Self::Refused,
-            count => Self::InVain(count.parse().unwrap_or(0)),
-        }
-    }
-
-    fn once_more(self) -> Self {
-        match self {
-            Self::InVain(count) if count + 1 < Self::MOST => Self::InVain(count + 1),
-            _ => Self::Refused,
-        }
-    }
-
-    fn write(self, directory: &Path, sha256: &str, stage: &Path) -> Result<()> {
-        let known = match self {
-            Self::InVain(count) => count.to_string(),
-            Self::Passed => "passed".to_owned(),
-            Self::Refused => "refused".to_owned(),
-        };
-        let note = stage.join(CHECKED);
-        fs::write(&note, format!("{sha256}\n{known}\n"))?;
-        fs::rename(note, directory.join(CHECKED))?;
-        Ok(())
+impl Workplace {
+    fn path(&self) -> &Path {
+        self.folder.path()
     }
 }
 
@@ -268,9 +288,9 @@ impl Tried {
 /// libmpv opens, and it says which build it is. None when that cannot be told: the computer may be
 /// busy or its disk full, or somebody has ended it.
 fn starts(image: &Path, release: &Release, stage: &Path, fixture: bool) -> Result<Option<bool>> {
-    let profile = stage.join("first-start");
+    let profile = stage.join(PROFILE);
     fs::DirBuilder::new().mode(0o700).create(&profile)?;
-    let said = stage.join("first-start.out");
+    let said = stage.join(SAID);
     let mut command = Command::new(image);
     command
         .arg("--self-check")
@@ -340,11 +360,11 @@ fn starts(image: &Path, release: &Release, stage: &Path, fixture: bool) -> Resul
     })
 }
 
-/// Someone installed `release` here already, and the next start is an older one all the same: the owner
-/// or a failed start has gone back.
-fn went_back(directory: &Path, release: &Release) -> bool {
+/// `release` was the next start here before, and now it is an older one: the owner has gone back. The folder
+/// tells it of a build that an earlier updater has installed.
+fn went_back(directory: &Path, release: &Release, known: Verdict) -> bool {
     let place = directory.join("builds").join(release.build.to_string());
-    place.symlink_metadata().is_ok()
+    known == Verdict::Opened || place.symlink_metadata().is_ok()
 }
 
 fn free_space(path: &Path) -> Result<u64> {
@@ -389,23 +409,48 @@ pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
     for entry in fs::read_dir(&directory)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|name| name.to_str());
-        if !name.is_some_and(|name| name.starts_with(STAGE_PREFIX))
-            || require_owned_directory(&path).is_err()
-        {
+        if !name.is_some_and(|name| name.starts_with(STAGE_PREFIX)) {
             continue;
         }
         let claim = path.join(CLAIM);
-        let is_free = if claim.symlink_metadata().is_ok() {
-            lock_file(&claim).is_ok_and(|claim| try_lock(&claim))
-        } else {
-            // Of an updater that made no claim, or it is about to.
+        if claim.symlink_metadata().is_err() {
+            // Ended before it had its mark. This removes nothing but an empty folder, and none that
+            // somebody is just making.
             let age = path.metadata()?.modified()?.elapsed().unwrap_or_default();
-            age > Duration::from_secs(24 * 60 * 60)
-        };
-        if is_free {
-            let _ = fs::remove_dir_all(&path);
+            if age > Duration::from_secs(24 * 60 * 60) {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if lock_file(&claim).is_ok_and(|claim| try_lock(&claim))
+            && let Err(error) = remove_stage_of_another(&path)
+        {
+            eprintln!("Could not remove what an update left: {error}");
         }
     }
+    Ok(())
+}
+
+fn remove_stage_of_another(stage: &Path) -> Result<()> {
+    require_owned_directory(stage)?;
+    let mut entries = fs::read_dir(stage)?.collect::<io::Result<Vec<_>>>()?;
+    entries.retain(|entry| entry.file_name() != CLAIM);
+    let is_ours = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        [PROFILE, SAID, BUILD, LINK, GONE, "started", "first-start"].contains(&name)
+            || name.starts_with("OK-Player-") && name.ends_with(".AppImage")
+    };
+    if !entries.iter().all(is_ours) {
+        return Err(format!("{} has a file that is not of an updater.", stage.display()).into());
+    }
+    // The mark goes last.
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(stage)?;
     Ok(())
 }
 
@@ -500,15 +545,15 @@ pub struct Switch<'a> {
     pub fixture: bool,
 }
 
-/// The player closes: when it has ended and no other one is open, the next start is the build that
-/// waits. Nothing is opened, and the build before stays where it is. `published` asks the channel.
+/// The player closes: when it has ended and no other one is open, the build that waits is the candidate for
+/// the next start. The link does not move before the candidate has opened. `published` asks the channel.
 pub fn switch(
     asked: &Switch,
     player: &OwnedFd,
     published: impl FnOnce() -> Result<Option<Release>>,
 ) -> Result<()> {
     let directory = managed_directory(asked.target, asked.fixture)?;
-    let has_started = || Tried::read(&directory, asked.expected) == Tried::Passed;
+    let has_started = || Verdict::read(&directory, asked.expected) == Verdict::Passed;
     const NOT_YET: &str = "The downloaded build has not started here yet.";
     if !has_started() {
         return Err(NOT_YET.into());
@@ -532,46 +577,47 @@ pub fn switch(
     if fs::read_link(directory.join(MANAGED_IMAGE))? != link_of(asked.running) {
         return Err("Another build was chosen for the next start.".into());
     }
-    if !is_wanted(&directory, asked.channel, &release) {
+    if !is_wanted(&directory, asked.channel, number_of(&release)?) {
         return Ok(());
     }
     if !has_started() {
         return Err(NOT_YET.into());
     }
-    if went_back(&directory, &release) {
+    if Candidate::waits(&directory, &release.sha256) {
+        return Ok(()); // a player that closed at the same time has left it
+    }
+    if went_back(&directory, &release, Verdict::Passed) {
         return Err("This build was installed before, and somebody went back.".into());
     }
     let number = release.build.to_string();
-    let waiting = directory.join(WAITING).join(&number);
-    let builds = directory.join("builds");
-    require_owned_directory(&builds)?;
-    if !is_whole(&waiting, &release)? {
+    if !is_whole(&directory.join(WAITING).join(&number), &release)? {
         return Err("The downloaded build is not the published one.".into());
     }
-    let stage = tempfile::Builder::new()
-        .prefix(STAGE_PREFIX)
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(&directory)?;
-    let note = FirstStart {
+    // A newer one takes its place, and does not stand beside it.
+    candidate::drop_candidate(&directory)?;
+    let stage = stage_in(&directory)?;
+    let candidate = Candidate {
         build: number_of(&release)?,
         source: release.source.clone(),
         sha256: release.sha256.clone(),
+        size: release.size,
+        channel: asked.channel.name().to_owned(),
         previous: asked.running.to_owned(),
-        limit_ms: test_limit("OKP_TEST_FIRST_WINDOW_MS", asked.fixture),
+        fixture: asked
+            .fixture
+            .then(|| env::var("OKP_TEST_FIRST_WINDOW_MS").ok()?.parse().ok())
+            .flatten(),
     };
-    note.leave(&directory, stage.path())?;
-    fs::rename(&waiting, builds.join(&number))?;
-    File::open(&builds)?.sync_all()?;
-    point_at(&link_of(&number), &directory, stage.path())?;
-    File::open(&directory)?.sync_all()?;
-    remove_old_builds(&builds, note.build, asked.running.parse()?);
+    candidate.leave(&directory, stage.path())?;
+    remove_old_builds(&directory, candidate.build, asked.running.parse()?);
     Ok(())
 }
 
 /// Keep the new build, the one before, and the last one between them that somebody went back from.
 /// Nobody runs any of the others: this has the lock of every open player.
-fn remove_old_builds(builds: &Path, new: u64, before: u64) {
-    let ours: Vec<u64> = fs::read_dir(builds)
+fn remove_old_builds(directory: &Path, new: u64, before: u64) {
+    let builds = directory.join("builds");
+    let ours: Vec<u64> = fs::read_dir(&builds)
         .into_iter()
         .flatten()
         .filter_map(|entry| is_our_build(&entry.ok()?.path()))
@@ -583,7 +629,7 @@ fn remove_old_builds(builds: &Path, new: u64, before: u64) {
     let left = left.max();
     for build in ours {
         if build != new && build != before && Some(build) != left {
-            let _ = fs::remove_dir_all(builds.join(build.to_string()));
+            let _ = discard(directory, &builds.join(build.to_string()));
         }
     }
 }
@@ -607,133 +653,9 @@ fn is_our_build(folder: &Path) -> Option<u64> {
     (known["build"] == build && nothing_else).then_some(build)
 }
 
-fn test_limit(name: &str, fixture: bool) -> Option<u64> {
-    env::var(name).ok().filter(|_| fixture)?.parse().ok()
-}
-
-/// What the launcher needs for the first start of a build that went in at a close.
-#[derive(serde::Deserialize, serde::Serialize)]
-struct FirstStart {
-    build: u64,
-    source: String,
-    sha256: String,
-    previous: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit_ms: Option<u64>,
-}
-
-impl FirstStart {
-    /// With a copy of this updater, which is of the build before: that one is known to work here.
-    fn leave(&self, directory: &Path, stage: &Path) -> Result<()> {
-        let folder = stage.join(FIRST_START_FOLDER);
-        fs::DirBuilder::new().mode(0o700).create(&folder)?;
-        let updater = folder.join("okp-updater");
-        fs::copy("/proc/self/exe", &updater)?;
-        fs::set_permissions(&updater, fs::Permissions::from_mode(0o700))?;
-        File::open(&updater)?.sync_all()?;
-        let mut note = File::create_new(folder.join(NOTE))?;
-        serde_json::to_writer(&mut note, self)?;
-        note.sync_all()?;
-        File::open(&folder)?.sync_all()?;
-        let place = directory.join(FIRST_START_FOLDER);
-        if place.symlink_metadata().is_ok() {
-            require_owned_directory(&place)?;
-            fs::remove_dir_all(&place)?;
-        }
-        fs::rename(folder, place)?;
-        Ok(())
-    }
-}
-
-/// The launcher starts a build that went in at a close for the first time. When it does not open a
-/// window, the build before is the next start again, and opens at once with a line that says so.
-/// Returns the exit status of the player.
-pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
-    let directory = root.canonicalize()?;
-    require_owned_directory(&directory)?;
-    let folder = directory.join(FIRST_START_FOLDER);
-    let start = || {
-        let mut command = Command::new("/usr/bin/flock");
-        command
-            .arg("--shared")
-            .arg(directory.join(".appimage.lock"))
-            .arg(directory.join(MANAGED_IMAGE))
-            .args(args);
-        command
-    };
-    // A second click while the first start is under way opens the player as always.
-    let claim = lock_file(&folder.join(CLAIM)).ok().filter(try_lock);
-    let note = fs::read(folder.join(NOTE)).ok();
-    let note = note.and_then(|note| serde_json::from_slice::<FirstStart>(&note).ok());
-    let (Some(_claim), Some(note)) = (claim, note) else {
-        return Err(start().exec().into());
-    };
-    let new = link_of(&note.build.to_string());
-    if fs::read_link(directory.join(MANAGED_IMAGE))? != new {
-        let _ = fs::remove_dir_all(&folder); // the owner has chosen another one since
-        return Err(start().exec().into());
-    }
-    let has_display = ["WAYLAND_DISPLAY", "DISPLAY"]
-        .iter()
-        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()));
-    if !has_display {
-        return Err(start().exec().into()); // no build could open a window here
-    }
-    let receipt = folder.join("started");
-    let _ = fs::remove_file(&receipt);
-    let mut child = start()
-        .process_group(0)
-        .env("OKP_UPDATE_RESTART_RECEIPT", &receipt)
-        .spawn()?;
-    let expected = format!("{}\n{}\n", note.build, note.source);
-    let limit = note.limit_ms.map_or(FIRST_WINDOW, Duration::from_millis);
-    let deadline = Instant::now() + limit;
-    let problem = loop {
-        if fs::read_to_string(&receipt).is_ok_and(|value| value == expected) {
-            let _ = Tried::Passed.write(&directory, &note.sha256, &folder);
-            let _ = fs::remove_dir_all(&folder);
-            return Ok(exit_code(child.wait()?));
-        }
-        if let Some(status) = child.try_wait()? {
-            let code = exit_code(status);
-            // It gave its work to an open player, or somebody has ended it: that says nothing of it.
-            if matches!(code, 0 | 129 | 130 | 137 | 143) {
-                return Ok(code);
-            }
-            break "ended before its first window";
-        }
-        if Instant::now() >= deadline {
-            end_check(&mut Some(child.id()));
-            break "did not open a window";
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let _ = Tried::Refused.write(&directory, &note.sha256, &folder);
-    let previous = link_of(&note.previous);
-    image_identity(&directory.join(&previous))?;
-    {
-        let _lock = install_lock(&directory.join(".appimage.lock"))?;
-        if fs::read_link(directory.join(MANAGED_IMAGE))? == new {
-            point_at(&previous, &directory, &folder)?;
-            File::open(&directory)?.sync_all()?;
-        }
-    }
-    let _ = fs::remove_dir_all(&folder);
-    let said = format!(
-        "Build {} {problem}, so you have build {} again. It is not installed by itself any more.",
-        note.build, note.previous
-    );
-    Err(start().env("OKP_UPDATE_RESTART_ERROR", said).exec().into())
-}
-
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    let ended = status.signal().map(|signal| 128 + signal);
-    status.code().or(ended).unwrap_or(1)
-}
-
-/// Whether the viewer still wants `release` at the close. The files are those of the page in Settings,
-/// which another player may have changed since.
-fn is_wanted(directory: &Path, channel: Channel, release: &Release) -> bool {
+/// Whether the viewer still wants `build` by itself. The files are those of the page in Settings, which
+/// another player may have changed since.
+fn is_wanted(directory: &Path, channel: Channel, build: u64) -> bool {
     let chosen = |name: &str| {
         let text = fs::read_to_string(directory.join(name)).ok()?;
         Some(text.trim().to_owned())
@@ -741,12 +663,12 @@ fn is_wanted(directory: &Path, channel: Channel, release: &Release) -> bool {
     let is = |name: &str, value: &str| chosen(name).is_none_or(|chosen| chosen == value);
     is("update-mode", Mode::Background.name())
         && is("update-channel", channel.name())
-        && chosen(&format!("skipped-{}", channel.name())) != Some(release.build.to_string())
+        && chosen(&format!("skipped-{}", channel.name())) != Some(build.to_string())
 }
 
 /// A folder in `stage` with the verified `payload` and what is known of it.
 fn package(payload: &Path, release: &Release, stage: &Path) -> Result<PathBuf> {
-    let directory = stage.join("build");
+    let directory = stage.join(BUILD);
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
     fs::rename(payload, directory.join(&release.filename))?;
     let mut provenance = File::create_new(directory.join("release.json"))?;
@@ -767,7 +689,7 @@ fn make_runnable(payload: &Path) -> Result<()> {
 }
 
 fn point_at(relative: &Path, directory: &Path, stage: &Path) -> Result<()> {
-    let link = stage.join("current");
+    let link = stage.join(LINK);
     symlink(relative, &link)?;
     fs::rename(link, directory.join(MANAGED_IMAGE))?;
     Ok(())
@@ -826,42 +748,37 @@ impl Installation {
             File::open(builds)?.sync_all()?;
         }
         let relative = image.strip_prefix(&self.directory)?;
-        let next_inode = image_identity(&image)?;
         let previous_image = self.directory.join(&self.previous);
         if fs::read_link(&self.target)? != self.previous
             || image_identity(&previous_image)? != self.inode
         {
             return Err("The managed AppImage changed during the update.".into());
         }
-        // Whatever ends this from here on, the build has not started until it says so.
-        Tried::InVain(0).write(&self.directory, &release.sha256, stage)?;
-        self.set_current(relative, stage)?;
-        let synchronized = File::open(&self.directory).and_then(|directory| directory.sync_all());
+        // One that waited for a close is not asked for any more.
+        candidate::drop_candidate_but(&self.directory, &release.sha256)?;
         drop(lock);
 
+        // The link moves only to a build that has opened, so there is nothing to undo.
         let receipt = stage.join("started");
-        let entered = synchronized
-            .map_err(Into::into)
-            .and_then(|()| self.launch(&image, Some(&receipt), None))
+        let opened = self
+            .launch(&image, Some(&receipt), None)
             .and_then(|child| await_startup(child, &receipt, release));
-        if let Err(error) = entered {
-            // The close of a player does not bring it back.
-            Tried::Refused.write(&self.directory, &release.sha256, stage)?;
-            let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
-            if fs::read_link(&self.target)? == relative
-                && image_identity(&image)? == next_inode
-                && image_identity(&previous_image)? == self.inode
-            {
-                self.set_current(&self.previous, stage)?;
-                File::open(&self.directory)?.sync_all()?;
-            }
+        if let Err(error) = opened {
+            let _ = Verdict::Refused.write(&self.directory, &release.sha256);
             return Err(error);
         }
-        Tried::Passed.write(&self.directory, &release.sha256, stage)
-    }
-
-    fn set_current(&self, relative: &Path, stage: &Path) -> Result<()> {
-        point_at(relative, &self.directory, stage)
+        let linked = if fs::read_link(&self.target)? == self.previous {
+            point_at(relative, &self.directory, stage)
+                .and_then(|()| Ok(File::open(&self.directory)?.sync_all()?))
+        } else {
+            Err("Another build was chosen for the next start.".into())
+        };
+        // The new one is open, so the one before is not opened again beside it.
+        if let Err(error) = linked {
+            eprintln!("Could not make the new build the next start: {error}");
+        }
+        let _ = Verdict::Opened.write(&self.directory, &release.sha256);
+        Ok(())
     }
 
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {

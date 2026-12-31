@@ -25,7 +25,9 @@ pub struct AppImageUpdateLifecycle {
     failed_start: Option<(String, String)>,
     /// The digest of a build whose download failed, and how often.
     failed_downloads: Option<(String, u8)>,
-    /// The launcher watches the first start of a build that goes in at a close.
+    /// The digest of a build that has gone in, and that the next start through the launcher tries.
+    candidate: Option<String>,
+    /// The launcher tries a build that went in at a close.
     watched: bool,
 }
 
@@ -65,11 +67,12 @@ impl AppImageUpdateLifecycle {
             waiting: None,
             failed_start: None,
             failed_downloads: None,
+            candidate: None,
             watched: true,
         }
     }
 
-    /// Without a launcher that would notice a build which does not open, none goes in by itself.
+    /// Without a launcher that tries a new build, none goes in by itself.
     pub fn set_watched(&mut self, watched: bool) {
         self.watched = watched;
     }
@@ -186,6 +189,7 @@ impl AppImageUpdateLifecycle {
             || self.waiting.is_some()
             || self.start_problem().is_some()
             || self.gave_up()
+            || self.is_candidate()
             || self.mode != Mode::Background
         {
             return None;
@@ -203,6 +207,19 @@ impl AppImageUpdateLifecycle {
             let offer = self.offer.as_ref();
             self.failed_start = offer.map(|release| (release.sha256.clone(), problem));
         }
+    }
+
+    /// The build went in before, and this player was opened past the launcher.
+    pub fn finish_candidate(&mut self) {
+        if self.work == Some(AppImageWork::Download) {
+            self.work = None;
+            self.candidate = self.offer.as_ref().map(|release| release.sha256.clone());
+        }
+    }
+
+    fn is_candidate(&self) -> bool {
+        let offer = self.offer.as_ref();
+        self.candidate.is_some() && self.candidate.as_ref() == offer.map(|it| &it.sha256)
     }
 
     /// What there is to say of the start of the build that is offered.
@@ -285,6 +302,10 @@ impl AppImageUpdateLifecycle {
             (_, _, Some(_)) if self.start_problem().is_some() => {
                 self.start_problem().cloned().unwrap_or_default()
             }
+            (_, _, Some(offer)) if self.is_candidate() => format!(
+                "Build {} is ready. It opens when you next start OK Player from its launcher.",
+                offer.build
+            ),
             (_, _, Some(offer)) if self.waits_for_close().is_some() => format!(
                 "Build {} is ready. It is installed when you close OK Player.",
                 offer.build
@@ -381,6 +402,20 @@ mod tests {
         assert_eq!(updates.start_download(), None);
         check(&mut updates, Some(186));
         assert!(updates.start_download().is_some(), "another build");
+    }
+
+    #[test]
+    fn a_build_that_waits_for_the_launcher_is_not_asked_for_again() {
+        let (mut updates, _) = found(Mode::Background, 185);
+        assert!(updates.start_download().is_some());
+        updates.finish_candidate();
+        check(&mut updates, Some(185));
+        assert_eq!(updates.start_download(), None);
+        assert_eq!(updates.at_close(), None);
+        let status = updates.view().status;
+        assert!(status.contains("from its launcher"), "{status}");
+        check(&mut updates, Some(186));
+        assert!(updates.start_download().is_some());
     }
 
     #[test]

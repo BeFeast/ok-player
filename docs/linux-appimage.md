@@ -18,31 +18,50 @@ with a five-minute throttle. **New builds** says what follows:
 
 - **In the background** (the default) downloads and verifies the build and starts it once with
   `--self-check`: no window, an empty profile, at most a minute. Its libraries have to load, libmpv has
-  to open, and it has to name its build and source. One that falls or names another build is not
-  installed, **Settings → Updates** says so, and it is not downloaded again. One that does not answer
-  in time, is ended by somebody or finds the disk full is tried again after the next start of the
-  player, without a download, and is refused after the third time. `update-check` has the digest and
-  the result. Closing the player ends the check, and that does not count.
-  One that passes waits in `waiting/<number>/` beside the installed ones, and the title bar says
-  **Close to update**. When the last open player closes, a helper asks the signed channel once more,
-  reads the choices in Settings again, checks the file, moves the build to `builds/<number>/` and
-  advances the current link. It leaves a link alone that no longer names the build of that player.
-  A build that was taken back after **Install & Relaunch** is refused too. The next start is the new
-  build, and the launcher watches it: when it ends or shows no window within a minute, the link goes
-  back, the build before opens with a line that says so, and the new one is refused. The launcher of an
-  earlier install is brought up to date when the player starts; with one that you wrote yourself nothing
-  goes in by itself. `builds/` keeps the new build, the one before and the last one that was taken back. Nothing is installed while another player is open,
-  when the channel cannot be reached or no longer names this build, or when the player ends by a
-  signal.
+  to open, and it has to name its build and source. One that passes waits in `waiting/<number>/`, and the
+  title bar says **Close to update**. One that falls or names another build is refused. One that does not
+  answer in time, is ended by somebody or finds the disk full is tried again after the next start of the
+  player, without a download, and is refused after the third time. Closing the player ends the check, and
+  that does not count.
 - **Ask first** only says that there is a build.
 - **Off** makes no automatic checks.
 
 The choice is in `update-mode`. A profile that had automatic checks switched off begins with **Off**.
 
-**Install & Relaunch** verifies and stages the package
-beside the managed AppImage. It waits for the player to exit, advances the current
-link, then checks that the expected build reports startup. An unconfirmed startup
-restores and reopens the previous build.
+### How a new build goes in
+
+The link `OK-Player.AppImage` names a build that has opened a window on this computer. It moves to a new
+one only when that has done the same, so whatever ends an update, at whatever step, the next start opens a
+player.
+
+1. **At the close.** When the last open player has gone, a helper asks the signed channel once more, reads
+   the choices in Settings, the link and the bytes again, and moves the build to `builds/<number>/`. It is
+   the candidate now: `first-start/` has a note with its SHA-256, and a copy of the updater of the build
+   that is installed. Nothing goes in while another player is open, when the channel does not answer or
+   names another build, when the link no longer names the build of the player that closed, or when the
+   player ends by a signal.
+2. **At the next start** the launcher hands the files to that updater. It checks the bytes and starts the
+   candidate from its folder. With the first frame of its window the link moves to it. A window that is
+   minimized paints none, and there it is enough that the player still answers after five seconds.
+3. **When it does not open** within a minute, or ends before, the build before opens with the same files
+   and a line that says why, and the candidate is refused.
+
+A second click waits for what comes of the first one, and its file opens in the player that is left. A start
+does not count when no display answers, when somebody ends it, or when a player is open already. One that
+nobody saw the end of is tried once more and then refused. A newer build takes the place of the candidate, and
+one that the channel withdraws goes with the next check. A player that is opened past the launcher is the
+build before; Settings says that the new one opens with the next start from the launcher.
+
+The launcher is a file of its own. The ones that shipped before are brought up to date when the player
+starts. With one that you wrote yourself nothing goes in by itself.
+
+`update-verdicts` has what is known of each build here, by its SHA-256. `builds/` keeps the installed build,
+the candidate and the last one between them that was left. Folders are removed only when they have the mark of
+an updater and nothing of somebody else in them.
+
+**Install & Relaunch** verifies and stages the package beside the managed AppImage and waits for the player
+to exit. The new build is opened from its folder, and the link moves when it has opened. Otherwise the build
+before is opened again.
 
 For a manual update with the player closed, run `ok-player --update beta` or
 `ok-player --update stable`. Both routes share the install lock and verify the
