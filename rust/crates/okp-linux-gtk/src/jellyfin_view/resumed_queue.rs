@@ -105,9 +105,8 @@ impl LibrarySurface {
 
     /// A title whose address came during a private session did not load then.
     fn open_answered(&self, stream: Option<String>) {
-        let failed = self.state.borrow().media_load_state == network_media::MediaLoadState::Failed;
-        if let Some(stream) = stream.filter(|_| failed) {
-            queue_resume::retry(&self.state, &stream);
+        if let Some(stream) = stream {
+            queue_resume::open_answered(&self.state, &stream);
         }
     }
 

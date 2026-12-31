@@ -103,12 +103,18 @@ pub(crate) fn would_start_what_waits(state: &Rc<RefCell<PlayerState>>) -> bool {
 
 /// The viewer pauses, or ends a pause, and the pause is theirs from now on.
 pub(crate) fn switch_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let starts = would_start_what_waits(state);
     {
         let mut state = state.borrow_mut();
         state.play_taken_back = None;
         state.history.release_hold();
     }
-    with_mpv(state, Mpv::cycle_pause)
+    let sent = with_mpv(state, Mpv::cycle_pause);
+    if sent {
+        let mut state = state.borrow_mut();
+        state.played_while_loading = starts.then_some(state.source_generation);
+    }
+    sent
 }
 
 /// What waited for Play before a click that was the first of two, until the engine has surely told
