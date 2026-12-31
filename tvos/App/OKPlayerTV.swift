@@ -15,6 +15,7 @@ struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var confirmingSignOut = false
     @State private var libraries = false
+    @FocusState private var libraryButtonFocused: Bool
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -34,7 +35,7 @@ struct OKPlayerTV: App {
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 34) {
-                header.zIndex(1)
+                header.focusSection().zIndex(1)
                 if let warning = session.warning {
                     Text(warning).font(.caption).foregroundStyle(Color(.warning)).zIndex(1)
                 }
@@ -50,7 +51,9 @@ struct OKPlayerTV: App {
                         }
                         Spacer()
                     } else {
-                        TVHome(session: session, connection: connection, libraries: $libraries)
+                        TVHome(session: session, connection: connection, libraries: $libraries) {
+                            libraryButtonFocused = true
+                        }
                             .id(session.policies)
                     }
                 } else {
@@ -114,7 +117,8 @@ struct OKPlayerTV: App {
                 .accessibilityHidden(true)
             Text("OK Player").font(.headline)
             if !showingRemote, session.user != nil {
-                Button(libraries ? "Home" : "Libraries") { libraries.toggle() }.systemLabel()
+                Button(libraries ? "Home" : "Libraries") { libraries.toggle() }
+                    .systemLabel().focused($libraryButtonFocused)
             }
             Spacer()
             // The page has its own way out, and its switch must get the focus.

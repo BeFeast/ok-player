@@ -5,6 +5,7 @@ struct TVHome: View {
     let session: TVSession
     let connection: TVConnection
     @Binding var libraries: Bool
+    let focusLibraries: () -> Void
     @State private var artwork: TVArtwork
     @State private var continuing: [TVCard] = []
     @State private var recent: [TVCard] = []
@@ -19,7 +20,8 @@ struct TVHome: View {
     @Namespace private var homeScope
     @Environment(\.resetFocus) private var resetFocus
 
-    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>) {
+    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>, focusLibraries: @escaping () -> Void) {
+        self.focusLibraries = focusLibraries
         self.session = session
         self.connection = connection
         _libraries = libraries
@@ -75,6 +77,14 @@ struct TVHome: View {
                             .font(.headline)
                     }
                     .systemLabel()
+                    .onMoveCommand { direction in
+                        // The library button is diagonally above Play, outside its focus beam.
+                        switch direction {
+                        case .up: focusLibraries()
+                        case .down: focus = problem == nil ? origin : "retry"
+                        default: break
+                        }
+                    }
                     .onPlayPauseCommand { play(card, resume: card.resume) }
                 }
                 .padding(.top, 24)
@@ -83,7 +93,7 @@ struct TVHome: View {
             if let problem {
                 HStack {
                     Text(problem).font(.callout)
-                    Button("Try Again") { revision += 1 }.systemLabel()
+                    Button("Try Again") { revision += 1 }.systemLabel().focused($focus, equals: "retry")
                 }
             }
             if continuing.isEmpty && recent.isEmpty {
