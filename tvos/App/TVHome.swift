@@ -92,15 +92,31 @@ struct TVHome: View {
                 .padding(.top, 24)
                 .frame(maxWidth: .infinity, minHeight: 270, alignment: .leading)
             }
-            if let problem {
-                HStack {
+            if loading && continuing.isEmpty && recent.isEmpty {
+                HStack(spacing: 24) {
+                    ProgressView()
+                    Text(session.awaitingFolderIndex ? "Checking libraries…" : "Loading Home…")
+                }.frame(maxWidth: .infinity)
+            } else if let problem {
+                VStack(alignment: .leading, spacing: 30) {
                     Text(problem).font(.callout)
-                    Button("Try Again") { revision += 1 }.systemLabel().focused($focus, equals: "retry")
+                    HStack(spacing: 32) {
+                        Button("Try Again") {
+                            if continuing.isEmpty && recent.isEmpty {
+                                Task { await session.refresh() }
+                            } else { revision += 1 }
+                        }
+                        .systemLabel().focused($focus, equals: "retry")
+                        .onAppear {
+                            if !libraries && continuing.isEmpty && recent.isEmpty && mayFocusFirstCard() {
+                                focus = "retry"
+                            }
+                        }
+                        Button("Browse Libraries") { libraries = true }.systemLabel()
+                    }
                 }
-            }
-            if continuing.isEmpty && recent.isEmpty {
-                if loading { ProgressView().frame(maxWidth: .infinity) }
-                else { Button("Browse Libraries") { libraries = true }.systemLabel() }
+            } else if continuing.isEmpty && recent.isEmpty {
+                Button("Browse Libraries") { libraries = true }.systemLabel()
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -275,6 +291,9 @@ struct TVHome: View {
             let shown = Set(continuing.map(\.id))
             recent = latest.cards.filter { !shown.contains($0.id) }
         } else { problem = "Could not load Recently Added." }
+        if continuing.isEmpty && recent.isEmpty && (session.awaitingFolderIndex || problem != nil) {
+            problem = "Could not check your libraries. Try again."
+        }
         loading = false
         if problem != nil { await session.checkSignIn() }
         guard !Task.isCancelled else { return }

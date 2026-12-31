@@ -94,6 +94,7 @@ final class TVSession {
     private(set) var libraries: [TVItem] = []
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
+    private(set) var awaitingFolderIndex = false
     private(set) var hasMissingItems = false
     private(set) var nextOffset: Int?
     /// The row that the focus belongs on after a load, unless the viewer has moved it meanwhile.
@@ -395,12 +396,17 @@ final class TVSession {
             // During the first scan the core has no answer. After a failure it verifies
             // each offered item instead, keeping unverified titles out of every list.
             let deadline = ContinuousClock.now + .seconds(15)
+            awaitingFolderIndex = true
             status = "Checking libraries…"
             while current == epoch {
                 let reply = await send(["action": "folders"])
                 guard current == epoch else { return }
                 if reply.error != nil { _ = accept(reply, current); return }
-                if reply.folders == "later" || (reply.folders == "ready" && (reply.hiddenSet ?? 0) > 0) { break }
+                if reply.folders == "later" { break }
+                if reply.folders == "ready", (reply.hiddenSet ?? 0) > 0 {
+                    awaitingFolderIndex = false
+                    break
+                }
                 guard reply.folders == "loading", !Task.isCancelled, ContinuousClock.now < deadline else {
                     status = nil
                     error = "Could not check library folders. Try again shortly."

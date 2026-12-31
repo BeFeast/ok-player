@@ -41,6 +41,7 @@ final class SessionTests: XCTestCase {
             }
             await session.pair()
             XCTAssertEqual(polls, 2)
+            XCTAssertEqual(session.awaitingFolderIndex, state != "ready")
             XCTAssertEqual(session.libraries, state == "unknown" ? [] : [root])
             XCTAssertEqual(session.error == nil, state != "unknown")
         }
