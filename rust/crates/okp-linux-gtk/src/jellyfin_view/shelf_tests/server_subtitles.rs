@@ -174,7 +174,14 @@ fn a_film_that_loads_again_has_an_added_file_once() {
                 let files = files(&player);
                 files.len() == 1 && (Path::new(&files[0]) == file) != gone
             };
-            after_polls(&player, &format!("it is there once, gone: {gone}"), once);
+            let what = format!("it is there once, gone: {gone}");
+            after_polls(&player, &what, once);
+            // The store answers from another thread, maybe after the file itself is there.
+            let since = Instant::now();
+            after_polls(&player, "the store has answered", || {
+                since.elapsed() > Duration::from_secs(2)
+            });
+            assert!(once(), "{what}, also later");
         });
     }
 }
