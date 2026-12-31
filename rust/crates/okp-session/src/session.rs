@@ -9542,6 +9542,9 @@ impl State {
         open: PlannedOpen,
         new_queue: bool,
     ) -> DispatchResult {
+        if !new_queue && !open.is_automatic() && self.keeps_waiting(open.item()) {
+            return DispatchResult::NoOp {};
+        }
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
             // As it is loaded: a row can name a start time, which History does not know it by.

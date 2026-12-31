@@ -1622,6 +1622,9 @@ impl State {
         let Some(open) = index.and_then(|index| self.playlist.jump(index)) else {
             return DispatchResult::NoOp {};
         };
+        if self.keeps_waiting(open.item()) {
+            return DispatchResult::NoOp {};
+        }
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
         // A film of the library has its place in the library, not in the queue.
         let place = match open.item() {
@@ -1636,6 +1639,27 @@ impl State {
             let _ = engine.forward(&Command::SetPaused { paused: false }, 0);
         }
         result
+    }
+
+    /// Whether `row` cannot open yet, while the film in front waits for the same: the server has not
+    /// answered, or its account is not signed in. An open would fail for sure, and take the place and
+    /// the queue with it. The film opens when the rows get their addresses, which are asked for again.
+    pub(super) fn keeps_waiting(&mut self, row: &PlaylistItem) -> bool {
+        let without_address = |row: &PlaylistItem| {
+            row.url().is_some_and(|url| {
+                waits_for_account(url) && !okp_core::jellyfin::is_row_of_another_viewer(url)
+            })
+        };
+        let page = self.relaunch.page.as_ref();
+        let front_waits = page.is_some_and(|(page, _)| without_address(page));
+        if !front_waits && self.relaunch.waiting.is_none() || !without_address(row) {
+            return false;
+        }
+        self.relaunch.asks_again = true;
+        self.queue.push(Event::Notice {
+            text: "This Jellyfin title waits for its sign-in and server".to_owned(),
+        });
+        true
     }
 
     pub(super) fn page_place(&self) -> Option<f64> {
