@@ -303,6 +303,7 @@ extension VerifyRun {
                 [.paused, .playing].contains(self.snapshot.status) && self.snapshot.video != nil
         }
         try await wait("loopback Direct Play frame presented") { self.swaps > before }
+        try await waitForPicture("loopback Direct Play picture seen")
         _ = app.client?.dispatch(.setPaused(paused: true))
         try await wait("Direct Play paused in fullscreen") { self.snapshot.status == .paused }
         try await exitJellyfinFullscreen(window)

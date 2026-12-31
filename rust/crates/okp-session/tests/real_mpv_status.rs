@@ -8,7 +8,7 @@ use common::{engine_lock, headless_config, wait_for, write_media_fixture};
 use okp_session::Session;
 use okp_session::protocol::{
     Command, Event, FailureAction, FailureKind, MediaSource, Query, QueryResult, SourceKind,
-    StatusSurface,
+    Status, StatusSurface,
 };
 use okp_test_fixtures::unique_temp_dir;
 
@@ -116,4 +116,58 @@ fn a_volume_change_is_confirmed_with_a_notice() {
     assert_eq!(notices, vec!["Volume 40%".to_owned()]);
     drop(session);
     root.close().expect("fixture directory is removed");
+}
+
+/// Two seconds of grey, 64 by 36 pixels.
+fn write_video(path: &std::path::Path) {
+    let mut film = b"YUV4MPEG2 W64 H36 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..50 {
+        film.extend_from_slice(b"FRAME\n");
+        film.extend(std::iter::repeat_n(128_u8, 64 * 36 * 3 / 2));
+    }
+    std::fs::write(path, film).expect("the video fixture is written");
+}
+
+/// #1922: a shell shows the picture once the session says `presented`. The engine gets to its first frame
+/// also when the pause comes before that, so a film that is paused at once is not left without a picture.
+#[test]
+fn a_pause_before_the_first_frame_does_not_keep_the_picture_away() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-early-pause");
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    let pause = |paused| {
+        let _ = session.dispatch(&Command::SetPaused { paused });
+    };
+    // The first one opens with the pause on, and each other one takes the place of a film.
+    for round in 0..12 {
+        let film = root.path().join(format!("film-{round}.y4m"));
+        write_video(&film);
+        let film = film.to_string_lossy().into_owned();
+        if round > 0 {
+            pause(false);
+        }
+        open(&session, &film);
+        if round % 3 == 2 {
+            // As soon as the film has a size, which is before its first frame or just after it.
+            assert!(
+                wait_for(|| {
+                    let now = session.snapshot();
+                    now.video.is_some() && now.source.is_some_and(|it| it.location == film)
+                }),
+                "round {round}: the film never loaded"
+            );
+        }
+        pause(true);
+        assert!(
+            wait_for(|| {
+                let now = session.snapshot();
+                now.source.is_some_and(|it| it.location == film)
+                    && now.status == Status::Paused
+                    && now.video.is_some()
+                    && now.presented
+            }),
+            "round {round}: paused without a picture: {:?}",
+            session.snapshot()
+        );
+    }
 }
