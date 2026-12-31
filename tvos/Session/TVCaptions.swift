@@ -44,7 +44,11 @@ enum TVCaptionMenu {
 /// Decides, a few times in a second, what to tell the viewer and when to choose the track again.
 struct TVCaptionWatch {
     static let loading = "Loading subtitles…"
+    #if os(tvOS)
     static let failed = "The subtitles did not load. Turn them off and on again to retry."
+    #else
+    static let failed = "The subtitles did not load. Choose them again to retry."
+    #endif
 
     private var late = 0
     private var waits = false

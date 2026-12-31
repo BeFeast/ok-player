@@ -8,7 +8,7 @@ struct RootView: View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
             HomeView()
-                .modifier(TabChrome(namesPlayer: false))
+                .modifier(TabChrome(namesPlayer: model.homeFolders > 0))
                 .tabItem { Label("Home", systemImage: "house") }
                 .tag(AppModel.Tab.home)
             library(.movies).tabItem { Label("Movies", systemImage: "film") }.tag(AppModel.Tab.movies)
