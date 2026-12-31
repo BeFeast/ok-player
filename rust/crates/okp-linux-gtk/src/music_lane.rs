@@ -770,6 +770,13 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     // A film that did not open yet has a place, and the engine has nothing of it.
     let waits = current_history_source(state).filter(|_| crate::queue_resume::title_waits(state));
     let set_aside = waits.is_some();
+    let paused = match waits.as_ref() {
+        Some(row) if waits_for_account(row) || state.queue_resume.waits_for_play(row) => true,
+        Some(_) if state.history.awaiting_play() => {
+            !crate::queue_resume::restored_wants_play(state)
+        }
+        _ => playback.is_some_and(|playback| playback.paused),
+    };
     let position = match waits.or(looked_up) {
         Some(row) => state.queue_resume.place_of(&row),
         None if crate::queue_resume::plays_live_page(state) => None, // it means nothing later
@@ -786,14 +793,13 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     if set_aside {
         state.queue_resume.set_aside();
     }
-    let paused = set_aside || playback.is_some_and(|playback| playback.paused);
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();
     state.remote.source_parked(state.source_generation);
     crate::playlist_ops::look_at_waiting_choices(state);
     state.parked_opened_as = state.history.opened_as();
     state.parked_row_is_new = false;
-    state.parked_choices = std::mem::take(&mut state.choices);
+    crate::file_choices::park_choices(state);
     crate::file_choices::park_server_subtitles(state);
     // An open that was still being read gives way to what is chosen now. A queue that waits for it
     // would not come back at the next start. The folder of the film itself is read to its end.

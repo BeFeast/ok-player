@@ -87,10 +87,16 @@ final class UpNextController: NSObject {
         width.priority = NSLayoutConstraint.Priority(rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
         standardRoot = root
         standardBar = bar
+        // Let a stacked card shorten the queue down to its tabs and one row.
+        // Keep both preferences below windowSizeStayPut during live resize.
+        let bottom = panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10)
+        bottom.priority = .init(495)
+        let oneRow = panel.heightAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        oneRow.priority = .init(499)
         standardLayout = [
             panel.topAnchor.constraint(equalTo: strip?.bottomAnchor ?? root.safeAreaLayoutGuide.topAnchor, constant: 4),
             panel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+            bottom, oneRow,
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor),
             panel.widthAnchor.constraint(lessThanOrEqualToConstant: 352),
             panel.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, multiplier: 0.68),
@@ -161,43 +167,25 @@ final class UpNextController: NSObject {
         return queue
     }
 
-    /// The saved list and Up Next have separate lifetimes. Revoking a
-    /// Jellyfin profile invalidates its playback grants in both. Never edit
-    /// by a cached index, as a more recent open can be waiting to drain.
-    /// With `keepsFilm` a film that the core lets play on stays, alone of them.
-    func revokeJellyfinStreams(keepsFilm: Bool = false, onStop: () -> Void) -> PlaylistState? {
+    /// The library has another policy or another viewer. The session decides which of its rows stay,
+    /// and closes what may not play on. Never edit by a cached index here, as a more recent open can
+    /// be waiting to drain.
+    func libraryChanged(_ change: LibraryChange, onStop: () -> Void) -> PlaylistState? {
         let cached = panel.list.rows.contains { $0.source.isJellyfinStream }
         let live = currentPlaylist ?? PlaylistState()
-        let kept = live.currentIndex.flatMap { index in
-            keepsFilm && live.items.indices.contains(index) && live.items[index].source.outlivesPolicy ? live.items[index].source : nil
-        }
-        let indices = live.items.indices.filter {
-            live.items[$0].source.isJellyfinStream && (kept == nil || $0 != live.currentIndex)
-        }
-        guard cached || !indices.isEmpty else { return nil }
-        if let current = live.currentIndex, indices.contains(current) {
-            // A playing item cannot be removed. Stop its revoked reader.
+        guard cached || live.items.contains(where: { $0.source.isJellyfinStream }) else { return nil }
+        if live.waitingAt == nil, let current = live.currentIndex, live.items.indices.contains(current),
+           live.items[current].source.isJellyfinStream,
+           change != .policy || !live.items[current].source.outlivesPolicy {
             onStop()
-            _ = dispatch?(.close)
-        } else {
-            for index in indices.reversed() {
-                _ = dispatch?(.playlist(action: .remove(index: index)))
-            }
         }
-        // Signing out need not produce a new playback event. Drop old names
-        // synchronously, even if the session just closed or cannot be read.
-        shownPlaylist = PlaylistState()
+        _ = dispatch?(.playlist(action: .libraryChanged(change: change)))
+        // This need not produce a new playback event. Drop old names synchronously, even if the
+        // session cannot be read.
         shownTitle = nil
-        guard let updated = currentPlaylist,
-              !updated.items.contains(where: { $0.source.isJellyfinStream && $0.source != kept }),
-              case .queueView(let view)? = query?(.queueView),
-              !view.rows.contains(where: { $0.source.isJellyfinStream && $0.source != kept }) else {
-            panel.show(UpNextList())
-            return shownPlaylist
-        }
-        shownPlaylist = updated
-        panel.show(view)
-        return updated
+        shownPlaylist = currentPlaylist ?? PlaylistState()
+        if case .queueView(let view)? = query?(.queueView) { panel.show(view) } else { panel.show(UpNextList()) }
+        return shownPlaylist
     }
 
     /// The session reported a batch; `playlist` and `snapshot` are the store's state

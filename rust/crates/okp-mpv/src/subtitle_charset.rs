@@ -1,4 +1,4 @@
-//! UTF-16 subtitle files on the Mac.
+//! UTF-16 subtitle files on macOS and Linux.
 //!
 //! libmpv leaves UTF-16 to FFmpeg, whose text reader spoils the first letter of each line that is
 //! not a Latin one: «Вы» comes out as «Ðы». Under this name of the encoding libmpv converts the
@@ -19,6 +19,43 @@ const OPTION: &str = "options/sub-codepage";
 /// More than any subtitle file has.
 const LARGEST: u64 = 64 << 20;
 
+/// On Linux the window can have several imports in flight. Changing the global
+/// sub-codepage for one would also change how the others are read. Give mpv
+/// an anonymous UTF-8 copy only for a regular UTF-16 SubRip file. A pipe must
+/// have just one reader, libmpv. This function runs off the window and pump.
+#[cfg(target_os = "linux")]
+pub(crate) fn utf8_copy(path: &Path) -> std::io::Result<Option<(String, std::fs::File)>> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+        || !std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut mark = [0; 2];
+    if file.read_exact(&mut mark).is_err() || !matches!(mark, [0xff, 0xfe] | [0xfe, 0xff]) {
+        return Ok(None);
+    }
+    let mut bytes = mark.to_vec();
+    file.take(LARGEST).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LARGEST {
+        return Err(std::io::Error::other("UTF-16 subtitle file too large"));
+    }
+    // SAFETY: the name is a static C string. A successful call returns a
+    // fresh descriptor owned exclusively by the File below.
+    let fd = unsafe { libc::memfd_create(c"subtitle.srt".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut copy = unsafe { std::fs::File::from_raw_fd(fd) };
+    copy.write_all(okp_core::subtitle_text::decode(&bytes).as_bytes())?;
+    Ok(Some((format!("/proc/self/fd/{}", copy.as_raw_fd()), copy)))
+}
+
 /// Run `add`, which opens the subtitle file at `path` before it returns.
 pub(crate) fn adding<T>(reader: &RawReader, path: &Path, add: impl FnOnce() -> T) -> T {
     let usual = charset(path).and_then(|charset| {
@@ -38,6 +75,9 @@ pub(crate) fn adding<T>(reader: &RawReader, path: &Path, add: impl FnOnce() -> T
 /// The title and language of a file the viewer adds; no title leaves it to libmpv, which takes the
 /// name of the file. Reads no file.
 pub(crate) fn names(reader: &RawReader, path: &Path) -> (String, String) {
+    if let Some((title, language)) = okp_core::youtube_captions::named(path) {
+        return (title.to_owned(), language);
+    }
     let get = |name| reader.get_string(name).ok().flatten();
     let media = get("path");
     subtitle_sidecars::named(media.as_deref().map(Path::new), path).map_or_else(

@@ -726,11 +726,15 @@ fn start_native_mpv(
         dmabuf_override.as_deref(),
     );
     match vaapi {
-        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } if use_dmabuf => eprintln!(
+        crate::vaapi_probe::VaapiProbe::Usable {
+            node, major, minor, ..
+        } if use_dmabuf => eprintln!(
             "Wayland DMA-BUF video output: VA-API {major}.{minor} on {}",
             node.display()
         ),
-        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+        crate::vaapi_probe::VaapiProbe::Usable {
+            node, major, minor, ..
+        } => eprintln!(
             "Wayland DMA-BUF video output disabled for this compositor (VA-API {major}.{minor} on {}); using the native Wayland/EGL OpenGL render API",
             node.display()
         ),
@@ -1873,7 +1877,12 @@ pub(crate) fn enforce_hwdec_policy(
         let Some(guard) = state.hwdec_guard.as_mut() else {
             return;
         };
-        guard.observe(sample, diagnostics.hwdec_current.as_deref())
+        let hwdec = diagnostics.hwdec_current;
+        let demotion = guard.observe(sample, hwdec.as_deref());
+        if demotion.is_none() && crate::av1_choice::leaves(&mut state, hwdec.as_deref()) {
+            return;
+        }
+        demotion
     };
 
     let Some(demotion) = demotion else {
@@ -2039,7 +2048,7 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
     mpv
 }
 
-/// The languages that subtitles are chosen by, and None for Auto.
+/// The languages that subtitles are chosen by after the last choice of the viewer, if there are any.
 pub(crate) fn subtitle_languages(settings: &settings::SettingsStore) -> Option<String> {
     if !names_subtitle_language(settings) {
         return settings.subtitle_default_language();
@@ -2072,6 +2081,17 @@ pub(crate) fn apply_launch_args(
 
     if launch_args.has_media_payload() {
         crate::load_steps::log_load_step("launch-applied");
+        if launch_args.items.is_empty()
+            && let Some(path) = launch_args.playlists.first()
+        {
+            return read_m3u_for_open(
+                state,
+                path.clone(),
+                Some(launch_args.directives),
+                launch_args.subtitles.clone(),
+                None,
+            );
+        }
         state.borrow_mut().next_launch_directives = Some(launch_args.directives);
     }
 
@@ -2093,10 +2113,7 @@ pub(crate) fn load_launch_args(state: &Rc<RefCell<PlayerState>>, launch_args: &L
             load_media_url(state, url.clone());
             true
         }
-        [] => launch_args
-            .playlists
-            .first()
-            .is_some_and(|path| load_m3u_playlist_silent(state, path)),
+        [] => false,
         items => play_list(state, items.to_vec()),
     }
 }

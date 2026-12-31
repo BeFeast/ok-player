@@ -174,7 +174,9 @@ struct JellyfinDirectoryView: View {
                             ForEach(items) { node in
                                 DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
                                               copies: node.video.map { page.files(of: $0).count } ?? 1,
-                                              pick: canPick ? { pick(node, through: $0, in: items) } : nil)
+                                              pick: PlaylistPickCard(selection: canPick ? page.playlistSelection : nil,
+                                                                     row: page.playlistPick(node),
+                                                                     rows: { items.compactMap(page.playlistPick) }))
                                     .id(node.id)
                                     .onAppear { loadAfter(node, in: items) }
                             }
@@ -207,6 +209,7 @@ struct JellyfinDirectoryView: View {
         .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
         .disabled(page.photo != nil)
         .accessibilityHidden(page.photo != nil)
+        .onChange(of: library.playlistProfile) { _, _ in page.stopPicking() }
         .overlay {
             if let photo = page.photo {
                 VStack(spacing: 12) {
@@ -250,51 +253,10 @@ struct JellyfinDirectoryView: View {
         }
     }
 
-    private func startPicking(_ node: JellyfinNode? = nil) {
-        page.startPicking(node)
-        // The menu lists the saved playlists, which are read only when needed.
-        playlists?.reload()
-    }
-
-    private func pick(_ node: JellyfinNode, through: Bool, in items: [JellyfinNode]) {
-        if page.picking { page.pick(node, through: through, in: items) } else { startPicking(node) }
-    }
-
     @ViewBuilder private var pickControls: some View {
-        if page.picking, let playlists {
-            Text(page.picked.isEmpty ? "Select videos" : "\(page.picked.count) selected")
-                .font(.system(size: 14, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize()
-                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                .accessibilityIdentifier("directory.picked")
-            Menu {
-                Button("New Playlist…") { playlists.add(page, nil) }
-                if !playlists.copies.isEmpty {
-                    Divider()
-                    ForEach(playlists.copies) { playlist in
-                        Button(playlist.label) { playlists.add(page, playlist) }
-                    }
-                }
-            } label: {
-                if width < 500 { Image(systemName: "text.badge.plus") }
-                else { Label("Add to Playlist", systemImage: "text.badge.plus") }
-            }
-            .menuStyle(.button).buttonStyle(.borderedProminent).fixedSize()
-            .disabled(page.picked.isEmpty || playlists.busy)
-            .accessibilityLabel("Add to Playlist").help("Add the selected videos to a playlist")
-            .accessibilityIdentifier("directory.addToPlaylist")
-            .historyBounds("directory.addToPlaylist")
-            HistoryButton("directory.stopPicking", action: page.stopPicking) { Text("Cancel") }
-                .buttonStyle(.bordered).fixedSize()
-        } else {
-            HistoryButton("directory.pick", action: { startPicking() }) {
-                Group {
-                    if width < 665 { Image(systemName: "checkmark.circle") }
-                    else { Label("Select", systemImage: "checkmark.circle") }
-                }
-                .font(.system(size: 14)).lineLimit(1).fixedSize().frame(height: 30)
-            }
-            .buttonStyle(.plain).accessibilityLabel("Select Videos")
-            .help("Select videos to add to a playlist (or ⌘-click a video)")
+        if let playlists {
+            PlaylistVideoControls(selection: page.playlistSelection, playlists: playlists, width: width,
+                                  prefix: "directory", jellyfin: true) { playlists.add(page, $0) }
         }
     }
 
@@ -378,6 +340,11 @@ struct JellyfinDirectoryView: View {
 
     private func status(empty: Bool) -> some View {
         VStack(spacing: 8) {
+            ForEach(page.missingPages.keys.sorted(), id: \.self) { offset in
+                Text(page.missingPages[offset] ?? "").foregroundStyle(PaletteRole.danger.swiftUI)
+                Button("Try Again from Item \(offset + 1)") { library.loadMore(page, retry: offset) }
+                    .disabled(page.loading)
+            }
             if page.loading || wanted != nil || page.currentFound?.searching == true {
                 ProgressView().controlSize(.small).padding()
             } else if let error = page.error {
@@ -390,7 +357,7 @@ struct JellyfinDirectoryView: View {
                 }.padding()
             } else if page.nextOffset != nil {
                 Button("Load More") { library.loadMore(page) }.padding()
-            } else if empty {
+            } else if empty && page.missingPages.isEmpty {
                 if page.entries.isEmpty {
                     ContentUnavailableView("This folder is empty", systemImage: "folder")
                         .historyBounds("directory.empty")
@@ -416,12 +383,11 @@ private struct DirectoryCard: View {
     let node: JellyfinNode
     let ratio: CGFloat
     let copies: Int
-    /// Pick this video for a playlist, or everything up to it. Nil where playlists are unavailable.
-    let pick: ((Bool) -> Void)?
+    let pick: PlaylistPickCard
     @State private var hovering = false
 
-    private var picking: Bool { page.picking && pick != nil }
-    private var picked: Bool { picking && page.picked[node.id] != nil }
+    private var picking: Bool { pick.picking }
+    private var picked: Bool { pick.picked }
 
     /// The song is the one in the music player, including while paused.
     private var playing: Bool {
@@ -432,30 +398,23 @@ private struct DirectoryCard: View {
         Group {
             if node.canOpenInDirectory {
                 HistoryButton("entry:" + node.id, action: {
-                    let keys = NSEvent.modifierFlags
-                    if let pick, node.video != nil,
-                       picking || !keys.isDisjoint(with: [.command, .shift]) {
-                        pick(keys.contains(.shift))
-                    } else if picking { return }
-                    else if node.folder { library.openFolder(node) }
-                    else if node.video != nil { library.selectVideo(node) }
-                    else if node.playableTrack {
-                        if playing { library.toggleMusic() } else { library.playTracks(in: page, from: node) }
-                    } else if library.directory === page {
-                        page.photo = node
-                        library.directoryArtworkAppeared(node)
+                    pick.activate {
+                        if node.folder { library.openFolder(node) }
+                        else if node.video != nil { library.selectVideo(node) }
+                        else if node.playableTrack {
+                            if playing { library.toggleMusic() } else { library.playTracks(in: page, from: node) }
+                        } else if library.directory === page {
+                            page.photo = node
+                            library.directoryArtworkAppeared(node)
+                        }
                     }
                 }) { content }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
                 .opacity(picking && node.video == nil ? 0.4 : 1)
-                .contextMenu {
-                    if let pick, node.video != nil {
-                        Button(picked ? "Deselect" : "Select") { pick(false) }
-                    }
-                }
+                .contextMenu { pick.menu }
                 .accessibilityAddTraits(picked ? .isSelected : [])
-                .accessibilityHint(picking ? (node.video == nil ? "" : picked ? "Deselect" : "Select")
+                .accessibilityHint(picking ? pick.hint
                                    : node.folder ? "Open folder" : node.playableTrack ? (playing && !library.musicPaused ? "Pause" : "Play")
                                    : (node.kind == "Photo" ? "Show preview" : "Show details"))
             } else {
@@ -523,11 +482,7 @@ private struct DirectoryCard: View {
     }
 
     private var pickMark: some View {
-        Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 22, weight: .medium)).symbolRenderingMode(.palette)
-            .foregroundStyle(picked ? PaletteRole.onAccent.swiftUI : PaletteRole.textMuted.swiftUI,
-                             PaletteRole.accent.swiftUI)
-            .accessibilityHidden(true)
+        pick.mark
             .historyBounds((picked ? "directory.picked:" : "directory.unpicked:") + node.id)
     }
 

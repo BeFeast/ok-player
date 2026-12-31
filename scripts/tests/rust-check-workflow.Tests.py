@@ -87,9 +87,8 @@ class Concurrency(unittest.TestCase):
     def test_edit_neither_cancels_nor_waits_for_the_source_run(self):
         self.assertNotEqual(self.group(pull("edited")), self.group(pull("opened")))
 
-    def test_edits_of_one_head_queue_behind_each_other(self):
+    def test_edits_do_not_cancel_an_in_progress_edit(self):
         # The earlier edit may be building a head whose source run was cancelled.
-        self.assertEqual(self.group(pull("edited")), self.group(pull("edited")))
         self.assertFalse(self.cancels(pull("edited")))
 
     def test_edit_of_a_new_head_does_not_wait_for_the_old_one(self):

@@ -9,6 +9,7 @@ final class JellyfinNode: Decodable, Identifiable {
     let collection: String?
     let artists: [String]?
     let number, disc, year: Int?
+    fileprivate(set) var folderIndex: Int?
     let artwork: Bool?
     let artworkTag: String?
     let duration: Double?
@@ -22,6 +23,7 @@ final class JellyfinNode: Decodable, Identifiable {
         (id, title, kind) = (video.id, video.title, video.kind)
         folder = false
         (collection, artists, number, disc) = (nil, nil, nil, nil)
+        folderIndex = nil
         year = video.year
         (artwork, artworkTag, duration) = (video.artwork, video.artworkTag, video.duration)
         self.video = video
@@ -43,12 +45,26 @@ final class JellyfinDirectory {
     private var seen: Set<String> = []
     private(set) var files: [String: [JellyfinTitle]] = [:]
 
+    // Retry only the unchecked sets of this page. The ordinary cursor keeps advancing.
+    private(set) var missingPages: [Int: String] = [:]
+
+    func showPage(_ nodes: [JellyfinNode], offset: Int, retry: Bool, missing: String?) {
+        missingPages[offset] = missing
+        guard retry else { append(nodes); return }
+        for node in nodes {
+            guard let index = node.folderIndex, seen.insert(node.id).inserted else { continue }
+            let position = entries.firstIndex { ($0.folderIndex ?? -1) > index } ?? entries.endIndex
+            entries.insert(node, at: position)
+        }
+    }
+
     // The core supplies the grouping key. Preserve the first row's identity
     // and scroll position when another file arrives on a later page.
     func append(_ nodes: [JellyfinNode]) {
         for fresh in nodes where seen.insert(fresh.id).inserted {
             // A reordered list keeps the objects a queue or Home card holds.
             let node = retained.removeValue(forKey: fresh.id) ?? fresh
+            node.folderIndex = fresh.folderIndex
             if let video = node.video, let key = video.movieKey {
                 files[key, default: []].append(video)
                 if files[key]?.count != 1 { continue }
@@ -71,10 +87,9 @@ final class JellyfinDirectory {
     var currentFound: JellyfinFound? { found.flatMap { $0.query == term ? $0 : nil } }
     var listMode = false
     var photo: JellyfinNode?
-    /// Clicks pick videos for a playlist instead of opening them.
-    private(set) var picking = false
-    private(set) var picked: [String: JellyfinNode] = [:]
-    private var pickedLast: String?
+    let playlistSelection = PlaylistVideoSelection()
+    var picking: Bool { playlistSelection.picking }
+    var picked: [String: PlaylistVideoPick] { playlistSelection.picked }
     /// The server order of this list. Album tracks have none.
     private(set) var sort: JellyfinSort?
     /// Whether the core applies an order here. Unknown until the first page.
@@ -111,37 +126,24 @@ final class JellyfinDirectory {
         return same
     }
 
+    func playlistPick(_ node: JellyfinNode) -> PlaylistVideoPick? {
+        node.video.map { PlaylistVideoPick($0, severalFiles: files(of: $0).count > 1) }
+    }
+
     func startPicking(_ node: JellyfinNode? = nil) {
-        picking = true
+        playlistSelection.start()
         if let node { pick(node, through: false, in: []) }
     }
 
-    func stopPicking() {
-        picking = false
-        picked = [:]
-        pickedLast = nil
-    }
+    func stopPicking() { playlistSelection.stop() }
 
-    /// Add or remove one video. With `through`, add every video of `rows`
-    /// from the last one picked to this one, as Shift does in Finder.
     func pick(_ node: JellyfinNode, through: Bool, in rows: [JellyfinNode]) {
-        guard node.video != nil else { return }
-        if through, let last = rows.firstIndex(where: { $0.id == pickedLast }),
-           let place = rows.firstIndex(where: { $0 === node }) {
-            for row in rows[min(last, place)...max(last, place)] where row.video != nil { picked[row.id] = row }
-        } else if picked.removeValue(forKey: node.id) == nil {
-            picked[node.id] = node
-        }
-        pickedLast = node.id
+        guard let choice = playlistPick(node) else { return }
+        playlistSelection.pick(choice, through: through, in: rows.compactMap(playlistPick))
     }
 
-    /// In the order of the list. Rows that a new order has not loaded yet go last.
-    /// A card that stands for several files is left out: the viewer has not said which one.
-    var pickedVideos: [JellyfinTitle] {
-        let shown = entries.filter { picked[$0.id] != nil }
-        let ids = Set(shown.map(\.id))
-        let rest = picked.values.filter { !ids.contains($0.id) }.sorted { $0.title < $1.title }
-        return (shown + rest).compactMap(\.video).filter { files(of: $0).count <= 1 }
+    var playlistPicks: [PlaylistVideoPick] {
+        playlistSelection.ordered(in: (entries + (currentFound?.rows ?? [])).compactMap(playlistPick))
     }
 
     /// Take out the folders the server refuses. A later page may list them again.
@@ -182,6 +184,7 @@ final class JellyfinDirectory {
         entries = []
         seen = []
         files = [:]
+        missingPages.removeAll()
         nextOffset = 0
         loading = false
         error = nil

@@ -23,6 +23,11 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+mod added;
+mod play_next;
+pub use added::{forget_added, has_source};
+pub use play_next::forget_play_next;
+
 const STATE: &str = "queue-resume.json";
 const JELLYFIN_STATE: &str = "queue-resume-jellyfin.json";
 const YOUTUBE_STATE: &str = "queue-resume-youtube.json";
@@ -30,7 +35,8 @@ const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
 const NETWORK_VERSION: u32 = 3;
 const WATCH: &str = "https://www.youtube.com/watch?v=";
-const MAX_ENTRIES: usize = 10_000;
+/// A longer queue is not kept over a quit.
+pub const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.
@@ -45,7 +51,8 @@ pub enum Slot {
     /// its own. Such a shell from before #1476 would take it from the shared
     /// document and then drop it, so it never sees this one.
     Jellyfin,
-    /// A queue that stops at a YouTube page (#1313). The page opens only when the viewer
+    /// A queue that waits for Play: it stops at a YouTube page (#1313), or nothing was open and films
+    /// of Play Next were left (#1827). It opens only when the viewer
     /// presses Play, and until then the document stays. An earlier version would take it
     /// from the shared document and drop it.
     YouTube,
@@ -114,6 +121,9 @@ impl JellyfinRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JellyfinEntry {
     jellyfin: JellyfinRef,
+    /// A film of Play Next that has not played. Kept beside the document, see [`play_next`].
+    #[serde(skip)]
+    waits: bool,
 }
 
 impl JellyfinEntry {
@@ -130,6 +140,7 @@ impl JellyfinEntry {
         };
         reference.valid().then_some(Self {
             jellyfin: reference,
+            waits: false,
         })
     }
 }
@@ -567,6 +578,7 @@ impl<'de> Deserialize<'de> for Entry {
                         }
                         Entry::Jellyfin(JellyfinEntry {
                             jellyfin: reference,
+                            waits: false,
                         })
                     }
                     "smb" => {
@@ -846,6 +858,12 @@ impl ResumeQueue {
         Self::capture_rows(list, position).filter(Self::current_waits)
     }
 
+    /// The queue that waits for Play with nothing open, whatever is in front. It goes into
+    /// [`Slot::YouTube`].
+    pub fn capture_for_play(list: &Playlist, position: f64) -> Option<Self> {
+        Self::capture_rows(list, position)
+    }
+
     fn capture_rows(list: &Playlist, position: f64) -> Option<Self> {
         if list.len() > MAX_ENTRIES {
             return None;
@@ -1065,13 +1083,29 @@ impl ResumeQueue {
         }
     }
 
+    fn document(&self, current: Option<Current>) -> Document<'_> {
+        Document {
+            version: self.version(),
+            paths: Cow::Borrowed(&self.entries),
+            index: self.index,
+            position: self.position,
+            current,
+            playback: self.playback.clone(),
+        }
+    }
+
     /// Whether the queue may be written down and read again. Asks no disk.
     fn check(&self, slot: Slot) -> io::Result<()> {
         if self.index >= self.entries.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        // Whoever reads another document would open the page, or drop it with the queue.
-        if (slot == Slot::YouTube) != self.current_is_youtube()
+        // Whoever reads another document would open the page, or drop it with the queue. Any row can
+        // wait for Play (#1827). A version from before that finds nothing it can use.
+        let fits = match slot {
+            Slot::YouTube => true,
+            Slot::Shared | Slot::Jellyfin => !self.current_is_youtube(),
+        };
+        if !fits
             || self.entries.len() > MAX_ENTRIES
             || (self.playback.is_none() && self.version() != LOCAL_VERSION)
             || self
@@ -1237,7 +1271,7 @@ pub fn may_have_pending_queue(config_dir: &Path) -> bool {
         state_path(config_dir, slot)
             .and_then(|path| path.try_exists())
             .unwrap_or(true)
-    })
+    }) || added::is_there(config_dir)
 }
 
 /// Atomically replace a profile's pending queue. A rejected save leaves the
@@ -1337,6 +1371,17 @@ pub(crate) fn prepare_with(
     wait: Option<Duration>,
     ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> io::Result<PreparedSave> {
+    prepare_and_sync(config_dir, slot, queue, wait, ask, File::sync_all)
+}
+
+pub(crate) fn prepare_and_sync(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Option<Duration>,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<PreparedSave> {
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
@@ -1344,7 +1389,7 @@ pub(crate) fn prepare_with(
         queue.without_parent_steps(parent_steps::wait(cfg!(test)), parent_steps::folder)
     };
     let current = queue.current(slot, wait, ask)?;
-    stage(config_dir, slot, &queue, current)
+    stage(config_dir, slot, &queue, current, sync)
 }
 
 /// Write the document of `queue` beside its place. `current` is what is known of its current file.
@@ -1353,16 +1398,10 @@ fn stage(
     slot: Slot,
     queue: &ResumeQueue,
     current: Option<Current>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
-    let bytes = serde_json::to_vec(&Document {
-        version: queue.version(),
-        paths: Cow::Borrowed(&queue.entries),
-        index: queue.index,
-        position: queue.position,
-        current,
-        playback: queue.playback.clone(),
-    })?;
+    let bytes = serde_json::to_vec(&queue.document(current))?;
     if bytes.len() > MAX_BYTES {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -1377,7 +1416,7 @@ fn stage(
     // NamedTempFile creates a private file (0600 on Unix) on the same volume.
     let mut staged = tempfile::NamedTempFile::new_in(config_dir)?;
     staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
+    sync(staged.as_file())?;
     Ok(PreparedSave { staged, path })
 }
 
@@ -1641,7 +1680,7 @@ impl Unshown {
         if queue.entries.len() == rows {
             return Ok(Some(same(generation)));
         }
-        let staged = stage(folder, self.slot, &queue, current)?;
+        let staged = stage(folder, self.slot, &queue, current, File::sync_all)?;
         if let Some(saved) = self.generation.modified {
             staged.staged.as_file().set_modified(saved)?;
         }
@@ -1761,7 +1800,10 @@ fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Current>)> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let doc = serde_json::from_slice::<Document>(bytes).ok()?;
+    decode_document(serde_json::from_slice(bytes).ok()?)
+}
+
+fn decode_document(doc: Document) -> Option<(ResumeQueue, Option<Current>)> {
     let queue = ResumeQueue {
         entries: doc.paths.into_owned(),
         index: doc.index,
@@ -2766,6 +2808,7 @@ pub(crate) mod tests {
                 Entry::Local(local.clone()),
                 Entry::Jellyfin(JellyfinEntry {
                     jellyfin: reference.clone(),
+                    waits: false,
                 }),
             ],
             index: 0,

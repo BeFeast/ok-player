@@ -151,6 +151,8 @@ struct Current {
     /// It was loaded paused and by nobody's choice, as the queue of the last start is. It is no
     /// view, and nothing is stored about it, until the viewer presses Play.
     awaiting_play: bool,
+    /// Play arrived before the restored row loaded. List it on the first successful load.
+    played_before_load: bool,
     /// The player has paused it for that, and not the viewer.
     held: bool,
     /// The viewer had removed it from History before it began to wait.
@@ -320,6 +322,7 @@ impl SessionHistory {
             // What is chosen for it is of that session too, also once the session is over.
             current.passed_private = true;
             current.choices = Preferences::default();
+            current.forget_remembered();
         }
     }
 
@@ -359,13 +362,14 @@ impl SessionHistory {
             self.store.played_after_removal(&current.source);
         }
         if !current.loaded {
+            current.played_before_load = true;
             return;
         }
         if std::mem::take(&mut current.reached) {
             self.store.queue_reached(&current.source);
         }
         self.store.confirmed_open(&current.source, private_session);
-        if matches!(current.source, PlaylistItem::Url(_)) {
+        if matches!(current.source, PlaylistItem::Url(_)) || !self.store.knows(&current.source) {
             self.store.record_source_opened(
                 &current.source,
                 current.duration,
@@ -697,6 +701,7 @@ impl SessionHistory {
             source,
             loaded: false,
             awaiting_play: false,
+            played_before_load: false,
             held: false,
             was_removed: false,
             choices,
@@ -932,6 +937,7 @@ impl SessionHistory {
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
             | Command::Chapters { .. }
+            | Command::SelectCaption { .. }
             | Command::ReplayCache { .. }
             | Command::SeekDetails { .. }
             | Command::Screenshot { .. }
@@ -1086,7 +1092,9 @@ impl SessionHistory {
                 });
             }
             current.title = title.unwrap_or(HistoryTitleUpdate::Preserve);
-            if matches!(current.source, PlaylistItem::Url(_)) {
+            let list_now = matches!(current.source, PlaylistItem::Url(_))
+                || current.played_before_load && !self.store.knows(&current.source);
+            if list_now {
                 // A live stream may never report a duration, so a URL is recorded
                 // as soon as it opens rather than at its first progress save.
                 let update = current.title.clone();
@@ -1096,7 +1104,7 @@ impl SessionHistory {
             let choices = std::mem::take(&mut current.choices);
             self.store
                 .record_source_preferences(&current.source, choices, private_session);
-            if matches!(current.source, PlaylistItem::Url(_)) {
+            if list_now {
                 self.flush(queue);
             } else if self.store.is_dirty() {
                 self.unsaved_since.get_or_insert(now);

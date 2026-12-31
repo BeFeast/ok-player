@@ -9,6 +9,8 @@ import Foundation
 enum TrackMenuAction: Equatable {
     /// `Command.selectTrack` with this kind and id; `nil` turns subtitles off.
     case select(kind: TrackKind, id: Int64?)
+    /// Subtitles of YouTube, which the session reads first.
+    case selectCaption(language: String, automatic: Bool)
     /// Select or turn off the secondary subtitle track.
     case selectSecondary(id: Int64?)
     case replayDialogue
@@ -54,6 +56,8 @@ struct TrackMenuItem: Equatable {
     var enabled = false
     var action: TrackMenuAction?
     var detail: String? = nil
+    /// A tooltip in place of the title.
+    var help: String? = nil
 
     static let separator = TrackMenuItem(kind: .separator)
 }
@@ -107,8 +111,10 @@ enum TrackMenus {
 
     /// The extended Subtitles popover and menu: primary tracks, optional secondary tracks,
     /// dialogue replay, search, subtitle providers, style cycling and Settings.
-    static func extendedSubtitleItems(_ view: SubtitleSettingsView, secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
+    static func extendedSubtitleItems(_ view: SubtitleSettingsView, captions: [CaptionOffer] = [],
+                                      secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
         var items = view.primaryTracks.map { choice(.subtitle, $0, enabled: view.hasMedia) }
+        items += captions.map { caption($0, enabled: view.hasMedia) }
         items.append(.separator)
         items.append(TrackMenuItem(kind: .command, title: "Match a Line to the Film…", enabled: view.search.available, action: .matchLine))
         if view.canOfferSecondary {
@@ -198,6 +204,7 @@ enum TrackMenus {
     static func command(for action: TrackMenuAction) -> Command? {
         switch action {
         case .select(let kind, let id): return .selectTrack(kind: kind, id: id)
+        case .selectCaption(let language, let automatic): return .selectCaption(language: language, automatic: automatic)
         case .selectSecondary(let id): return .subtitles(action: .selectSecondary(id: id))
         case .stepCue(let direction): return .subtitles(action: .stepCue(direction: direction))
         case .cycleStyle: return .subtitles(action: .cycleStyle)
@@ -219,6 +226,18 @@ enum TrackMenus {
         case sizeUp, sizeDown: return "Subtitle size: \(view.subtitleScale.label)"
         default: return nil
         }
+    }
+
+    /// A row below the tracks, in the words of the Linux player.
+    private static func caption(_ offer: CaptionOffer, enabled: Bool) -> TrackMenuItem {
+        let title: String
+        switch offer.state {
+        case .offered: title = offer.label
+        case .loading: title = offer.label + " · loading…"
+        case .failed: title = offer.label + " · did not load, try again"
+        }
+        return TrackMenuItem(kind: .choice, title: title, enabled: enabled && offer.state != .loading,
+                             action: .selectCaption(language: offer.language, automatic: offer.automatic), help: offer.message)
     }
 
     private static func choice(_ kind: TrackKind, _ row: TrackChoice, enabled: Bool) -> TrackMenuItem {

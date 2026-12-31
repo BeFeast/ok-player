@@ -84,8 +84,18 @@ impl Player {
     /// A new address every time. `languages` are the film's own tracks, the first one selected.
     /// `rus!` is a forced one, and `rus~` one for the hard of hearing.
     fn open_with(&mut self, languages: &[&str], listing: Option<Listing>) {
+        self.new_address();
+        self.load(languages, listing);
+    }
+
+    fn new_address(&mut self) {
         self.opened += 1;
         self.now.location = format!("okpjellyfin://{}/Film.mkv", self.opened);
+    }
+
+    fn open_in_run(&mut self, run: u64, languages: &[&str], listing: Option<Listing>) {
+        self.new_address();
+        self.memory.enters_run(run, &self.now);
         self.load(languages, listing);
     }
 
@@ -628,6 +638,135 @@ fn the_next_episode_takes_over_the_language_or_off_and_never_the_delay() {
 }
 
 #[test]
+fn an_event_driven_queue_carries_a_choice_but_not_its_delay() {
+    for selected in [Some(1), None] {
+        let mut player = Player::new("rus");
+        player.open(&[]);
+        player.memory.enters_run(1, &player.now);
+        player.arrive(HEBREW);
+        player.choose(selected);
+        player.now.asked_delay = -2.0;
+        player.now.delay = -2.0;
+        player.memory.asked(Request::Delay, &player.now);
+        player.memory.settle(Some(&player.now));
+
+        player.film("next");
+        player.now.location = "okpjellyfin://next/movie.mkv".to_owned();
+        player.now.opening += 1;
+        player.now.tracks.clear();
+        player.now.served.clear();
+        player.now.selected = None;
+        player.now.delay = 0.0;
+        player.now.asked_delay = 0.0;
+        player.memory.enters_run(1, &player.now);
+        player.look();
+        player.arrive(RUSSIAN);
+        player.arrive(HEBREW);
+        assert_eq!(player.now.selected, selected.map(|_| 2));
+        assert_eq!(player.now.delay, 0.0);
+        assert_eq!(player.kept_delay("film"), Some(-2.0));
+    }
+}
+
+#[test]
+fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
+    for chosen_on_page in [false, true] {
+        let mut player = Player::new("rus");
+        player.memory.choices.keep_delay("film", -2.0, time());
+        player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+        player.choose(Some(2));
+        assert_eq!(player.now.delay, -2.0);
+
+        player.film("next");
+        player.now.again = true;
+        let mut listing = player.listing();
+        if chosen_on_page {
+            listing.chosen = Some(Chosen::Track(1));
+        }
+        player.open_in_run(2, &["rus", "heb"], Some(listing));
+        player.arrive(HEBREW);
+        assert_eq!((player.on(), player.now.delay), (Some(1), 0.0));
+        assert_eq!(
+            player.kept("next"),
+            chosen_on_page.then(|| embedded(1, "rus")).flatten()
+        );
+    }
+}
+
+#[test]
+fn retrying_an_unseen_row_carries_the_queue_language_without_the_delay() {
+    let mut player = Player::new("rus");
+    player.memory.choices.keep_delay("film", -2.0, time());
+    player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+    player.choose(Some(2));
+    assert_eq!(player.now.delay, -2.0);
+
+    player.film("next");
+    player.now.again = true;
+    player.open_in_run(1, &["eng", "rus", "heb"], Some(player.listing()));
+    assert_eq!((player.on(), player.now.delay), (Some(3), 0.0));
+    assert_eq!(player.kept("next"), None);
+}
+
+#[test]
+fn a_queue_step_takes_nothing_from_a_private_session() {
+    let mut player = Player::new("");
+    player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+    assert_eq!(player.on(), Some(1));
+    player.now.film = Film::Nobody;
+    player.open_in_run(2, &["eng", "heb"], Some(player.listing()));
+    player.choose(Some(2));
+    player.film("next");
+    player.open_in_run(2, &["eng", "heb"], Some(player.listing()));
+    assert_eq!(player.on(), Some(1));
+    assert_eq!(player.kept("next"), None);
+}
+
+#[test]
+fn carried_off_waits_for_the_films_remembered_subtitle() {
+    let mut player = Player::new("rus");
+    player.open_in_run(1, &[], Some(player.listing()));
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.film("previous");
+    player.open_in_run(1, &["eng"], Some(player.listing()));
+    player.choose(None);
+
+    player.film("film");
+    player.now.carried = true;
+    player.open_in_run(1, &[], Some(player.listing()));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn the_queue_language_survives_rows_with_a_carried_track() {
+    let mut player = Player::new("rus");
+    player.open_in_run(1, &["eng", "heb", "heb"], Some(player.listing()));
+    player.choose(Some(3));
+    for film in ["two", "three"] {
+        player.film(film);
+        player.now.carried = true;
+        player.open_in_run(1, &["eng", "heb", "heb"], None);
+        player.now.selected = Some(3);
+        player.now.listing = Some(player.listing());
+        player.look();
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), Some(3));
+        assert_eq!(player.kept(film), None);
+    }
+    player.film("four");
+    player.now.carried = false;
+    player.open_in_run(1, &["eng"], Some(player.listing()));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(3));
+}
+
+#[test]
 fn an_episode_without_the_language_goes_back_to_settings_and_another_film_takes_nothing() {
     let mut player = Player::new("ru,rus");
     player.server = vec![listed(RUSSIAN, 0)];
@@ -935,6 +1074,27 @@ fn a_delay_is_written_once_it_rests() {
     player.memory.asked(Request::Delay, &player.now);
     player.open(&[]);
     assert_eq!(player.now.delay, 6.0);
+}
+
+#[test]
+fn events_do_not_age_a_delay_and_a_paused_film_can_save_it_with_timed_samples() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    for step in 1..10 {
+        player.now.asked_delay = f64::from(step) / 2.0;
+        player.now.delay = player.now.asked_delay;
+        player.memory.asked_event(Request::Delay, &player.now);
+        for _ in 0..10 {
+            player.memory.observe_event(&player.now);
+        }
+        assert!(player.memory.delay_pending());
+        assert_eq!(player.kept_delay("film"), None);
+    }
+    for _ in 0..Rules::RESTS {
+        player.memory.observe(&player.now);
+    }
+    assert!(!player.memory.delay_pending());
+    assert_eq!(player.kept_delay("film"), Some(4.5));
 }
 
 /// A delay is written some polls after the viewer moved it. What another player does meanwhile is
@@ -1357,6 +1517,57 @@ fn a_full_track_of_the_server_goes_before_a_forced_one_inside_the_film() {
     player.next("three", &["rus!", "eng"]);
     player.fail(&[RUSSIAN.0]);
     assert_eq!(player.on(), Some(1));
+}
+
+/// The film was opened by itself, and the forced track inside it came on for want of another one in the
+/// language that was chosen last or that Settings name.
+#[test]
+fn a_full_track_of_the_server_goes_before_a_forced_one_that_came_on_by_itself() {
+    let forced = (9, "rus");
+    let opens = |server: &[Listed], is_listed: bool| {
+        let mut player = Player::new("rus,heb");
+        player.server = server.to_vec();
+        let mut listing = player.listing();
+        if !is_listed {
+            listing.tracks = None;
+        }
+        player.open_with(&["rus!"], Some(listing));
+        assert_eq!(player.on(), Some(1), "until the full one is there");
+        player
+    };
+    let all = [listed(HEBREW, 0), listed(forced, 2), listed(RUSSIAN, 0)];
+    for is_listed in [true, false] {
+        // The full one comes after others, and also long after the film has begun.
+        for polls in [0, 20] {
+            let mut player = opens(&all, is_listed);
+            player.arrive(HEBREW);
+            assert_eq!(player.on(), Some(1), "another language is no reason");
+            for _ in 0..polls {
+                player.look();
+            }
+            player.arrive(RUSSIAN);
+            assert_eq!(player.on(), Some(3), "listed: {is_listed}, {polls}");
+            player.look();
+            assert_eq!(player.sent, [Action::Select(Some(3))], "once");
+        }
+    }
+    // It does not load, or the server has only another forced one: the one inside stays.
+    let mut player = opens(&all, true);
+    player.fail(&[RUSSIAN.0]);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(1));
+    let mut player = opens(&[listed(forced, 2)], true);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(1));
+
+    // One that the viewer chose is theirs, now and when the film opens again.
+    let mut player = opens(&all, true);
+    player.choose(Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    player.open(&["rus!"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "and in the next opening");
 }
 
 /// The automatic loading of external subtitles is off, and the server still names its files.
@@ -1844,4 +2055,54 @@ fn of_two_files_in_one_language_the_remembered_one_is_on_again_in_a_private_sess
     player.private_session();
     player.load_again_with(&[first, second]);
     assert_eq!(player.on(), Some(3));
+}
+
+/// The languages come in their order, the one that was chosen last before those of Settings.
+#[test]
+fn the_language_that_was_chosen_last_goes_before_that_of_settings() {
+    let mut player = Player::new("he,ru,rus");
+    player.open(&["heb"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "Hebrew inside, Russian on the server");
+    // Both are on the server, and the Russian one is its first.
+    player.server = vec![listed((3, "rus"), 0), listed((4, "heb"), 0)];
+    player.film("both");
+    player.open(&["rus"]);
+    player.arrive((3, "rus"));
+    assert_eq!(player.on(), Some(1), "it waits for the Hebrew one");
+    player.arrive((4, "heb"));
+    assert_eq!(player.on(), Some(3));
+    // Without Hebrew that of Settings counts.
+    player.server = vec![listed((3, "rus"), 0)];
+    player.film("russian");
+    player.open(&["eng"]);
+    player.arrive((3, "rus"));
+    assert_eq!(player.on(), Some(2));
+}
+
+/// The list of the server can be late. The film's own track in the second language does not settle it.
+#[test]
+fn a_list_that_comes_late_can_still_have_the_first_language() {
+    let mut player = Player::new("he,ru");
+    player.open_with(&["rus"], None);
+    player.now.listing = Some(player.listing());
+    player.look();
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+}
+
+/// Off names no language, so nothing of the server comes on.
+#[test]
+fn after_off_no_file_of_the_server_comes_on() {
+    let mut tracks = crate::hand_picked_tracks::HandPickedTracks::default();
+    tracks.set_wish(crate::hand_picked_tracks::SubtitleWish::new(
+        Some("off"),
+        Some("ru"),
+    ));
+    let mut player = Player::new("");
+    player.now.preferred = tracks.languages();
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
 }

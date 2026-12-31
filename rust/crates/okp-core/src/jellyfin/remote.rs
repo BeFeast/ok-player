@@ -36,6 +36,7 @@ pub(super) struct Remote {
     /// Lives as long as nothing is hidden or refused that an answer may have named. A new content
     /// policy puts another [`Remote`] in this place.
     answers: Arc<()>,
+    missing_folders: bool,
 }
 
 impl Remote {
@@ -61,12 +62,14 @@ pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
     pub(crate) missing: Option<&'static str>,
     answers: Weak<()>,
+    server: Weak<Server>,
 }
 
 impl RemoteShows {
     /// Whether nothing was hidden or refused since they were found. Never waits.
     pub(crate) fn may_be_shown(&self) -> bool {
-        self.answers.strong_count() > 0
+        let server = self.server.upgrade();
+        self.answers.strong_count() > 0 && server.is_some_and(|server| !server.stopped())
     }
 }
 
@@ -76,9 +79,22 @@ pub(crate) struct RemoteLibraries {
     pub(crate) others: Vec<Value>,
 }
 
+/// What a phone or a window is told of the sets that could not be checked.
+pub(crate) fn collections_missing(count: usize) -> String {
+    if count == 1 {
+        "Could not check 1 collection. Try again.".to_owned()
+    } else {
+        format!("Could not check {count} collections. Try again.")
+    }
+}
+
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
+    pub(crate) missing: Option<String>,
+    /// How many sets were left out of this page, so a phone answer that read
+    /// on to another page can add them up instead of dropping the first.
+    pub(crate) missing_count: usize,
 }
 
 impl Jellyfin {
@@ -89,10 +105,13 @@ impl Jellyfin {
 
     pub(crate) fn remote_continue(&mut self) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             if me.viewing.private {
                 return Ok(RemotePage {
                     rows: Vec::new(),
                     next: None,
+                    missing: None,
+                    missing_count: 0,
                 });
             }
             // A row over the main films and the shows. Films of other libraries
@@ -172,6 +191,7 @@ impl Jellyfin {
         offset: u32,
     ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let known = library_ids(policy, "movies");
             let within = match library {
                 Some(root) if !known.contains(&root) => return Err(Failure::InvalidRequest),
@@ -179,6 +199,14 @@ impl Jellyfin {
                 // Without a film library, films anywhere are better than none.
                 None => known.first().copied(),
             };
+            let folders = policy.folders();
+            if me.remote.missing_folders && folders.needs_proof() {
+                folders.retry_in_turn(server)?;
+            }
+            me.remote.missing_folders = folders.needs_proof();
+            if me.remote.missing_folders {
+                return Err(Failure::FoldersUnavailable);
+            }
             let page = movies(server, policy, within, offset, true, me.viewing.private);
             let (page, _) = match within {
                 Some(root) => {
@@ -205,6 +233,7 @@ impl Jellyfin {
         query: &str,
     ) -> Result<RemoteShows, RemoteFailure> {
         let (found, missing) = self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let mut found = Vec::new();
             let mut missing = None;
             for root in library_ids(policy, "tvshows") {
@@ -224,16 +253,21 @@ impl Jellyfin {
         })?;
         // Only now: a refusal of this question has had its say in `missing`.
         let answers = Arc::downgrade(&self.remote.answers);
+        let Session::Ready(server) = &self.session else {
+            return Err(RemoteFailure::SignedOut);
+        };
         Ok(RemoteShows {
             found,
             missing,
             answers,
+            server: Arc::downgrade(server),
         })
     }
 
     /// Films and episodes with that name.
     pub(crate) fn remote_search(&mut self, query: &str) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let (page, _) = catalogue(
                 server,
                 policy,
@@ -308,8 +342,14 @@ impl Jellyfin {
                 .map(|row| (row, Some((root, parent))))
                 .collect();
             me.remember(rows)?;
+            let missing = reply["missing"].as_str().map(str::to_owned);
+            if missing.is_some() && entries.is_empty() && reply["nextOffset"].is_null() {
+                return Err(Failure::CollectionsUnavailable);
+            }
             Ok(RemotePage {
                 rows: entries,
+                missing,
+                missing_count: reply["missingCount"].as_u64().unwrap_or(0) as usize,
                 next: reply["nextOffset"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok()),
@@ -320,6 +360,7 @@ impl Jellyfin {
     /// JPEG bytes for a row the phone or the window lists.
     pub(crate) fn remote_artwork(&mut self, id: Uuid) -> Result<Vec<u8>, RemoteFailure> {
         self.remote(|me, server, policy| {
+            me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.allows_artwork(id))
@@ -339,6 +380,7 @@ impl Jellyfin {
     /// is what authorizes `play`. Returns the row.
     pub(crate) fn remote_adopt(&mut self, id: Uuid) -> Result<Value, RemoteFailure> {
         self.remote(|me, server, policy| {
+            me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
@@ -358,6 +400,27 @@ impl Jellyfin {
                 .keep_copies(Shelf::Offered, chosen, ADOPTED, &me.viewing)?;
             Ok(row)
         })
+    }
+
+    /// Only a row actually offered to this phone can request an individual check.
+    /// A poster and a tap share that check until the complete folder list replaces it.
+    fn prove_browsed(
+        &self,
+        server: &Server,
+        policy: &Visibility,
+        item: Uuid,
+    ) -> Result<(), Failure> {
+        let folders = policy.folders();
+        if folders.waiting()
+            && let Some(id) = [item.simple().to_string(), item.hyphenated().to_string()]
+                .into_iter()
+                .find(|id| self.remote.catalogue.copy(id).is_some())
+            && folders.hides(&id)
+            && let Some(row) = folders.location(&id)
+        {
+            policy.prove_short(server, &[row])?;
+        }
+        Ok(())
     }
 
     /// Servers write ids with or without hyphens. Rows keep the spelling they
@@ -385,7 +448,12 @@ impl Jellyfin {
         self.viewing.redact(&mut page);
         let rows = page["items"].as_array().cloned().unwrap_or_default();
         self.remember(rows.iter().cloned().zip(folders).collect())?;
-        Ok(RemotePage { rows, next })
+        Ok(RemotePage {
+            rows,
+            next,
+            missing: None,
+            missing_count: 0,
+        })
     }
 
     fn remember(&mut self, fresh: Vec<(Value, Option<(Uuid, Uuid)>)>) -> Result<(), Failure> {
@@ -464,6 +532,9 @@ impl Jellyfin {
         let Session::Ready(server) = &self.session else {
             return Err(RemoteFailure::SignedOut);
         };
+        if server.stopped() {
+            return Err(RemoteFailure::SignedOut); // `logout` has not had its turn
+        }
         // Before the player's own policy check nothing may be listed.
         match self.scope {
             Scope::Configured => {}
@@ -478,6 +549,10 @@ impl Jellyfin {
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
         self.remote.untold.extend(closed);
+        if server.stopped() {
+            // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
+            return Err(RemoteFailure::SignedOut);
+        }
         if matches!(&result, Err(error) if error.expired()) {
             // As in `request`: the window learns of it from its next request.
             self.clear_playback();

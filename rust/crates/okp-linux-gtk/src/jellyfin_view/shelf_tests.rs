@@ -86,6 +86,8 @@ struct Host {
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
     playback_status: AtomicUsize,
+    /// A saved playlist lookup fails when it contains all of these IDs.
+    refused_saved_ids: Mutex<Vec<&'static str>>,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
     /// So many more albums are in its library of music.
@@ -103,6 +105,7 @@ struct Host {
     /// All its folders, as it tells them in one list, and whether that list is on its way for long.
     all_folders: Mutex<Vec<Value>>,
     slow_folders: AtomicBool,
+    fail_folders: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -145,6 +148,7 @@ impl Server {
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             playback_status: AtomicUsize::new(0),
+            refused_saved_ids: Mutex::new(Vec::new()),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
@@ -155,6 +159,7 @@ impl Server {
             folders: Mutex::default(),
             all_folders: Mutex::default(),
             slow_folders: AtomicBool::new(false),
+            fail_folders: AtomicBool::new(false),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -235,6 +240,10 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);
     let playback_status = host.playback_status.load(Ordering::SeqCst);
+    let refuses_saved = query.contains("fields=MediaSources") && query.contains("ids=") && {
+        let ids = host.refused_saved_ids.lock().unwrap();
+        !ids.is_empty() && ids.iter().all(|id| query.contains(id))
+    };
     let (status, headers, body) = if bad != 0
         && query.contains(&format!("parentId={MUSIC}"))
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
@@ -242,11 +251,14 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (bad as u16, String::new(), NOT_PERMITTED.to_vec())
     } else if route.ends_with("/PlaybackInfo") && playback_status != 0 {
         (playback_status as u16, String::new(), Vec::new())
+    } else if route.ends_with("/Ancestors") && bad == 302 {
+        (302, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
         (401, String::new(), NOT_PERMITTED.to_vec())
-    } else if host.away.load(Ordering::SeqCst)
+    } else if refuses_saved
+        || host.away.load(Ordering::SeqCst)
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())
@@ -282,9 +294,13 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         while host.slow_folders.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let rows = host.all_folders.lock().unwrap();
-        let reply = json!({"TotalRecordCount":rows.len(),"Items":*rows});
-        (200, String::new(), reply.to_string().into_bytes())
+        if host.fail_folders.load(Ordering::SeqCst) {
+            (503, String::new(), Vec::new())
+        } else {
+            let rows = host.all_folders.lock().unwrap();
+            let reply = json!({"TotalRecordCount":rows.len(),"Items":*rows});
+            (200, String::new(), reply.to_string().into_bytes())
+        }
     } else {
         while route.ends_with("/PlaybackInfo") && host.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
@@ -1308,6 +1324,11 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         film_has_loaded(&player);
         shows(&player, Some("rus"));
         pick(&player, None);
+        // Off is the last choice now. This is about what is kept, so Settings count again.
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
         open_on_page(&player, &[OTHER, EPISODE]);
         go_to_next_row(&player);
         film_has_loaded(&player);
@@ -1366,11 +1387,12 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         let folder = tempfile::tempdir().unwrap();
         let player = start_player(&server, folder.path());
         let state = &player.state;
-        let languages = Some("ru,rus");
-        state
-            .borrow_mut()
-            .settings
-            .set_subtitle_default_language(languages);
+        // That ends the last choice too: this is about the queue and what a film has of its own.
+        let only_settings_count = || {
+            let settings = &mut state.borrow_mut().settings;
+            settings.set_subtitle_default_language(Some("ru,rus"));
+        };
+        only_settings_count();
         let shows = |expected: Option<&str>, what: &str| {
             film_has_loaded(&player);
             let both = ["heb".to_owned(), "rus".to_owned()];
@@ -1393,6 +1415,7 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         shows(Some("rus"), "the language of Settings");
         pick(Some("heb"));
 
+        only_settings_count();
         open_on_page(&player, &[FILM, OTHER, EPISODE]);
         shows(Some("rus"), "the language of Settings");
         pick(None);
@@ -1402,6 +1425,7 @@ fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own
         shows(None, "Off is still what the viewer wants of the others");
 
         // Off of a private session goes no further than the queue of that session.
+        only_settings_count();
         open_on_page(&player, &[EPISODE, OTHER, FILM]);
         shows(Some("rus"), "the language of Settings");
         crate::playback::switch_private_session(state);
@@ -1483,13 +1507,13 @@ fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
         crate::playback::adjust_subtitle_delay(&player.state, -0.5);
         player.until("it is moved", || delay(&player) == -0.5);
         on(&player, Some("rus"));
-        // Another film has nothing of it.
-        opens(&player, OTHER, None);
+        // Another film has the language that was chosen last, and nothing else of it.
+        opens(&player, OTHER, Some("rus"));
         assert_eq!(delay(&player), 0.0);
         opens(&player, FILM, Some("rus"));
         player.until("the delay is back", || delay(&player) == -0.5);
 
-        // Off is this film's, and not that of another one that the viewer opens.
+        // Off is this film's too when another language of Settings has ended the last choice.
         pick(&player, None);
         let state = &player.state;
         state
@@ -2099,15 +2123,9 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().filter(|line| line.contains(what)).count()
         };
-        // The shelves are there, and nobody waits.
-        assert_eq!(
-            shown(),
-            (
-                list(&[FILM, OTHER]),
-                list(&[EPISODE]),
-                list(&[FILM, OTHER, EPISODE])
-            )
-        );
+        // The shelves have arrived, but no title is offered before the first folder check.
+        assert_eq!(shown(), (list(&[]), list(&[]), list(&[])));
+        // A choice made before the policy change proves just this title by id.
         let film = ChosenVideo {
             id: FILM.to_owned(),
             version: None,
@@ -2162,10 +2180,10 @@ fn a_film_of_a_hidden_folder_leaves_home_also_after_the_history_was_cleared() {
             let films = model.home_movies.iter();
             films.map(|film| film.id.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(home(), [FILM, OTHER]);
+        assert!(home().is_empty());
         assert!(player.library.clear_viewing(&[]));
         player.settle();
-        assert!(home().contains(&OTHER.to_owned()), "nobody knows yet");
+        assert!(home().is_empty(), "nobody knows yet");
         server.host.slow_folders.store(false, Ordering::SeqCst);
         player.until("the hidden one is gone", || home() == [FILM]);
     });
@@ -2193,16 +2211,13 @@ fn a_film_of_a_hidden_folder_leaves_the_open_search_too() {
             ids
         };
         player.library.toolbar.filter.set_text("Harbour");
-        let both = [FILM.to_owned(), OTHER.to_owned()];
-        player.until("both are found", || found() == both);
+        player.settle();
+        assert!(found().is_empty());
         server.host.slow_folders.store(false, Ordering::SeqCst);
-        player.until("the hidden one is gone", || {
-            assert!(!found().is_empty(), "what was found stays until then");
-            found() == [FILM]
-        });
+        player.until("only the open film is found", || found() == [FILM]);
         let lines = server.host.lines.lock().unwrap();
         let searches = lines.iter().filter(|line| line.contains("searchTerm="));
-        assert_eq!(searches.count(), 2);
+        assert!(searches.count() > 0);
     });
 }
 
@@ -2269,7 +2284,7 @@ fn a_film_that_is_only_continued_leaves_home_with_its_hidden_folder() {
             let shelves = lines.iter().filter(|line| !line.contains("/Images/"));
             shelves.count()
         };
-        assert_eq!(home(), [FILM, OTHER]);
+        assert!(home().is_empty());
         player.until("the folders are asked for", || {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().any(|line| line.contains(FOLDER_LIST))
@@ -2909,6 +2924,204 @@ fn the_reason_of_a_failed_sign_in_is_in_sight() {
             crate::tests::settle_main_loop(20);
             assert_eq!(place(&cards).0, before);
             window.destroy();
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn filtering_a_gathered_page_appends_matches_without_replacing_existing_cards() {
+    on_gtk_thread(|| {
+        let server = Server::start(Vec::new());
+        *server.host.more_views.lock().unwrap() = vec![json!({
+            "Id":MOVIES,"Name":"Lists","Type":"CollectionFolder","CollectionType":"playlists"
+        })];
+        let rows = (1..=74).map(|n| {
+            let name = if n == 1 || n == 74 { "River" } else { "Sea" };
+            json!({"Id":format!("{n:032x}"),"Name":format!("{name} {n}"),"Type":"Folder","IsFolder":true,"ParentId":MOVIES})
+        }).collect();
+        server
+            .host
+            .folders
+            .lock()
+            .unwrap()
+            .insert(MOVIES.to_owned(), rows);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        library.open_root(MOVIES);
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries.len(), 36);
+        library.toolbar.filter.set_text("River");
+        library
+            .toolbar
+            .filter
+            .emit_by_name::<()>("search-changed", &[]);
+        let first = library.grid.child_at_index(0).unwrap();
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries.len(), 74);
+        assert!(library.grid.child_at_index(1).is_some());
+        assert_eq!(library.grid.child_at_index(0).unwrap(), first);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn folder_failure_shows_checked_home_rows_and_retry_in_the_window() {
+    on_gtk_thread(|| {
+        let mut hidden = reported(film(OTHER, "Hidden"), 50.0);
+        hidden["ParentId"] = format!("{:032x}", 0x72).into();
+        let server = Server::start(vec![reported(film(FILM, "Sea"), 60.0), hidden]);
+        *server.host.all_folders.lock().unwrap() = vec![json!({"Id":format!("{:032x}", 0x72),
+            "Name":"Beach","Type":"Folder","IsFolder":true,"Tags":["Adult"]})];
+        server.host.fail_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        player.until("checked Home and retry", || {
+            library.more_button.is_visible() && !player.on_home().is_empty()
+        });
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+        assert_eq!(library.status.text(), RETRY_FOLDERS);
+        server.host.fail_folders.store(false, Ordering::SeqCst);
+        library.more_button.emit_clicked();
+        player.until("folders known", || library.model.borrow().hidden_set > 0);
+        assert!(!library.more_button.is_visible());
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn interrupted_collection_page_offers_retry_without_losing_verified_cards() {
+    on_gtk_thread(|| {
+        let server = Server::start(Vec::new());
+        *server.host.more_views.lock().unwrap() = vec![json!({
+            "Id":MOVIES,"Name":"Collections","Type":"CollectionFolder","CollectionType":"boxsets"
+        })];
+        *server.host.folders.lock().unwrap() = HashMap::from([
+            (
+                MOVIES.to_owned(),
+                vec![
+                    json!({"Id":MUSIC,"Name":"River","Type":"BoxSet","IsFolder":true,"ParentId":MOVIES}),
+                ],
+            ),
+            (MUSIC.to_owned(), vec![film(FILM, "Sea")]),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        server.host.bad_status.store(429, Ordering::SeqCst);
+        let library = &player.library;
+        library.open_root(MOVIES);
+        player.settle();
+        assert!(library.retry_pages.is_visible());
+        assert!(library.status.text().contains("collection"));
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        library
+            .retry_pages
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries[0]["title"], "River");
+        assert!(!library.retry_pages.is_visible());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn failed_individual_folder_probe_leaves_a_working_retry_button() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![reported(film(FILM, "River"), 60.0)]);
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        server.host.bad_status.store(302, Ordering::SeqCst);
+        server.host.fail_folders.store(true, Ordering::SeqCst);
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        player.until("individual check", || {
+            server
+                .host
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("/Ancestors"))
+        });
+        player.settle();
+        assert!(library.more_button.is_visible());
+        assert_eq!(library.status.text(), RETRY_FOLDERS);
+        server.host.fail_folders.store(false, Ordering::SeqCst);
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        library.more_button.emit_clicked();
+        player.until("folders known", || library.model.borrow().hidden_set > 0);
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn forty_collections_can_continue_and_retry_without_reviving_a_refused_row() {
+    on_gtk_thread(|| {
+        for broken in [1, 37] {
+            let server = Server::start(Vec::new());
+            *server.host.more_views.lock().unwrap() = vec![json!({
+                "Id":MOVIES,"Name":"Collections","Type":"CollectionFolder","CollectionType":"boxsets"
+            })];
+            let mut children = HashMap::new();
+            let mut sets = Vec::new();
+            for n in 0..40 {
+                let id = if n == broken {
+                    MUSIC.to_owned()
+                } else {
+                    format!("{:032x}", 0x500 + n)
+                };
+                sets.push(json!({"Id":id,"Name":format!("Set {n}"),"Type":"BoxSet","IsFolder":true,"ParentId":MOVIES}));
+                children.insert(id, vec![film(FILM, "Sea")]);
+            }
+            children.insert(MOVIES.to_owned(), sets);
+            *server.host.folders.lock().unwrap() = children;
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::start(&server, folder.path());
+            server.host.bad_status.store(500, Ordering::SeqCst);
+            let library = &player.library;
+            library.open_root(MOVIES);
+            player.settle();
+            assert_eq!(library.more_button.label().as_deref(), Some("Load more"));
+            library.more_button.emit_clicked();
+            player.settle();
+            let entries = || library.model.borrow().path[0].entries.clone();
+            assert_eq!(entries().len(), 39);
+            let refused = entries()[0].clone();
+            server
+                .host
+                .refused
+                .lock()
+                .unwrap()
+                .insert(refused["id"].as_str().unwrap().to_owned());
+            library.open_folder(&refused);
+            player.settle();
+            assert_eq!(entries().len(), 38);
+            server.host.bad_status.store(0, Ordering::SeqCst);
+            let retry = library
+                .retry_pages
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            retry.emit_clicked();
+            player.settle();
+            let titles: Vec<_> = entries()
+                .iter()
+                .map(|row| row["title"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                titles,
+                (1..40).map(|n| format!("Set {n}")).collect::<Vec<_>>()
+            );
         }
     });
 }

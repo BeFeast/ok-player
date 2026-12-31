@@ -45,11 +45,15 @@ fn there(player: &Player, languages: &[&str]) {
     });
 }
 
-fn pick(player: &Player, slot: TrackSlot, language: &str) {
+fn number_of(player: &Player, language: &str) -> i64 {
     let tracks = crate::track_popovers::read_tracks(&player.state);
     let mut tracks = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
     let track = tracks.find(|it| it.lang.as_deref() == Some(language));
-    let id = Some(track.unwrap().id);
+    track.unwrap().id
+}
+
+fn pick(player: &Player, slot: TrackSlot, language: &str) {
+    let id = Some(number_of(player, language));
     assert!(crate::file_choices::pick_track(&player.state, slot, id));
 }
 
@@ -83,6 +87,44 @@ fn song_and_back(player: &Player) {
     film_has_loaded(player);
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_added_to_a_jellyfin_film_just_before_a_song_returns_with_the_film() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One"), film(OTHER, "Two")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM, OTHER]);
+        film_has_loaded(&player);
+        let file = folder.path().join("mine.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            file.clone()
+        ));
+        // No reply is delivered to the window before the song takes over.
+        player.play_song("song.wav");
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+        player.return_to_film();
+        player.settle();
+        film_has_loaded(&player);
+        let toast = crate::StatusToast::new();
+        after_polls(&player, "the added file is on", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::track_popovers::read_tracks(&player.state)
+                .iter()
+                .any(|track| {
+                    track.selected
+                        && track.external_filename.as_deref().map(Path::new) == Some(file.as_path())
+                })
+        });
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+    });
+}
+
 fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
     on_gtk_thread(move || {
         let films = vec![with_files(FILM, &[HEBREW, RUSSIAN])];
@@ -92,15 +134,11 @@ fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         there(&player, &["heb", "rus"]);
-        let by_itself = subtitle_on(&player).expect("the engine turns one on by itself");
+        // The film marks its own one as the default, and nobody has asked for it (#1770).
+        has(&player, None, None, "nothing comes on by itself");
         pick(&player, TrackSlot::Subtitle, "rus");
         has(&player, Some("rus"), None, "the first is on");
-        let slot = TrackSlot::SecondarySubtitle;
-        assert!(crate::file_choices::pick_track(
-            &player.state,
-            slot,
-            Some(by_itself)
-        ));
+        pick(&player, TrackSlot::SecondarySubtitle, "eng");
         has(&player, Some("rus"), Some("eng"), "both are on");
         load_again(&player);
         there(&player, &["heb", "rus"]);
@@ -295,7 +333,9 @@ fn the_engine_does_not_have_one_track_as_both_subtitles() {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         there(&player, &["heb"]);
-        let first = subtitle_on(&player).unwrap();
+        let first = number_of(&player, "eng");
+        pick(&player, TrackSlot::Subtitle, "eng");
+        has(&player, Some("eng"), None, "it is the first");
         let ask = || {
             let state = player.state.borrow();
             let mpv = state.mpv.as_ref().unwrap();
@@ -916,5 +956,66 @@ fn a_text_that_was_turned_off_is_not_the_second_one_of_the_next_episode() {
         go_to_next_row(&player);
         film_has_loaded(&player);
         has(&player, None, None, "nor in the next episode");
+    });
+}
+
+/// The files of a server follow the last choice too: none after Off, and its language goes before that
+/// of the settings.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_files_of_a_server_follow_the_last_choice_before_the_settings() {
+    on_gtk_thread(|| {
+        for (last, expected) in [("", Some("rus")), ("he", Some("heb")), ("off", None)] {
+            let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            {
+                let settings = &mut player.state.borrow_mut().settings;
+                settings.set_subtitle_default_language(Some("ru,rus"));
+                settings.set_last_subtitle_choice(last);
+            }
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            has(&player, expected, None, &format!("last: {last:?}"));
+        }
+    });
+}
+
+/// A film that was open before is loaded with the subtitle it had, so neither the last choice nor
+/// Settings have a say in that.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_opens_again_is_loaded_with_its_subtitle_and_the_rule_keeps_out_of_it() {
+    on_gtk_thread(|| {
+        let server =
+            Server::start_with(vec![with_files(FILM, &[])], matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        {
+            let settings = &mut player.state.borrow_mut().settings;
+            settings.set_subtitle_default_language(Some("en,eng"));
+        }
+        let follows_rule = || player.state.borrow().choices.follows_the_rule();
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        after_polls(&player, "the full text", || subtitle_on(&player) == Some(2));
+        assert!(follows_rule());
+        let (state, slot) = (&player.state, TrackSlot::Subtitle);
+        assert!(crate::file_choices::pick_track(state, slot, Some(1)));
+        after_polls(&player, "it is picked", || subtitle_on(&player) == Some(1));
+        // It opens anew, by itself, and the engine loads it with what it had.
+        let stream = player.stream();
+        let film = PlaylistItem::Url(stream.clone());
+        let state = &mut *state.borrow_mut();
+        let explicit = okp_core::history::HistoryOpenIntent::Explicit;
+        for (asked, by_the_rule) in [(false, true), (true, false)] {
+            if asked {
+                state.choices.loads(&stream);
+            }
+            crate::file_choices::opens(state, &film, explicit, false);
+            crate::file_choices::loaded(state, film.clone(), None);
+            assert_eq!(state.choices.follows_the_rule(), by_the_rule, "{asked}");
+        }
     });
 }

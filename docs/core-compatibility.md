@@ -54,8 +54,10 @@ behaves identically on both sides.
   stream URLs queue under the same rules (C# `QueueInsert` takes strings, which already admit
   both). Queue insertion modes, reorder/drop mapping, Play Next,
   removal, and clear-queue now have the same core-owned behavior on both sides: the current
-  item is protected, clearing retains it, and every edit rebuilds shuffle order without moving
-  the cursor off the playing item. Rust additionally owns wrap-always transport stepping and
+  item is protected, clearing retains it, and no edit moves the cursor off the playing item.
+  With Shuffle, C# deals a new order after every edit. In Rust the order of the other rows stays
+  when a row is moved or taken out, so that what was asked for with Play Next stays next (#1827).
+  Rust additionally owns wrap-always transport stepping and
   the auto-advance toggle; the Windows shell retains its existing session-level auto-advance toggle.
   The Rust flag defaults to on, and Repeat=One bypasses it.
   Construction sorts by the full path/URL string with the ported natural comparer, exactly the

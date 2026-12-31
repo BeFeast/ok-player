@@ -6,7 +6,7 @@ use crate::jellyfin::subtitle_loader::SubtitleFile;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::jellyfin) struct Selection {
     revision: String,
@@ -22,6 +22,11 @@ impl Selection {
             subtitle: None,
         }
     }
+
+    /// Whether it names a sound, and whether it names subtitles or none of them.
+    pub(super) fn names(&self) -> (bool, bool) {
+        (self.audio.is_some(), self.subtitle.is_some())
+    }
 }
 
 /// A subtitle file of the server that was chosen on the page of the film.
@@ -29,7 +34,8 @@ impl Selection {
 pub(super) struct PageSubtitle {
     pub(super) index: i32,
     pub(super) language: String,
-    pub(super) srt: Arc<str>,
+    pub(super) text: Arc<str>,
+    pub(super) format: &'static str,
 }
 
 impl PageSubtitle {
@@ -216,6 +222,23 @@ fn describe(sources: &[Value]) -> Result<(Vec<Value>, bool), Failure> {
     Ok((versions, multiple))
 }
 
+/// What `selection` means for this edition, asked before the film is opened.
+pub(super) fn chosen(
+    server: &Server,
+    item: Uuid,
+    edition: &str,
+    selection: &Selection,
+) -> Result<(Initial, Vec<AudioChoice>), Failure> {
+    let sources = media_sources(server, item)?;
+    let mut found = sources.iter().filter(|source| source["Id"] == edition);
+    let source = found.next().ok_or(Failure::NoDirectPlay)?;
+    let streams = version(source).ok_or(Failure::NoDirectPlay)?.streams;
+    let audio = audio::choices(streams);
+    let multiple = sources.len() > 1;
+    let initial = resolve(server, item, source, multiple, selection, &audio)?;
+    Ok((initial, audio))
+}
+
 pub(super) fn resolve(
     server: &Server,
     item: Uuid,
@@ -277,21 +300,20 @@ pub(super) fn resolve(
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
         } else {
-            let language = subtitles::tracks(&source["MediaStreams"])
+            let track = subtitles::tracks(&source["MediaStreams"])
                 .into_iter()
                 .find(|track| track.index == index)
-                .map(|track| track.language)
                 .ok_or(Failure::InvalidRequest)?;
             let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
-            let path = format!(
-                "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
-                item.simple()
-            );
-            let text = match server.get_bytes(&path, &[]).map(String::from_utf8) {
-                Ok(Ok(text)) if subtitles::valid_srt(&text) => text,
-                Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
+            let result = track.read(server, item, version, Some(&|| !server.stopped()));
+            let language = track.language;
+            let (format, text) = match result {
+                Ok(file) => file,
+                Err(error @ (Failure::Expired | Failure::Denied | Failure::AccountClosed)) => {
+                    return Err(error);
+                }
                 // The film is worth more than its subtitle.
-                _ => {
+                Err(_) => {
                     initial.chosen = Some(subtitles::Chosen::Missing { index, language });
                     continue;
                 }
@@ -299,10 +321,11 @@ pub(super) fn resolve(
             let page = PageSubtitle {
                 index,
                 language,
-                srt: crate::srt::without_reversed_cues(&text).into(),
+                text: text.into(),
+                format,
             };
-            let path = subtitles::page_file(&page.language).ok_or(Failure::Unavailable)?;
-            let file = SubtitleFile::write(Path::new(&path), &page.srt);
+            let path = subtitles::page_file(&page.language, format).ok_or(Failure::Unavailable)?;
+            let file = SubtitleFile::write(Path::new(&path), &page.text);
             initial.file = Some(file.map_err(|_| Failure::Unavailable)?);
             initial.options.push(("sub-file", path.clone()));
             initial.options.push((

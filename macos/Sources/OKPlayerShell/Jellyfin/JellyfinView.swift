@@ -203,6 +203,9 @@ struct JellyfinView: View {
             allowLANHTTP = false
             password = ""
         }
+        .onChange(of: library.shelf) { _, _ in playlists?.jellyfinSelection.stop() }
+        .onChange(of: library.searchTerm) { _, _ in playlists?.jellyfinSelection.stop() }
+        .onChange(of: library.directory?.node.id) { _, _ in playlists?.jellyfinSelection.stop() }
         .onChange(of: library.selection?.id) { _, id in
             if id != nil { searching = false }
         }
@@ -300,7 +303,9 @@ struct JellyfinView: View {
 
     private func goBack() {
         if library.selection != nil { library.closeSelection() }
+        else if library.directory?.playlistSelection.stop() == true { return }
         else if library.directory != nil { library.backToParent() }
+        else if playlists?.jellyfinSelection.stop() == true { return }
         else if !library.query.isEmpty || !library.searchTerm.isEmpty {
             searching = false
             library.show(library.shelf)
@@ -437,6 +442,13 @@ struct JellyfinView: View {
                         controls(tonight, width: width)
                     }
                 }
+                if let playlists, let picker = shelfPicker, picker.picking || !shelfPicks.isEmpty {
+                    PlaylistVideoControls(selection: picker, playlists: playlists, width: width,
+                                          prefix: "jellyfin.shelf", jellyfin: true) { playlist in
+                        let title = home ? "Jellyfin" : library.searchTerm.isEmpty ? library.shelf.rawValue : library.searchTerm
+                        playlists.addVideos(picker, picker.ordered(in: shelfPicks), title, playlist)
+                    }
+                }
                 if home && !library.privateSession {
                     if let error = library.viewingProblem {
                         HStack {
@@ -456,10 +468,16 @@ struct JellyfinView: View {
                         }.font(.callout)
                     }
                 }
+                if library.folderStatus == "later" {
+                    Text("Jellyfin could not list the folders. Search and Home show individually checked titles.")
+                    Button("Try Again", action: library.retryFolders)
+                }
                 if library.items.isEmpty {
-                    if library.loading {
+                    if library.folderStatus == "loading" {
+                        ProgressView("Loading Jellyfin folders…").frame(maxWidth: .infinity, minHeight: 148)
+                    } else if library.loading {
                         ProgressView("Loading library…").frame(maxWidth: .infinity, minHeight: 148)
-                    } else if library.problem == nil {
+                    } else if library.problem == nil && library.folderStatus == nil {
                         emptyState(home: home, tonight: tonight)
                     }
                 } else if home {
