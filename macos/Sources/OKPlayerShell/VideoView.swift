@@ -149,12 +149,26 @@ final class VideoLayer: CAOpenGLLayer {
         probe[name] = ((probe[name]?.count ?? 0) + 1, ProcessInfo.processInfo.systemUptime)
         countersLock.unlock()
     }
+    /// PROBE: how long the last ones took, the newest last.
+    private var probeTimes: [String: [Int]] = [:]
+    private func timed<Value>(_ name: String, _ body: () -> Value) -> Value {
+        let start = ProcessInfo.processInfo.systemUptime
+        note(name + "Begins")
+        let value = body()
+        let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        note(name + "Ends")
+        countersLock.lock()
+        probeTimes[name] = Array(((probeTimes[name] ?? []) + [ms]).suffix(12))
+        countersLock.unlock()
+        return value
+    }
     var probeState: String {
         countersLock.lock()
         defer { countersLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         return probe.sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value.count)@-\(Int((now - $0.value.at) * 1000))ms" }.joined(separator: " ")
+            + " ms: \(probeTimes.sorted { $0.key < $1.key }.map { "\($0.key)\($0.value)" }.joined(separator: " "))"
     }
     private var renders = 0
     private var swaps = 0
@@ -315,8 +329,8 @@ final class VideoLayer: CAOpenGLLayer {
         drewFrame = false
         renderFailed = false
         note(concealed ? "concealedDisplay" : revealed != nil ? "revealDisplay" : "shownDisplay")
-        display()
-        CATransaction.flush()
+        timed("display") { display() }
+        timed("flush") { CATransaction.flush() }
         drawing = false
         if renderFailed { reportError("Video rendering failed", transient: true) }
         guard drewFrame else {
@@ -373,7 +387,7 @@ final class VideoLayer: CAOpenGLLayer {
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
         note(viewport[2] > 0 && viewport[3] > 0 ? "draw" : "drawNoSize")
         if !wiping, let render, viewport[2] > 0, viewport[3] > 0 {
-            if render(viewport[2], viewport[3]) {
+            if timed("mpvRender", { render(viewport[2], viewport[3]) }) {
                 drewFrame = true
             } else {
                 renderFailed = true
