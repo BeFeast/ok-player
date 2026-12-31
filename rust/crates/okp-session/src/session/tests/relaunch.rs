@@ -1777,6 +1777,118 @@ mod network;
 mod play_next;
 
 #[test]
+fn mac_private_local_queue_returns_in_place_with_its_public_rows_and_modes() {
+    for edits in [false, true] {
+        for plays_after in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = fixture(dir.path());
+            let (session, engine) = session_at(dir.path());
+            lock(&session.shared.state)
+                .relaunch
+                .closes_on_private_switch = true;
+            let edit = |action| session.dispatch(&Command::Playlist { action });
+            open_queue(&session, &engine, &queue);
+            edit(PlaylistAction::SetRepeat {
+                mode: RepeatMode::All,
+            });
+            let before = playlist(&session);
+            let load = session.snapshot().source;
+            let commands = engine.forwarded().len();
+            session.dispatch(&private(true));
+            assert_eq!(session.snapshot().source, load);
+            assert!(playlist(&session).guest);
+            if edits {
+                edit(PlaylistAction::Remove { index: 0 });
+                edit(PlaylistAction::PlayNext { index: 4 });
+                edit(PlaylistAction::SetShuffle {
+                    enabled: true,
+                    seed: Some(8),
+                });
+                edit(PlaylistAction::SetRepeat {
+                    mode: RepeatMode::One,
+                });
+                assert_ne!(playlist(&session).items, before.items);
+                assert!(playlist(&session).shuffle);
+                edit(PlaylistAction::ClearQueue {});
+                assert_eq!(playlist(&session).items.len(), 1);
+                let extra = dir.path().join("private.wav");
+                fs::write(&extra, b"private media").unwrap();
+                edit(PlaylistAction::Queue {
+                    sources: vec![MediaSource::local(&extra)],
+                    mode: QueueMode::PlayNext,
+                });
+                assert!(wait_for(|| playlist(&session).items.len() == 2));
+            }
+            engine.publish(|state| state.playback.time_pos = Some(90.0), vec![]);
+            assert!(wait_for(|| session.snapshot().time_pos == Some(90.0)));
+            session.dispatch(&private(false));
+
+            let returned = playlist(&session);
+            assert!(!returned.guest);
+            assert_eq!(returned.items, before.items);
+            assert_eq!(returned.current_index, before.current_index);
+            assert_eq!(returned.repeat, before.repeat);
+            assert_eq!(returned.shuffle, before.shuffle);
+            assert_eq!(session.snapshot().source, load);
+            assert_eq!(session.snapshot().status, Status::Playing);
+            assert_eq!(session.snapshot().time_pos, Some(90.0));
+            assert!(
+                !engine.forwarded()[commands..]
+                    .iter()
+                    .any(|cmd| matches!(cmd, Command::Open { .. } | Command::Close {}))
+            );
+
+            if plays_after {
+                engine.publish(|state| state.playback.time_pos = Some(91.0), vec![]);
+                assert!(wait_for(|| session.snapshot().time_pos == Some(91.0)));
+            }
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+            let saved = queue_resume::take(dir.path()).unwrap().unwrap();
+            assert_eq!(saved.entries, queue.entries);
+            assert_eq!(saved.index, queue.index);
+            assert_eq!(saved.position, if plays_after { 91.0 } else { 77.0 });
+        }
+    }
+}
+
+#[test]
+fn mac_private_eof_restores_the_previous_occurrence_paused_even_for_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.entries[3] = queue.entries[2].clone();
+    let (session, engine) = session_at(dir.path());
+    lock(&session.shared.state)
+        .relaunch
+        .closes_on_private_switch = true;
+    open_queue(&session, &engine, &queue);
+    let original = session.snapshot().source;
+    session.dispatch(&private(true));
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(
+        || playlist(&session).current_index == Some(queue.index + 1)
+    ));
+    report_loaded(&session, &engine);
+    assert_eq!(session.snapshot().source, original);
+    engine.publish(|state| state.playback.time_pos = Some(12.0), vec![]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(12.0)));
+
+    session.dispatch(&private(false));
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    assert_eq!(playlist(&session).current_index, Some(queue.index));
+    assert!(!playlist(&session).guest);
+    assert!(
+        engine.forwarded().iter().rev().find_map(|cmd| match cmd {
+            Command::Open { resume_from, .. } => Some(*resume_from),
+            _ => None,
+        }) == Some(Some(77.0))
+    );
+    report_loaded(&session, &engine);
+    assert_eq!(session.snapshot().status, Status::Paused);
+}
+
+#[test]
 fn album_handoff_survives_private_quit_and_crash_without_guest_rows() {
     use serde_json::json;
     let id = |n: usize| format!("{n:032x}");

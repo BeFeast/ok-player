@@ -1525,6 +1525,12 @@ impl Session {
                 {
                     state.public_chapter_replay = state.current_public_replay();
                 }
+                if matches!(action, HistoryAction::SetPrivate { enabled } if *enabled != was_private)
+                    && state.relaunch.closes_on_private_switch
+                {
+                    // Account for an EOF or playhead sample already waiting in the engine.
+                    state.refresh(engine, Instant::now());
+                }
                 let place = state.page_place();
                 state.history_relaunch_boundary(action);
                 let result = match action {
@@ -1536,7 +1542,10 @@ impl Session {
                 state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
-                    state.page_waits_again();
+                    state.restore_after_private(engine);
+                    if let Some(playlist) = state.changed_playlist() {
+                        state.queue.set_playlist(playlist);
+                    }
                 } else if !was_private && private {
                     checkpoint = state.private_checkpoint();
                 }

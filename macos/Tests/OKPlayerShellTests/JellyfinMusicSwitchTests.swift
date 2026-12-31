@@ -7,6 +7,8 @@ final class JellyfinMusicSwitchTests: XCTestCase {
     private final class Decoder: MusicResuming {
         var frozen: MusicSnapshot?
         var failOpen = false
+        var stallOpen = false
+        var openingPolls = 0
         private var opening: Int?
         var returns: [(Int, Int, Double)] = []
 
@@ -34,11 +36,18 @@ final class JellyfinMusicSwitchTests: XCTestCase {
 
         func stop(_ completion: @escaping () -> Void) {
             stops += 1
+            opening = nil
             completion()
         }
 
         func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) {
             if let index = opening {
+                openingPolls += 1
+                if stallOpen {
+                    reply(MusicSnapshot(index: index, next: nil, position: nil, paused: true,
+                                        failed: false, finished: false, codec: nil))
+                    return
+                }
                 opening = nil
                 reply(failOpen ? nil : MusicSnapshot(index: index, next: nil, position: returns.last?.2,
                                                       paused: true, failed: false, finished: false, codec: "flac"))
@@ -127,6 +136,8 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                                  profile: @escaping () -> String?) throws -> JellyfinLibrary {
         let root = try node(ids[0], kind: "CollectionFolder")
         let album = try node(ids[1], kind: "MusicAlbum")
+        let otherAlbum = try node(String(repeating: "6", count: 32), kind: "MusicAlbum")
+        let otherSong = try node(String(repeating: "7", count: 32), kind: "Audio")
         let songs = try ids.dropFirst(2).map { try node($0, kind: "Audio") }
         let library = JellyfinLibrary { request, reply in
             switch request["action"] as? String {
@@ -135,7 +146,11 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 let guest = request["private_session"] as? Bool == true
                 reply(JellyfinReply(libraries: [root], viewing: !guest, playlistProfile: guest ? nil : profile()))
             case "children":
-                reply(JellyfinReply(entries: request["parent"] as? String == root.id ? [album] : songs))
+                switch request["parent"] as? String {
+                case root.id: reply(JellyfinReply(entries: [album, otherAlbum]))
+                case otherAlbum.id: reply(JellyfinReply(entries: [otherSong]))
+                default: reply(JellyfinReply(entries: songs))
+                }
             case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
             default: reply(JellyfinReply(items: []))
             }
@@ -148,7 +163,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
     }
 
     private enum RecoveryCase {
-        case openBeforeLogin, closeAndRelaunch, parkedVideo, expired, switched, failedFront, failedParked
+        case openBeforeLogin, closeAndRelaunch, parkedVideo, expired, switched, failedFront, failedParked, timedOut
     }
 
     @MainActor
@@ -171,6 +186,11 @@ final class JellyfinMusicSwitchTests: XCTestCase {
 
     @MainActor
     func testFailedOpenPausedKeepsParkedAlbum() throws { try recover(.failedParked) }
+
+    @MainActor
+    func testUnreadyAlbumTimesOutWithoutLosingItsCheckpointOrBlockingAnotherStart() throws {
+        try recover(.timedOut)
+    }
 
     @MainActor
     private func recover(_ scenario: RecoveryCase) throws {
@@ -252,9 +272,35 @@ final class JellyfinMusicSwitchTests: XCTestCase {
             library.dismiss()
         }
         decoder.failOpen = scenario == .failedFront || scenario == .failedParked
+        var expireOpen: (() -> Void)?
+        if scenario == .timedOut {
+            decoder.stallOpen = true
+            library.musicSession.scheduleOpenTimeout = { expireOpen = $0 }
+        }
         try decoder.allow(ids[3])
         XCTAssertEqual(decoder.returns.count, 1)
-        if decoder.failOpen {
+        if scenario == .timedOut {
+            XCTAssertEqual(decoder.openingPolls, 1)
+            XCTAssertNil(library.musicTrack)
+            try XCTUnwrap(expireOpen)()
+            XCTAssertEqual(decoder.stops, 1)
+            XCTAssertNil(library.musicSession.playing)
+            XCTAssertEqual(library.pendingAlbum(), album)
+            XCTAssertEqual(try JSONDecoder().decode(AlbumReturn.self, from: Data(contentsOf: file)), album)
+
+            library.openLibrary(try XCTUnwrap(library.libraries.first))
+            let next = try XCTUnwrap(library.musicGrid?.entries.first { $0.id != ids[1] })
+            library.playMusic(next, from: nil)
+            try decoder.allow(String(repeating: "7", count: 32))
+            XCTAssertEqual(decoder.starts, [0])
+            XCTAssertEqual(library.musicAlbum?.id, next.id)
+
+            // Give the old retry time to run without issuing another state request.
+            let commands = decoder.commands.count
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            XCTAssertEqual(decoder.openingPolls, 1)
+            XCTAssertEqual(decoder.commands.count, commands)
+        } else if decoder.failOpen {
             XCTAssertNil(library.musicTrack)
             XCTAssertNil(library.parkedMusicTrack)
             XCTAssertEqual(try JSONDecoder().decode(AlbumReturn.self, from: Data(contentsOf: file)), album)

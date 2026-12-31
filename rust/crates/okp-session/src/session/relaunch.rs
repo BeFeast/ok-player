@@ -76,6 +76,12 @@ fn authorize(
     })
 }
 
+struct PublicPlayhead {
+    generation: u64,
+    before_private: f64,
+    at_return: Option<f64>,
+}
+
 #[derive(Default)]
 pub(super) struct Relaunch {
     profile: Option<PathBuf>,
@@ -114,8 +120,11 @@ pub(super) struct Relaunch {
     // Up Next around the page as a private session found it. It comes back, and the page waits
     // again, once nothing of that session is open.
     public_queue: Option<KeptQueue>,
-    // Some shells close the video on each privacy switch. Others let it play through.
+    // macOS checkpoints the whole queue and closes media whose grants must be reissued.
     pub(super) closes_on_private_switch: bool,
+    private_local_generation: Option<u64>,
+    // Until playback advances again in public, quit at the last public place.
+    public_playhead: Option<PublicPlayhead>,
     // The current row was playing or paused, rather than merely waiting for Play.
     reopen_paused: bool,
     // Only our own crash recovery document may be consumed on a normal return.
@@ -760,6 +769,16 @@ impl State {
     }
 
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
+        let current = self.machine.machine().snapshot();
+        if self.relaunch.public_playhead.as_ref().is_some_and(|place| {
+            place.generation != self.source_generation
+                || (!self.history.is_private()
+                    && current.status == PlaybackStatus::Playing
+                    && current.time_pos.is_some()
+                    && current.time_pos != place.at_return)
+        }) {
+            self.relaunch.public_playhead = None;
+        }
         self.poll_library();
         self.poll_authorized_rows();
         self.reopen_after_private(engine);
@@ -1084,8 +1103,8 @@ impl State {
         self.relaunch.asks_again |= self.playlist.awaits_account();
     }
 
-    /// The shell will close the video. Take the whole list before Close clears it, including
-    /// rows before the cursor. Jellyfin grants expire on this switch, so keep only their identities.
+    /// Checkpoint the whole public list, including rows before the cursor. Local
+    /// playback stays open. Jellyfin grants expire, so keep only their identities.
     fn queue_waits_aside(&mut self) {
         if !self.playlist.is_guest()
             && self.relaunch.public_queue.is_none()
@@ -1093,9 +1112,11 @@ impl State {
         {
             let current = self.machine.machine().snapshot();
             let active = current.source.as_ref() == Some(row);
+            let keep_playing =
+                active && current.status.is_active() && matches!(row, PlaylistItem::Local(_));
             let position = if active {
-                current
-                    .time_pos
+                self.place_before_private()
+                    .or(current.time_pos)
                     .or_else(|| self.restoring_row().map(|(_, at)| at))
             } else {
                 self.page_place()
@@ -1106,8 +1127,55 @@ impl State {
             self.relaunch.page = queue.list().current().cloned().map(|row| (row, position));
             self.relaunch.reopen_paused |= active;
             self.relaunch.public_queue = Some(queue);
+            if keep_playing {
+                self.relaunch.private_local_generation = Some(self.source_generation);
+                return;
+            }
         }
         self.playlist.forget_waiting();
+    }
+
+    /// Put the public queue back around a decoder that never changed rows. If a
+    /// private open or EOF advanced it, retire that decoder and restore paused.
+    pub(super) fn restore_after_private(&mut self, engine: &dyn Engine) {
+        if let Some(generation) = self.relaunch.private_local_generation.take() {
+            let current = self.machine.machine().snapshot();
+            if generation == self.source_generation
+                && current.status.is_active()
+                && let Some((row, position)) = self.relaunch.page.as_ref()
+                && current.source.as_ref() == Some(row)
+                && let Some(queue) = self.relaunch.public_queue.take()
+            {
+                self.relaunch.public_playhead = Some(PublicPlayhead {
+                    generation,
+                    before_private: *position,
+                    at_return: current.time_pos,
+                });
+                self.relaunch.page = None;
+                self.relaunch.reopen_paused = false;
+                self.restore_public_queue(queue);
+                self.authorize_rows();
+                self.sync_round(engine);
+                self.sync_queue_prefetch();
+            } else if self.relaunch.public_queue.is_some() && current.source.is_some() {
+                self.dispatch_player(engine, &Command::Close {});
+            }
+        }
+        self.page_waits_again();
+    }
+
+    fn restore_public_queue(&mut self, queue: KeptQueue) {
+        self.playlist.forget_waiting();
+        self.playlist.put_back(queue, false, true);
+        self.playlist.set_guest(false);
+    }
+
+    fn place_before_private(&self) -> Option<f64> {
+        self.relaunch
+            .public_playhead
+            .as_ref()
+            .filter(|place| place.generation == self.source_generation)
+            .map(|place| place.before_private)
     }
 
     /// Capture only the queue set aside on entry. An earlier launch's unseen queue has
@@ -1388,10 +1456,11 @@ impl State {
         };
         if let Some(queue) = queue {
             if self.relaunch.closes_on_private_switch {
-                self.playlist.forget_waiting();
+                self.restore_public_queue(queue);
+            } else {
+                self.playlist.put_back(queue, private, false);
+                self.playlist.set_guest(private);
             }
-            self.playlist.put_back(queue, private);
-            self.playlist.set_guest(private);
             if !private {
                 let page = self.relaunch.page.as_ref().map(|(row, _)| row);
                 if page != self.playlist.list().current() {
@@ -1920,9 +1989,13 @@ impl State {
         // The engine drops the position of a copy that ran out before it reports the end.
         // Nor does it know the place while another stream takes over from a broken one.
         // While a seek waits for a server that has gone the clock is at a target nobody will reach.
-        let position = current
-            .time_pos
-            .map(|at| engine.place_before_seek().unwrap_or(at))
+        let position = self
+            .place_before_private()
+            .or_else(|| {
+                current
+                    .time_pos
+                    .map(|at| engine.place_before_seek().unwrap_or(at))
+            })
             .or(self.pending_guest_resume)
             .or_else(|| self.playing_partial().and(self.last_vod_position));
         if !self.history.can_resume()

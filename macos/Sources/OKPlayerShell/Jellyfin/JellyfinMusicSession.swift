@@ -150,6 +150,10 @@ final class JellyfinMusicSession {
     @ObservationIgnored var schedulePauseTimeout: (@escaping () -> Void) -> Void = { timeout in
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { timeout() }
     }
+    @ObservationIgnored var scheduleOpenTimeout: (@escaping () -> Void) -> Void = { timeout in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { timeout() }
+    }
+    @ObservationIgnored private var confirmingOpen = false
     @ObservationIgnored private var awaitingPause: (source: MediaSource, start: () -> Void)?
     @ObservationIgnored private var resumingSource: MediaSource?
     @ObservationIgnored var restorePlayer: () -> Void = {}
@@ -182,6 +186,7 @@ final class JellyfinMusicSession {
     /// Whatever was asked for before is of no interest any more, and so its answer ends nothing either.
     private func newGeneration() {
         generation &+= 1
+        confirmingOpen = false
         retrying = false
     }
 
@@ -293,7 +298,14 @@ final class JellyfinMusicSession {
             level = volume()
             decoder.openPaused(stream, index: album.index, count: page.entries.count,
                                position: album.position, volume: level)
-            confirmOpen(album, root: grid, library: library, epoch: generation)
+            let epoch = generation
+            confirmingOpen = true
+            // The deadline also covers a state request that never calls back.
+            scheduleOpenTimeout { [weak self] in
+                guard let self, generation == epoch, confirmingOpen else { return }
+                stop()
+            }
+            confirmOpen(album, root: grid, library: library, epoch: epoch)
         }
     }
 
@@ -315,6 +327,7 @@ final class JellyfinMusicSession {
                 }
                 return
             }
+            confirmingOpen = false
             position = album.position
             paused = true
             root = grid

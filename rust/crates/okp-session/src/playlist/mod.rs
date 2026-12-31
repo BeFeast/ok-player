@@ -794,10 +794,9 @@ impl SessionPlaylist {
         Some((first, kept))
     }
 
-    /// Show `queue` again. The play modes stay as the viewer has them now. `private`: only to look at,
-    /// and nothing of it goes into what the private session opens. Otherwise that session is over, and
-    /// the films that were added since come first.
-    pub(crate) fn put_back(&mut self, mut queue: KeptQueue, private: bool) {
+    /// Show `queue` again. With `restore_modes`, keep the saved play modes and shuffle order.
+    /// `private`: only to look at, and nothing of it goes into what the private session opens.
+    pub(crate) fn put_back(&mut self, mut queue: KeptQueue, private: bool, restore_modes: bool) {
         self.stop_reading();
         if !private {
             queue.add_first(self.films_to_keep());
@@ -834,11 +833,13 @@ impl SessionPlaylist {
         } else {
             self.added = queue.added;
         }
-        self.list.set_repeat(modes.0);
-        if self.list.shuffle() != modes.1 {
-            self.list.set_shuffle(modes.1);
+        if !restore_modes {
+            self.list.set_repeat(modes.0);
+            if self.list.shuffle() != modes.1 {
+                self.list.set_shuffle(modes.1);
+            }
+            self.list.set_auto_advance(modes.2);
         }
-        self.list.set_auto_advance(modes.2);
         self.touch();
     }
 
