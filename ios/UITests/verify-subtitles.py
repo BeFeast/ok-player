@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,8 @@ def main():
     device, *arguments = sys.argv[1:]
     subprocess.run(["xcrun", "simctl", "bootstatus", device, "-b"], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["xcrun", "simctl", "uninstall", device, "com.befeast.okplayer.remote"], check=False)
+    # Without this a check that is killed leaves its film behind, up to a gigabyte.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.daemon_threads, server.block_on_close = True, False
         server.film = Film("ffmpeg", Path(folder), "h264", 0)

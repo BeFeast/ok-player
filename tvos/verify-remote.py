@@ -24,6 +24,7 @@ import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -401,6 +402,8 @@ def main():
     parser.add_argument("--slow", type=float, default=0)
     parser.add_argument("--text-delay", type=float, default=0, help="seconds until the server has the subtitles")
     args = parser.parse_args()
+    # Without this a check that is killed leaves its film behind, up to a gigabyte.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory() as folder, \
             ThreadingHTTPServer(("127.0.0.1", args.server_port), Jellyfin) as server:
         server.film = Server(args.ffmpeg, Path(folder), args.film, args.slow)
@@ -409,10 +412,12 @@ def main():
         server.fixture = (fake.movie(SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
         Thread(target=server.serve_forever, daemon=True).start()
-        flow(Phone(args.phone, args.app_port), args.code_file, server)
-        print("PASSED", flush=True)
-        server.film.stop()
-        server.shutdown()
+        try:
+            flow(Phone(args.phone, args.app_port), args.code_file, server)
+            print("PASSED", flush=True)
+        finally:
+            server.shutdown()
+            server.film.stop()
 
 
 if __name__ == "__main__":

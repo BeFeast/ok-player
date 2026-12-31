@@ -14,6 +14,7 @@ import importlib.util
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,8 @@ class Jellyfin(remote.Jellyfin):
 def main():
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
+    # Without this a check that is killed leaves its film behind, up to a gigabyte.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.film, server.text_delay = Film("ffmpeg", Path(folder), "h264", 0), 0
         server.fixture = (remote.fake.movie(remote.SECONDS), {}, b"", b"")
@@ -58,13 +61,14 @@ def main():
         Thread(target=server.serve_forever, daemon=True).start()
         # xcodebuild hands variables with this prefix to the tests, without it.
         env = dict(os.environ, TEST_RUNNER_OKP_LINES_PORT=str(server.server_port))
-        result = subprocess.run(
-            ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
-             "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/SubtitlePlaceTests",
-             "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env)
-        server.film.stop()
-        server.shutdown()
-    return result.returncode
+        try:
+            return subprocess.run(
+                ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
+                 "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/SubtitlePlaceTests",
+                 "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env).returncode
+        finally:
+            server.shutdown()
+            server.film.stop()
 
 
 if __name__ == "__main__":
