@@ -2141,9 +2141,16 @@ pub(crate) fn wait_for_m3u_launch(
             return glib::ControlFlow::Break;
         };
         let current = || state.borrow().m3u_opening.choice() == choice;
-        if !delivery.borrow().is_in_flight(ticket) || state.borrow().mpv.is_none() {
+        if state.borrow().mpv.is_none() {
             if current() {
                 state.borrow_mut().m3u_opening.cancel();
+            }
+        } else if !delivery.borrow().is_in_flight(ticket) {
+            // The deadline releases later launches. The window still owns the read.
+            if current()
+                && let Some(open) = &mut state.borrow_mut().m3u_opening.pending
+            {
+                open.in_delivery = false;
             }
         } else if current() {
             poll_m3u_open(&state);

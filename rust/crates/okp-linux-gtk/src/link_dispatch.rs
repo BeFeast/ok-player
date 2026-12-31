@@ -1440,6 +1440,34 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_outliving_its_launch_ticket_opens_with_its_subtitles() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        let subtitles = vec![player.clip("films", "film.srt")];
+        let args = LaunchArgs {
+            playlists: vec![list],
+            subtitles: subtitles.clone(),
+            ..LaunchArgs::default()
+        };
+        let request = LaunchRequest::Args(args.clone());
+        let released = player.delivery.borrow_mut().push(request).unwrap();
+        assert!(apply_launch_args(&player.state, &args));
+        wait_for_m3u_launch(&player.state, &player.delivery, released.ticket);
+        // Retire the ticket exactly as the launch deadline does, before the first poll.
+        finish_launch_request(&player.delivery, &player.state, released.ticket);
+        assert!(player.delivery.borrow().is_idle());
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.state.borrow().m3u_opening.choice().is_none()
+        });
+        assert_eq!(player.current_file(), Some(film));
+        assert_eq!(player.state.borrow().pending_subtitles, subtitles);
+    }
+
+    #[test]
     fn a_playlist_launch_keeps_what_was_added_during_its_read() {
         main_context!(context);
         let player = Player::running(GatedProbe::new(true));
