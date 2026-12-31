@@ -11,6 +11,9 @@
 //!
 //! A private session, a link, a folder being read, a cancelled lookup and a quit never delete it.
 //!
+//! What the viewer adds while such a queue, or one that this launch cannot show, is on the disk is
+//! kept beside it and joins it when it is shown ([`ResumeQueue::save_added`]).
+//!
 //! The shared document of a queue that this launch has not shown follows the rule of
 //! [`Unshown`], as in every shell.
 use super::*;
@@ -102,6 +105,9 @@ pub(super) struct Relaunch {
     // The disk has such a queue, and this launch has not shown it: it is still being read, could not
     // be, or came when something else waited already.
     page_unshown: bool,
+    // What the last launches have left beside a queue that they could not show. It has not been in
+    // Up Next in this one.
+    added_before: Option<ResumeQueue>,
     // Up Next around the page as a private session found it. It comes back, and the page waits
     // again, once nothing of that session is open.
     public_queue: Option<KeptQueue>,
@@ -235,7 +241,7 @@ impl Relaunch {
         if !public {
             self.cancel_but_page();
         } else if self.waiting.is_some() || self.waited.is_some() {
-            self.discard();
+            self.discard_queue();
         } else {
             self.cancel();
             if let Some(document) = self.unshown.take() {
@@ -256,6 +262,9 @@ impl Relaunch {
             if slots.len() == SLOTS.len() {
                 let _ = okp_core::jellyfin::forget_viewers(profile);
                 let _ = queue_resume::forget_play_next(profile);
+                if self.added_before.is_none() {
+                    let _ = queue_resume::forget_added(profile);
+                }
             }
         }
     }
@@ -271,6 +280,17 @@ impl Relaunch {
             &SLOTS
         };
         self.clear(slots);
+    }
+
+    /// Nothing of what earlier launches have added is unseen, and what is left of it is elsewhere.
+    fn forget_added(&self) {
+        if let Some(profile) = self
+            .profile
+            .as_ref()
+            .filter(|_| self.added_before.is_none())
+        {
+            let _ = queue_resume::forget_added(profile);
+        }
     }
 
     /// The disk has a queue that this launch has not shown. Only what plays replaces it.
@@ -294,7 +314,11 @@ impl Relaunch {
 
     /// The file `gone` went to the Trash. Unlike what the viewer takes out of History it costs a
     /// queue that waits, or is put away, only its own rows.
-    fn file_left(&mut self, gone: &Path) {
+    /// Returns whether the queue that waits for Play has gone with it, unread.
+    fn file_left(&mut self, gone: &Path) -> bool {
+        let source = PlaylistItem::Local(gone.to_owned());
+        self.source_left_added(&source);
+        let went = self.page_unshown && self.page_loses(gone);
         if self.pending.is_some() {
             self.left_unread.push(gone.to_owned());
         }
@@ -318,7 +342,72 @@ impl Relaunch {
                 .spawn(put_back);
         }
         if let Some(queue) = &mut self.public_queue {
-            queue.file_left(&PlaylistItem::Local(gone.to_owned()));
+            queue.file_left(&source);
+        }
+        went
+    }
+
+    /// The unread document of the page loses the rows of this file. Returns whether that was the end of
+    /// it: the queue stops there.
+    fn page_loses(&mut self, gone: &Path) -> bool {
+        let Some(profile) = self.profile.clone() else {
+            return false;
+        };
+        let _ = queue_resume::leave_out(&profile, Slot::YouTube, gone);
+        let went = queue_resume::at_its_place(&profile, Slot::YouTube).is_none();
+        if went {
+            self.page_goes();
+        }
+        went
+    }
+
+    /// The queue that waits for Play goes unread.
+    fn page_goes(&mut self) {
+        if self.is_reading_page() {
+            self.pending = None;
+        }
+        (self.reads_page, self.page_unshown) = (false, false);
+        self.clear(&[Slot::YouTube]);
+    }
+
+    /// A source leaves what the last launches have added.
+    fn source_left_added(&mut self, source: &PlaylistItem) {
+        let Some(added) = self.added_before.take_if(|it| it.contains(source)) else {
+            return;
+        };
+        self.added_before = added.without_source(source);
+        if let Some(profile) = &self.profile {
+            let _ = match &self.added_before {
+                Some(left) => left.save_added(profile),
+                None => queue_resume::forget_added(profile),
+            };
+        }
+    }
+
+    /// The viewer has removed this from the history. A queue that nobody has seen in this launch goes
+    /// with it, as one that is in sight does.
+    fn forget_unseen(&mut self, source: &PlaylistItem) {
+        self.source_left_added(source);
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        if self.page_unshown && queue_resume::has_source(&profile, Slot::YouTube, source) {
+            self.page_goes();
+        }
+        let kept =
+            |queue: &Option<ResumeQueue>| queue.as_ref().is_some_and(|it| it.contains(source));
+        let waits = kept(&self.waiting) || kept(&self.waited);
+        if waits
+            || self.unshown.is_some() && queue_resume::has_source(&profile, Slot::Shared, source)
+        {
+            if !self.reads_page {
+                self.pending = None;
+            }
+            (self.waiting, self.waited, self.shown) = (None, None, false);
+            if let Some(document) = self.unshown.take() {
+                let _ = document.take_away();
+            }
+            self.clear(&[Slot::Shared]);
         }
     }
 
@@ -341,6 +430,12 @@ impl Relaunch {
     }
 
     pub(super) fn discard(&mut self) {
+        self.added_before = None;
+        self.discard_queue();
+    }
+
+    /// The saved queue goes. What the last launches have added beside it, and nobody has seen, stays.
+    pub(super) fn discard_queue(&mut self) {
         self.cancel();
         self.restoring = None;
         self.unshown = None;
@@ -432,8 +527,10 @@ impl State {
                 }
             }
             HistoryAction::CommitTrashed { source } => {
-                if let PlaylistItem::Local(gone) = source.to_item() {
-                    self.relaunch.file_left(&gone);
+                if let PlaylistItem::Local(gone) = source.to_item()
+                    && self.relaunch.file_left(&gone)
+                {
+                    self.show_added();
                 }
                 return;
             }
@@ -450,13 +547,13 @@ impl State {
                 if self.relaunch.page.is_none() {
                     // The place of another film is no business of this entry.
                     let restoring = self.relaunch.restoring.take();
-                    self.relaunch.discard();
+                    self.relaunch.discard_queue();
                     self.relaunch.restoring = restoring.filter(|(row, _)| !same_source(row, &item));
                 } else if around_page {
                     // It still opens in this run, the removed video itself from its start.
                     let page = self.relaunch.page.take();
                     let queue = self.relaunch.public_queue.take();
-                    self.relaunch.discard();
+                    self.relaunch.discard_queue();
                     self.relaunch.forgotten = true;
                     self.relaunch.page = page.map(|(row, place)| {
                         let removed = same_source(&row, &item);
@@ -464,6 +561,7 @@ impl State {
                     });
                     self.relaunch.public_queue = queue;
                 }
+                self.relaunch.forget_unseen(&item);
             }
             _ => return,
         }
@@ -552,22 +650,23 @@ impl State {
         let Some(profile) = &self.relaunch.profile else {
             return DispatchResult::NoOp {};
         };
+        self.relaunch.added_before = ResumeQueue::saved_added(profile);
         type Reading = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
         let mut unshown = None;
         let read: Reading = if queue_resume::latest(profile) == Some(Slot::YouTube) {
             let _ = queue_resume::clear(profile);
             let Ok(Some(stored)) = queue_resume::waiting(profile, Slot::YouTube) else {
-                return DispatchResult::NoOp {};
+                return self.show_added();
             };
             (self.relaunch.reads_page, self.relaunch.page_unshown) = (true, true);
             Box::new(move || stored.read())
         } else {
             let (document, stored) = match queue_resume::claim(profile) {
                 Ok(Some(found)) => found,
-                Ok(None) => return DispatchResult::NoOp {},
+                Ok(None) => return self.show_added(),
                 Err(_) => {
                     self.relaunch.unshown = queue_resume::at_its_place(profile, Slot::Shared);
-                    return DispatchResult::NoOp {};
+                    return self.show_added();
                 }
             };
             let _ = queue_resume::clear_in(profile, Slot::YouTube);
@@ -628,6 +727,7 @@ impl State {
                 if let Some(document) = self.relaunch.unshown.take() {
                     let _ = document.take_away();
                 }
+                self.show_added();
             }
             Ok(Read::Queue(queue)) => {
                 if !self.can_restore() {
@@ -646,8 +746,14 @@ impl State {
                 }
                 let Some(queue) = left.try_fold(queue, |queue, gone| queue.without_file(&gone))
                 else {
-                    return; // it stopped in a file that is gone
+                    // It stopped in a file that is gone.
+                    if self.relaunch.reads_page {
+                        self.relaunch.page_goes();
+                    }
+                    self.show_added();
+                    return;
                 };
+                let queue = self.with_added(queue);
                 if queue.current_is_youtube() || self.relaunch.reads_page {
                     self.show_page(queue);
                 } else if !queue.has_jellyfin() {
@@ -681,8 +787,43 @@ impl State {
                     self.keep_refused(queue, streams);
                 }
             }
-            Err(_) => {}
+            // Its disk does not answer. The queue stays there, and what was added beside it shows.
+            Err(_) => {
+                self.show_added();
+            }
         }
+    }
+
+    /// The saved queue with what the last launches could only add beside it.
+    fn with_added(&mut self, queue: ResumeQueue) -> ResumeQueue {
+        let joined = self.relaunch.added_before.as_ref().and_then(|added| {
+            if self.relaunch.reads_page {
+                queue.with_added(added)
+            } else {
+                queue.with_added_behind(added)
+            }
+        });
+        if joined.is_some() {
+            self.relaunch.added_before = None;
+        }
+        joined.unwrap_or(queue)
+    }
+
+    /// There is no saved queue to show, or not now. What was added beside one waits for Play alone.
+    fn show_added(&mut self) -> DispatchResult {
+        if !self.can_restore() {
+            return DispatchResult::NoOp {};
+        }
+        let Some(added) = self.relaunch.added_before.take() else {
+            return DispatchResult::NoOp {};
+        };
+        if let Some(profile) = &self.relaunch.profile {
+            okp_core::jellyfin::learn_viewers(profile);
+        }
+        let unshown = self.relaunch.page_unshown;
+        self.show_page(added);
+        self.relaunch.page_unshown = unshown;
+        DispatchResult::Applied {}
     }
 
     /// Show the queue around a YouTube page. Nothing opens, and YouTube is asked for nothing.
@@ -698,6 +839,24 @@ impl State {
             self.playlist.films_waited();
         }
         self.authorize_rows();
+    }
+
+    /// The quit leaves the saved queue as it is, and keeps what waits for Play in this launch beside it,
+    /// before what earlier ones have left there. Returns whether nothing is lost.
+    fn keep_added(&mut self, waits: Option<(PathBuf, ResumeQueue)>) -> bool {
+        let Some((profile, now)) = waits else {
+            // The viewer has seen those of before and taken them out.
+            if self.history.can_resume() {
+                self.relaunch.forget_added();
+            }
+            return true;
+        };
+        let before = self.relaunch.added_before.as_ref();
+        let all = before.map_or(Some(now.clone()), |before| before.with_added(&now));
+        let films = now.jellyfin_refs();
+        let profiles = films.iter().map(|film| &*film.profile);
+        all.is_some_and(|all| all.save_added(&profile).is_ok())
+            && okp_core::jellyfin::add_viewers(&profile, profiles).is_ok()
     }
 
     /// The library has a new policy or another account. Up Next shows its rows as they are now, and
@@ -1023,7 +1182,7 @@ impl State {
             && core.snapshot().source.as_ref() == Some(row)
         {
             // A saved queue that was not shown is replaced, as by any other open.
-            self.relaunch.discard();
+            self.relaunch.discard_queue();
         }
     }
 
@@ -1778,7 +1937,7 @@ impl Session {
         + 'static,
     ) -> DispatchResult {
         let engine = &*self.shared.engine;
-        let (capture, waits, generation, timeout, result) = {
+        let ((capture, joined), waits, generation, timeout, result) = {
             let mut state = lock(&self.shared.state);
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
@@ -1787,8 +1946,12 @@ impl Session {
             let relaunch = &state.relaunch;
             let unshown =
                 relaunch.unshown.is_some() || relaunch.waited.is_some() || relaunch.page_unshown;
-            let page = state.capture_page().filter(|_| !unshown);
-            let films = state.capture_films();
+            // What waits in this launch is kept beside it.
+            let apart = unshown || waiting.is_some();
+            let page = state.capture_page();
+            let films = state.capture_films().filter(|_| !queue_incomplete);
+            let kept = !apart || state.keep_added(page.clone().or_else(|| films.clone()));
+            let page = page.filter(|_| !apart);
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
@@ -1808,8 +1971,7 @@ impl Session {
                     .then(|| state.capture_unopened_page())
                     .flatten()
             });
-            // They are no reason to give that queue up either.
-            let films = films.filter(|_| capture.is_none() && !unshown && !queue_incomplete);
+            let films = films.filter(|_| capture.is_none() && !apart);
             let (waits, capture) = (waits || films.is_some(), capture.or(films));
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
@@ -1818,9 +1980,17 @@ impl Session {
             if capture.is_none() && !(unshown && resumes) && !state.history.is_private() {
                 let slots: &[Slot] = if resumes { &[Slot::Shared] } else { &SLOTS };
                 state.relaunch.clear(slots);
+                state.relaunch.forget_added();
             }
+            let result = if kept {
+                result
+            } else {
+                rejected(RejectReason::Unavailable)
+            };
+            // The rest is in the queue that is written now.
+            let joined = !apart && state.relaunch.added_before.is_none();
             (
-                capture,
+                (capture, joined),
                 waits,
                 state.relaunch.generation,
                 state.relaunch.quit_save_timeout,
@@ -1849,10 +2019,17 @@ impl Session {
                     return rejected(RejectReason::Unavailable);
                 }
                 let _ = queue_resume::clear_others(&folder, written);
+                if joined {
+                    let _ = queue_resume::forget_added(&folder);
+                }
                 let _ = kept.save_play_next(&folder);
                 let films = kept.jellyfin_refs();
                 let profiles = films.iter().map(|film| &*film.profile);
-                let _ = okp_core::jellyfin::save_viewers(&folder, profiles);
+                let _ = if joined {
+                    okp_core::jellyfin::save_viewers(&folder, profiles)
+                } else {
+                    okp_core::jellyfin::add_viewers(&folder, profiles)
+                };
             }
         } else {
             return rejected(RejectReason::Unavailable);
