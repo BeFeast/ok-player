@@ -138,12 +138,18 @@ struct JellyfinReply: Decodable {
     var queueStream: String?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
+    var playlistVersionChoices: [JellyfinPlaylistVersionChoice]?
     var playlistStreams: [String]?
     var playlistBatch: UUID?
     var ticket: String?
     var checked, total: Double?
     var identical, canReport: Bool?
     var verifiedPath: String?
+}
+
+struct JellyfinPlaylistVersionChoice: Decodable {
+    let item: UUID
+    let label: String
 }
 
 /// A single opaque value from the core. Only the core interprets its origin and expiry.

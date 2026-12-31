@@ -268,6 +268,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         upNext.onVisibilityChange = { [weak self] visible in
             guard let self, !["panel_pin_disabled", "queue_pin_disabled"].contains(self.verification?.control ?? "") else { return }
+            self.statusLayer.overlay.queuePanel = visible && !self.music.isActive ? self.upNext.panel : nil
             self.osc.showPanel(visible ? self.upNext.panel.selectedTab : nil)
             if visible { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             if self.music.isActive {
