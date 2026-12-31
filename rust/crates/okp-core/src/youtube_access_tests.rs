@@ -1141,8 +1141,10 @@ wall
     }
 
     #[test]
-    fn parallel_guest_refusal_waits_briefly_for_the_better_format() {
-        for (hd_delay, expected_height) in [("0.2", 1080), ("3", 360)] {
+    fn parallel_guest_refusal_applies_quality_floor_to_the_short_cutoff() {
+        for (first_height, hd_delay, expected_height) in
+            [(360, "0.2", 1080), (360, "3", 1080), (720, "3", 720)]
+        {
             let fake = Fake::new();
             fake.write_script(&format!(r#"#!/bin/sh
 dir=$(dirname "$0")
@@ -1155,7 +1157,7 @@ case "$*" in
             sleep 0.1
         done
         [ -f "$dir/recovery-started" ] || exit 1
-        height=360 ;;
+        height={first_height} ;;
     *player_client=android_vr,web_embedded*)
         touch "$dir/recovery-started"
         sleep {hd_delay}
