@@ -39,7 +39,7 @@ extension PlayerApp {
         var frame: CGImage?
         let status = client?.store.snapshot.status
         let visibleVideo = video.flatMap { view in
-            view.window === window && !view.isHiddenOrHasHiddenAncestor && view.isSeen
+            view.window === window && !view.isHiddenOrHasHiddenAncestor && !view.videoLayer.isHidden
                 && view.alphaValue > 0 && !view.visibleRect.isEmpty ? view : nil
         }
         if let visibleVideo, status == .playing || status == .paused {

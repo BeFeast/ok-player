@@ -1127,7 +1127,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.sessionChanged(presented, standardFrame: music.savedFrame,
                                         edition: jellyfinLibrary.playbackEdition(for: presented.source))
         browser.chrome.updatePlayback(snapshot, title: windowBehaviour?.titleChrome.title)
-        video?.hasVideo = presented.showsVideoLayer(shownNow: video?.showsFrame == true)
+        video?.hasVideo = presented.presentsVideoFrame
         if snapshot.source == nil { upNext.hide() }
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)

@@ -107,8 +107,7 @@ final class CompactMusic: NSObject {
         }
         if updated.source == nil || updated.endReason == .error ||
             (updated.video != nil && !awaitingPresentation && audioMetadata == nil && (newLoad || awaitingNewSource)) {
-            // The window grows for up to two seconds and lets nothing else happen. A film does not wait for that.
-            leave(animated: updated.video == nil)
+            leave()
         }
         if newLoad { awaitingNewSource = isActive }
         if audioMetadata != nil { awaitingNewSource = false }
@@ -213,7 +212,7 @@ final class CompactMusic: NSObject {
         refresh()
     }
 
-    private func leave(animated: Bool = true) {
+    private func leave() {
         guard let standard, let controller else { return }
         self.standard = nil
         awaitingNewSource = false
@@ -231,18 +230,18 @@ final class CompactMusic: NSObject {
         window.isCompactMusic = false
         window.minSize = standard.minimum
         controller.presentationChanged()
-        setFrame(standard.frame, animated: animated)
+        setFrame(standard.frame)
         video?.isHidden = false
         window.makeFirstResponder(video)
         onModeChange?(false)
         (video as? VideoView)?.redraw()
     }
 
-    private func setFrame(_ frame: CGRect, animated: Bool = true) {
+    private func setFrame(_ frame: CGRect) {
         guard let window = controller?.window else { return }
         let area = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
         window.setFrame(area.map { frame.fitted(inside: $0) } ?? frame,
-                        display: true, animate: animated && !accessibility.reduceMotion)
+                        display: true, animate: !accessibility.reduceMotion)
     }
 
     private func loadArtwork() {

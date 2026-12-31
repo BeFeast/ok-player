@@ -121,20 +121,6 @@ final class VideoLayer: CAOpenGLLayer {
 
     // Render-queue state.
     private var session: OpaquePointer?
-    /// Draws the frame that is due, or the current one again, at this size in pixels.
-    private var render: ((GLint, GLint) -> Bool)?
-    /// No frame stays in the layer: libmpv draws as ever, and what it drew is wiped at once. So a hidden
-    /// layer never holds the last frame of a film that was closed.
-    private var concealed = true
-    /// This draw only wipes, and takes no frame from libmpv.
-    private var wiping = false
-    /// Waits for the first frame that stays in the layer, whichever draw brings it.
-    private var revealed: (() -> Void)?
-    /// Waits until the old frame is really gone from the layer.
-    private var wiped: (() -> Void)?
-    /// How often a `conceal` asks for another draw by itself, when nothing was drawn.
-    private var tries = 0
-    private var cleared = false
     private var drawing = false
     private var drewFrame = false
     private var renderFailed = false
@@ -169,8 +155,7 @@ final class VideoLayer: CAOpenGLLayer {
 
     required init?(coder: NSCoder) { fatalError("Use init(surface:)") }
 
-    /// Frames drawn and presented, also those that a hidden layer does not keep,
-    /// counted here, and the swaps the session says
+    /// Frames drawn and presented, counted here, and the swaps the session says
     /// reached libmpv, as `okp_session_render_report_swap` returned last; read
     /// from any thread. Each presented frame reports one swap, so the two match.
     var counts: (renders: Int, swaps: Int) {
@@ -197,7 +182,6 @@ final class VideoLayer: CAOpenGLLayer {
             }
             if created {
                 self.session = session
-                render = { okp_session_render(session, $0, $1) }
             } else {
                 reportError("Could not create the video renderer: \(String(cString: error))", transient: false)
             }
@@ -211,13 +195,7 @@ final class VideoLayer: CAOpenGLLayer {
             guard let session else { return }
             surface.withCurrentContext { okp_session_render_destroy(session) }
             self.session = nil
-            render = nil
         }
-    }
-
-    /// Draw with `render` in the place of a session, for a check without one.
-    func attach(render: @escaping (GLint, GLint) -> Bool) {
-        renderQueue.sync { self.render = render }
     }
 
     /// From libmpv's update callback, on one of its threads.
@@ -245,55 +223,9 @@ final class VideoLayer: CAOpenGLLayer {
         if pacer.with({ $0.updateFinished(frameDue: due) }) { startLink?() }
     }
 
-    /// Wipe the frame that the layer holds, and keep it empty until `reveal`. `wiped` runs on the main queue.
-    func conceal(_ wiped: @escaping () -> Void) {
-        renderQueue.async { [self] in
-            concealed = true
-            revealed = nil
-            self.wiped = wiped
-            tries = 3
-            wipe()
-        }
-    }
-
-    private func wipe() {
-        (drawing, wiping, cleared) = (true, true, false)
-        display()
-        CATransaction.flush()
-        (drawing, wiping) = (false, false)
-        guard cleared, let wiped else { drawAgain(); return }
-        self.wiped = nil
-        DispatchQueue.main.async(execute: wiped)
-    }
-
-    /// Core Animation drew nothing, as with a layer that has no size or a view that is hidden. A film that
-    /// is to be shown asks with every tick, for as long as that takes. AppKit stops the ticks of a view
-    /// that is hidden or in no window.
-    private func drawAgain() {
-        guard revealed != nil || tries > 0 else { return }
-        if revealed == nil { tries -= 1 }
-        if pacer.with({ $0.redrawRequested() }) { startLink?() }
-    }
-
-    /// Draw the frame that libmpv shows now. `drawn` runs on the main queue once a frame is in the
-    /// layer: after this draw, or after a later one when the layer has no size yet or a draw fails.
-    func reveal(_ drawn: @escaping () -> Void) {
-        renderQueue.async { [self] in
-            concealed = false
-            wiped = nil
-            revealed = drawn
-            present()
-        }
-    }
-
     private func drawFrame() {
         defer { pacer.with { $0.drawFinished() } }
-        if wiped != nil { wipe() }
-        present()
-    }
-
-    private func present() {
-        guard render != nil else { return }
+        guard let session else { return }
         drawing = true
         drewFrame = false
         renderFailed = false
@@ -301,19 +233,11 @@ final class VideoLayer: CAOpenGLLayer {
         CATransaction.flush()
         drawing = false
         if renderFailed { reportError("Video rendering failed", transient: true) }
-        guard drewFrame else {
-            if revealed != nil { drawAgain() }
-            return
-        }
-        if let revealed {
-            self.revealed = nil
-            DispatchQueue.main.async(execute: revealed)
-        }
-        // libmpv times the next frame by this, so it hears of a frame that was wiped as well.
-        let reported = session.map { session in surface.withCurrentContext { okp_session_render_report_swap(session) } }
+        guard drewFrame else { return }
+        let reported = surface.withCurrentContext { okp_session_render_report_swap(session) }
         countersLock.lock()
         renders += 1
-        if let reported { swaps = Int(reported) }
+        swaps = Int(reported)
         countersLock.unlock()
     }
 
@@ -353,18 +277,12 @@ final class VideoLayer: CAOpenGLLayer {
         // Core Animation sets the viewport to the layer's size in pixels.
         var viewport = [GLint](repeating: 0, count: 4)
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
-        if !wiping, let render, viewport[2] > 0, viewport[3] > 0 {
-            if render(viewport[2], viewport[3]) {
+        if let session, viewport[2] > 0, viewport[3] > 0 {
+            if okp_session_render(session, viewport[2], viewport[3]) {
                 drewFrame = true
             } else {
                 renderFailed = true
             }
-        }
-        if concealed {
-            glDisable(GLenum(GL_SCISSOR_TEST))
-            glClearColor(0, 0, 0, 0)
-            glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
-            cleared = true
         }
         // The default implementation flushes the context.
         super.draw(inCGLContext: ctx, pixelFormat: pf, forLayerTime: t, displayTime: ts)
@@ -462,14 +380,7 @@ extension SessionSnapshot {
     /// Whether the video surface shows this source's frames. While a source
     /// opens, the layer still holds the last frame of the one before it.
     var presentsVideoFrame: Bool {
-        source != nil && video != nil && presented && status != .ended && status != .opening
-    }
-
-    /// Whether the layer is seen. One that shows this same source goes on through the next round of
-    /// Repeat. One that is hidden waits for the first frame.
-    func showsVideoLayer(shownNow: Bool) -> Bool {
-        if presentsVideoFrame { return true }
-        return shownNow && pictureKept && source != nil && [.opening, .playing, .paused].contains(status)
+        source != nil && video != nil && status != .ended && status != .opening
     }
 }
 
@@ -484,36 +395,10 @@ final class VideoView: NSView {
     /// layout and keyboard focus.
     var hasVideo = false {
         didSet {
-            guard hasVideo != oldValue else { reconcileVideoVisibility(); return }
-            frameIsDrawn = false
-            isWiped = false
-            reveals += 1
             reconcileVideoVisibility()
-            guard !tornDown else { return }
-            guard hasVideo else {
-                videoLayer.conceal { [weak self, turn = reveals] in
-                    guard let self, turn == reveals else { return }
-                    isWiped = true
-                    reconcileVideoVisibility()
-                }
-                return
-            }
-            // What the layer holds is from before. It is shown once this source is drawn into it.
-            videoLayer.reveal { [weak self, turn = reveals] in
-                guard let self, turn == reveals else { return }
-                frameIsDrawn = true
-                reconcileVideoVisibility()
-            }
+            if hasVideo && !oldValue { redraw() }
         }
     }
-    private var frameIsDrawn = false
-    /// Nothing is in the layer, so it can be taken out of the picture as a whole.
-    private var isWiped = true
-    var showsFrame: Bool { hasVideo && frameIsDrawn }
-    /// The layer can be seen. It is also there, but transparent, while it is drawn for the first time or wiped.
-    var isSeen: Bool { !videoLayer.isHidden && videoLayer.opacity > 0 }
-    /// Counts the changes of `hasVideo`. Only the last `reveal` shows the layer.
-    private var reveals = 0
     var hidesInactiveVideo = true {
         didSet { reconcileVideoVisibility() }
     }
@@ -521,21 +406,13 @@ final class VideoView: NSView {
     /// The layer hosts the last GL frame even after playback has stopped.
     /// Reconcile it after AppKit reveals a previously hidden ancestor.
     func reconcileVideoVisibility() {
-        let seen = !hidesInactiveVideo || showsFrame
-        // Core Animation need not draw a hidden layer, so one that is to be drawn or wiped is only
-        // transparent. At once: a fade would show the old frame for its length.
-        let hidden = !seen && !hasVideo && isWiped
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if videoLayer.opacity != (seen ? 1 : 0) { videoLayer.opacity = seen ? 1 : 0 }
+        let hidden = hidesInactiveVideo && !hasVideo
         if videoLayer.isHidden != hidden { videoLayer.isHidden = hidden }
-        CATransaction.commit()
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
         reconcileVideoVisibility()
-        redraw() // what could not be drawn before
     }
     private let linkThread = DisplayLinkThread()
     private var linkAttached = false
@@ -545,7 +422,6 @@ final class VideoView: NSView {
         videoLayer = VideoLayer(surface: surface)
         super.init(frame: .zero)
         videoLayer.isHidden = true
-        videoLayer.opacity = 0
         // Layer-hosting: the layer is set before `wantsLayer`, and AppKit never
         // asks it to draw.
         layer = videoLayer
@@ -606,8 +482,6 @@ final class VideoView: NSView {
         linkAttached = true
         linkThread.attach(displayLink(target: FrameLinkTarget(layer: videoLayer),
                                       selector: #selector(FrameLinkTarget.fire(_:))))
-        linkThread.resume() // for what was asked before there was a link; without work it pauses again
-        redraw()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -621,9 +495,9 @@ final class VideoView: NSView {
         redraw()
     }
 
-    /// Draw the current frame again on the next tick, if there is video or an old frame to be wiped.
+    /// Draw the current frame again on the next tick, if there is video.
     func redraw() {
-        guard hasVideo || !isWiped, !tornDown else { return }
+        guard hasVideo, !tornDown else { return }
         if videoLayer.pacer.with({ $0.redrawRequested() }) {
             linkThread.resume()
         }

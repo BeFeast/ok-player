@@ -45,7 +45,7 @@ extension VerifyRun {
     private var movieVisibleWithoutWelcome: Bool {
         !app.history.showsWelcome && app.history.welcomeView.isHidden && app.history.shelfView.isHidden &&
             app.history.firstRun.isHidden && app.history.historyPane.isHidden && !app.isBrowsingLibrary &&
-            app.video?.isHiddenOrHasHiddenAncestor == false && app.video?.isSeen == true
+            app.video?.isHiddenOrHasHiddenAncestor == false && app.video?.videoLayer.isHidden == false
     }
 
     /// Reproduce switching sources through an idle shelf in a fullscreen Space.
