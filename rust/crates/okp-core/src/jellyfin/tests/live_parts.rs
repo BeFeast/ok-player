@@ -352,6 +352,7 @@ fn a_film_that_goes_on_from_its_middle_is_measured() {
 }
 
 /// The process ends right after, as an app is put to sleep. Nothing may be left at the server.
+/// `OKP_BACK_PARTS`: first two minutes ahead, and at once so many parts back from there.
 /// `OKP_WATCH`: seconds. A player that keeps 40 s ahead, with two parts asked for at once: how soon
 /// does it begin, and how often does it stand still?
 #[test]
@@ -376,11 +377,40 @@ fn a_film_is_watched() {
     let header = main.split("URI=\"").nth(1).unwrap();
     load(&format!("{origin}{}", header.split('"').next().unwrap()));
     let (parts, starts) = listed(&main);
+    let back: Option<usize> = std::env::var("OKP_BACK_PARTS")
+        .ok()
+        .and_then(|n| n.parse().ok());
+    let mut from = 0;
+    if let Some(back) = back {
+        let part = |index: usize| format!("{origin}{}", parts[index]);
+        load(&part(0));
+        load(&part(1));
+        let to = starts.iter().rposition(|at| *at <= 120.0).unwrap();
+        let left = part(to);
+        std::thread::spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let _ = agent
+                .get(left)
+                .call()
+                .map(|mut it| it.body_mut().read_to_vec());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        from = to - back;
+    }
+    let begun = if back.is_some() {
+        Instant::now()
+    } else {
+        begun
+    };
+    let (most, watched) = (starts[from] + most, most);
     let count = starts.iter().filter(|at| **at < most).count();
     let (came, next, place) = (
         Mutex::new(vec![false; count + 1]),
-        Mutex::new(0),
-        Mutex::new(0.0),
+        Mutex::new(from),
+        Mutex::new(starts[from]),
     );
     let (mut first, mut stops, mut still) = (0, 0, Duration::ZERO);
     std::thread::scope(|scope| {
@@ -397,6 +427,9 @@ fn a_film_is_watched() {
                     }
                     while starts[part] > *place.lock().unwrap() + 40.0 {
                         std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if *place.lock().unwrap() == f64::MAX {
+                        return; // it is over
                     }
                     load(&format!("{origin}{}", parts[part]));
                     came.lock().unwrap()[part] = true;
@@ -424,7 +457,7 @@ fn a_film_is_watched() {
                 still += step;
                 stops += usize::from(plays);
             }
-            if last.duration_since(begun).as_secs_f64() > most + 60.0 {
+            if last.duration_since(begun).as_secs_f64() > watched + 60.0 {
                 println!("WATCH gave up at {:.1} s", *place);
                 *place = f64::MAX; // a part never came
                 break;
@@ -432,7 +465,9 @@ fn a_film_is_watched() {
             plays = is_here;
         }
     });
-    println!("WATCH {most} s: began after {first} ms, stood still {stops} times, {still:?}");
+    println!(
+        "WATCH {watched} s, {back:?} parts back: began after {first} ms, stood still {stops} times, {still:?}"
+    );
     stop(&mut client);
 }
 

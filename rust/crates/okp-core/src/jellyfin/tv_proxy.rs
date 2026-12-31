@@ -540,6 +540,16 @@ impl Asking {
         self.copy.is_some() && begins < self.from && !has_come
     }
 
+    fn answered(&mut self, part: usize, has_come: bool) {
+        if let Some(at) = self.open.iter().position(|open| *open == part) {
+            self.open.remove(at);
+        }
+        if !has_come {
+            // Nobody knows whether the server has begun there, or at the next one that was asked for.
+            self.from = self.from.max(part + 1);
+        }
+    }
+
     /// Another copy begins, in a play session without any files.
     fn begin(&mut self, part: usize, begins: usize) {
         self.restarts += 1;
@@ -794,12 +804,18 @@ impl Session {
             let has_come = matches!(&answer, Some(Ok(response)) if response.status().is_success());
             let mut asking = self.asking.lock().unwrap();
             if asking.restarts == restarts {
-                if let Some(at) = asking.open.iter().position(|open| *open == part) {
-                    asking.open.remove(at);
-                }
                 if !is_reached {
-                    continue; // from here ffmpeg would count wrong
+                    // From here ffmpeg would count wrong. It keeps its place: the server may not
+                    // have begun yet, and the next one in line would begin it further on.
+                    let same = Attempt {
+                        restarts,
+                        patience,
+                        get,
+                    };
+                    next = Some(same);
+                    continue;
                 }
+                asking.answered(part, has_come);
                 if has_come {
                     asking.copy = asking.copy.max(Some(part));
                     asking.came.extend([begins, part]);
@@ -814,6 +830,9 @@ impl Session {
             if !asking.wants_again(part) {
                 break;
             }
+        }
+        if next.is_some() {
+            self.asking.lock().unwrap().answered(part, false);
         }
         Err(Failure::Unavailable)
     }
@@ -1596,6 +1615,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     const ORIGIN: &str = "https://media.example.test/sub";
 
@@ -2104,6 +2124,8 @@ mod tests {
         keys: Vec<f64>,
         parts: Vec<String>,
         log: Asked,
+        /// So many of the next parts fail, before anything has begun.
+        fails: Arc<AtomicUsize>,
     }
 
     impl Copying {
@@ -2125,6 +2147,8 @@ mod tests {
             let turns = Mutex::new(HashMap::<usize, Arc<Mutex<()>>>::new());
             let wakes = Arc::clone(&copies);
             let film_keys = keys.clone();
+            let fails = Arc::new(AtomicUsize::new(0));
+            let failing = Arc::clone(&fails);
             // What the play session `session` answers.
             let serve = Arc::new(
                 move |session: usize, path: &str| -> Result<Response<ureq::Body>, Failure> {
@@ -2137,6 +2161,12 @@ mod tests {
                         return Err(Failure::Unavailable);
                     }
                     seen.lock().unwrap().push(part.to_string());
+                    let one_less = |left: usize| left.checked_sub(1);
+                    let (set, get) = (Ordering::AcqRel, Ordering::Acquire);
+                    if failing.fetch_update(set, get, one_less).is_ok() {
+                        thread::sleep(Duration::from_millis(200));
+                        return Err(Failure::Unavailable);
+                    }
                     let turn = Arc::clone(turns.lock().unwrap().entry(session).or_default());
                     let _turn = turn.lock().unwrap();
                     let mut copy = copies.0.lock().unwrap();
@@ -2213,6 +2243,7 @@ mod tests {
                 url,
                 keys,
                 log,
+                fails,
             }
         }
 
@@ -2465,6 +2496,7 @@ mod tests {
             scope.spawn(|| (second.get)("/hls1/main/11.mp4", None).is_ok());
             thread::sleep(Duration::from_millis(100));
             assert!((first.get)("/hls1/main/10.mp4", None).is_ok());
+            drop(first);
         });
         assert_eq!(film.asked(), ["anew", "10", "11"]);
     }
@@ -2487,6 +2519,32 @@ mod tests {
             drop(both);
         });
         assert_eq!(film.asked(), ["11", "12", "38"]);
+    }
+
+    /// The one that waits behind it would make the server begin there, and then go back.
+    #[test]
+    fn a_copy_whose_first_request_fails_does_not_begin_at_the_next_part() {
+        let film = Copying::start(close_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        film.fails.store(1, Ordering::Release);
+        thread::scope(|scope| {
+            let wanted = scope.spawn(|| film.plays(12));
+            thread::sleep(Duration::from_millis(80));
+            assert!(film.plays(13));
+            assert!(wanted.join().unwrap());
+        });
+        assert_eq!(film.asked(), ["11", "11", "12", "13"]);
+        // Without an earlier part the player hears of it, and asks again.
+        film.fails.store(1, Ordering::Release);
+        thread::scope(|scope| {
+            let wanted = scope.spawn(|| film.plays(39));
+            thread::sleep(Duration::from_millis(80));
+            assert!(film.plays(40));
+            assert!(!wanted.join().unwrap());
+        });
+        assert!(film.plays(39));
+        assert_eq!(film.asked(), ["39", "40", "anew", "39"]);
     }
 
     /// Two parts that the player asks for in the wrong order are no jump.
