@@ -47,7 +47,8 @@ pub(super) struct Opening {
     pub(super) anew: Option<Anew>,
 }
 
-pub(super) type Anew = Box<dyn Fn() + Send + Sync>;
+/// It returns the thread that ends the copy before.
+pub(super) type Anew = Box<dyn Fn() -> Option<thread::JoinHandle<()>> + Send + Sync>;
 
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
@@ -55,7 +56,7 @@ pub(super) struct Proxy {
     url: String,
     done: Arc<AtomicBool>,
     session: Arc<Session>,
-    listener: thread::Thread,
+    listener: thread::JoinHandle<()>,
 }
 
 impl Proxy {
@@ -115,6 +116,7 @@ impl Proxy {
             listed: OnceLock::new(),
             asking: Mutex::default(),
             anew,
+            ends: Mutex::default(),
             first: Mutex::default(),
             first_cv: Arc::clone(&first_cv),
             prime: Mutex::new(initial_prime),
@@ -177,7 +179,7 @@ impl Proxy {
             url,
             done,
             session: drop_session,
-            listener: worker.thread().clone(),
+            listener: worker,
         })
     }
 
@@ -198,8 +200,25 @@ impl Proxy {
     }
 }
 
-impl Drop for Proxy {
-    fn drop(&mut self) {
+impl Proxy {
+    /// Whether the server has ended what it did for a film after [`Self::end`], also for the parts
+    /// that were still asked for. An app that is put to sleep before sends none of that, and the
+    /// server copies on.
+    pub(super) fn is_over(&self) -> bool {
+        // Only this one is left of those that hold the session: no request, and not the listener.
+        self.listener.is_finished()
+            && Arc::strong_count(&self.session) == 1
+            && self
+                .session
+                .ends
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|end| end.is_finished())
+    }
+
+    /// Closes the film. It does not wait for the server.
+    pub(super) fn end(&self) {
         self.done.store(true, Ordering::Release);
         {
             let _guard = self.session.prime.lock().unwrap();
@@ -209,7 +228,13 @@ impl Drop for Proxy {
             let _guard = self.session.first.lock().unwrap();
             self.session.first_cv.notify_all();
         }
-        self.listener.unpark();
+        self.listener.thread().unpark();
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -546,6 +571,8 @@ struct Session {
     listed: OnceLock<Parts>,
     asking: Mutex<Asking>,
     anew: Option<Anew>,
+    /// They end the copies before this one.
+    ends: Mutex<Vec<thread::JoinHandle<()>>>,
     first: Mutex<First>,
     first_cv: Arc<Condvar>,
     prime: Mutex<Prime>,
@@ -692,7 +719,9 @@ impl Session {
                         asking.restarts += 1;
                         asking.copy = Some(jump.part);
                         // Before anyone sees the new number: it is of the new session.
-                        anew();
+                        let mut ends = self.ends.lock().unwrap();
+                        ends.retain(|end| !end.is_finished());
+                        ends.extend(anew());
                         return None;
                     }
                 }
@@ -1888,6 +1917,7 @@ mod tests {
                         let mut copy = wakes.0.lock().unwrap();
                         (copy.count, copy.began) = (copy.count + 1, None);
                         wakes.1.notify_all();
+                        None
                     })),
                 },
                 Subtitles::default(),
@@ -1981,6 +2011,38 @@ mod tests {
         let mut keys = even_keys();
         keys.insert(13, 60.4);
         keys
+    }
+
+    /// The viewer does not wait for a server that is slow, and the app knows when it may sleep.
+    #[test]
+    fn a_closed_film_tells_when_the_server_has_ended_it() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        let id = Uuid::new_v4();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            at(0.0),
+            Subtitles::default(),
+            |path, _| Ok(Response::new(ureq::Body::builder().data(film(path)))),
+            move || {
+                thread::sleep(Duration::from_millis(800));
+                seen.store(true, Ordering::Release);
+            },
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        assert!(load(&url, url.path(), "").contains("#EXTM3U"));
+        let asked = Instant::now();
+        proxy.end();
+        assert!(!proxy.is_over());
+        assert!(asked.elapsed() < Duration::from_millis(400));
+        while !proxy.is_over() {
+            assert!(asked.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ended.load(Ordering::Acquire));
     }
 
     /// The server would let a part within 24 of the last one wait for the copy that runs.

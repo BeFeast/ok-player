@@ -144,7 +144,7 @@ fn the_parts_of_a_real_server_begin_where_the_list_says() {
                 parts.len(),
                 wrong.len()
             );
-            request(&mut client, json!({"action":"tvstop"}));
+            stop(&mut client);
         }
     }
     assert!(
@@ -231,7 +231,7 @@ fn a_jump_right_after_the_opening_is_measured() {
             "JUMP {to} {title}: part {first} at {:.2}, first byte {came} ms, whole {whole} ms, wrong {wrong:?}",
             parts[first].0
         );
-        request(&mut client, json!({"action":"tvstop"}));
+        stop(&mut client);
     }
 }
 
@@ -287,17 +287,13 @@ fn a_film_is_closed_or_dragged_right_after_a_jump() {
         println!("CASE {case} {places:?}: {asked:?}");
         assert!(asked.last().unwrap().0);
     } else {
-        let asked = ask(part(14));
+        let _asked = ask(part(14));
         std::thread::sleep(std::time::Duration::from_millis(case.parse().unwrap()));
         println!("CASE closed after {case} ms");
-        request(&mut client, json!({"action":"tvstop"}));
-        let _ = asked.join();
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        stop(&mut client);
         return;
     }
-    request(&mut client, json!({"action":"tvstop"}));
-    // The player lives on, and what is still to be ended needs it.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    stop(&mut client);
 }
 
 /// `OKP_START`: seconds from which the film goes on. How long until its first part has begun to come,
@@ -340,8 +336,21 @@ fn a_film_that_goes_on_from_its_middle_is_measured() {
         }
     }
     println!("RESUME {start}: part {first} whole after {came} ms, wrong {wrong:?}");
-    request(&mut client, json!({"action":"tvstop"}));
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    stop(&mut client);
+}
+
+/// The process ends right after, as an app is put to sleep. Nothing may be left at the server.
+fn stop(client: &mut Jellyfin) {
+    let asked = std::time::Instant::now();
+    request(client, json!({"action":"tvstop"}));
+    let stopped = asked.elapsed().as_millis();
+    while request(client, json!({"action":"tvtimes"}))["ending"] == true {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    println!(
+        "CASE stopped in {stopped} ms, ended in {} ms",
+        asked.elapsed().as_millis()
+    );
 }
 
 /// The addresses of the parts, and where they begin.

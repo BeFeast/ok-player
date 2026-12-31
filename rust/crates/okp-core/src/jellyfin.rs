@@ -466,6 +466,15 @@ struct TvStream {
     source: discover::Source,
 }
 
+/// Nobody waits for the server here. `tvtimes` tells when it is done.
+fn close_stream(stream: &mut Option<TvStream>, ending: &mut Vec<tv_proxy::Proxy>) {
+    ending.retain(|proxy| !proxy.is_over());
+    if let Some(TvStream { proxy, .. }) = stream.take() {
+        proxy.end();
+        ending.push(proxy);
+    }
+}
+
 /// Dispatch requests serially on a worker thread. Logout revokes the remote
 /// session when reachable. Dropping this client only discards local state.
 #[derive(Default)]
@@ -473,6 +482,8 @@ pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
     tv_stream: Option<TvStream>,
+    /// Films that were closed and that the server may still copy.
+    tv_ending: Vec<tv_proxy::Proxy>,
     /// What the place of the last one is kept under, on a device that keeps places. A new content
     /// policy or a refused folder ends the stream, but the player has its last word after that.
     tv_place: Option<String>,
@@ -830,7 +841,7 @@ impl Jellyfin {
                     } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
                         let info = server.playback_info(item)?;
                         // A TV names no directory for places, and a private session has none.
@@ -894,6 +905,8 @@ impl Jellyfin {
                         return Ok(json!({
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
                             "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
+                            // An app that goes to sleep before cuts off the word to the server.
+                            "ending":self.tv_ending.iter().any(|proxy| !proxy.is_over()),
                         }));
                     }
                     Action::TvText => {
@@ -903,7 +916,7 @@ impl Jellyfin {
                         return Ok(json!({}));
                     }
                     Action::TvStop => {
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
                         return Ok(json!({}));
                     }

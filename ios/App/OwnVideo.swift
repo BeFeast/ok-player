@@ -120,10 +120,7 @@ final class OwnVideo: NSObject {
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
-        Task {
-            await session.settled()
-            if runner == nil || !isInBackground { giveTimeBack() }
-        }
+        giveTimeBackWhenSettled()
         takeDown(old.controller)
     }
 
@@ -201,7 +198,13 @@ final class OwnVideo: NSObject {
 
     func enterBackground() {
         // Without this the app stops at once when the video is paused. One that failed needs nothing.
-        if let runner, runner.failure == nil { takeTime() }
+        if let runner {
+            if runner.failure == nil { takeTime() }
+        } else {
+            // It was closed a moment ago, and the server still copies it until it hears of that.
+            takeTime()
+            giveTimeBackWhenSettled()
+        }
     }
 
     func enterForeground() {
@@ -232,6 +235,13 @@ final class OwnVideo: NSObject {
     private func takeTime() {
         guard time == .invalid else { return }
         time = UIApplication.shared.beginBackgroundTask(withName: "Video") { [weak self] in self?.giveTimeBack() }
+    }
+
+    private func giveTimeBackWhenSettled() {
+        Task {
+            await session.settled()
+            if runner == nil || !isInBackground { giveTimeBack() }
+        }
     }
 
     private func giveTimeBack() {
