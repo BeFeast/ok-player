@@ -698,7 +698,7 @@ final class JellyfinLibrary {
     private func leaves(_ account: String) {
         guard accountSignedOut?(account) == false else { return }
         sortStore?.leftProfiles.append(account)
-        sessionNotice = "Signed out. The subtitles kept for this account could not be removed yet. The next launch tries again."
+        sessionNotice = "Signed out. The subtitles kept for this account could not be removed yet. Free some space on the disk, then open OK Player again."
     }
 
     /// Those of an earlier launch that could not be marked then.
