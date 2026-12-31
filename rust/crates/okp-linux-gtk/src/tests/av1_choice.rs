@@ -191,6 +191,9 @@ fn av1_that_the_processor_has_to_decode_gives_way_to_h264() {
         route_open_url_text(&state, format!("{PLACE}&t=90"));
         assert_eq!(plays(&state).0, "av1");
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        // The engine has been asked for that place, and is not there yet.
+        let asked = state.borrow_mut().pending_resume.take().unwrap();
+        assert_eq!(asked.target.seconds, 90.0);
         assert!(polls(Some("no"), 20));
         let deadline = Instant::now() + Duration::from_secs(5);
         let from = loop {

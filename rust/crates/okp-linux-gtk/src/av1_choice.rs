@@ -35,6 +35,8 @@ struct Offer {
     easy: bool,
     /// Where it was loaded from, for a load that shows nothing.
     from: Option<f64>,
+    /// The place where the video is to begin. The player forgets it as soon as it has asked for it.
+    begins: Option<PendingResume>,
 }
 
 impl Av1Choice {
@@ -47,6 +49,7 @@ impl Av1Choice {
                 on: false,
                 easy: false,
                 from: None,
+                begins: None,
             }),
             ..Self::default()
         }
@@ -143,6 +146,7 @@ pub(crate) fn resolved(
         on,
         easy,
         from,
+        begins: state.pending_resume,
     });
     state.av1.in_software = 0;
     if was_asked
@@ -221,6 +225,27 @@ fn refuse(player: &mut PlayerState, page: &str) {
     };
 }
 
+/// Where the open video is. The engine can still be at the start when it has only just been asked for the
+/// place where the video is to begin.
+fn place(player: &PlayerState, page: &str) -> Option<f64> {
+    let playback = player.mpv.as_ref().map(Mpv::observed_playback_state);
+    let position = playback.as_ref().and_then(|playback| playback.time_pos);
+    if let Some(position) = position.filter(|position| *position > 1.0) {
+        return Some(position);
+    }
+    let offer = player.av1.of(Some(page))?;
+    // As long as the player has not asked for it, it does so when the page is loaded again.
+    let begins = offer.begins.filter(|_| player.pending_resume.is_none());
+    let begins = begins.and_then(|begins| {
+        let key = PlaylistItem::Url(page.to_owned()).history_key();
+        match playback.and_then(|playback| playback.duration) {
+            Some(duration) => begins.target.seek_position(&key, duration),
+            None => Some(begins.target.seconds),
+        }
+    });
+    begins.or(offer.from)
+}
+
 /// The engine says with what it decodes. When AV1 that plays by itself has come to the processor, H.264
 /// goes on from the same place, and until the player closes no other video begins in AV1 by itself.
 pub(crate) fn leaves(player: &mut PlayerState, hwdec: Option<&str>) -> bool {
@@ -242,13 +267,7 @@ pub(crate) fn leaves(player: &mut PlayerState, hwdec: Option<&str>) -> bool {
     }
     eprintln!("AV1 is decoded by the processor here. YouTube goes on in H.264.");
     player.av1_by_itself = Some(false);
-    // The engine can tell this before it has come to the place where the video was to begin.
-    let position = player
-        .mpv
-        .as_ref()
-        .and_then(|mpv| mpv.observed_playback_state().time_pos)
-        .filter(|position| *position > 1.0);
-    let from = position.or_else(|| player.av1.of(Some(&page))?.from);
+    let from = place(player, &page);
     refuse(player, &page);
     crate::playlist_ops::reopen_url_from(player, page, from);
     true
