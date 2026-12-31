@@ -685,6 +685,8 @@ fn only_the_last_subtitle_choice_returns_with_a_local_film() {
         if off {
             // The engine tells of its tracks after the size that `has_loaded` waits for.
             player.until("Off is back", || player.shown().first.is_none());
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(player.shown().first, None, "and it stays");
         } else {
             player.wait_for_imports(1);
             let chosen = player
