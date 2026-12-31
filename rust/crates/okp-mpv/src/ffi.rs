@@ -123,6 +123,7 @@ pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 pub const MPV_EVENT_HOOK: c_int = 25;
 pub const MPV_ERROR_OPTION_NOT_FOUND: c_int = -5;
+pub const MPV_ERROR_LOADING_FAILED: c_int = -13;
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
 pub const MPV_END_FILE_REASON_STOP: c_int = 2;
 pub const MPV_END_FILE_REASON_QUIT: c_int = 3;
