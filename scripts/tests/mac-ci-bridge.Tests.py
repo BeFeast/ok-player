@@ -751,19 +751,23 @@ class AllocationRerunTests(unittest.TestCase):
         self.assertEqual(github.cancelled, [100], "an attempt that starts unseen must not keep a Mac busy")
         self.assertTrue(any(line.startswith("Cause: hosted runner allocation failure") for line in report), report)
 
-    def test_rerun_is_cancelled_only_if_the_previous_attempt_was_seen_again(self):
-        for readable in [False, True]:
+    def test_rerun_requires_a_readable_last_attempt_before_cancelling(self):
+        for readable in [(), (0,), (2,), (4, 5)]:
             with self.subTest(readable=readable):
+                clock = Clock()
                 github = self.Recovering(starts=False)
                 outage = bridge.BridgeError("network unavailable", transient=True)
-                replies = [outage] * 6
-                if readable:
-                    replies[2] = github._current()
+                replies = [github._current() if i in readable else outage for i in range(6)]
+                subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None,
+                                        sleep=clock.sleep, clock=clock)
                 with mock.patch.object(github, "run", side_effect=replies):
-                    passed, report, _, _ = run_bridge(github)
+                    passed, report = subject.run(SHA, REF, 3600)
                 self.assertFalse(passed, report)
+                self.assertEqual(clock.now, 60)
                 self.assertEqual(github.reruns, [100])
-                self.assertEqual(github.cancelled, [100] if readable else [])
+                self.assertEqual(github.cancelled, [100] if 5 in readable else [])
+                if 5 not in readable:
+                    self.assertIn("Bridge error: network unavailable", report)
 
     def test_a_rerun_needs_the_time_for_what_is_missing(self):
         # A refused shard needs a shard; a refused build needs the build and the shards.

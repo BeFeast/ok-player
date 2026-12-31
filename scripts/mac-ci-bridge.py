@@ -1209,7 +1209,7 @@ class Bridge:
         except BridgeError as error:
             # GitHub may have taken the request all the same, so look for the attempt.
             self.out(f"warning: the request to rerun the failed jobs failed: {error}")
-        seen, outage = False, None
+        last_error = None
         for _ in range(6):
             self.sleep(10)
             try:
@@ -1218,14 +1218,17 @@ class Bridge:
                 if not (is_transient_error(error) or is_briefly_tolerable_refusal(error)):
                     raise
                 self.out(f"warning: could not read the run: {error}")
-                if is_transient_error(error):
-                    outage = error
+                last_error = error
                 continue
-            seen = True
+            last_error = None
             if (fresh.get("run_attempt") or 1) > (run.get("run_attempt") or 1):
                 return fresh
-        if not seen and outage is not None:
-            raise outage  # Leave a possibly running attempt for the next bridge to adopt.
+        # An earlier observation of the old attempt says nothing about a
+        # rerun that may have started while the last read was failing.
+        if last_error is not None:
+            if is_transient_error(last_error):
+                raise last_error
+            return None
         self.out("warning: saw no new attempt of the failed jobs.")
         # One may still start unseen; nobody would read its result.
         self._cancel(run["id"])
