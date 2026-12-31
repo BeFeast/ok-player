@@ -1358,6 +1358,17 @@ pub(crate) fn prepare_with(
     wait: Option<Duration>,
     ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> io::Result<PreparedSave> {
+    prepare_and_sync(config_dir, slot, queue, wait, ask, File::sync_all)
+}
+
+pub(crate) fn prepare_and_sync(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Option<Duration>,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<PreparedSave> {
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
@@ -1365,7 +1376,7 @@ pub(crate) fn prepare_with(
         queue.without_parent_steps(parent_steps::wait(cfg!(test)), parent_steps::folder)
     };
     let current = queue.current(slot, wait, ask)?;
-    stage(config_dir, slot, &queue, current)
+    stage(config_dir, slot, &queue, current, sync)
 }
 
 /// Write the document of `queue` beside its place. `current` is what is known of its current file.
@@ -1374,6 +1385,7 @@ fn stage(
     slot: Slot,
     queue: &ResumeQueue,
     current: Option<Current>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
     let bytes = serde_json::to_vec(&Document {
@@ -1398,7 +1410,7 @@ fn stage(
     // NamedTempFile creates a private file (0600 on Unix) on the same volume.
     let mut staged = tempfile::NamedTempFile::new_in(config_dir)?;
     staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
+    sync(staged.as_file())?;
     Ok(PreparedSave { staged, path })
 }
 
@@ -1662,7 +1674,7 @@ impl Unshown {
         if queue.entries.len() == rows {
             return Ok(Some(same(generation)));
         }
-        let staged = stage(folder, self.slot, &queue, current)?;
+        let staged = stage(folder, self.slot, &queue, current, File::sync_all)?;
         if let Some(saved) = self.generation.modified {
             staged.staged.as_file().set_modified(saved)?;
         }
