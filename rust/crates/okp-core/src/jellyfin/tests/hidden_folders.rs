@@ -1510,8 +1510,9 @@ fn flattened_library_checks_sets_by_members_after_503() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
     let set = 0x500;
+    // BoxSet belongs in the library listing, outside the physical folder scan.
     fake.world
-        .folders
+        .films
         .lock()
         .unwrap()
         .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
@@ -1769,7 +1770,9 @@ fn retry_inserts_a_track_in_disc_order_even_when_the_server_does_not_sort() {
     assert_eq!(ids(&request(&mut client, list.clone())["entries"]), [album]);
     list["parent"] = hex(album).into();
     let page = request(&mut client, list.clone());
-    assert_eq!(ids(&page["entries"]), [0x702, 0x700], "{page}");
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["entries"][0]["id"], hex(0x702));
+    assert_eq!(page["entries"][1]["id"], hex(0x700));
     assert_eq!(page["entries"][0]["folderIndex"], 0);
     assert_eq!(page["entries"][1]["folderIndex"], 2);
     fake.world.films.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
