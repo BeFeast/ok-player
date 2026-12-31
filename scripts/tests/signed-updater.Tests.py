@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real signed updater and atomic AppImage pointer on Linux."""
+import contextlib
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -1294,6 +1295,85 @@ class FirstStart:
                 self.assertEqual(self.target.readlink().parent.name, str(build))
                 self.assertEqual([it.poll() for it in left], [None, None])
                 self.assert_settled()
+
+    def test_build_that_is_installed_during_the_first_start_is_the_next_one(self):
+        release = self.release()
+        self.goes_in(release)
+        newer = NEW_BUILD + 1
+        place = self.work / f"builds/{newer}"
+        self.image(newer, place / name(newer))
+        place.chmod(0o700)
+        (place / "release.json").write_text(json.dumps({"build": newer}))
+        first = self.launch("first.mkv", wait=False, OKP_TEST_REAL_START="slow")
+        self.until(self.opened, "the first start")
+        self.set_link(newer)
+        self.assertEqual(first.wait(timeout=20), 0)
+        self.assertEqual(self.target.readlink().parent.name, str(newer))
+        self.assertEqual(self.verdict(release), "opened")
+        self.assert_settled()
+        self.assertEqual(self.launch("film.mkv"), 0)
+        self.assertEqual(self.opened(), [f"{NEW_BUILD}|first.mkv", f"{newer}|film.mkv"])
+
+    def test_updater_that_comes_and_hangs_right_before_a_click_keeps_nobody_from_the_player(self):
+        # There is no note, so only the lock stands between.
+        with (self.work / ".appimage.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.launch("film.mkv", OKP_UPDATER_LIMIT="1"), 0)
+        self.assertEqual(self.opened(), [f"{OLD_BUILD}|film.mkv"])
+
+    def test_player_opens_whatever_becomes_of_the_lock(self):
+        # An old build, which has no lock but the one that it is given. It says whether it was.
+        image = self.work / self.previous
+        image.unlink()
+        image.write_text('#!/bin/sh\nlock=\n[ ! -e /proc/$$/fd/9 ] || lock="with the lock"\n'
+                         'echo "$1 $lock" >>"$OKP_TEST_OPENED"\n')
+        image.chmod(0o755)
+        lock = self.work / ".appimage.lock"
+        shells = [shell for shell in ("dash", "bash", "busybox") if shutil.which(shell)]
+        self.assertIn("dash", shells, "it ends where others go on")
+        ways = ["as always", "the lock cannot be opened", "an updater hangs"]
+        if type(self) is WithTheLauncherOfTheScripts:
+            ways.append("there is no flock")  # the other launcher knows its place
+        for shell in shells:
+            for how in ways:
+                with self.subTest(shell=shell, how=how):
+                    self.opened_list().unlink(missing_ok=True)
+                    environment = {**os.environ, "OKP_TEST_OPENED": str(self.opened_list()), "OKP_UPDATER_LIMIT": "1"}
+                    command = [shutil.which(shell), *(["sh"] if shell == "busybox" else []),
+                               self.launcher(environment), "a film.mkv"]
+                    if how == "there is no flock":
+                        environment["PATH"] = "/nonexistent"
+                    with contextlib.ExitStack() as undo:
+                        if how == "the lock cannot be opened":
+                            lock.unlink(missing_ok=True)
+                            lock.mkdir()
+                            undo.callback(lock.rmdir)
+                        elif how == "an updater hangs":
+                            updater = undo.enter_context(lock.open("a"))
+                            fcntl.flock(updater, fcntl.LOCK_EX)
+                        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.opened(), ["a film.mkv " + ("with the lock" if how == "as always" else "")])
+
+    def test_old_player_has_the_lock_of_the_launcher(self):
+        # As the builds before this one, which take none of their own.
+        image = self.work / self.previous
+        image.unlink()
+        image.write_text("#!/bin/sh\nsleep 3\n")
+        image.chmod(0o755)
+        player = self.launch(wait=False)
+        with (self.work / ".appimage.lock").open("a") as lock:
+            def is_held():
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return False
+
+            self.until(is_held, "the lock")
+            player.wait(timeout=10)
+            self.until(lambda: not is_held(), "the end of it")
 
     def test_updater_that_hangs_keeps_nobody_from_the_player(self):
         self.goes_in(self.release(), "1500")

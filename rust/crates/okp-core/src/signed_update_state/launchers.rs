@@ -82,21 +82,22 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// The launchers as they shipped before this build, which leave the first start unwatched.
+    /// The launchers as they shipped before this build, which leave the first start unwatched and wait for an
+    /// updater without a limit.
     fn before(current: &str) -> String {
         let begin = current.find("# A build that went in").unwrap();
-        let end = begin + current[begin..].find("\nfi\n").unwrap() + 4;
-        // Nor did they have a limit for an updater that hangs.
-        let limit = " --shared --timeout \"${OKP_UPDATER_LIMIT:-90}\" \"$root/.appimage.lock\"";
-        let note = "# An updater has this lock while it tries a build, for a minute at most. One that hangs keeps nobody from the player.\n";
-        let rest = current[end..]
-            .replace(note, "")
-            .replace(&format!("        \"$flock\"{limit} -c : || break\n"), "")
-            .replace(
-                &format!("if command -v flock >/dev/null && flock{limit} -c :; then\n  exec flock --shared \"$root/.appimage.lock\" \"$root/OK-Player.AppImage\" \"$@\"\nfi\nexec \"$root"),
-                "exec flock --shared \"$root/.appimage.lock\" \"$root",
-            );
-        format!("{}{rest}", &current[..begin])
+        let end = if current == INSTALLED {
+            r#"for flock in /usr/bin/flock /bin/flock; do
+    if [ -x "$flock" ]; then
+        exec "$flock" --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
+    fi
+done
+exec "$root/OK-Player.AppImage" "$@"
+"#
+        } else {
+            "exec flock --shared \"$root/.appimage.lock\" \"$root/OK-Player.AppImage\" \"$@\"\n"
+        };
+        format!("{}{end}", &current[..begin])
     }
 
     #[test]

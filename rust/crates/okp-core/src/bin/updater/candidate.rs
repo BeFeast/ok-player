@@ -476,6 +476,12 @@ fn settle_opened(directory: &Path, candidate: &Candidate) -> Result<bool> {
     if !candidate.is_whole(directory) {
         return Ok(false);
     }
+    if fs::read_link(directory.join(MANAGED_IMAGE))? != link_of(&candidate.previous) {
+        // The owner has installed another build since this one was started. That one is the next start.
+        Verdict::Opened.write(directory, &candidate.sha256)?;
+        forget(directory)?;
+        return Ok(true);
+    }
     let stage = stage_in(directory)?;
     point_at(&candidate.image(), directory, stage.path())?;
     File::open(directory)?.sync_all()?;

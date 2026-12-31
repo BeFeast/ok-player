@@ -367,8 +367,11 @@ fn starts(image: &Path, release: &Release, stage: &Path, fixture: bool) -> Resul
     let deadline = Instant::now() + limit;
     let status = loop {
         let mut check = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
-        if check.is_none() && Instant::now() < deadline {
+        if check.is_none() {
             // The player has closed, and what ended the start ends this process too.
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
             drop(check);
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -674,10 +677,6 @@ pub fn switch(
 /// left behind can still have its files mounted, and then that build stays too.
 fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let builds = directory.join("builds");
-    // Whatever the numbers say, the build that the next start opens stays.
-    let Ok(next) = directory.join(MANAGED_IMAGE).canonicalize() else {
-        return;
-    };
     let ours: Vec<u64> = fs::read_dir(&builds)
         .into_iter()
         .flatten()
@@ -690,6 +689,11 @@ fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let left = left.max();
     for build in ours {
         let folder = builds.join(build.to_string());
+        // Whatever the numbers say, the build that the next start opens stays. Asked for each of them, because
+        // the owner can install another one meanwhile.
+        let Ok(next) = directory.join(MANAGED_IMAGE).canonicalize() else {
+            return;
+        };
         let is_kept = build == new || build == before || Some(build) == left;
         if !is_kept
             && !next.starts_with(&folder)
