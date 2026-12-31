@@ -193,6 +193,11 @@ pub struct PlaylistState {
     pub original_url: Option<String>,
     pub items: Vec<PlaylistEntry>,
     pub current_index: Option<usize>,
+    /// Transport targets in play order, skipping unavailable entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_index: Option<usize>,
     pub repeat: RepeatMode,
     pub shuffle: bool,
     /// A folder is being listed, or an open's folders and playlist files are
@@ -1036,6 +1041,8 @@ impl SessionPlaylist {
                 })
                 .collect(),
             current_index: self.list.current_index(),
+            next_index: self.step_index(1),
+            previous_index: self.step_index(-1),
             repeat: self.list.repeat().into(),
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),

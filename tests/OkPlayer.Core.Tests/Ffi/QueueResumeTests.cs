@@ -355,6 +355,43 @@ public sealed class QueueResumeTests : IDisposable
         """);
 
     [Fact]
+    public void The_next_badge_marks_the_core_step_past_an_unavailable_jellyfin_row()
+    {
+        LeaveInJellyfin();
+        using var player = Start();
+        var list = Taken(player)!.Playlist;
+        Assert.True(list.SetCurrent(_files[0]));
+        var rows = new UpNextRows(new QueueSearch((_, _) => true), _ => null, _ => false);
+        var steps = player.PlayableSteps(list);
+        rows.Show(list, steps.Next);
+        Assert.Equal<(int?, int?)>((2, null), steps);
+        Assert.Equal(_files[2], list.Items[Assert.Single(rows, row => row.HasNextBadge).Index]);
+        Assert.Equal(0, list.CurrentIndex);
+
+        Assert.True(list.SetCurrent(_files[2]));
+        steps = player.PlayableSteps(list);
+        rows.Show(list, steps.Next);
+        Assert.Equal<(int?, int?)>((null, 0), steps);
+        Assert.DoesNotContain(rows, row => row.HasNextBadge);
+    }
+
+    [Fact]
+    public void The_next_badge_and_cursor_follow_the_same_duplicate_occurrence()
+    {
+        using var player = Start(named: true);
+        const string repeated = "\ud800.mkv"; // Windows paths can contain an unpaired surrogate.
+        var list = Playlist.Restore([repeated, _files[1], repeated], 0, [0, 2, 1], RepeatMode.All);
+        var rows = new UpNextRows(new QueueSearch((_, _) => true), _ => null, _ => false);
+        int next = Assert.IsType<int>(player.PlayableSteps(list).Next);
+        rows.Show(list, next);
+        Assert.Equal(2, Assert.Single(rows, row => row.HasNextBadge).Index);
+
+        Assert.True(list.SetCurrent(list.Items[next], next));
+        Assert.Equal(2, list.CurrentIndex);
+        Assert.Equal(1, player.PlayableSteps(list).Next);
+    }
+
+    [Fact]
     public void A_queue_that_stopped_in_a_Jellyfin_title_waits_and_starts_where_it_was()
     {
         LeaveInJellyfin();

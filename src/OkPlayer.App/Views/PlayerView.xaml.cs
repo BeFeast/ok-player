@@ -103,8 +103,9 @@ public sealed partial class PlayerView : UserControl
     internal string? CurrentMediaPath => _currentPath;
 
     /// <summary>Current folder/playlist navigation capabilities for OS media controls.</summary>
-    internal bool CanPlayNext => _playlist?.PeekNext is not null;
-    internal bool CanPlayPrevious => _playlist?.PeekPrev is not null;
+    internal bool CanPlayNext => _queueSteps.Next.HasValue;
+    internal bool CanPlayPrevious => _queueSteps.Previous.HasValue;
+    private (int? Next, int? Previous) _queueSteps;
 
     /// <summary>Raised when async playlist construction or navigation changes next/previous availability.</summary>
     internal event EventHandler? MediaControlPlaylistChanged;
@@ -1504,6 +1505,7 @@ public sealed partial class PlayerView : UserControl
         TellPosters();
         _navigation.Closed(_opens.NextIsRead);
         _playlist = null;        // drop the folder-as-playlist…
+        _queueSteps = default;
         UpNext.Show(null);       // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -2930,7 +2932,8 @@ public sealed partial class PlayerView : UserControl
         // entry. A Jellyfin title that got a new location is still the entry it was.
         bool anew = _returning is null && !OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl)
             && _queueResume.BeginsAnew(_queueStep);
-        if (!anew && _playlist?.SetCurrent(key) == true)
+        int? stepIndex = _openingQueueRow is { } row && ReferenceEquals(row.List, _playlist) ? row.Index : null;
+        if (!anew && _playlist?.SetCurrent(key, stepIndex) == true)
             return;
         _queueReturn.QueueOpened(_lanes.Active, _returning);
         _privateQueues.Opened();
@@ -2985,7 +2988,8 @@ public sealed partial class PlayerView : UserControl
     /// empty state. Called whenever the playlist or its cursor changes.</summary>
     private void RebuildUpNext()
     {
-        bool other = UpNext.Show(_playlist);
+        _queueSteps = _queueResume.PlayableSteps(_playlist);
+        bool other = UpNext.Show(_playlist, _queueSteps.Next);
         if (UpNext.SearchCleared)
             UpNextSearch.Text = string.Empty;
         if (other)
@@ -3385,24 +3389,18 @@ public sealed partial class PlayerView : UserControl
         }
     }
 
-    /// <summary>Open the next file in the folder playlist (no-op at the end / without a playlist).</summary>
+    /// <summary>Open the next playable item without moving the cursor before the open.</summary>
     public void PlayNext()
     {
-        // Peek, don't advance: OpenMedia moves the cursor (SetCurrent) atomically with the row rebuild, so a
-        // failed open can't leave the cursor ahead of the Up-Next rows.
-        if (_playlist?.PeekNext is string next)
-        {
-            PlayFromPlaylist(next, keepPage: true);
-        }
+        if (_playlist is { } list && _queueResume.PlayableSteps(list).Next is int next)
+            PlayFromPlaylist(list.Items[next], keepPage: true, row: (list, next));
     }
 
-    /// <summary>Open the previous file in the folder playlist (no-op at the start / without a playlist).</summary>
+    /// <summary>Open the previous playable item without moving the cursor before the open.</summary>
     public void PlayPrevious()
     {
-        if (_playlist?.PeekPrev is string prev)
-        {
-            PlayFromPlaylist(prev, keepPage: true);
-        }
+        if (_playlist is { } list && _queueResume.PlayableSteps(list).Previous is int previous)
+            PlayFromPlaylist(list.Items[previous], keepPage: true, row: (list, previous));
     }
 
     private void OnEndReached()

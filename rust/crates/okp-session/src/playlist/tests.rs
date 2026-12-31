@@ -920,6 +920,8 @@ fn check_saved_queue(closed: bool, restored: bool) {
     worker.join().unwrap();
     let view = playlist.queue_view(None);
     assert_eq!(view.rows[3].state, crate::queue::QueueRowState::Next);
+    let state = playlist.state();
+    assert_eq!((state.next_index, state.previous_index), (Some(3), Some(3)));
     let Step::Open(next) = playlist.dispatch(&PlaylistAction::Next {}, None) else {
         panic!("the row with the Next badge should open");
     };

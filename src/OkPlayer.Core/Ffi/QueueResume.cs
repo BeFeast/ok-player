@@ -391,6 +391,21 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>Wait until the queue is written, at most until the limit given to <see cref="Quit"/>.</summary>
     public void Finish() => Ask(new FinishQueueResume());
 
+    /// <summary>The next and previous playable row in play order, without moving the cursor.</summary>
+    public (int? Next, int? Previous) PlayableSteps(Playlist? list)
+    {
+        if (list is not { Count: > 1, CurrentIndex: >= 0 })
+            return default;
+        // Only Jellyfin tickets need their original locations for this query. The queue keeps the actual paths,
+        // including Windows file names that cannot cross the UTF-8 ABI, and opens the index the core returns.
+        var queue = Document(list) with
+        {
+            Items = list.Items.Select(path => Jellyfin.JellyfinPlayback.IsStream(path) ? path : string.Empty).ToArray(),
+        };
+        var reply = Ask(new PlayableQueueSteps(queue));
+        return (reply?.Next, reply?.Previous);
+    }
+
     public void Dispose()
     {
         _handle?.Dispose();
@@ -479,6 +494,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(AnswerQueueRows), "answered")]
 [JsonDerivedType(typeof(QuitWithQueue), "quit")]
 [JsonDerivedType(typeof(FinishQueueResume), "finish")]
+[JsonDerivedType(typeof(PlayableQueueSteps), "playableSteps")]
 internal abstract record QueueResumeRequest;
 
 internal sealed record LaunchQueueResume(string ConfigDir, bool Explicit, bool Private, bool Resume) : QueueResumeRequest;
@@ -529,6 +545,8 @@ internal sealed record QuitWithQueue(
 
 internal sealed record FinishQueueResume : QueueResumeRequest;
 
+internal sealed record PlayableQueueSteps(QueueDocument Queue) : QueueResumeRequest;
+
 /// <param name="Waits">The current entry of the queue opens nothing yet.</param>
 /// <param name="Sources">What to ask the account for.</param>
 /// <param name="Rows">What its answer changes.</param>
@@ -537,7 +555,7 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
     IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
-    bool WaitsForPlay = false);
+    bool WaitsForPlay = false, int? Next = null, int? Previous = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

@@ -119,8 +119,9 @@ public sealed class Playlist
 
     /// <summary>The next path in play order without moving the cursor (wraps when Repeat=All), or null at the
     /// end. Repeat=One does not affect manual next — see <see cref="AutoAdvanceTarget"/>.</summary>
-    public string? PeekNext => Neighbour(+1);
-    public string? PeekPrev => Neighbour(-1);
+    public string? PeekNext => PeekNextIndex is int index ? _items[index] : null;
+    public string? PeekPrev => Neighbour(-1) is int index ? _items[index] : null;
+    internal int? PeekNextIndex => Neighbour(+1);
     public bool HasNext => PeekNext is not null;
     public bool HasPrev => PeekPrev is not null;
 
@@ -416,16 +417,18 @@ public sealed class Playlist
     /// <summary>Re-point the cursor at <paramref name="path"/> if present (case-insensitive). A sequential
     /// step keeps the order; jumping elsewhere while shuffled re-shuffles the remaining order (new current
     /// first) so a click never skips the files between, and a wrap reshuffles the next cycle.</summary>
-    public bool SetCurrent(string path)
+    public bool SetCurrent(string path, int? stepIndex = null)
     {
-        int i = IndexOf(path), steppedTo = _steppedTo;
+        int index = stepIndex.GetValueOrDefault(-1);
+        bool stepped = index >= 0 && index < Count && SamePath(path, _items[index]);
+        int i = stepped ? index : IndexOf(path), steppedTo = _steppedTo;
         _steppedTo = -1;
         if (i < 0 || i == CurrentIndex)
             return i >= 0; // not found → false; already current → no-op
         if (_shuffle && CurrentIndex >= 0)
         {
             int oldPos = _order.IndexOf(CurrentIndex);
-            bool sequential = i == steppedTo || oldPos >= 0 &&
+            bool sequential = stepped || i == steppedTo || oldPos >= 0 &&
                 ((oldPos + 1 < _order.Count && _order[oldPos + 1] == i) ||
                  (oldPos - 1 >= 0 && _order[oldPos - 1] == i));
             CurrentIndex = i;
@@ -439,7 +442,7 @@ public sealed class Playlist
         return true;
     }
 
-    private string? Neighbour(int step)
+    private int? Neighbour(int step)
     {
         if (CurrentIndex < 0 || _order.Count == 0)
             return null;
@@ -450,7 +453,7 @@ public sealed class Playlist
                 return null;
             pos = (pos + _order.Count) % _order.Count; // wrap
         }
-        return _items[_order[pos]];
+        return _order[pos];
     }
 
     /// <summary>Play as this one does: repeated, shuffled, and in the same order when it has the same entries. Nobody is

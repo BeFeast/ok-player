@@ -394,7 +394,7 @@ final class SessionProtocolTests: XCTestCase {
                     PlaylistEntry(source: MediaSource(kind: .url, location: "https://example.com/clip.mp4?token=a"),
                                   title: "clip.mp4"),
                 ],
-                currentIndex: 1, repeat: .all, shuffle: true, scanning: false),
+                currentIndex: 1, nextIndex: 2, previousIndex: 0, repeat: .all, shuffle: true, scanning: false),
             "playlist-query-reply-empty.json": PlaylistState(),
             "playlist-query-reply-waiting.json": PlaylistState(
                 items: [PlaylistEntry(source: MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=fixture0001"),
