@@ -28,6 +28,8 @@ final class PhoneTests: XCTestCase {
     private var isAway = false
     /// Jellyfin has ended the sign-in.
     private var isRevoked = false
+    /// So many times the core says that the server still copies the film that was closed.
+    private var endings = 0
     private let store = MemoryStore()
 
     private func actions(_ name: String) -> [[String: Any]] { asked.filter { $0["action"] as? String == name } }
@@ -45,6 +47,9 @@ final class PhoneTests: XCTestCase {
             case "connect", "restore": return TVReply(user: "Ada")
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
             case "tvtimes" where isRevoked: return TVReply(error: "Sign in to Jellyfin again.", expired: true)
+            case "tvtimes" where endings > 0 && !actions("tvstop").isEmpty:
+                endings -= 1
+                return TVReply(ending: true)
             case "visibility" where isAway: return TVReply(error: "Jellyfin did not answer.")
             case "visibility":
                 let allowed = request["allowed_libraries"] as? [String] ?? []
@@ -218,6 +223,27 @@ final class PhoneTests: XCTestCase {
         await session.settled()
         // The times of the opening are asked for with the picture, and that can come late.
         XCTAssertEqual(order.filter { $0 != "tvtimes" }, ["observe", "kept", "tvstop"])
+    }
+
+    /// The app may sleep then: the word to the server would stay in it.
+    func testAClosedFilmIsSettledOnceTheServerHasEndedItAndNothingElseWaits() async throws {
+        let (session, _, _) = try await playing()
+        endings = 3
+        XCTAssertTrue(session.stop())
+        await session.settled()
+        XCTAssertEqual(endings, 0)
+
+        // A server that does not answer. The next film opens meanwhile.
+        _ = try await film(session)
+        endings = .max
+        XCTAssertTrue(session.stop())
+        let begun = ContinuousClock.now
+        let waits = Task { await session.settled() }
+        _ = try await film(session)
+        XCTAssertLessThan(ContinuousClock.now - begun, .seconds(2))
+        await waits.value
+        XCTAssertLessThan(ContinuousClock.now - begun, .seconds(10))
+        endings = 0
     }
 
     func testASignInIsKeptAlsoWhenTheLibrariesCameOnlyAtTheSecondTry() async throws {

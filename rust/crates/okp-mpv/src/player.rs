@@ -523,6 +523,15 @@ pub(crate) struct RawReader {
 unsafe impl Send for RawReader {}
 unsafe impl Sync for RawReader {}
 
+const IMPORT_TAG: &str = "\u{1f}okp-sub:";
+
+struct TrackNames {
+    title: Option<String>,
+    language: Option<String>,
+    file: Option<String>,
+    import: Option<u64>,
+}
+
 impl RawReader {
     pub(crate) fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
         let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
@@ -545,6 +554,11 @@ impl RawReader {
 
     pub(crate) fn handle(&self) -> NonNull<ffi::mpv_handle> {
         self.handle
+    }
+
+    pub(crate) fn command_async(&self, args: &[&str], request: u64) -> Result<(), MpvError> {
+        let (_c_args, ptrs) = command_args(args)?;
+        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request, ptrs.as_ptr()) })
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Result<(), MpvError> {
@@ -711,21 +725,45 @@ impl RawReader {
 
     /// The title and the language of a track. A subtitle chosen on the page of a Jellyfin film is
     /// one of the server's, though libmpv knows only its temporary file.
-    fn track_names(&self, prefix: &str) -> Result<[Option<String>; 2], MpvError> {
+    fn track_names(&self, prefix: &str, kind: TrackKind) -> Result<TrackNames, MpvError> {
         let file = self.get_string(&format!("{prefix}/external-filename"))?;
-        if let Some(language) = file
+        let mut title = self.get_string(&format!("{prefix}/title"))?;
+        let mut import = None;
+        if kind == TrackKind::Subtitle
+            && file.is_some()
+            && let Some((label, id)) = title
+                .as_deref()
+                .and_then(|text| text.rsplit_once(IMPORT_TAG))
+            && let Ok(id) = id.parse()
+        {
+            import = Some(id);
+            title = Some(label.to_owned());
+        }
+        let language = if let Some(language) = file
             .as_deref()
             .and_then(okp_core::jellyfin::page_subtitle_language)
         {
-            return Ok([Some("Jellyfin".to_owned()), Some(language.to_owned())]);
-        }
-        Ok([
-            self.get_string(&format!("{prefix}/title"))?,
-            self.get_string(&format!("{prefix}/lang"))?,
-        ])
+            title = Some("Jellyfin".to_owned());
+            Some(language.to_owned())
+        } else {
+            self.get_string(&format!("{prefix}/lang"))?
+        };
+        Ok(TrackNames {
+            title,
+            language,
+            file,
+            import,
+        })
     }
 
     pub(crate) fn tracks(&self) -> Result<Vec<Track>, MpvError> {
+        self.tracks_with_imports(|_, _| true)
+    }
+
+    pub(crate) fn tracks_with_imports(
+        &self,
+        mut include: impl FnMut(u64, &mut Track) -> bool,
+    ) -> Result<Vec<Track>, MpvError> {
         let count = self.get_i64("track-list/count")?.unwrap_or(0).max(0);
         let mut tracks = Vec::new();
 
@@ -740,7 +778,12 @@ impl RawReader {
                 _ => continue,
             };
 
-            let [title, lang] = self.track_names(&prefix)?;
+            let TrackNames {
+                title,
+                language: lang,
+                file,
+                import,
+            } = self.track_names(&prefix, kind)?;
             let flag = |name: &str| {
                 let value = self.get_flag(&format!("{prefix}/{name}"));
                 value.map(|value| value.unwrap_or(false))
@@ -754,14 +797,14 @@ impl RawReader {
                 hearing_impaired: flag("hearing-impaired")?,
             };
             let marks = subtitle_kind::kind_of(flags, told);
-            tracks.push(Track {
+            let mut track = Track {
                 id: self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0),
                 kind,
                 selected: self
                     .get_flag(&format!("{prefix}/selected"))?
                     .unwrap_or(false),
                 external,
-                external_filename: self.get_string(&format!("{prefix}/external-filename"))?,
+                external_filename: file,
                 default: self
                     .get_flag(&format!("{prefix}/default"))?
                     .unwrap_or(false),
@@ -772,7 +815,11 @@ impl RawReader {
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
                 audio_channels: self.get_string(&format!("{prefix}/audio-channels"))?,
-            });
+            };
+            if external && import.is_some_and(|request| !include(request, &mut track)) {
+                continue;
+            }
+            tracks.push(track);
         }
 
         Ok(tracks)
@@ -1193,7 +1240,9 @@ impl RawReader {
             };
 
             let id = self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0);
-            let [title, language] = self.track_names(&prefix)?;
+            let TrackNames {
+                title, language, ..
+            } = self.track_names(&prefix, kind)?;
             let title = title
                 .or_else(|| language.clone())
                 .filter(|title| !title.is_empty())
@@ -2707,6 +2756,37 @@ impl Mpv {
         check(crate::subtitle_charset::add(&self.reader(), path)?)
     }
 
+    /// Add without selecting. The pump owns this request until libmpv replies,
+    /// even if the caller has already discarded the old file's UI state.
+    pub fn import_subtitle_async(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let Some(pump) = &self.pump else {
+            return self.command_async_with_userdata(
+                &["sub-add", path, "auto", title, language],
+                request_id,
+            );
+        };
+        // sub-add does not return a track ID. Give the new track an identity
+        // independent of its filename, which can be in use by both films.
+        let label = if title.is_empty() {
+            path.rsplit('/').next().unwrap_or(path)
+        } else {
+            title
+        };
+        let tagged = format!("{label}{IMPORT_TAG}{request_id}");
+        let prepare = pump.prepare_subtitle(request_id, path, tagged, language);
+        std::thread::Builder::new()
+            .name("okp-subtitle-read".into())
+            .spawn(prepare)
+            .map_err(|_| MpvError::LibMpv(ffi::MPV_ERROR_LOADING_FAILED))?;
+        Ok(())
+    }
+
     /// Add a file again that the viewer had added before the same media was loaded once more, and
     /// tell its track. What is selected stays. None when the file does not open.
     pub fn give_back_subtitle_file(&self, path: &Path) -> Result<Option<i64>, MpvError> {
@@ -3450,14 +3530,13 @@ impl Mpv {
         args: &[&str],
         request_id: u64,
     ) -> Result<(), MpvError> {
-        let (_c_args, ptrs) = command_args(args)?;
         if matches!(args.first(), Some(&"seek" | &"sub-seek"))
             && let Some(pump) = &self.pump
             && pump.seeks(args)
         {
             self.command_async(&["set", crate::pump::KEEP_OPEN, crate::pump::HOLDS])?;
         }
-        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, ptrs.as_ptr()) })
+        self.reader().command_async(args, request_id)
     }
 
     fn set_string_property(&self, name: &str, value: &str) -> Result<(), MpvError> {
@@ -6407,6 +6486,115 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_utf16_import_prepared_after_its_owner_closed_never_reaches_the_next_file() {
+        if !enter_real_mpv_case(
+            "late-utf16",
+            "player::tests::a_utf16_import_prepared_after_its_owner_closed_never_reaches_the_next_file",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-late-utf16");
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        let load = |name| {
+            let song = root.path().join(name);
+            write_silent_wav(&song);
+            mpv.load_file(&song).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !mpv
+                .take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+            {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        load("first.wav");
+        let path = root.path().join("extra.srt");
+        let cue = "\u{feff}1\n00:00:00,000 --> 00:00:05,000\nВы здесь?\n\n";
+        fs::write(
+            &path,
+            cue.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        // Run the exact worker task only once the next song has its own copy.
+        let late = mpv.pump.as_ref().unwrap().prepare_subtitle(
+            41,
+            path,
+            format!("extra.srt{IMPORT_TAG}41"),
+            "",
+        );
+        load("second.wav");
+        mpv.import_subtitle_async(path, "", "", 42).unwrap();
+        assert_eq!(wait_for_command_reply(&mpv, 42), Some(0));
+        let before = mpv.reader().tracks().unwrap();
+        assert_eq!(
+            before
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .count(),
+            1
+        );
+        late();
+        assert!(wait_for_command_reply(&mpv, 41).is_some_and(|error| error < 0));
+        assert_eq!(mpv.reader().tracks().unwrap(), before);
+    }
+
+    #[test]
+    fn an_untitled_import_without_a_pump_keeps_the_native_file_label() {
+        if !enter_real_mpv_case(
+            "untitled-no-pump",
+            "player::tests::an_untitled_import_without_a_pump_keeps_the_native_file_label",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-label");
+        let song = root.path().join("Film.wav");
+        write_silent_wav(&song);
+        let mpv = test_mpv();
+        mpv.load_file(&song).unwrap();
+        let wait = |wanted| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // Without a pump the test owns the event queue.
+                let event = unsafe { &*ffi::mpv_wait_event(mpv.handle.as_ptr(), 0.1) };
+                if event.event_id == wanted
+                    && (wanted != ffi::MPV_EVENT_COMMAND_REPLY || event.reply_userdata == 41)
+                {
+                    assert!(event.error >= 0);
+                    return;
+                }
+                assert!(Instant::now() < deadline, "missing event {wanted}");
+            }
+        };
+        wait(ffi::MPV_EVENT_FILE_LOADED);
+        let file = root.path().join("my subtitles.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:05,000\nHello\n\n").unwrap();
+        mpv.import_subtitle_async(file.to_str().unwrap(), "", "", 41)
+            .unwrap();
+        wait(ffi::MPV_EVENT_COMMAND_REPLY);
+        let reader = mpv.reader();
+        let tracks = reader.tracks().unwrap();
+        let index = tracks
+            .iter()
+            .position(|track| track.kind == TrackKind::Subtitle)
+            .unwrap();
+        let raw = reader
+            .get_string(&format!("track-list/{index}/title"))
+            .unwrap();
+        assert_eq!(raw.as_deref(), Some("my subtitles.srt"));
+        assert_eq!(tracks[index].title, raw);
+        assert_eq!(
+            reader.info_tracks().unwrap()[index].title,
+            "my subtitles.srt"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_utf_16_file_keeps_the_first_letter_of_every_line() {
@@ -7012,6 +7200,45 @@ mod tests {
     }
 
     #[test]
+    fn closing_during_load_or_playback_does_not_need_a_live_hook_reader() {
+        if !enter_real_mpv_case(
+            "unload-shutdown",
+            "player::tests::closing_during_load_or_playback_does_not_need_a_live_hook_reader",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-unload");
+        let song = root.path().join("song.wav");
+        write_silent_wav(&song);
+        for playing in [false, true] {
+            for stop_pump_first in [false, true] {
+                let mut mpv =
+                    Mpv::new_headless_with_options(&[("ao".into(), "null".into())]).unwrap();
+                mpv.start_event_pump_without_audio_devices();
+                mpv.load_file(&song).unwrap();
+                if playing {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !mpv
+                        .take_lifecycle_events()
+                        .iter()
+                        .any(|event| matches!(event, MpvEvent::PlaybackRestart { .. }))
+                    {
+                        assert!(Instant::now() < deadline, "the song did not start");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                // Also exercise synchronous destruction after the reader has gone.
+                // A hook waiting for that reader would hang this child process,
+                // even if normal Drop could return by deferring to the reaper.
+                if stop_pump_first && let Some(worker) = mpv.pump.take().unwrap().shutdown() {
+                    worker.join().unwrap();
+                }
+                drop(mpv);
+            }
+        }
+    }
+
+    #[test]
     fn a_songs_cover_art_is_not_reported_as_video() {
         if !enter_real_mpv_case(
             "cover-art-dimensions",
@@ -7110,11 +7337,9 @@ mod tests {
         root.close().unwrap();
     }
 
-    /// The reason libmpv ends `media` for when no audio output can be opened.
-    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
-        let root = unique_temp_dir("okp-mpv-no-audio-output");
+    fn without_audio_output(root: &Path, options: &[(&str, &Path)]) -> Mpv {
         // Writing below a directory that does not exist is an audio output that cannot open.
-        let unwritable = root.path().join("missing").join("out.wav");
+        let unwritable = root.join("missing").join("out.wav");
         let mut settings = vec![
             ("vo".to_owned(), "null".to_owned()),
             ("ao".to_owned(), "pcm".to_owned()),
@@ -7129,7 +7354,13 @@ mod tests {
                 .iter()
                 .map(|(name, path)| ((*name).to_owned(), path.to_string_lossy().into_owned())),
         );
-        let mut mpv = Mpv::new_with_options("no", &settings).expect("libmpv");
+        Mpv::new_with_options("no", &settings).expect("libmpv")
+    }
+
+    /// The reason libmpv ends `media` for when no audio output can be opened.
+    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
+        let root = unique_temp_dir("okp-mpv-no-audio-output");
+        let mut mpv = without_audio_output(root.path(), options);
         mpv.start_event_pump_without_audio_devices();
         mpv.load_file(media).expect("fixture should load");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -7142,6 +7373,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the fixture never ended");
+    }
+
+    #[test]
+    fn a_short_video_keeps_its_picture_until_the_pump_can_read_it() {
+        if !enter_real_mpv_case(
+            "late-picture",
+            "player::tests::a_short_video_keeps_its_picture_until_the_pump_can_read_it",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-late-picture");
+        let clip = root.path().join("clip.y4m");
+        let song = root.path().join("song.wav");
+        let mut video = b"YUV4MPEG2 W32 H24 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [32, 96, 160, 224] {
+            video.extend(b"FRAME\n");
+            video.extend([luma; 32 * 24]);
+            video.extend([128; 32 * 12]);
+        }
+        fs::write(&clip, video).unwrap();
+        write_silent_wav(&song);
+        let mut mpv = without_audio_output(root.path(), &[("audio-files", &song)]);
+        // Keep the real pump's hooks but take over its queue before loading. Defer every
+        // dimension read until libmpv has finished playing, regardless of thread timing.
+        mpv.start_event_pump_without_audio_devices();
+        if let Some(worker) = mpv.pump.take().unwrap().shutdown() {
+            worker.join().unwrap();
+        }
+        mpv.load_file(&clip).unwrap();
+        let mut restarted = false;
+        let mut picture = None;
+        let reason = loop {
+            // This is now the only reader. libmpv owns the event until the next wait.
+            let event = unsafe { &*ffi::mpv_wait_event(mpv.handle.as_ptr(), -1.0) };
+            match event.event_id {
+                ffi::MPV_EVENT_PLAYBACK_RESTART => restarted = true,
+                ffi::MPV_EVENT_HOOK => {
+                    if restarted {
+                        picture = mpv.reader().video_dimensions(None).unwrap();
+                    }
+                    crate::sidecar_subtitles::handle_hook(
+                        &mpv.reader(),
+                        event,
+                        false,
+                        &mpv.subtitle_layout,
+                    );
+                }
+                ffi::MPV_EVENT_END_FILE => {
+                    let end = unsafe { &*event.data.cast::<ffi::mpv_event_end_file>() };
+                    break end_file_reason(end.reason, end.error);
+                }
+                ffi::MPV_EVENT_SHUTDOWN => panic!("engine shut down during playback"),
+                _ => {}
+            }
+        };
+        assert!(restarted);
+        assert_eq!(
+            played_end_reason(reason, picture.is_some()),
+            EndFileReason::Eof
+        );
+        assert_eq!(
+            picture,
+            Some(VideoDimensions {
+                width: 32,
+                height: 24
+            })
+        );
     }
 
     #[test]

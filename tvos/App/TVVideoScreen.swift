@@ -38,6 +38,7 @@ struct TVVideoScreen: View {
                 .frame(maxWidth: 1050)
             } else {
                 NativePlayer(controller: runner.controller)
+                    .id(runner.screen)
                     .ignoresSafeArea()
                 if runner.loading {
                     VStack(spacing: 25) {

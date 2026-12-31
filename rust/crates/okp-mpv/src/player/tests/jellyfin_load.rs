@@ -331,7 +331,10 @@ fn on_load_keeps_delivering_events_while_waiting() {
         );
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(Instant::now() < reply_deadline, "the command reply exceeded the test deadline");
+    assert!(
+        Instant::now() < reply_deadline,
+        "the command reply exceeded the test deadline"
+    );
     release.send(()).unwrap();
     answered.recv_timeout(TEST_TIMEOUT).unwrap();
     loaded(&mpv, entry, Instant::now() + TEST_TIMEOUT);
@@ -342,10 +345,13 @@ fn on_load_keeps_delivering_events_while_waiting() {
 fn on_load_times_out_before_jellyfin_replies() {
     if !enter_real_mpv_case(
         "jellyfin-hook-timeout",
-        concat!(module_path!(), "::on_load_times_out_before_jellyfin_replies")
-            .split_once("::")
-            .unwrap()
-            .1,
+        concat!(
+            module_path!(),
+            "::on_load_times_out_before_jellyfin_replies"
+        )
+        .split_once("::")
+        .unwrap()
+        .1,
     ) {
         return;
     }
@@ -359,7 +365,10 @@ fn on_load_times_out_before_jellyfin_replies() {
     waiting.recv_timeout(TEST_TIMEOUT).unwrap();
     loaded(&mpv, entry, deadline);
     assert!(began.elapsed() >= SHORT_TRACK_WAIT);
-    assert!(Instant::now() < deadline, "the entry exceeded the test deadline");
+    assert!(
+        Instant::now() < deadline,
+        "the entry exceeded the test deadline"
+    );
     assert_tracks(&mpv, 1);
     release.send(()).unwrap();
     answered.recv_timeout(TEST_TIMEOUT).unwrap();
@@ -390,7 +399,10 @@ fn on_load_releases_a_replaced_entry_before_jellyfin_replies() {
     let new = load(&mpv, root.path().join("movie.mkv").to_str().unwrap());
     assert!(new > old);
     loaded(&mpv, new, deadline);
-    assert!(Instant::now() < deadline, "the replacement exceeded the test deadline");
+    assert!(
+        Instant::now() < deadline,
+        "the replacement exceeded the test deadline"
+    );
     release.send(()).unwrap();
     answered.recv_timeout(TEST_TIMEOUT).unwrap();
 

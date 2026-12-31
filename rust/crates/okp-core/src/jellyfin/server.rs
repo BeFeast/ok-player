@@ -2,6 +2,7 @@
 //! No redirect or server-provided URL may move an authenticated request to
 //! another origin.
 
+use super::copies::FilmCopy;
 use super::tv_subtitles::Subtitles;
 use super::visibility::Visibility;
 use serde_json::Value;
@@ -10,7 +11,7 @@ use std::{
     io::Read,
     net::Ipv4Addr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -744,7 +745,8 @@ impl Server {
 
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
-    /// `source` is one that [`tv_source`] found.
+    /// `source` is one that [`tv_source`] found. `drawn`: the track of pictures that the server
+    /// is to draw into the film.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
@@ -752,44 +754,144 @@ impl Server {
         start: f64,
         tv: &super::tv_format::Tv,
         safe: bool,
+        drawn: Option<u32>,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
-        let format = super::tv_format::choose(source, tv, safe);
+        let drawn = super::tv_subtitles::drawable(source, drawn);
+        let mut format = match drawn {
+            Some(track) => super::tv_format::draw(source, tv, track),
+            None => super::tv_format::choose(source, tv, safe),
+        };
+        // Only a copy is cut where the film allows it. An encoder can cut anywhere.
+        let copied = format.copies_video && tv.is_avplayer();
+        let cuts = if copied && super::tv_parts::is_listed(source) {
+            super::tv_parts::Cuts::Listed
+        } else if copied && super::tv_parts::wanted(source) {
+            self.tv_parts(item, source, id)
+        } else {
+            super::tv_parts::Cuts::Unknown
+        };
+        if !matches!(cuts, super::tv_parts::Cuts::Unknown) {
+            format.cut_at_every_key_frame();
+        }
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
-            Subtitles::of(source, id, format.clock())
+            Subtitles::of(source, id, format.clock(), drawn.is_some())
         } else {
             Subtitles::default()
         };
-        let session = Uuid::new_v4().simple();
+        let session = Uuid::new_v4().simple().to_string();
         let device = self.device_id;
         let master = format!(
             "/Videos/{}/master.m3u8?MediaSourceId={id}&DeviceId={device}&PlaySessionId={session}&{}",
             item.simple(),
             format.query
         );
-        let reader = Arc::clone(self);
-        let owner = Arc::clone(self);
+        let (reader, first) = (Arc::clone(self), session.clone());
+        // Another copy of the film is another session with files of its own. The server deletes those
+        // of a session a while after its end, also what the same one has written since.
+        let asks = move |copy: &Arc<FilmCopy>| {
+            let (reader, copy) = (Arc::clone(&reader), Arc::clone(copy));
+            let session = session.clone();
+            move |path: &str, range: Option<&str>| {
+                let path = path.replace(&session, &copy.session);
+                // The header too: the server begins a copy for it as well.
+                if !path.contains("/hls1/main/") {
+                    return reader.tv_resource(&path, range);
+                }
+                let answer = copy.ask(|| reader.tv_resource(&path, range));
+                answer.unwrap_or(Err(Failure::Unavailable))
+            }
+        };
+        let first = Arc::new(FilmCopy::new(first));
+        let get = asks(&first);
+        let current = Arc::new(Mutex::new(first));
+        let end = {
+            let owner = Arc::clone(self);
+            // Scope cancellation to this player even when a new session on the same device has
+            // already started.
+            move |copy: &FilmCopy| {
+                copy.end(|| {
+                    let answer = owner
+                        .agent()
+                        .delete(format!("{}/Videos/ActiveEncodings", owner.base))
+                        .header("Authorization", owner.auth.clone())
+                        .query("deviceId", device.to_string())
+                        .query("playSessionId", &copy.session)
+                        .call();
+                    match answer {
+                        Ok(_) => true,
+                        // Something in between can answer for a server that is away.
+                        Err(ureq::Error::StatusCode(status)) => status < 500,
+                        Err(_) => false,
+                    }
+                });
+            }
+        };
+        let (stopped, ended) = (Arc::clone(&current), end.clone());
+        let anew: super::tv_proxy::Anew = Box::new(move || {
+            let next = Arc::new(FilmCopy::new(Uuid::new_v4().simple().to_string()));
+            let get: Arc<super::tv_proxy::Get> = Arc::new(asks(&next));
+            let before = std::mem::replace(&mut *current.lock().unwrap(), next);
+            before.close(); // what waits for it is decided again, and not sent there
+            let ended = ended.clone();
+            // The part that is waited for does not wait for this as well.
+            let end = std::thread::Builder::new()
+                .name("tv-hls-end".into())
+                .spawn(move || ended(&before));
+            (get, end.ok())
+        });
         super::tv_proxy::Proxy::start(
             self.origin(),
             item,
             &master,
-            start,
+            super::tv_proxy::Opening {
+                start,
+                cuts,
+                anew: format.copies_video.then_some(anew),
+            },
             subtitles,
-            move |path, range| reader.tv_resource(path, range),
+            get,
             move || {
-                // Scope cancellation to this player even when a new session
-                // on the same device has already started.
-                let _ = owner
-                    .agent()
-                    .delete(format!("{}/Videos/ActiveEncodings", owner.base))
-                    .header("Authorization", owner.auth.clone())
-                    .query("deviceId", device.to_string())
-                    .query("playSessionId", session.to_string())
-                    .call();
+                let session = Arc::clone(&stopped.lock().unwrap());
+                end(&session);
             },
         )
         .map(|stream| (stream, format.copies_video))
+    }
+
+    /// Unknown if the index of the film cannot be read. Then it plays by the list of the server.
+    fn tv_parts(&self, item: Uuid, source: &Value, id: &str) -> super::tv_parts::Cuts {
+        let length = source["Size"].as_u64().unwrap_or(0);
+        let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
+        let once = |from: u64, to: u64| {
+            let wrong = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+            let route = MediaRoute::Video;
+            let reply = self
+                .media_range(item, id, route, from, to - 1, None)
+                .map_err(|_| wrong())?;
+            let mut bytes = Vec::new();
+            let mut body = reply.into_body().into_reader().take(to - from + 1);
+            body.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 == to - from {
+                Ok(bytes)
+            } else {
+                Err(wrong())
+            }
+        };
+        // Without the index the clock of the whole film is wrong, so one lost answer is asked for again.
+        // Not one that took long: the viewer waits.
+        let read = |from, to| {
+            let asked = Instant::now();
+            once(from, to).or_else(|lost| {
+                let is_quick = asked.elapsed() < Duration::from_secs(3);
+                if is_quick { once(from, to) } else { Err(lost) }
+            })
+        };
+        super::mp4::keyframes(length, read)
+            .ok()
+            .and_then(|keys| super::tv_parts::Parts::of(keys, seconds))
+            .map_or(super::tv_parts::Cuts::Unknown, super::tv_parts::Cuts::Here)
     }
 
     fn tv_resource(

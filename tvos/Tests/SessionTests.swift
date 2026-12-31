@@ -34,6 +34,29 @@ final class SessionTests: XCTestCase {
         }
     }
 
+    /// #1789: Refresh saves a sign-in whose first list did not come. After Sign Out nothing is saved.
+    @MainActor func testASignInIsSavedWithTheFirstListThatComes() async {
+        for signsOut in [false, true] {
+            let store = MemoryStore()
+            var isAway = true
+            let session = TVSession(store: store, address: "https://example.org", waitForPoll: {}) { [self] request in
+                switch request["action"] as? String ?? "" {
+                case "connect": return TVReply(user: "Ada")
+                case "visibility": return isAway ? TVReply(error: "Jellyfin does not answer.") : TVReply(libraries: [root])
+                case "credential": return TVReply(server: "https://example.org", credential: "opaque")
+                default: return TVReply(entries: [])
+                }
+            }
+            await session.pair()
+            XCTAssertEqual(session.user, "Ada")
+            XCTAssertNil(store.grant, "no list has come")
+            isAway = false
+            if signsOut { await session.signOut() }
+            await session.refresh()
+            XCTAssertEqual(store.grant?.credential, signsOut ? nil : "opaque")
+        }
+    }
+
     @MainActor func testAutomaticLaunchUsesRestoreThenProtectedViewsAndFirstPage() async throws {
         var json: [String: Any] = fields
         json["OKP_TV_PRIVATE_LIBRARIES"] = hidden

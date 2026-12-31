@@ -13,7 +13,7 @@
 //! Lifecycle and requested async-command events are queued for the shell to
 //! drain in order; property changes only ever mutate the snapshot.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -517,6 +517,31 @@ impl RecomputeFlags {
     }
 }
 
+struct SubtitleImport {
+    request: u64,
+    owner: i64,
+    path: String,
+    title: String,
+    language: String,
+    copy: std::io::Result<Option<(String, std::fs::File)>>,
+}
+
+struct SubmittedSubtitle {
+    owner: i64,
+    source: String,
+    // A converted file must stay open even across a source change until mpv
+    // answers. Otherwise the descriptor number could refer to another file.
+    copy: Option<(String, std::fs::File)>,
+}
+
+#[derive(Default)]
+struct SubtitleImports {
+    pending: HashMap<u64, SubmittedSubtitle>,
+    // Keep each copy for the life of the loaded entry and report its
+    // original path for selection, history and reloads.
+    copies: HashMap<u64, (String, std::fs::File)>,
+}
+
 /// State shared between the shell (main thread), the mpv wakeup callback (a
 /// foreign mpv thread), and the pump thread. `RawReader` is a bare handle
 /// pointer, so the whole struct is only `Send`/`Sync` by our own guarantee that
@@ -551,6 +576,7 @@ struct PumpShared {
     entry_floor: AtomicI64,
     /// Subtitle files that libmpv was asked for in the background, by the request.
     subtitles_asked: Mutex<Vec<(u64, PathBuf)>>,
+    prepared_subtitles: Mutex<Vec<SubtitleImport>>,
     /// The threads that look at those files once more. They use the handle.
     subtitle_loaders: Mutex<Vec<JoinHandle<()>>>,
     /// The engine has not answered [`EventPump::ask`] yet.
@@ -669,6 +695,7 @@ impl EventPump {
             subtitle_layout,
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
+            prepared_subtitles: Mutex::default(),
             subtitle_loaders: Mutex::new(Vec::new()),
             asking: AtomicBool::new(false),
             holds: AtomicBool::new(false),
@@ -681,6 +708,15 @@ impl EventPump {
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
         });
+
+        // FileLoaded and VideoReconfig carry no dimensions. Keep the tracks alive
+        // until the pump has read those events, even if a short video has already
+        // finished. After teardown a retained frame could just be album art.
+        // Zero requests no sidecar work: handle_hook only continues the hook.
+        let result = unsafe { ffi::mpv_hook_add(handle.as_ptr(), 0, c"on_unload".as_ptr(), 0) };
+        if result < 0 {
+            eprintln!("[okp-mpv] could not register unload hook ({result})");
+        }
 
         let listener: Weak<PumpShared> = Arc::downgrade(&shared);
         ffmpeg_log::listen(listener);
@@ -939,6 +975,37 @@ impl EventPump {
         lock(&self.shared.subtitles_asked).push((request_id, path));
     }
 
+    /// Capture the owner before any disk access. The worker owns no engine
+    /// handle, so even an offline volume cannot hold up shutdown.
+    pub(crate) fn prepare_subtitle(
+        &self,
+        request: u64,
+        path: &str,
+        title: String,
+        language: &str,
+    ) -> impl FnOnce() + Send + use<> {
+        let shared = Arc::downgrade(&self.shared);
+        let owner = self.shared.entry_floor.load(Ordering::Acquire);
+        let (path, language) = (path.to_owned(), language.to_owned());
+        move || {
+            #[cfg(target_os = "linux")]
+            let copy = crate::subtitle_charset::utf8_copy(Path::new(&path));
+            #[cfg(not(target_os = "linux"))]
+            let copy = Ok(None);
+            if let Some(shared) = shared.upgrade() {
+                lock(&shared.prepared_subtitles).push(SubtitleImport {
+                    request,
+                    owner,
+                    path,
+                    title,
+                    language,
+                    copy,
+                });
+                shared.wake();
+            }
+        }
+    }
+
     /// Record a playlist entry id libmpv reported for this engine.
     pub(crate) fn note_entry(&self, id: i64) {
         self.shared.entry_floor.fetch_max(id, Ordering::AcqRel);
@@ -1095,7 +1162,8 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 
 fn pump_loop(shared: &Arc<PumpShared>) {
     // Populate the snapshot once so observed reads return real data promptly.
-    recompute(shared, RecomputeFlags::all(), None);
+    let mut imports = SubtitleImports::default();
+    recompute(shared, RecomputeFlags::all(), None, &imports);
 
     // The playlist entry libmpv started most recently. Its `FileLoaded` can
     // arrive in a later pass than its `StartFile`.
@@ -1134,7 +1202,14 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         }
 
         let_go_at_last(shared);
-        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer, &mut load_hook);
+        let (lifecycle, flags) = drain_events(
+            shared,
+            started,
+            loaded,
+            renderer,
+            &mut imports,
+            &mut load_hook,
+        );
         if !shared.running.load(Ordering::Acquire)
             || load_hook.as_ref().is_some_and(LoadHook::finished)
         {
@@ -1145,7 +1220,7 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         renderer = lifecycle.renderer;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
-        recompute(shared, flags, loaded);
+        recompute(shared, flags, loaded, &imports);
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
         }
@@ -1430,11 +1505,77 @@ fn read_ffmpeg(shared: &PumpShared, lifecycle: &mut Lifecycle) {
     }
 }
 
+/// Check ownership both after preparing the subtitle and when sub-add
+/// answers. A source change can happen on either side of submission.
+fn submit_subtitles(shared: &PumpShared, lifecycle: &mut Lifecycle, imports: &mut SubtitleImports) {
+    let ready = std::mem::take(&mut *lock(&shared.prepared_subtitles));
+    for SubtitleImport {
+        request,
+        owner,
+        path,
+        title,
+        language,
+        copy,
+    } in ready
+    {
+        if lifecycle.loaded == Some(owner)
+            && let Ok(copy) = copy
+        {
+            let source = copy
+                .as_ref()
+                .map_or(path.as_str(), |(source, _)| source.as_str());
+            if shared
+                .reader
+                .command_async(&["sub-add", source, "auto", &title, &language], request)
+                .is_ok()
+            {
+                imports.pending.insert(
+                    request,
+                    SubmittedSubtitle {
+                        owner,
+                        source: source.to_owned(),
+                        copy: copy.map(|(_, file)| (path, file)),
+                    },
+                );
+                continue;
+            }
+        }
+        lifecycle.push_for(
+            MpvEvent::CommandReply {
+                request_id: request,
+                error: ffi::MPV_ERROR_LOADING_FAILED,
+            },
+            Some(owner),
+        );
+    }
+}
+
+/// on_unload keeps this entry alive until the pump has handled the reply.
+/// Match both the request and file before using a track ID: the next entry
+/// can reuse IDs, and another request can import the very same path.
+fn remove_late_subtitle(reader: &RawReader, request: u64, path: &str) {
+    let mut leaked = Vec::new();
+    if let Err(error) = reader.tracks_with_imports(|id, track| {
+        if id == request && track.external_filename.as_deref() == Some(path) {
+            leaked.push(track.id);
+        }
+        false
+    }) {
+        eprintln!("[okp-mpv] could not identify a late subtitle: {error}");
+    }
+    for id in leaked {
+        if let Err(error) = reader.command(&["sub-remove", &id.to_string()]) {
+            eprintln!("[okp-mpv] could not remove a late subtitle: {error}");
+        }
+    }
+}
+
 fn drain_events(
     shared: &Arc<PumpShared>,
     started: Option<i64>,
     loaded: Option<i64>,
     renderer: RendererSize,
+    imports: &mut SubtitleImports,
     load_hook: &mut Option<LoadHook>,
 ) -> (Lifecycle, RecomputeFlags) {
     let mut lifecycle = Lifecycle {
@@ -1488,6 +1629,7 @@ fn drain_events(
                 // That is of the file before.
                 read_ffmpeg(shared, &mut lifecycle);
                 lifecycle.loaded = None;
+                imports.copies.clear();
                 lifecycle.renderer.left_on_screen = lifecycle.renderer.now;
                 {
                     let mut snapshot = lock(&shared.snapshot);
@@ -1521,8 +1663,6 @@ fn drain_events(
                     .ok()
                     .flatten();
                 lifecycle.renderer.now = shared.reader.size_on_screen();
-                // Asked for after the size: a file can be so short that a read before it costs the
-                // size, and with it the answer whether a picture was seen.
                 let location = shared.reader.path();
                 {
                     let mut snapshot = lock(&shared.snapshot);
@@ -1617,6 +1757,7 @@ fn drain_events(
                 }
                 if lifecycle.loaded == ended_entry {
                     lifecycle.loaded = None;
+                    imports.copies.clear();
                     lock(&shared.snapshot).media_info_entry = None;
                 }
                 // Snapshot the ended source's path/URL while the pump is on the reader
@@ -1717,6 +1858,17 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
+                if let Some(import) = imports.pending.remove(&event.reply_userdata)
+                    && event.error >= 0
+                {
+                    if lifecycle.loaded != Some(import.owner) {
+                        remove_late_subtitle(&shared.reader, event.reply_userdata, &import.source);
+                    } else if let Some(copy) = import.copy {
+                        imports.copies.insert(event.reply_userdata, copy);
+                    }
+                    flags.tracks = true;
+                    flags.media_info = true;
+                }
                 let asked = {
                     let mut asked = lock(&shared.subtitles_asked);
                     asked
@@ -1748,6 +1900,7 @@ fn drain_events(
         }
     }
 
+    submit_subtitles(shared, &mut lifecycle, imports);
     (lifecycle, flags)
 }
 
@@ -1989,7 +2142,12 @@ fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
-fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64>) {
+fn recompute(
+    shared: &Arc<PumpShared>,
+    flags: RecomputeFlags,
+    loaded: Option<i64>,
+    imports: &SubtitleImports,
+) {
     let reader = shared.reader;
 
     // Read the `reset-on-next-file` options before `time-pos`/`duration`.
@@ -2029,7 +2187,18 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
 
-    let tracks = flags.tracks.then(|| reader.tracks().unwrap_or_default());
+    // track-list can change before the command reply arrives. A pending
+    // track must not become a candidate for a new file's explicit selection.
+    let tracks = flags.tracks.then(|| {
+        reader
+            .tracks_with_imports(|id, track| {
+                if let Some((path, _)) = imports.copies.get(&id) {
+                    track.external_filename = Some(path.clone());
+                }
+                !imports.pending.contains_key(&id)
+            })
+            .unwrap_or_default()
+    });
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
