@@ -2635,6 +2635,7 @@ dependencies = [
  "okp-core",
  "okp-test-fixtures",
  "pkg-config",
+ "serde_json",
  "thiserror",
 ]
 

@@ -4545,6 +4545,8 @@ mod upright_opengl_tests;
 
 #[cfg(test)]
 mod tests {
+    mod jellyfin_load;
+
     use std::cell::Cell;
     use std::fs;
     use std::process::{Command, Stdio};
