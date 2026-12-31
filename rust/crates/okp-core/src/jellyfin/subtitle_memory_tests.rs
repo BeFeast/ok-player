@@ -4,6 +4,9 @@
 use super::*;
 use serde_json::json;
 
+#[path = "second_subtitle_tests.rs"]
+mod second;
+
 const HEBREW: (i32, &str) = (4, "heb");
 const RUSSIAN: (i32, &str) = (7, "rus");
 const MINE: &str = "/m/mine.srt";
@@ -57,12 +60,14 @@ impl Player {
                 again: false,
                 tracks: vec![],
                 selected: None,
+                other: None,
                 served: vec![],
                 waiting: vec![],
                 listing: None,
                 loads: Loads::Yes,
                 failed: vec![],
                 carried: false,
+                carried_second: None,
                 delay: 0.0,
                 asked_delay: 0.0,
                 film: known("film"),
@@ -103,6 +108,7 @@ impl Player {
         };
         now.tracks = (1..).zip(languages).map(track).collect();
         now.selected = now.tracks.first().map(|track| track.id);
+        now.other = None;
         self.look();
     }
 
@@ -172,6 +178,9 @@ impl Player {
         for action in std::mem::take(&mut self.waiting) {
             match action {
                 Action::Select(id) | Action::Restore(id) => self.now.selected = id,
+                // libmpv leaves both as they are when it has the track in the other place.
+                Action::Second(id) if id.is_some() && id == self.now.selected => {}
+                Action::Second(id) => self.now.other = id,
                 Action::Delay(seconds) => self.now.delay = seconds,
             }
         }
