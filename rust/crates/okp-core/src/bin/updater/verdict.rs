@@ -6,6 +6,7 @@ use super::*;
 const FILE: &str = "update-verdicts";
 /// More than the channel can still offer.
 const KEPT: usize = 64;
+const LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Verdict {
@@ -66,10 +67,9 @@ impl Verdict {
             Self::Opened => "opened".to_owned(),
             Self::Refused => "refused".to_owned(),
         };
-        let lock = lock_file(&directory.join(".verdicts.lock"))?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        // It is held for a moment only. A click waits here, so one that hangs with it is not waited for.
+        let _lock = install_lock_within(&directory.join(".verdicts.lock"), LIMIT)
+            .map_err(|error| format!("update-verdicts is not free: {error}"))?;
         let known = fs::read_to_string(directory.join(FILE)).unwrap_or_default();
         let others = known.lines().filter(|line| !line.starts_with(sha256));
         let mut lines: Vec<_> = others.map(str::to_owned).collect();

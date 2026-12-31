@@ -226,7 +226,8 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
     };
     // A second click waits for what comes of the first one, and its file opens in the player that is left.
     let mut claim = lock_file(&directory.join(FOLDER).join(CLAIM))?;
-    let deadline = Instant::now() + candidate.limit() + Duration::from_secs(5);
+    let clicked = Instant::now();
+    let deadline = clicked + candidate.limit() + Duration::from_secs(5);
     while !try_lock(&claim) {
         if Instant::now() >= deadline {
             return Ok(AS_ALWAYS);
@@ -237,7 +238,23 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
     else {
         return Ok(AS_ALWAYS); // that is decided
     };
+    if clicked.elapsed() > candidate.limit() / 12 {
+        // This click has waited for one first start, and does not wait for another.
+        eprintln!("The new build has not opened yet. The next start tries it.");
+        return Ok(AS_ALWAYS);
+    }
     let has_opened = candidate.has_opened(&directory);
+    // The link moves and old builds go below, so nobody may install one meanwhile. The next click does it.
+    let nothing_goes_in = if has_opened {
+        let held = players::let_nothing_in(&directory)?;
+        if held.is_none() {
+            eprintln!("Another updater is at work. The next start finishes the update.");
+            return Ok(AS_ALWAYS);
+        }
+        held
+    } else {
+        None
+    };
     let link = fs::read_link(directory.join(MANAGED_IMAGE))?;
     if link != link_of(&candidate.previous) {
         // Another build was installed since, or this was cut off after the link had moved.
@@ -266,6 +283,7 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
         }
         return Ok(AS_ALWAYS);
     }
+    drop(nothing_goes_in);
     end_leftover(&mut claim);
     let is_wanted = candidate.asked
         || candidate
@@ -363,10 +381,11 @@ impl Candidate {
             return Ok(self.refuse(directory, "did not open"));
         }
         // Written down before, because nobody may be left to do it afterwards.
-        if Verdict::Opening(before + 1)
-            .write(directory, &self.sha256)
-            .is_err()
-        {
+        if let Err(error) = Verdict::Opening(before + 1).write(directory, &self.sha256) {
+            eprintln!(
+                "Build {} is not tried this time, because that cannot be written down: {error}",
+                self.build
+            );
             return Ok(Outcome::NotThisTime("Nothing can be written to the disk."));
         }
         let does_not_count = || {

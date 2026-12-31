@@ -544,9 +544,13 @@ fn end_check(check: &mut Option<u32>) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    unsafe {
-        libc::kill(-leader, libc::SIGKILL);
-        libc::waitpid(leader, std::ptr::null_mut(), 0);
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    // One that waits for a disk goes when that answers. A click does not wait for it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline
+        && unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) } == 0
+    {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

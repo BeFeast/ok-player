@@ -144,6 +144,7 @@ int main(int count, char **arguments) {
     if (how && blocked) mkdir(blocked, 0700);
     if (how && !strcmp(how, "slow")) sleep(2);
     if (how && !strcmp(how, "hangs")) sleep(60);
+    if (how && !strcmp(how, "ends late")) { sleep(4); return 0; }
     if (how && !strcmp(how, "ends")) return 0;
     if (how && (!strcmp(how, "forwards") || !strcmp(how, "no display"))) {
         // The words of okp_core::signed_update_state::first_window.
@@ -1689,6 +1690,67 @@ class FirstStart:
         self.assertEqual(self.launch("film.mkv"), 0)
         self.assertEqual(self.opened(), [f"{NEW_BUILD}|cut.mkv", f"{newer}|film.mkv"])
         self.assertEqual(self.target.readlink().parent.name, str(newer))
+        self.assert_settled()
+
+    def test_first_start_that_was_cut_off_is_not_put_in_order_while_somebody_installs(self):
+        for at, step in enumerate(("opened", "linked")):
+            with self.subTest(step=step):
+                self.opened_list().unlink(missing_ok=True)
+                self.running, self.previous = int(self.target.readlink().parent.name), self.target.readlink()
+                build = NEW_BUILD + at
+                self.goes_in(self.release(build=build))
+                old = self.work / f"builds/{OLD_BUILD - 1 - at}"
+                self.image(OLD_BUILD - 1 - at, old / name(OLD_BUILD - 1 - at))
+                old.chmod(0o700)
+                (old / "release.json").write_text(json.dumps({"build": OLD_BUILD - 1 - at}))
+                self.launch("cut.mkv", OKP_TEST_DIES_AFTER=step)
+                self.until(self.opened, "the first start")
+                link = self.target.readlink()
+                with (self.work / ".appimage.lock").open("a") as lock:
+                    def is_free():
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return False
+                        return True
+
+                    self.until(is_free, "the end of the player")
+                    for _ in range(3):
+                        self.assertEqual(self.launch("meanwhile.mkv", OKP_UPDATER_LIMIT="1"), 0)
+                    self.assertEqual(self.target.readlink(), link)
+                    self.assertTrue(old.exists())
+                self.assertEqual(self.launch("next.mkv"), 0)
+                self.assertEqual(self.opened()[-1], f"{build}|next.mkv")
+                left = {int(folder.name) for folder in (self.work / "builds").iterdir()}
+                self.assertEqual(left, {self.running, build})
+                self.assert_settled()
+
+    def test_click_that_has_waited_for_a_first_start_does_not_begin_another(self):
+        self.goes_in(self.release())
+        first = self.launch("first.mkv", wait=False, OKP_TEST_REAL_START="ends late")
+        self.until(self.opened, "the first start")
+        self.assertEqual(self.launch("second.mkv", OKP_TEST_REAL_START="ends late"), 0)
+        self.assertEqual(first.wait(timeout=10), 0)
+        self.assertEqual(self.opened()[0], f"{NEW_BUILD}|first.mkv")
+        self.assertEqual(sorted(self.opened()[1:]), [f"{OLD_BUILD}|first.mkv", f"{OLD_BUILD}|second.mkv"])
+        self.assert_candidate(NEW_BUILD)
+
+    def test_updater_that_hangs_as_it_writes_a_verdict_keeps_nobody_from_the_player(self):
+        self.goes_in(self.release())
+        with (self.work / ".verdicts.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            environment = {**os.environ, "OKP_TEST_OPENED": str(self.opened_list())}
+            command = [self.launcher(environment), "film.mkv"]
+            for _ in range(2):
+                started = time.monotonic()
+                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("update-verdicts is not free", result.stderr)
+                self.assertLess(time.monotonic() - started, 5 + 3)
+            self.assertEqual(self.opened(), [f"{OLD_BUILD}|film.mkv"] * 2)
+            self.assert_candidate(NEW_BUILD)
+        self.assertEqual(self.launch("next.mkv"), 0)
+        self.assertEqual(self.opened()[2:], [f"{NEW_BUILD}|next.mkv"])
         self.assert_settled()
 
     def test_owner_who_went_back_from_a_candidate_that_was_installed_by_hand(self):

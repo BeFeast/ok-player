@@ -44,8 +44,10 @@ pub fn lock_out(directory: &Path, limit: Duration) -> Result<LockedOut> {
             if looked.is_none_or(|it| it.elapsed() >= LOOK_AGAIN) {
                 looked = Some(Instant::now());
                 if only_leftovers_have(&players) {
+                    // They can end meanwhile, and `ok-player --update` is to keep out after that too.
+                    let shared = try_share(&players);
                     return Ok(LockedOut {
-                        _players: None,
+                        _players: shared.then_some(players),
                         _updaters: updaters,
                     });
                 }
@@ -57,6 +59,27 @@ pub fn lock_out(directory: &Path, limit: Duration) -> Result<LockedOut> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Nobody installs a build as long as this is held. Players may be open, and open.
+pub struct NothingGoesIn {
+    _players: File,
+    _updaters: File,
+}
+
+/// What a first start that was cut off has left is put in order with this. None while somebody installs.
+pub fn let_nothing_in(directory: &Path) -> Result<Option<NothingGoesIn>> {
+    let players = lock_file(&directory.join(LOCK))?;
+    let updaters = lock_file(&directory.join(UPDATERS))?;
+    let is_held = try_lock(&updaters) && try_share(&players);
+    Ok(is_held.then_some(NothingGoesIn {
+        _players: players,
+        _updaters: updaters,
+    }))
+}
+
+fn try_share(file: &File) -> bool {
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
 }
 
 fn is_same(file: &fs::Metadata, path: &Path) -> bool {
