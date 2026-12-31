@@ -66,16 +66,6 @@ pub enum HistoryWriteMode {
     RemovedFromHistory,
 }
 
-impl HistoryWriteMode {
-    pub const fn from_private(private_session: bool) -> Self {
-        if private_session {
-            Self::Private
-        } else {
-            Self::Record
-        }
-    }
-}
-
 /// A command exposed for one History row.
 ///
 /// Source classification is shared so shells never manufacture a filesystem path from a URL.

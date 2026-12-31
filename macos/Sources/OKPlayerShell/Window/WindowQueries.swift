@@ -116,14 +116,6 @@ extension SessionClient: WindowRules {
         guard let handle else { return false }
         return okp_session_video_click(handle, Int32(clamping: count))
     }
-
-    /// What a release with `clickCount` clicks on the video means; `ignore` when
-    /// the session cannot answer.
-    func videoClickIntent(clickCount: Int) -> VideoClickIntent {
-        let count = Int32(clamping: clickCount)
-        guard case .videoClick(let intent)? = query(.videoClick(pressCount: count)) else { return .ignore }
-        return intent
-    }
 }
 
 extension WindowSize {

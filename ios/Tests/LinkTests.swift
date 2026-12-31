@@ -84,6 +84,7 @@ final class LinkTests: XCTestCase {
         _ = await eventually { link.phase == .connected }
         _ = try? await link.browse(node: nil)
         XCTAssertEqual(link.phase, .needsPairing)
+        XCTAssertEqual(link.advice?.canPair, true, "the lists from before stay, so the line below them leads to the code")
     }
 
     func testALostReplyIsRetriedWithTheSameID() async throws {

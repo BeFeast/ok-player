@@ -26,7 +26,7 @@ struct LibraryBrowser: View {
             }
             if let youTube = chrome.youTube, chrome.librarySource == .youtube || youTube.page != nil {
                 let active = chrome.librarySource == .youtube
-                YouTubePageView(model: youTube)
+                YouTubePageView(model: youTube, playlists: chrome.saved)
                     .opacity(active ? 1 : 0).disabled(!active).accessibilityHidden(!active)
                     .allowsHitTesting(active)
             }
@@ -35,10 +35,20 @@ struct LibraryBrowser: View {
                                  inspect: { item in
                                      library.selectViewing(item)
                                      if library.selection == item { chrome.local = false }
-                                 })
+                                 }, playlists: chrome.saved)
                 .opacity(chrome.local ? 1 : 0).disabled(!chrome.local).accessibilityHidden(!chrome.local)
                 .allowsHitTesting(chrome.local)
                 .onChange(of: chrome.local) { _, active in if active { catalog.refreshHistory() } }
+            }
+        }
+        .onChange(of: chrome.librarySource) { old, _ in
+            switch old {
+            case .jellyfin:
+                library.directory?.stopPicking()
+                chrome.saved.jellyfinSelection.stop()
+            case .local: chrome.saved.localSelection.stop()
+            case .youtube: chrome.saved.youTubeSelection.stop()
+            default: break
             }
         }
         .environment(\.browserFindRequests, chrome.findRequests.eraseToAnyPublisher())
@@ -140,26 +150,19 @@ extension PlayerApp {
     func queueNext(_ source: MediaSource) {
         guard let client, !source.isJellyfinStream else { return }
         if PlayerApp.playNextStarts(client.store) { play(source); return }
+        queueNext(source, in: client)
+    }
+
+    /// A row that the library has just given out. With nothing open it waits for Play.
+    func queueNext(fromLibrary row: MediaSource) {
+        if let client { queueNext(row, in: client) }
+    }
+
+    private func queueNext(_ source: MediaSource, in client: SessionClient) {
         let result = client.dispatch(.playlist(action: .queue(sources: [source], mode: .playNext)))
         if case .rejected(_, let message) = result { statusLayer.show(toast: message) }
         else if case .failed(_, let message) = result { statusLayer.show(toast: message) }
         else { statusLayer.show(toast: "Playing next") }
-    }
-
-    func advanceServerQueue(_ ended: SessionSnapshot) -> Bool {
-        guard let current = ended.source else { return false }
-        let generation = navigation.openCount
-        return jellyfinLibrary.playQueued(ready: { [weak self] source, start in
-            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
-                  snapshot.source == current, snapshot.status == .ended else { return }
-            navigation.browse(navigation.origin)
-            play(source, resumeFrom: start)
-        }, unavailable: { [weak self] in
-            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
-                  snapshot.source == current, snapshot.status == .ended else { return }
-            closeMedia()
-            statusLayer.show(toast: "Couldn’t open the queued edition")
-        })
     }
 }
 

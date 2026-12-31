@@ -21,8 +21,16 @@ final class SavedPlaylistsModel {
     @ObservationIgnored var play: @MainActor (SavedPlaylist, Int) -> Void = { _, _ in }
     @ObservationIgnored var replace: @MainActor (SavedPlaylist) -> Void = { _ in }
     @ObservationIgnored var remove: @MainActor (SavedPlaylist) -> Void = { _ in }
-    /// Videos picked in a library folder. Without a playlist it asks for the name of a new one.
-    @ObservationIgnored var add: @MainActor (JellyfinDirectory, SavedPlaylist?) -> Void = { _, _ in }
+    let jellyfinSelection = PlaylistVideoSelection()
+    let localSelection = PlaylistVideoSelection()
+    let youTubeSelection = PlaylistVideoSelection()
+    @ObservationIgnored var addVideos: @MainActor
+        (PlaylistVideoSelection, [PlaylistVideoPick], String, SavedPlaylist?) -> Void = { _, _, _, _ in }
+
+    @MainActor func add(_ page: JellyfinDirectory, _ playlist: SavedPlaylist?) {
+        addVideos(page.playlistSelection, page.playlistPicks, page.node.title, playlist)
+    }
+
     @ObservationIgnored var details: @MainActor (SavedPlaylist?) -> Void = { _ in }
 
     private var items: [SavedPlaylist] = []
@@ -56,6 +64,11 @@ final class SavedPlaylistsModel {
     }
 
     func clear() {
+        jellyfinSelection.stop()
+        if isPrivate {
+            localSelection.stop()
+            youTubeSelection.stop()
+        }
         items = []
         selection = nil
         preview = nil
@@ -114,6 +127,16 @@ extension SavedPlaylistSource {
 }
 
 extension SavedPlaylist {
+    /// The core binds Jellyfin labels to an account and content filter. Once
+    /// scoped, the entire copy (including its name) is hidden outside that scope.
+    static func jellyfinAdditionWarning(to playlist: SavedPlaylist?) -> String? {
+        if let playlist, case .snapshot(let entries) = playlist.content,
+           entries.contains(where: { if case .jellyfin = $0.source { return true }; return false }) {
+            return nil
+        }
+        return "This playlist will be visible only with the current Jellyfin account and content settings."
+    }
+
     var playlistSources: [String] {
         switch content {
         case .original: return ["YouTube"]

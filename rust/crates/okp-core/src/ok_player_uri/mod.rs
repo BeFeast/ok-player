@@ -377,6 +377,35 @@ pub use crate::media_formats::is_direct_media_url;
 mod tests {
     use super::*;
 
+    /// #1827: such an address is a film that the library gave out in this process. A link may not
+    /// name one, in any of its actions.
+    #[test]
+    fn a_link_cannot_name_a_film_that_the_library_gave_out() {
+        struct Nothing;
+        impl FsProbe for Nothing {
+            fn probe(&self, _: &std::path::Path) -> FsKind {
+                FsKind::Missing
+            }
+        }
+        let row = "okpjellyfin%3A%2F%2F0123%2FJellyfin.mkv";
+        for action in ["open", "add", "next"] {
+            let link = format!("ok-player://{action}?url={row}");
+            let evaluated = match interpret(&link) {
+                Some(Request::Action(request)) => {
+                    policy::evaluate(&request, &Nothing, PathFlavor::native()).is_ok()
+                }
+                _ => false,
+            };
+            assert!(!evaluated, "{link}");
+        }
+        // The same link with an address that may be named.
+        let link = "ok-player://next?url=https%3A%2F%2Fexample.test%2Fa.mkv";
+        let Some(Request::Action(request)) = interpret(link) else {
+            panic!("no request")
+        };
+        assert!(policy::evaluate(&request, &Nothing, PathFlavor::native()).is_ok());
+    }
+
     #[test]
     fn is_link_recognizes_the_scheme_in_any_case_and_only_the_scheme() {
         for token in [
