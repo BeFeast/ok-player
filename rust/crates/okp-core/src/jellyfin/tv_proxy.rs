@@ -8,7 +8,7 @@ use super::{
 };
 use crate::sha256sums::sha256_hex;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
@@ -504,17 +504,41 @@ struct Asking {
     /// How far the copy that runs is known to be: a part that has come, or the one that it began
     /// with. None before the first part.
     copy: Option<usize>,
+    /// The part that the copy which runs began with.
+    from: usize,
+    /// What has come of this play session. The server has those parts from beginning to end.
+    came: BTreeSet<usize>,
+    /// What this play session has still to answer.
+    open: BTreeSet<usize>,
     /// How often another copy was begun for a jump.
     restarts: usize,
 }
 
 impl Asking {
-    fn ask(&mut self, part: usize) {
+    /// `begins`: the part that a copy for `part` begins with, itself or an earlier one.
+    fn ask(&mut self, part: usize, begins: usize, far: usize) {
         self.last = part;
-        // The server begins there by itself, for the first part and for one that is behind.
-        if self.copy.is_none_or(|copy| part + NEAR < copy) {
-            self.copy = Some(part);
+        // The server begins there by itself, for the first part and for one that is far ahead.
+        if self.copy.is_none_or(|copy| part > copy + far) {
+            self.from = begins;
         }
+        self.copy.get_or_insert(part);
+    }
+
+    /// Whether the server would have to go back for this part. It does that among the files of the
+    /// copy before, and gives out a part as soon as it has a file of that one and of the next: what
+    /// ffmpeg is still writing then comes cut short, or empty (#1832).
+    fn is_behind(&self, part: usize, begins: usize) -> bool {
+        let has_come = self.came.contains(&part) && self.came.contains(&begins);
+        self.copy.is_some() && begins < self.from && !has_come
+    }
+
+    /// Another copy begins, in a play session without any files.
+    fn begin(&mut self, part: usize, begins: usize) {
+        self.restarts += 1;
+        (self.copy, self.from) = (Some(part), begins);
+        self.came.clear();
+        self.open.clear();
     }
 
     /// Whether the player still wants `part`: it is the last one that it asked for, or that follows.
@@ -527,7 +551,12 @@ impl Asking {
     /// How long to wait for `part`. None if the copy that runs is about to get there.
     fn patience(&self, part: usize, far: usize) -> Option<Duration> {
         let ahead = part.saturating_sub(self.copy?);
-        if ahead <= NEAR {
+        // The server answers one part after another, also with one that it has: that waits until the
+        // copy gets to the one which the player jumped away from.
+        let is_held_up = self.open.iter().any(|open| *open > part + NEAR);
+        if ahead <= NEAR && is_held_up {
+            Some(JUMP_WAITS)
+        } else if ahead <= NEAR {
             None
         } else if ahead <= far {
             Some(JUMP_WAITS)
@@ -557,6 +586,8 @@ fn far(path: &str) -> usize {
 /// A part that the copy which runs may not reach soon.
 struct Jump {
     part: usize,
+    /// As in [`Asking::ask`].
+    begins: usize,
     far: usize,
     /// [`Asking::restarts`] when it was asked for.
     restarts: usize,
@@ -631,16 +662,28 @@ impl Session {
             return self.call_upstream(path, range);
         };
         let far = far(path);
-        self.asking.lock().unwrap().ask(part);
         let earlier = self.parts().and_then(|parts| parts.before(path));
+        let begins = earlier.as_deref().and_then(tv_parts::number);
+        let begins = begins.unwrap_or(part);
+        self.asking.lock().unwrap().ask(part, begins, far);
         // Again for each copy that is begun meanwhile, for this part or for one beside it.
         for _ in 0..4 {
             let (restarts, patience) = {
-                let asking = self.asking.lock().unwrap();
+                let mut asking = self.asking.lock().unwrap();
+                if let Some(anew) = &self.anew
+                    && asking.is_behind(part, begins)
+                {
+                    if !asking.wants(part) || self.done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    self.begin(&mut asking, anew, part, begins);
+                }
+                asking.open.insert(part);
                 (asking.restarts, asking.patience(part, far))
             };
             let mut jump = patience.map(|patience| Jump {
                 part,
+                begins,
                 far,
                 restarts,
                 patience,
@@ -666,8 +709,10 @@ impl Session {
             let has_come = matches!(&answer, Some(Ok(response)) if response.status().is_success());
             let mut asking = self.asking.lock().unwrap();
             if asking.restarts == restarts {
+                asking.open.remove(&part);
                 if has_come {
                     asking.copy = asking.copy.max(Some(part));
+                    asking.came.extend([begins, part]);
                 }
                 return answer.unwrap_or(Err(Failure::Unavailable));
             }
@@ -681,6 +726,14 @@ impl Session {
             }
         }
         Err(Failure::Unavailable)
+    }
+
+    /// Under the lock of `asking`: whoever sees the new number asks in the new session.
+    fn begin(&self, asking: &mut Asking, anew: &Anew, part: usize, begins: usize) {
+        asking.begin(part, begins);
+        let mut ends = self.ends.lock().unwrap();
+        ends.retain(|end| !end.is_finished());
+        ends.extend(anew());
     }
 
     /// The answer for a part. None if another copy has begun since, there if the server let it wait.
@@ -716,12 +769,7 @@ impl Session {
                         && asking.patience(jump.part, jump.far).is_some()
                         && !self.done.load(Ordering::Acquire)
                     {
-                        asking.restarts += 1;
-                        asking.copy = Some(jump.part);
-                        // Before anyone sees the new number: it is of the new session.
-                        let mut ends = self.ends.lock().unwrap();
-                        ends.retain(|end| !end.is_finished());
-                        ends.extend(anew());
+                        self.begin(&mut asking, anew, jump.part, jump.begins);
                         return None;
                     }
                 }
@@ -1898,11 +1946,15 @@ mod tests {
             struct Copy {
                 count: usize,
                 began: Option<usize>,
+                /// The parts that this play session has a file of.
+                files: BTreeSet<usize>,
             }
             let id = Uuid::new_v4();
             let log = Asked::default();
             let (seen, begun) = (Arc::clone(&log), Arc::clone(&log));
             let copies = Arc::new((Mutex::new(Copy::default()), Condvar::new()));
+            // The turns of each play session.
+            let turns = Mutex::new(HashMap::<usize, Arc<Mutex<()>>>::new());
             let wakes = Arc::clone(&copies);
             let film_keys = keys.clone();
             let proxy = Proxy::start(
@@ -1916,6 +1968,7 @@ mod tests {
                         begun.lock().unwrap().push("anew".to_owned());
                         let mut copy = wakes.0.lock().unwrap();
                         (copy.count, copy.began) = (copy.count + 1, None);
+                        copy.files.clear();
                         wakes.1.notify_all();
                         None
                     })),
@@ -1927,10 +1980,22 @@ mod tests {
                         return Ok(data(film(path).to_owned()));
                     };
                     seen.lock().unwrap().push(part.to_string());
+                    let session = copies.0.lock().unwrap().count;
+                    let turn = Arc::clone(turns.lock().unwrap().entry(session).or_default());
+                    let _turn = turn.lock().unwrap();
                     let mut copy = copies.0.lock().unwrap();
+                    if copy.count != session {
+                        return Err(Failure::Unavailable);
+                    }
                     let is_first = copy.began.is_none();
-                    let began = copy.began.filter(|began| *began <= part).unwrap_or(part);
+                    let ahead = copy.began.filter(|began| *began <= part);
+                    let began = ahead.unwrap_or(part);
+                    // The file is there, and that of the next one too: of the copy before.
+                    let is_half = !copy.files.contains(&part)
+                        && ahead.is_none()
+                        && copy.files.contains(&(part + 1));
                     copy.began = Some(began);
+                    copy.files.extend(began..=part + 1);
                     let count = copy.count;
                     let ended = |time| {
                         let copy = copies.0.lock().unwrap();
@@ -1946,6 +2011,9 @@ mod tests {
                     }
                     if count == 0 && is_first && ended(slow) {
                         return Err(Failure::Unavailable);
+                    }
+                    if is_half {
+                        return Ok(data("at half of it".to_owned()));
                     }
                     let real = tv_parts::cuts(&film_keys, began);
                     Ok(data(format!("at {}", real[part - began])))
@@ -2111,6 +2179,59 @@ mod tests {
         let film = Copying::start(even_keys(), 0.0, 10, Duration::ZERO);
         assert!(film.jumps(10, &[30, 25]));
         assert_eq!(film.asked(), ["30", "25", "anew", "25"]);
+    }
+
+    /// The server went back in the same session, where the next part was left by the copy before. It
+    /// gave out what ffmpeg had just begun to write, and the film went on four seconds too far.
+    #[test]
+    fn a_part_behind_the_beginning_of_a_copy_is_whole() {
+        let film = Copying::start(even_keys(), 0.0, 4, Duration::ZERO);
+        assert!(film.jumps(2, &[24]));
+        assert_eq!(film.asked(), ["24", "anew", "24"]);
+        assert!(film.plays(23));
+        assert_eq!(film.asked(), ["anew", "23"]);
+        assert!(film.plays(24) && film.plays(25) && film.plays(23));
+        assert_eq!(film.asked(), ["24", "25", "23"], "what has come is there");
+        assert!(film.plays(10) && film.plays(9) && film.plays(10));
+        assert_eq!(film.asked(), ["anew", "10", "anew", "9", "10"]);
+    }
+
+    /// The part is there, but the server is busy with the one that the player jumped to before.
+    #[test]
+    fn a_jump_back_does_not_wait_for_the_part_that_it_left() {
+        for (back, asked) in [(1, ["20", "1", "anew", "1"]), (3, ["20", "3", "anew", "3"])] {
+            let film = Copying::start(even_keys(), 0.0, 4, Duration::ZERO);
+            for part in 0..3 {
+                assert!(film.plays(part));
+            }
+            film.asked();
+            let since = Instant::now();
+            thread::scope(|scope| {
+                scope.spawn(|| film.plays(20));
+                thread::sleep(Duration::from_millis(100));
+                assert!(film.plays(back));
+                assert!(since.elapsed() < Duration::from_secs(3));
+            });
+            assert_eq!(film.asked(), asked);
+        }
+    }
+
+    /// The server begins there by itself, among the files that it has: those are all before it.
+    #[test]
+    fn what_lies_between_two_copies_of_a_session_is_behind() {
+        let mut asking = Asking::default();
+        for part in 0..3 {
+            asking.ask(part, part, 24);
+            assert!(!asking.is_behind(part, part));
+            asking.copy = Some(part);
+            asking.came.insert(part);
+        }
+        asking.ask(27, 26, 24);
+        assert!(!asking.is_behind(27, 26) && !asking.is_behind(28, 28));
+        assert!(asking.is_behind(25, 25) && asking.is_behind(3, 3));
+        assert!(!asking.is_behind(2, 2));
+        asking.begin(25, 25);
+        assert!(!asking.is_behind(25, 25) && asking.is_behind(2, 2));
     }
 
     /// No copy runs yet that the first part would have to wait for.

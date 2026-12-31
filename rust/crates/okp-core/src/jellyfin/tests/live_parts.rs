@@ -235,7 +235,8 @@ fn a_jump_right_after_the_opening_is_measured() {
     }
 }
 
-/// `OKP_CASE`: `drag` for five jumps in a second, `skips` for ten short ones, or after how many milliseconds of a jump the film is
+/// `OKP_CASE`: `drag` for five jumps in a second, `skips` for ten short ones, `leave-` and
+/// milliseconds to close the film so soon after those, or after how many milliseconds of a jump the film is
 /// closed. Whoever runs it looks at what the server still does.
 #[test]
 #[ignore = "needs a Jellyfin server"]
@@ -265,6 +266,17 @@ fn a_film_is_closed_or_dragged_right_after_a_jump() {
             (came, asked.elapsed().as_millis())
         })
     };
+    if let Some(pause) = case.strip_prefix("leave-") {
+        // Ten short steps, and the film is closed so many milliseconds after the last.
+        for press in 1..=10 {
+            let place = starts.iter().rposition(|at| *at <= f64::from(press) * 10.0);
+            ask(part(place.unwrap()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(pause.parse().unwrap()));
+        stop(&mut client);
+        return;
+    }
     if case == "drag" || case == "skips" {
         let (places, pause) = if case == "drag" {
             (vec![5, 9, 13, 17, 21], 200)
@@ -340,6 +352,207 @@ fn a_film_that_goes_on_from_its_middle_is_measured() {
 }
 
 /// The process ends right after, as an app is put to sleep. Nothing may be left at the server.
+/// `OKP_WATCH`: seconds. A player that keeps 40 s ahead, with two parts asked for at once: how soon
+/// does it begin, and how often does it stand still?
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_film_is_watched() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let most: f64 = std::env::var("OKP_WATCH").unwrap().parse().unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let begun = Instant::now();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":0.0}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let header = main.split("URI=\"").nth(1).unwrap();
+    load(&format!("{origin}{}", header.split('"').next().unwrap()));
+    let (parts, starts) = listed(&main);
+    let count = starts.iter().filter(|at| **at < most).count();
+    let (came, next, place) = (
+        Mutex::new(vec![false; count + 1]),
+        Mutex::new(0),
+        Mutex::new(0.0),
+    );
+    let (mut first, mut stops, mut still) = (0, 0, Duration::ZERO);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let part = {
+                        let mut next = next.lock().unwrap();
+                        *next += 1;
+                        *next - 1
+                    };
+                    if part >= count {
+                        return;
+                    }
+                    while starts[part] > *place.lock().unwrap() + 40.0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    load(&format!("{origin}{}", parts[part]));
+                    came.lock().unwrap()[part] = true;
+                }
+            });
+        }
+        let (mut plays, mut last) = (false, Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            let step = last.elapsed();
+            last = Instant::now();
+            let mut place = place.lock().unwrap();
+            let part = starts.iter().rposition(|at| *at <= *place).unwrap();
+            if part >= count || *place >= most {
+                *place = f64::MAX;
+                break;
+            }
+            let is_here = came.lock().unwrap()[part];
+            if is_here {
+                *place += step.as_secs_f64();
+                if first == 0 {
+                    first = begun.elapsed().as_millis();
+                }
+            } else if first > 0 {
+                still += step;
+                stops += usize::from(plays);
+            }
+            plays = is_here;
+        }
+    });
+    println!("WATCH {most} s: began after {first} ms, stood still {stops} times, {still:?}");
+    stop(&mut client);
+}
+
+/// Ten steps back, one part each, as fast as they are pressed. Whoever runs it looks at the server
+/// between `HOLD` and the end.
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn many_steps_back_are_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":0.0}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let (parts, starts) = listed(&main);
+    let part = |index: usize| format!("{origin}{}", parts[index]);
+    load(&part(0));
+    let to = starts.iter().rposition(|at| *at <= 200.0).unwrap();
+    load(&part(to));
+    std::thread::scope(|scope| {
+        for step in 1..10 {
+            let uri = part(to - step);
+            scope.spawn(move || {
+                let agent = ureq::Agent::config_builder()
+                    .proxy(None)
+                    .build()
+                    .new_agent();
+                let _ = agent.get(uri).call();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let asked = std::time::Instant::now();
+        let size = load(&part(to - 10)).len();
+        println!(
+            "STEPS back: {} ms, {size} bytes",
+            asked.elapsed().as_millis()
+        );
+    });
+    println!("HOLD");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    stop(&mut client);
+}
+
+/// A jump two minutes ahead, and at once back to where the film was.
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_jump_that_is_taken_back_is_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":0.0}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let (parts, starts) = listed(&main);
+    let part = |index: usize| format!("{origin}{}", parts[index]);
+    load(&part(0));
+    load(&part(1));
+    let to = part(starts.iter().rposition(|at| *at <= 120.0).unwrap());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let _ = agent.get(to).call();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let asked = std::time::Instant::now();
+        load(&part(1));
+        println!("TAKEN back: {} ms", asked.elapsed().as_millis());
+    });
+    stop(&mut client);
+}
+
+/// `OKP_BACK`: how many times. A jump two minutes ahead, and as soon as that part is there, the one
+/// before it. Is it whole at once?
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_little_back_after_a_jump_is_whole() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let mut whole = None;
+    let mut wrong = 0;
+    for run in 0..=std::env::var("OKP_BACK").unwrap().parse().unwrap() {
+        let play = json!({"action":"tvplay","id":film,"start":0.0});
+        let reply = request(&mut client, play);
+        let url = reply["stream"].as_str().unwrap();
+        let origin = &url[..url[7..].find('/').unwrap() + 7];
+        let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+        let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+        let (parts, starts) = listed(&main);
+        let part = |index: usize| load(&format!("{origin}{}", parts[index])).len();
+        let to = starts.iter().rposition(|at| *at <= 120.0).unwrap();
+        part(0);
+        if run == 0 {
+            // Without a jump back, and only once the copy is past it.
+            whole = Some([to - 1, to, to + 1].map(part));
+        } else {
+            part(to);
+            let asked = std::time::Instant::now();
+            let back = part(to - 1);
+            let came = asked.elapsed().as_millis();
+            let sizes = [back, part(to), part(to + 1)];
+            wrong += usize::from(Some(sizes) != whole);
+            println!("BACK {run}: {came} ms, {sizes:?} of {:?}", whole.unwrap());
+        }
+        stop(&mut client);
+    }
+    assert_eq!(wrong, 0);
+}
+
 fn stop(client: &mut Jellyfin) {
     let asked = std::time::Instant::now();
     request(client, json!({"action":"tvstop"}));
