@@ -1155,6 +1155,7 @@ impl Libraries {
         // A listed child can therefore have an ancestor we never navigated through.
         // Prove this page individually while the initial folder index is unavailable.
         let folders = visibility.folders();
+        let mut unchecked = HashSet::new();
         if folders.waiting() {
             folders.wait_in_flight(server, std::time::Duration::from_secs(2));
         }
@@ -1171,13 +1172,26 @@ impl Libraries {
                 })
                 .cloned()
                 .collect();
-            visibility.prove_short(server, &pending)?;
-            for row in &pending {
-                if folders.waiting()
-                    && id(row)
-                        .is_some_and(|child| visibility.cached_ancestry(child, row, 0).is_none())
-                {
+            // A transport failure stops the page without advancing the cursor.
+            // An individual refusal only omits that title and is retried on refresh.
+            match visibility.prepare_found(server, &pending) {
+                Err(Failure::Unavailable | Failure::RateLimited) if folders.waiting() => {
                     return Err(Failure::FoldersUnavailable);
+                }
+                Err(Failure::Unavailable | Failure::RateLimited) | Ok(()) => {}
+                Err(error) => return Err(error),
+            }
+            for row in &pending {
+                let Some(child) = id(row) else { continue };
+                if !folders.waiting() {
+                    break;
+                }
+                match visibility.cached_ancestry(child, row, 0) {
+                    Some(true) if visibility.permits_found(row) => folders.prove(child),
+                    None => {
+                        unchecked.insert(child);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1247,6 +1261,7 @@ impl Libraries {
                 || child == root
                 || !visibility.permits_child(row)
                 || hidden(row)
+                || unchecked.contains(&child)
                 || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
@@ -1326,7 +1341,7 @@ impl Libraries {
             }
             entries.push(node);
         }
-        if only.is_some() && !missing.is_empty() {
+        if only.is_some() && (!missing.is_empty() || !unchecked.is_empty()) {
             return Err(Failure::Unavailable);
         }
         let pending_bytes = if reader == Reader::Viewer && !music && !missing.is_empty() {
@@ -1416,6 +1431,9 @@ impl Libraries {
         let mut reply =
             json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
         describe_missing(&mut reply, missing.len());
+        if !unchecked.is_empty() && missing.is_empty() {
+            reply["missing"] = Failure::AncestryRefused.message().into();
+        }
         if reader == Reader::Viewer && !music {
             if offset == 0 {
                 self.pending.retain(|&(r, p, _), _| (r, p) != key);
