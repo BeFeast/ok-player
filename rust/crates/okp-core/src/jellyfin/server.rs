@@ -89,6 +89,10 @@ pub(super) enum Failure {
     /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
     /// the content policy hides it. Which one is not said.
     NotListed,
+    Hidden,
+    FoldersUnavailable,
+    FoldersLoading,
+    CollectionsUnavailable,
 }
 
 impl Failure {
@@ -134,6 +138,12 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::CollectionsUnavailable => "Some collections could not be checked. Try again.",
+            Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
+            Self::FoldersUnavailable => {
+                "Jellyfin could not list the folders. Try again to load all movies."
+            }
+            Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
@@ -415,6 +425,29 @@ impl Server {
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// A 500 or a refusal of this set does not end the checks of the other sets.
+    pub(super) fn collection_members(&self, params: &[(&str, &str)]) -> Result<Value, Failure> {
+        let path = "/Items";
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied());
+        let response = self.ask(request, self.patience);
+        match response.as_ref().ok().map(|r| r.status().as_u16()) {
+            Some(500) => return Err(Failure::InvalidReply),
+            Some(404) => return Err(Failure::NotListed),
+            Some(401) => {
+                self.account()?;
+                return Err(Failure::Denied);
+            }
+            Some(201..=299) => return Err(Failure::InvalidReply),
+            _ => {}
+        }
+        let body = Self::read(path, response)?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// An HTTP 5xx answers this probe, so the other items can still be checked.

@@ -157,6 +157,17 @@ pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, St
     options
 }
 
+/// Whether [`load_options`] says which subtitles `location` begins with, or that it has none: they
+/// were chosen on the page of the film, or were on when it was open before. To be asked before it.
+#[must_use]
+pub fn names_subtitles(location: &str) -> bool {
+    let of_page = pending().get(location).map(|entry| {
+        let mut options = entry.initial.options.iter();
+        options.any(|(name, _)| *name == "sid")
+    });
+    of_page.unwrap_or_else(|| again::names_subtitles(location))
+}
+
 struct Pending {
     /// Set when it may open again later.
     leave: Option<again::Leave>,

@@ -468,10 +468,16 @@ struct JellyfinView: View {
                         }.font(.callout)
                     }
                 }
+                if library.folderStatus == "later" {
+                    Text("Jellyfin could not list the folders. Search and Home show individually checked titles.")
+                    Button("Try Again", action: library.retryFolders)
+                }
                 if library.items.isEmpty {
-                    if library.loading {
+                    if library.folderStatus == "loading" {
+                        ProgressView("Loading Jellyfin folders…").frame(maxWidth: .infinity, minHeight: 148)
+                    } else if library.loading {
                         ProgressView("Loading library…").frame(maxWidth: .infinity, minHeight: 148)
-                    } else if library.problem == nil {
+                    } else if library.problem == nil && library.folderStatus == nil {
                         emptyState(home: home, tonight: tonight)
                     }
                 } else if home {

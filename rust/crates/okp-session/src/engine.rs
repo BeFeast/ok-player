@@ -365,6 +365,11 @@ pub(crate) trait Engine: Send + Sync {
         None
     }
 
+    /// Both subtitle slots and their delay from the same engine response.
+    fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
+        None
+    }
+
     /// Select or turn off the secondary subtitle track (`secondary-sid`).
     fn select_secondary_subtitle(&self, _id: Option<i64>) -> Result<(), String> {
         Ok(())
@@ -2204,6 +2209,10 @@ impl Engine for MpvEngine {
 
     fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
         self.mpv.subtitle_and_delay_now()
+    }
+
+    fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
+        self.mpv.subtitles_and_delay_now()
     }
 
     fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {

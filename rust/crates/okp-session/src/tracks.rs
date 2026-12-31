@@ -194,6 +194,10 @@ impl TrackState {
         self.asked_secondary_id = Some(id);
     }
 
+    pub(crate) fn observed_secondary(&self) -> Option<i64> {
+        self.observed_secondary_id
+    }
+
     pub(crate) fn set_asked_scale(&mut self, scale: f64) {
         self.asked_scale = Some(normalized(scale));
     }
