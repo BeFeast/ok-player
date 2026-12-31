@@ -19,6 +19,13 @@ sys.argv[1:] = sys.argv[2:]
 sys.exit(subreaper.main())
 """
 LEAVES_ONE = ["bash", "-c", "sleep 61.25 >/dev/null 2>&1 & echo $!; exit 7"]
+# The same, but only once it sleeps: while the disk is busy it can still be on its way from there, in
+# state D and without its command line.
+LEAVES_ONE_ASLEEP = ["bash", "-c", r"""
+sleep 61.25 >/dev/null 2>&1 & echo $!
+sleeps() { [[ $(tr '\0' ' ' </proc/$1/cmdline) == 'sleep 61.25 ' && $(cut -d' ' -f3 /proc/$1/stat) == S ]]; }
+until sleeps $!; do sleep 0.02; done
+exit 7"""]
 
 
 def run(*command):
@@ -32,12 +39,12 @@ class Subreaper(unittest.TestCase):
         self.assertFalse(Path(f"/proc/{int(result.stdout)}").exists())
 
     def test_a_process_that_stays_is_named_with_its_state(self):
-        result = run("-c", GIVES_UP, SCRIPT, *LEAVES_ONE)
+        result = run("-c", GIVES_UP, SCRIPT, *LEAVES_ONE_ASLEEP)
         pid = int(result.stdout)
         try:
             self.assertEqual(result.returncode, 125)
             said = result.stderr.strip().splitlines()[-1]
-            self.assertRegex(said, rf"^Failed to reap isolated session descendants: {pid} \[sleep 61\.25\] sleep=[SR]:")
+            self.assertRegex(said, rf"^Failed to reap isolated session descendants: {pid} \[sleep 61\.25\] sleep=S:")
         finally:
             os.kill(pid, signal.SIGKILL)
 

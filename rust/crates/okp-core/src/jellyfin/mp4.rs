@@ -257,6 +257,42 @@ impl Track<'_> {
         Err(invalid())
     }
 
+    /// When each key frame is shown, in seconds of the film.
+    fn keyframes(&self) -> io::Result<Vec<f64>> {
+        let mut decode = self.stts.as_chunks::<8>().0.iter();
+        let (mut count, mut delta, mut before, mut ticks) = (0_usize, 0_u64, 0_usize, 0_u64);
+        let shifts = match self.boxes.get(b"ctts")? {
+            Some(rows) => table(rows, 8)?,
+            None => &[],
+        };
+        let mut shifts = shifts.as_chunks::<8>().0.iter();
+        let (mut shift, mut shifted) = (0_i32, 0_usize);
+        let (mut times, mut last) = (Vec::new(), 0);
+        for entry in table(self.boxes.require(b"stss")?, 4)?.as_chunks::<4>().0 {
+            let number = word(entry, 0)? as usize;
+            if number <= last || number > self.samples {
+                return Err(invalid());
+            }
+            last = number;
+            while before + count < number {
+                ticks += count as u64 * delta;
+                before += count;
+                let run = decode.next().ok_or_else(invalid)?;
+                (count, delta) = (word(run, 0)? as usize, u64::from(word(run, 4)?));
+            }
+            while shifted < number
+                && let Some(run) = shifts.next()
+            {
+                shifted += word(run, 0)? as usize;
+                // An unsigned one is at most two seconds, see `track`.
+                shift = word(run, 4)? as i32;
+            }
+            let shown = ticks + (number - 1 - before) as u64 * delta;
+            times.push(self.offset + (shown as f64 + f64::from(shift)) / self.scale);
+        }
+        Ok(times)
+    }
+
     fn select(
         &self,
         start: f64,
@@ -373,6 +409,48 @@ fn select_movie(data: &[u8], media: &[Range<u64>], start: f64, end: f64) -> io::
     Ok(blocks)
 }
 
+/// When the key frames of a film are shown. Reads its index alone: `read` gives the bytes from the
+/// first position to the one before the second.
+pub(super) fn keyframes(
+    length: u64,
+    mut read: impl FnMut(u64, u64) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<f64>> {
+    let mut pos = 0;
+    for _ in 0..64 {
+        if pos + 16 > length {
+            break;
+        }
+        let head = read(pos, pos + 16)?;
+        let (kind, header, size) = atom(&head, length - pos)?;
+        if kind != b"moov" {
+            pos += size;
+            continue;
+        }
+        if size - header > MAX_MOOV {
+            break;
+        }
+        let index = read(pos + header, pos + size)?;
+        let boxes = Boxes::parse(&index)?;
+        if boxes.get(b"mvex")?.is_some() {
+            break;
+        }
+        let movie = timescale(boxes.require(b"mvhd")?)?;
+        // The others, such as text, do not matter here, and need not be readable.
+        let mut pictures = boxes
+            .0
+            .iter()
+            .filter(|(kind, _)| *kind == b"trak")
+            .filter_map(|(_, body)| track(body, movie).ok().flatten())
+            .filter(|track| track.video);
+        let film = pictures.next().ok_or_else(invalid)?;
+        if pictures.next().is_some() {
+            break;
+        }
+        return film.keyframes();
+    }
+    Err(invalid())
+}
+
 pub(super) fn plan_mp4(file: &mut Stage<'_>, start: f64, end: f64) -> io::Result<Plan> {
     let length = file.length;
     if length > i64::MAX as u64 || !(0.0 <= start && start < end && end.is_finite()) {
@@ -406,7 +484,7 @@ pub(super) fn plan_mp4(file: &mut Stage<'_>, start: f64, end: f64) -> io::Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
 
@@ -475,6 +553,76 @@ mod tests {
             b"trak",
             [boxed(b"edts", edit), boxed(b"mdia", body)].concat(),
         )
+    }
+
+    /// The index of a film of 100 s, a frame each second. `sync`: its key frames, from 1 on.
+    pub(crate) fn index(sync: &[u32]) -> Vec<u8> {
+        let track = movie_track(true, BLOCK, 1, sync);
+        boxed(
+            b"moov",
+            [boxed(b"mvhd", words(&[0, 0, 0, 1000])), track].concat(),
+        )
+    }
+
+    #[test]
+    fn key_frames_have_the_time_at_which_they_are_shown() {
+        let index = |track: Vec<u8>| {
+            boxed(
+                b"moov",
+                [boxed(b"mvhd", words(&[0, 0, 0, 1000])), track].concat(),
+            )
+        };
+        let read = |file: Vec<u8>| {
+            keyframes(file.len() as u64, |from, to| {
+                file.get(from as usize..to as usize)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(invalid)
+            })
+        };
+        let rounded = |times: io::Result<Vec<f64>>| -> Vec<f64> {
+            let millis = |time: f64| (time * 1000.0).round() / 1000.0 + 0.0;
+            times.unwrap().into_iter().map(millis).collect()
+        };
+        // The picture comes 0.1 s after it is decoded, and the edit list takes that off again.
+        let picture = || movie_track(true, BLOCK, 1, &[1, 11, 41, 100]);
+        let film = [
+            boxed(b"ftyp", b"isom".to_vec()),
+            boxed(b"mdat", vec![7; 500]),
+            index(picture()),
+        ]
+        .concat();
+        assert_eq!(rounded(read(film)), [0.0, 10.0, 40.0, 99.0]);
+
+        // Runs of another length, and another delay for the key frame at 40 s.
+        let mut uneven = picture();
+        let at = |body: &[u8], tag: &[u8]| body.windows(4).position(|t| t == tag).unwrap();
+        let from = at(&uneven, b"stts");
+        uneven.splice(
+            from - 4..from + 20,
+            boxed(b"stts", words(&[0, 2, 40, 1000, 60, 500])),
+        );
+        let from = at(&uneven, b"ctts");
+        uneven.splice(
+            from - 4..from + 20,
+            boxed(b"ctts", words(&[0, 3, 40, 100, 1, 600, 59, 100])),
+        );
+        // The boxes around them have grown by 24 bytes: 8 for the times, 16 for the delays.
+        for tag in [b"stbl", b"minf", b"mdia", b"trak"] {
+            let from = at(&uneven, tag) - 4;
+            let size = word(&uneven, from).unwrap() + 24;
+            uneven[from..from + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        assert_eq!(rounded(read(index(uneven))), [0.0, 10.0, 40.5, 69.5]);
+
+        for broken in [
+            index(movie_track(false, BLOCK, 1, &[])),
+            index([picture(), picture()].concat()),
+            index([picture(), boxed(b"mvex", vec![])].concat()),
+            index(movie_track(true, BLOCK, 1, &[1, 101])),
+            boxed(b"mdat", vec![7; 500]),
+        ] {
+            assert!(read(broken).is_err());
+        }
     }
 
     #[test]

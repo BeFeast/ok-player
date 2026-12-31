@@ -38,3 +38,24 @@ struct SubtitleValue: Codable, Equatable {
     /// `value` while a change is on its way to libmpv.
     var reported: Double?
 }
+
+/// Subtitles that YouTube has for the open video. They are no track of the engine before the viewer
+/// chooses them (docs/session-abi.md, "Subtitles of YouTube").
+struct CaptionOffer: Codable, Equatable {
+    enum State: String, Codable, CaseIterable {
+        case offered
+        /// The viewer chose it. What was on stays until its text is there.
+        case loading
+        /// Its text did not come. It can be chosen again.
+        case failed
+    }
+
+    var language: String
+    /// Recognized by YouTube from the sound.
+    var automatic: Bool
+    /// The whole text of the row.
+    var label: String
+    var state: State
+    /// Why it failed.
+    var message: String? = nil
+}

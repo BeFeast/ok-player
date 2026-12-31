@@ -73,7 +73,7 @@ use okp_session::lyrics::{
 use okp_session::media_info::{MediaInfoInput, MediaInfoSheet, SheetSection, TrackGroup, TrackRow};
 use okp_session::open_paths::{Folders, LocalOpenPlan, OpenFormats, plan_local};
 use okp_session::playlist::{
-    Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
+    Background, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
 use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSource, SourceKind};
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
@@ -164,6 +164,7 @@ mod window;
 mod window_frame;
 mod wrap_row;
 mod xray;
+mod youtube_captions;
 mod youtube_signin;
 mod youtube_view;
 pub(crate) use about::*;
@@ -395,6 +396,8 @@ struct PlayerState {
     kept_notice: Option<&'static str>,
     /// A double click took its Play back: see [`playback::take_play_back`].
     play_taken_back: Option<playback::PlayTakenBack>,
+    /// The viewer pressed Play on this `source_generation` before it finished loading.
+    played_while_loading: Option<u64>,
     source_generation: u64,
     /// libmpv `playlist_entry_id` of the current open source, used to reject
     /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
@@ -454,6 +457,10 @@ struct PlayerState {
     choices: file_choices::ViewerChoices,
     /// Whether the open YouTube video can play in AV1, and does.
     av1: av1_choice::Av1Choice,
+    /// Whether YouTube videos play in AV1 by themselves. None: ask the graphics card.
+    av1_by_itself: Option<bool>,
+    /// The videos whose AV1 did not open, until the player closes.
+    av1_refused: HashSet<String>,
     /// The same for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.
@@ -466,6 +473,9 @@ struct PlayerState {
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
+    pending_subtitles_overruled: bool,
+    subtitle_commands: std::collections::VecDeque<playlist_ops::PendingSubtitleCommand>,
+    m3u_opening: playlist_ops::M3uOpening,
     pending_resume: Option<PendingResume>,
     pending_launch_tracks: Option<PendingLaunchTracks>,
     next_launch_directives: Option<LaunchDirectives>,
@@ -2572,9 +2582,9 @@ impl StatusToast {
 #[derive(Clone, Debug, PartialEq)]
 struct HoverFrame(glib::Bytes);
 
-fn file_hover_frame(path: &Path, time: f64) -> Option<HoverFrame> {
-    let jpeg = thumbnails::decode_hover_thumbnail(path, time)?;
-    Some(HoverFrame(glib::Bytes::from_owned(jpeg)))
+fn file_hover_frame() -> impl Fn(&Path, f64) -> Option<HoverFrame> + Send + 'static {
+    let decode = thumbnails::hover_decoder();
+    move |path, time| decode(path, time).map(|jpeg| HoverFrame(glib::Bytes::from_owned(jpeg)))
 }
 
 /// Decode a storyboard cell for the hover worker. The result never touches the
@@ -2638,7 +2648,7 @@ impl SeekHoverPreview {
                 let cells = okp_session::storyboard_hover::StoryboardCells::new();
                 SessionPreviewWorker::with_hover_decoders(
                     Arc::new(|| {}),
-                    file_hover_frame,
+                    file_hover_frame(),
                     move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
                     okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
                 )

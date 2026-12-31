@@ -97,7 +97,7 @@ written as `null` and may be left out on input.
 | Config (`okp_session_new`) | `schema_version`, `app` (`name`, `platform`), absolute `data_dir`, `config_dir`, `cache_dir`, optional `hwdec`, ordered `mpv_options` (`name`, `value`) applied after the session defaults, optional `shell_commands` (see Command registry) |
 | Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `start_with_audio`, `start_for_source`, `render`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`), `youtube_access {action}` (`configure`, `account`, `account_cookies`, `po_token`, `po_token_unavailable`, `cookies`; see Opening files) |
 | Reply | `{"schema_version":1,"result":{...}}`: `accepted {request_id}`, `no_op {}`, `rejected {reason, message}`, `failed {request_id, message}` when the engine refused an accepted command at once, `perform {}` (`invoke_command` only), `chapters {result}` for bookmark mutations (`done`, `unchanged`, `suppressed`, `failed`), `seek_details {result}` (`stepped`, `jumped`, `invalid_timecode`, `copied_time`, `ab_loop_updated`, `cleared`, `unavailable`), `screenshot {result}` (`started`, `done`, `unavailable`), `clip_export {result}` (`configured`, `started`, `preview_started`, `cancelling`, `dismissed`, `rejected`), `save_video {result}` (`prepared`, `started`, `choose_again`, `done`, `unavailable`), or `applied {}` when the session carried the command out itself and nothing reached libmpv yet |
-| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `chapter_frames {}`, answered with `result.chapter_frames` (see [Chapter previews](#chapter-previews)); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
+| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `chapter_frames {}`, answered with `result.chapter_frames` (see [Chapter previews](#chapter-previews)); `captions {}`, answered with `result.captions.captions` (see [Subtitles of YouTube](#subtitles-of-youtube)); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
 | Event batch (`okp_session_drain_events`) | `{"schema_version":1,"events":[...]}` |
 
 An open source is `{"kind":"local"|"url","location":"..."}`. Direct stream URLs
@@ -119,6 +119,20 @@ viewer adds a file of them (`add_subtitle`). A queue
 that begins with a file History knows goes on with the choices of its entry.
 Tracks are the same when number, language, title and origin agree. The choices
 of a private session stay in its queue.
+
+A file that neither its History entry nor the queue says anything about gets its
+first subtitles by the language of the last `select_track` for a subtitle, in
+whatever file that was, or none after `null`. The settings keep it as
+`subtitles.last_choice`, so it holds after a restart; a change of the default
+language ends it. After it the default languages count. Of one language the
+full text goes first, then the one for the hard of hearing, and a forced one only
+when there is nothing else. A file with none of these languages shows no
+subtitles from the inside, not even those it marks as default or forced; a
+subtitle file beside it comes on as before.
+What a file got this way is no choice of its own, `scene_selection` does not call it
+carried, and the next choice counts for it too. `add_subtitle` ends a `null`. A
+private session uses the last choice and does not change it. None of this counts
+for a film whose subtitles, or Off, were chosen on its page in the library.
 
 A position before the start of the media (a negative `resume_from` or absolute
 `seek`) means the start.
@@ -487,8 +501,9 @@ it again after `subtitles_changed`. Send advanced actions through
 
 - `update_settings` edits the supplied defaults only. `scale`, `position`
   and `style` apply live. `default_language` and `auto_load_external` affect
-  future opens. Use `clear_default_language: true` to restore automatic
-  language selection. Track choices and `set_subtitle_delay` are per-file.
+  future opens. `clear_default_language: true` leaves no language and forgets
+  the last choice: until the viewer makes one, a film shows no subtitles from
+  the inside. Track choices and `set_subtitle_delay` are per-file.
 - `select_secondary {id}` selects an additional track. A null ID turns it
   off. The primary and secondary selections cannot share a track.
 - `secondary_on_pause {enabled}` changes when libmpv shows the second track.
@@ -776,7 +791,8 @@ from 0 in the order of the playlist's `items`.
 | `next {}`, `previous {}` | one step in play order, wrapping at both ends whatever the repeat mode | the open's reply; `no_op` with fewer than two items |
 | `jump {index}` | plays that item (the current one restarts) | the open's reply; `no_op` out of range |
 | `queue {sources, mode}` | `append` or `play_next` around the current item; only media files and plain `http`/`https` URLs, each once | `applied`; `no_op` when nothing new is queueable; `rejected`/`no_active_media` without media |
-| `play_next {index}`, `move {from, to}`, `remove {index}`, `clear_queue {}` | queue edits; the current item is never removed | `applied`, or `no_op` when nothing changed |
+| `play_next {index}`, `move {from, to}`, `remove {index}`, `clear_queue {}` | queue edits; the current item is removed only while it waits for Play with nothing open, and the next one waits in its place | `applied`, or `no_op` when nothing changed |
+| `library_changed {change}` | the shell says that the Jellyfin library has a new `policy`, that a `private_session` was switched or that the viewer `signed_out`, before it tells the library; the session decides which rows stay and closes a film that may not play on | `applied`, or `no_op` when nothing changed |
 | `set_repeat {mode}` | `off`, `one` or `all` | `applied` or `no_op` |
 | `set_shuffle {enabled, seed}` | shuffles the play order with the current item first; a `seed` makes it reproducible | `applied` or `no_op` |
 
@@ -995,6 +1011,28 @@ Keep the row in place and send `jump` with its original index to retry, even
 when it is current. The decoder rechecks visibility and the exact edition
 before playback. A single playable item has no heading. A single unavailable
 item keeps its heading so that the retry action remains accessible.
+
+## Subtitles of YouTube
+
+YouTube names the subtitles of a video when it opens. They are no tracks of the engine before the
+viewer chooses one, so a shell lists them below the tracks.
+
+```json
+{"schema_version":1,"query":{"captions":{}}}
+{"schema_version":1,"result":{"captions":{"captions":[{"language":"ru","automatic":true,"label":"Русский · YouTube, automatic","state":"offered"}]}}}
+{"schema_version":1,"command":{"select_caption":{"language":"ru","automatic":true}}}
+```
+
+- `label` is the whole text of the row. `automatic` ones were recognized by YouTube from the sound.
+  Its translations are not listed.
+- `state` is `offered`, `loading` or `failed`; a failed one has a `message` for the viewer. The command
+  tries it again.
+- `select_caption` reads the text. The subtitles that were on stay until it is there. Then it is an
+  external track with the same name, selected, and no longer in this list. `select_track` for a subtitle
+  and `add_subtitle` end the wait: the later choice counts.
+- `{"captions_changed":{}}` says that the list or a state changed: query again.
+- The text is in a temporary file that goes with the video. Nothing else is written down. For a video that
+  plays from a saved copy the list is asked for in the background, but not in a private session.
 
 ## Chapter previews
 
@@ -1432,6 +1470,13 @@ number is over, all earlier numbers are over too, so a request that is dropped
 after its turn here needs no message. A shell that never calls
 `okp_jellyfin_ahead` sends every request as it is.
 
+At a sign-out, and when the viewer goes to another account, what the last account gave
+out opens nothing from that moment, also while the client waits for its server. A shell that
+sends its requests through `okp_jellyfin_ahead` has nothing to do for that. Any other
+calls `okp_jellyfin_sign_out` before `logout`, `disconnect`, `connect` or `login`, and adds the
+number it returns as `after` to every `connect`, `login` and `restore` from then on.
+What the account still has to save is saved until its request has its turn.
+
 Call `okp_jellyfin_cancel_reports` immediately on sign-out, revocation or
 a privacy boundary. It can overlap a blocking client request. The core
 checks the reader's grant again after server validation, before sending
@@ -1442,10 +1487,24 @@ including across sign-out. Its next visibility configuration retries the
 opt-out. A failed disk write cannot guarantee revocation after relaunch.
 
 `lookup {query}` searches the catalogue on an independent shelf.
-`enqueue {id, version?, selection?}` pins a verified version for Play Next.
-The in-memory queue holds at most 100 entries. `playqueued {id}` requires
-the current head and obtains a fresh decoder handoff. `unqueue {id}`
-removes a choice. Queue replies include `queued` in playback order.
+`queuerow {id, version?, selection?}` is Play Next. It checks the version and
+answers `queueStream`, the address of a row. Give that to the session with the
+`queue` action and `play_next`: it stands right after what plays, and moves when
+the same film is added again. With nothing open it waits for Play, as a YouTube
+page does (`waiting_at`), and a quit keeps it so. An address like this comes only
+from the library in the same process. A link or a phone cannot name one.
+
+The row opens again and again, and each time the server is asked for the film
+anew. It ends with the sign-in and with a private session, and when it leaves the
+queue. A new content policy looks at it first: a film that is hidden keeps its row,
+loses its title and opens nothing, and has both again once a policy allows it. Play
+passes over such films when they are in front. The shell takes none of these rows
+out by itself: it sends `library_changed`. The tracks of `selection` are kept in
+memory with the row and written nowhere.
+
+`enqueue`, `unqueue` and `playqueued` are the older list of the library itself,
+at most 100 films in memory. No app uses it any more, and it is going away
+(#1830).
 
 To compare one user-selected file, send `verify` with `id`, `version`,
 `revision`, local `path`, `confirmed: true` and a separate `report` opt-in.

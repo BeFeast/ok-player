@@ -108,6 +108,9 @@ pub(crate) struct RemoteMusicTrack {
     pub(crate) duration: Option<f64>,
 }
 
+type AlbumRead = (u64, String, String);
+type TracksReady = Box<dyn FnOnce(Result<Vec<RemoteMusicTrack>, &str>)>;
+
 pub(crate) type HomeMoviesHandler = Rc<dyn Fn(&[HomeMovieItem], &HashMap<String, gdk::Texture>)>;
 pub(crate) type MusicAlbumsHandler =
     Rc<dyn Fn(&[RemoteMusicAlbum], &HashMap<String, gdk::Texture>)>;
@@ -376,11 +379,30 @@ struct Folder {
     music: bool,
     entries: Vec<Value>,
     next: Option<u64>,
+    /// The server ignores a search here. Filter all pages on this device.
+    filter_locally: bool,
+    /// A page waiting for member checks does not own the next-page cursor.
+    partial: std::collections::BTreeMap<u64, String>,
     /// The page at `next` is on its way.
     loading: bool,
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
     /// on screen is `Model::filter`.
     filter: String,
+}
+
+/// Rows already drawn for an active local filter. A later page can insert matches
+/// between them when the viewer chose a sort order.
+struct FilteredPage {
+    folder: String,
+    list: bool,
+    rows: Vec<Value>,
+}
+
+impl FilteredPage {
+    fn extended_by(&self, rows: &[Value]) -> bool {
+        let mut rest = rows.iter();
+        self.rows.iter().all(|old| rest.any(|new| new == old))
+    }
 }
 
 /// How a collection is laid out: posters in a grid, or 56 px rows.
@@ -597,7 +619,7 @@ impl Shelves {
     }
 
     /// Home's rail: what to continue, then films to pick from. Only the first have a place.
-    fn home(&self, private: bool) -> Vec<HomeMovieItem> {
+    fn home(&self, private: bool, include_movies: bool) -> Vec<HomeMovieItem> {
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
         let mut rail: Vec<HomeMovieItem> = continuing
             .iter()
@@ -608,6 +630,7 @@ impl Shelves {
         let films = self
             .movies
             .iter()
+            .filter(|_| include_movies)
             .chain(self.recent.iter().filter(|row| row["kind"] == "Movie"));
         for film in films.filter_map(|row| home_item(row, false)) {
             if others == HOME_MOVIE_LIMIT {
@@ -678,6 +701,7 @@ struct Model {
     found: Option<Found>,
     /// The set of hidden folders that the client told of last.
     hidden_set: u64,
+    folder_status: Option<&'static str>,
     busy: bool,
     /// Grid or List as the user chose it, per collection or folder, for this session.
     chosen_views: HashMap<String, LibraryView>,
@@ -703,6 +727,9 @@ impl Found {
 
 /// The viewer is still typing until this long after the text changed last.
 const SEARCH_PAUSE: Duration = Duration::from_millis(300);
+const LOADING_FOLDERS: &str = "Loading Jellyfin folders…";
+const RETRY_FOLDERS: &str =
+    "Jellyfin could not list the folders. Only individually checked titles are shown.";
 const SEARCHING: &str = "Searching…";
 const NO_MATCH: &str = "Nothing here matches the filter.";
 
@@ -719,6 +746,7 @@ impl Model {
         self.still_queue.clear();
         self.found = None;
         self.hidden_set = 0;
+        self.folder_status = None;
     }
 
     /// Another search follows, or none. The client forgets what the last one listed, so the covers
@@ -745,6 +773,13 @@ impl Model {
         self.requested_art.retain(|id| !gone.contains(id));
     }
 
+    fn filtering_pages(&self) -> bool {
+        !self.filter.trim().is_empty()
+            && self.path.last().is_some_and(|folder| {
+                folder.filter_locally && folder.next.is_some_and(|next| next > 0)
+            })
+    }
+
     fn searches(&self, turn: u64) -> bool {
         self.found.as_ref().is_some_and(|found| found.turn == turn)
     }
@@ -757,12 +792,16 @@ impl Model {
             return None;
         }
         let (page, mut request) = match self.path.last() {
-            Some(folder) if folder.music || folder.next == Some(0) => return None,
+            Some(folder) if folder.music || folder.filter_locally || folder.next == Some(0) => {
+                return None;
+            }
             Some(folder) => (
                 folder.id.clone(),
                 json!({"action":"find","root":folder.root,"parent":folder.id}),
             ),
-            None if self.overview.is_empty() => return None,
+            None if self.overview.is_empty() && self.folder_status != Some(RETRY_FOLDERS) => {
+                return None;
+            }
             None => (String::new(), overview_request("search")),
         };
         request["query"] = query.into();
@@ -894,7 +933,9 @@ pub(crate) struct LibrarySurface {
     on_open_music: RefCell<Option<Rc<dyn Fn()>>>,
     on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
     more_button: gtk::Button,
+    retry_pages: gtk::Box,
     grid: gtk::FlowBox,
+    filtered_page: RefCell<Option<FilteredPage>>,
     status: gtk::Label,
     model: RefCell<Model>,
     /// A video plays: the disk, the network and the decoder are its own, so no frames are made.
@@ -927,6 +968,8 @@ pub(crate) struct LibrarySurface {
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
+    /// The page and Play share one cursor per policy, library and album.
+    album_reads: RefCell<HashMap<AlbumRead, Vec<TracksReady>>>,
     incoming: RefCell<Option<IncomingQueue>>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
@@ -1103,6 +1146,10 @@ impl LibrarySurface {
         grid.set_row_spacing(18);
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
         grid_box.append(&grid);
+        let retry_pages = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        retry_pages.set_halign(gtk::Align::Center);
+        retry_pages.set_visible(false);
+        grid_box.append(&retry_pages);
         let more_button = gtk::Button::with_label("Load more");
         more_button.add_css_class("okp-library-secondary-btn");
         more_button.set_has_frame(false);
@@ -1182,7 +1229,9 @@ impl LibrarySurface {
             on_open_music: RefCell::new(None),
             on_open_file: RefCell::new(None),
             more_button,
+            retry_pages,
             grid,
+            filtered_page: RefCell::default(),
             status,
             model: RefCell::new(Model::default()),
             stills_wait: Arc::default(),
@@ -1200,6 +1249,7 @@ impl LibrarySurface {
             plain_roots: RefCell::default(),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
+            album_reads: RefCell::default(),
             incoming: RefCell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
@@ -1636,13 +1686,41 @@ impl LibrarySurface {
         done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
         let Some(me) = self.me() else { return };
-        self.track_page(root_id, album_id, 0, Vec::new(), move |result| {
+        self.read_tracks(root_id, album_id, move |result| {
             if let Err(reason) = result.as_ref()
                 && *reason != CHOOSE_ALBUM_AGAIN
             {
                 me.show_toast(reason);
             }
             done(result.ok());
+        });
+    }
+
+    fn read_tracks(
+        &self,
+        root_id: String,
+        album_id: String,
+        done: impl FnOnce(Result<Vec<RemoteMusicTrack>, &str>) + 'static,
+    ) {
+        let Some(me) = self.me() else { return };
+        let key = (self.policy_turn.get(), root_id.clone(), album_id.clone());
+        {
+            let mut reads = self.album_reads.borrow_mut();
+            let waiting = reads.entry(key.clone()).or_default();
+            waiting.push(Box::new(done));
+            if waiting.len() > 1 {
+                return;
+            }
+        }
+        self.track_page(root_id, album_id, 0, Vec::new(), move |result| {
+            // A callback can draw the page and ask for songs again.
+            let mut waiting = me.album_reads.borrow_mut().remove(&key).unwrap_or_default();
+            if let Some(last) = waiting.pop() {
+                for notify in waiting {
+                    notify(result.clone());
+                }
+                last(result);
+            }
         });
     }
 
@@ -1726,8 +1804,16 @@ impl LibrarySurface {
     fn choose_album(&self) -> Choice {
         self.returning.take();
         let choice = crate::playlist_ops::choose(&self.state);
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Music)));
+        let private = self.state.borrow().private_session;
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Music,
+            private,
+        );
+        if let Some(message) = failure {
+            self.show_toast(&message);
+        }
         choice
     }
 
@@ -1780,33 +1866,27 @@ impl LibrarySurface {
             self.choose_album()
         };
         self.plays_asked.set(self.plays_asked.get() + 1);
-        self.track_page(
-            root_id.clone(),
-            album_id.clone(),
-            0,
-            Vec::new(),
-            move |tracks| {
-                read(tracks.as_ref().ok());
-                match tracks {
-                    _ if !enqueue_only && !me.is_last(choice) => {
-                        me.settled(choice);
-                    }
-                    Ok(tracks) => me.play_chosen_album(
-                        root_id,
-                        album_id,
-                        tracks,
-                        start_index,
-                        shuffle,
-                        enqueue_only,
-                        private,
-                        choice,
-                    ),
-                    Err(reason) => me.album_failed(choice, reason),
+        self.read_tracks(root_id.clone(), album_id.clone(), move |tracks| {
+            read(tracks.as_ref().ok());
+            match tracks {
+                _ if !enqueue_only && !me.is_last(choice) => {
+                    me.settled(choice);
                 }
-                // Not before the album itself is asked for: a policy waits for that too.
-                me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-            },
-        );
+                Ok(tracks) => me.play_chosen_album(
+                    root_id,
+                    album_id,
+                    tracks,
+                    start_index,
+                    shuffle,
+                    enqueue_only,
+                    private,
+                    choice,
+                ),
+                Err(reason) => me.album_failed(choice, reason),
+            }
+            // Not before the album itself is asked for: a policy waits for that too.
+            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+        });
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1886,10 +1966,9 @@ impl LibrarySurface {
         };
         if let Some(root) = target {
             self.enter_library(&root);
-        } else if self.sends_owed_policy() {
+        } else if self.send_owed_policy() {
             // Its answer lists the libraries anew, and then this one opens.
             *self.pending_collection.borrow_mut() = Some(collection.to_owned());
-            self.resume_queue(None);
         } else {
             self.open_root("");
         }
@@ -1974,10 +2053,7 @@ impl LibrarySurface {
     pub(crate) fn shown(&self) {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
-            if self.sends_owed_policy() {
-                if self.policy_sent.get() != Some(false) {
-                    self.resume_queue(None);
-                }
+            if self.send_owed_policy() {
                 return; // its answer opens the collection
             }
             self.read_rest_of_albums();
@@ -2173,7 +2249,7 @@ impl LibrarySurface {
                 me.take_shelf(turn, &reply);
             });
             // The turn before this one may still have waited for the hidden folders.
-            self.follow_folders(turn);
+            self.follow_folders(turn, false);
         }
         cleared
     }
@@ -2469,6 +2545,7 @@ impl LibrarySurface {
                 }
                 // The old shelves may list what this policy hides.
                 model.forget_lists();
+                model.folder_status = Some(LOADING_FOLDERS);
                 left_library
             };
             if left_library {
@@ -2533,6 +2610,7 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
+        self.album_reads.borrow_mut().clear();
         self.incoming.take();
         self.chosen_title.take();
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
@@ -2618,12 +2696,22 @@ impl LibrarySurface {
     /// The client opens nothing until the policy that is due gets through. The viewer does not wait
     /// for its next turn: it goes now, and what is asked for after it is answered under it.
     fn send_owed_policy(&self) -> bool {
-        // One of a private session that is over does not count.
-        let sends = self.policy_sent.get() != Some(false) && self.sends_owed_policy();
-        if sends {
-            self.resume_queue(None);
+        if !self.sends_owed_policy() {
+            return false;
         }
-        sends
+        let private = self.state.borrow().private_session;
+        if self.policy_sent.get() != Some(private) {
+            if private {
+                // A private session may browse, but must never resume the public queue.
+                let user = self.model.borrow().user.clone();
+                if let Some(user) = user {
+                    self.apply_visibility_mode(user, false, true);
+                }
+            } else {
+                self.resume_queue(None);
+            }
+        }
+        true
     }
 
     /// The same for what is inside a library. The client has to list the library anew before that
@@ -2631,7 +2719,7 @@ impl LibrarySurface {
     /// waits for the same answer.
     fn policy_goes_first(&self, collection: &str) -> bool {
         self.send_owed_policy();
-        let waits = self.policy_sent.get() == Some(false);
+        let waits = self.policy_sent.get().is_some();
         *self.pending_collection.borrow_mut() = waits.then(|| collection.to_owned());
         waits
     }
@@ -2655,6 +2743,8 @@ impl LibrarySurface {
             music: is_music_collection(root),
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
+            partial: Default::default(),
             loading: false,
             filter: String::new(),
         }];
@@ -2682,6 +2772,7 @@ impl LibrarySurface {
                 return; // it was asked for after the policy
             }
             library.entries.clear();
+            library.partial.clear();
             library.next = Some(0);
             library.loading = false;
             model.path.truncate(1);
@@ -2756,7 +2847,7 @@ impl LibrarySurface {
         };
         // The client reads the folders beside the shelves, so it mostly knows the hidden ones
         // before the second shelf is there. The answer comes at once and says nothing yet.
-        self.send(json!({"action":"folders"}), |_, _| {});
+        self.follow_folders(turn, false);
         for &shelf in shelves {
             self.send(shelf.request(), move |me, reply| {
                 if me.shelf_turn.get() != turn {
@@ -2770,46 +2861,64 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
-            if shelf == ShelfReply::Recent {
-                self.follow_folders(turn);
-            }
         }
     }
 
     /// Take the titles of hidden folders off the shelves once the client knows these folders. It
     /// does not wait for them itself. Each answer has all of Home, so one that comes too late loses
     /// nothing. An open search is sent again when other folders hide than before.
-    fn follow_folders(&self, turn: u64) {
-        self.send(json!({"action":"folders"}), move |me, reply| {
-            if me.shelf_turn.get() != turn || !reply["error"].is_null() {
-                return;
-            }
-            if reply["home"].is_object() {
-                me.take_shelf(turn, &reply);
-            }
-            let set = reply["hiddenSet"].as_u64().unwrap_or(0);
-            if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
-                me.search_again();
-            }
-            if reply["refill"] == true {
-                me.send(ShelfReply::Recent.request(), move |me, reply| {
-                    if reply["error"].is_null() {
-                        me.take_shelf(turn, &reply);
+    fn follow_folders(&self, turn: u64, retry: bool) {
+        self.send(
+            json!({"action":"folders","retry":retry}),
+            move |me, reply| {
+                if me.shelf_turn.get() != turn || reply["expired"] == true {
+                    return;
+                }
+                let failed = reply["error"].is_string();
+                let set = reply["hiddenSet"]
+                    .as_u64()
+                    .unwrap_or_else(|| me.model.borrow().hidden_set);
+                let status = match (set, reply["folders"].as_str()) {
+                    (0, _) if failed => Some(RETRY_FOLDERS),
+                    (0, Some("loading")) => Some(LOADING_FOLDERS),
+                    (0, Some("later")) => Some(RETRY_FOLDERS),
+                    _ => None,
+                };
+                let changed =
+                    std::mem::replace(&mut me.model.borrow_mut().folder_status, status) != status;
+                if reply["home"].is_object() {
+                    me.take_shelf(turn, &reply);
+                } else if changed {
+                    me.shelves_changed();
+                }
+                if changed && me.model.borrow().path.is_empty() {
+                    me.show_loading();
+                    me.render_grid();
+                }
+                if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
+                    me.search_again();
+                }
+                if reply["refill"] == true {
+                    me.send(ShelfReply::Recent.request(), move |me, reply| {
+                        if reply["error"].is_null() {
+                            me.take_shelf(turn, &reply);
+                        }
+                    });
+                }
+                let wait = match reply["folders"].as_str() {
+                    _ if failed => Duration::from_secs(30),
+                    Some("loading") => FOLDERS_POLL,
+                    Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
+                    _ => return,
+                };
+                let me = Rc::downgrade(me);
+                glib::timeout_add_local_once(wait, move || {
+                    if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                        me.follow_folders(turn, false);
                     }
                 });
-            }
-            let wait = match reply["folders"].as_str() {
-                Some("loading") => FOLDERS_POLL,
-                Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
-                _ => return,
-            };
-            let me = Rc::downgrade(me);
-            glib::timeout_add_local_once(wait, move || {
-                if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
-                    me.follow_folders(turn);
-                }
-            });
-        });
+            },
+        );
     }
 
     /// A place was saved or forgotten: list what can be continued now. The shelves stay as
@@ -2848,7 +2957,7 @@ impl LibrarySurface {
         let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
-            let home = model.shelves.home(private);
+            let home = model.shelves.home(private, model.folder_status.is_none());
             let artwork: Vec<String> = home
                 .iter()
                 .filter_map(|movie| movie.cover.clone())
@@ -2944,6 +3053,10 @@ impl LibrarySurface {
 
     /// The viewer asks for the next page.
     fn click_more(&self) {
+        if self.model.borrow().path.is_empty() {
+            self.follow_folders(self.new_shelf_turn(), true);
+            return;
+        }
         let root = self.model.borrow().path.last().map(|f| f.root.clone());
         if !root.is_some_and(|root| self.policy_goes_first(&root)) {
             self.load_more();
@@ -2951,15 +3064,27 @@ impl LibrarySurface {
     }
 
     fn load_more(&self) {
+        self.read_folder_page(None);
+    }
+
+    fn read_folder_page(&self, retry: Option<u64>) {
         let (request, id, offset) = {
             let mut model = self.model.borrow_mut();
             let Some(folder) = model.path.last_mut().filter(|folder| !folder.loading) else {
                 return;
             };
-            let Some(offset) = folder.next else { return };
+            let Some(offset) = retry.or(folder.next) else {
+                return;
+            };
+            if retry.is_some() && !folder.partial.contains_key(&offset) {
+                return;
+            }
             let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
             });
+            if retry.is_some() {
+                request["retry"] = true.into();
+            }
             if folder.music {
                 request["music"] = Value::Bool(true);
             }
@@ -2967,7 +3092,9 @@ impl LibrarySurface {
             (request, folder.id.clone(), offset)
         };
         self.show_loading();
-        self.render_grid();
+        if offset == 0 || !self.model.borrow().filtering_pages() {
+            self.render_grid();
+        }
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
@@ -2980,10 +3107,14 @@ impl LibrarySurface {
             // The page belongs to its folder, also when the viewer has opened something inside it.
             let (on_screen, more_rows) = {
                 let mut model = me.model.borrow_mut();
-                let depth = model
-                    .path
-                    .iter()
-                    .position(|folder| folder.id == id && folder.next == Some(offset));
+                let depth = model.path.iter().position(|folder| {
+                    folder.id == id
+                        && if retry.is_some() {
+                            folder.partial.contains_key(&offset)
+                        } else {
+                            folder.next == Some(offset)
+                        }
+                });
                 let Some(depth) = depth else {
                     return;
                 };
@@ -2992,11 +3123,36 @@ impl LibrarySurface {
                 folder.loading = false;
                 if reply["error"].is_null() {
                     let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-                    folder.entries.extend(entries);
-                    folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
+                    folder.partial.remove(&offset);
+                    if let Some(why) = reply["missing"].as_str() {
+                        folder.partial.insert(offset, why.to_owned());
+                    }
+                    if retry.is_none() {
+                        folder.filter_locally = reply["filterLocally"] == true;
+                        folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
+                    }
+                    for node in entries {
+                        if node["kind"] == "BoxSet"
+                            && folder.entries.iter().any(|row| row["id"] == node["id"])
+                        {
+                            continue;
+                        }
+                        if retry.is_some() {
+                            let Some(index) = node["folderIndex"].as_u64() else {
+                                continue;
+                            };
+                            let at = folder
+                                .entries
+                                .partition_point(|row| row["folderIndex"].as_u64() < Some(index));
+                            folder.entries.insert(at, node);
+                        } else {
+                            folder.entries.push(node);
+                        }
+                    }
                 }
                 // An album and a folder of videos are queued whole.
                 let more_rows = depth > 0
+                    && retry.is_none()
                     && reply["error"].is_null()
                     && folder
                         .next
@@ -3033,7 +3189,7 @@ impl LibrarySurface {
                 me.status.set_visible(true);
                 return;
             }
-            if more_rows {
+            if more_rows && !me.model.borrow().filtering_pages() {
                 me.load_more();
                 return;
             }
@@ -3145,6 +3301,7 @@ impl LibrarySurface {
         }
         self.status.set_visible(loading);
         self.more_button.set_sensitive(!loading);
+        self.retry_pages.set_sensitive(!loading);
     }
 
     /// The page that comes has `text` in its filter. The caller draws the page.
@@ -3186,6 +3343,8 @@ impl LibrarySurface {
             music: parent.music,
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
+            partial: Default::default(),
             loading: false,
             filter: String::new(),
         };
@@ -3222,6 +3381,7 @@ impl LibrarySurface {
     }
 
     fn clear_grid(&self) {
+        self.filtered_page.take();
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
@@ -3313,8 +3473,11 @@ impl LibrarySurface {
     }
 
     fn render_grid(&self) {
+        let read_next = {
+            let model = self.model.borrow();
+            model.filtering_pages() && model.path.last().is_some_and(|folder| !folder.loading)
+        };
         self.search_inside();
-        self.clear_grid();
         let (entries, heading, in_album, in_folder, more, view) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
@@ -3322,7 +3485,7 @@ impl LibrarySurface {
                     folder.entries.as_slice(),
                     folder.title.clone(),
                     folder.music && model.path.len() > 1,
-                    folder.next.is_some() && !folder.entries.is_empty(),
+                    folder.next.is_some(),
                 ),
                 None => (
                     model.overview.as_slice(),
@@ -3353,7 +3516,49 @@ impl LibrarySurface {
         }
         self.toolbar.crumb_title.set_text(&heading);
         self.toolbar.crumb_title.set_tooltip_text(Some(&heading));
-        self.more_button.set_visible(more);
+        let folder_status = (!in_folder)
+            .then(|| self.model.borrow().folder_status)
+            .flatten();
+        while let Some(child) = self.retry_pages.first_child() {
+            self.retry_pages.remove(&child);
+        }
+        let incomplete = self.model.borrow().path.last().and_then(|folder| {
+            for (&offset, why) in &folder.partial {
+                let button =
+                    gtk::Button::with_label(&format!("Try again from item {}", offset + 1));
+                button.set_tooltip_text(Some(why));
+                button.add_css_class("okp-library-secondary-btn");
+                let me = self.me.borrow().clone();
+                let root = folder.root.clone();
+                let id = folder.id.clone();
+                button.connect_clicked(move |_| {
+                    if let Some(me) = me.upgrade()
+                        && me
+                            .model
+                            .borrow()
+                            .path
+                            .last()
+                            .is_some_and(|open| open.root == root && open.id == id)
+                        && !me.policy_goes_first(&root)
+                    {
+                        me.read_folder_page(Some(offset));
+                    }
+                });
+                self.retry_pages.append(&button);
+            }
+            folder
+                .partial
+                .values()
+                .next()
+                .filter(|_| !folder.loading)
+                .cloned()
+        });
+        self.retry_pages
+            .set_visible(self.retry_pages.first_child().is_some());
+        let retry = folder_status == Some(RETRY_FOLDERS);
+        self.more_button
+            .set_label(if retry { "Try again" } else { "Load more" });
+        self.more_button.set_visible(more || retry);
         if in_album || list {
             self.grid.set_min_children_per_line(1);
             self.grid.set_max_children_per_line(1);
@@ -3373,14 +3578,22 @@ impl LibrarySurface {
             let found = model.found.as_ref();
             (!model.filter.trim().is_empty()).then(|| match &search_error {
                 Some(error) => error.clone(),
-                None if found.is_some_and(|found| found.searching) => SEARCHING.to_owned(),
+                None if model.filtering_pages() || found.is_some_and(|found| found.searching) => {
+                    SEARCHING.to_owned()
+                }
                 None => NO_MATCH.to_owned(),
             })
         };
         // The answer of the server replaces "Searching…"; other news of the page stay.
         let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
-        if entries.is_empty() && (replaceable || !self.status.is_visible()) {
-            self.status.set_text(if let Some(text) = &about_filter {
+        if retry || incomplete.is_some() {
+            self.status
+                .set_text(incomplete.as_deref().unwrap_or(RETRY_FOLDERS));
+            self.status.set_visible(true);
+        } else if entries.is_empty() && (replaceable || !self.status.is_visible()) {
+            self.status.set_text(if let Some(text) = folder_status {
+                text
+            } else if let Some(text) = &about_filter {
                 text
             } else if in_folder {
                 "Nothing here yet."
@@ -3397,21 +3610,50 @@ impl LibrarySurface {
             }
             self.status.set_visible(search_error.is_some());
         }
-        self.forget_waiting_stills();
+        let local = {
+            let model = self.model.borrow();
+            !model.filter.trim().is_empty()
+                && model
+                    .path
+                    .last()
+                    .is_some_and(|folder| folder.filter_locally)
+        };
+        let folder = self.view_key();
+        let previous = self.filtered_page.take().filter(|page| {
+            local && page.folder == folder && page.list == list && page.extended_by(&entries)
+        });
+        if previous.is_none() {
+            self.clear_grid();
+            self.forget_waiting_stills();
+        }
+        let mut drawn = previous.iter().flat_map(|page| &page.rows).peekable();
         let mut wanted = Vec::new();
         let mut bare = Vec::new();
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
+            if drawn.next_if_eq(&entry).is_some() {
+                continue;
+            }
             let card = if list {
                 self.entry_row(entry)
             } else {
                 self.entry_card(entry, in_album)
             };
-            self.grid.insert(&card, -1);
+            self.grid.insert(&card, index as i32);
             wanted.extend(entry_cover(entry).map(str::to_owned));
             bare.extend(entry_without_picture(entry).map(str::to_owned));
         }
+        if local {
+            self.filtered_page.replace(Some(FilteredPage {
+                folder,
+                list,
+                rows: entries,
+            }));
+        }
         self.fetch_artwork(wanted);
         self.make_stills(bare);
+        if read_next && !self.policy_owed.get() && !self.showing_computer.get() {
+            self.load_more();
+        }
     }
 
     /// Which choice of Grid or List applies here: the open folder, or the overview.
@@ -4263,8 +4505,13 @@ impl LibrarySurface {
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
         }
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Video,
+            private,
+        );
+        self.show_toast(failure.as_deref().unwrap_or("Opening…"));
         self.open_chosen_video(film, start, phone, private, choice);
     }
 
@@ -4307,7 +4554,6 @@ impl LibrarySurface {
         if !private && folder.len() > 1 {
             request["folder"] = json!(folder);
         }
-        self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
@@ -5691,6 +5937,7 @@ pub(crate) fn visibility_request(
     let mut request = json!({
         "action": "visibility",
         "show_adult": show_adult,
+        "check_folders": true,
         "private_libraries": [],
         "libraries": true,
     });
@@ -5757,7 +6004,7 @@ mod tests {
             assert_eq!(found.len(), 2, "{name}");
         }
 
-        let home = shelves.home(false);
+        let home = shelves.home(false, true);
         let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
         assert_eq!(covers, [Some("s"), Some("b")]);
         assert_eq!(home[0].id, "e");
@@ -5922,6 +6169,34 @@ mod tests {
     }
 
     #[test]
+    fn a_local_filter_continues_beyond_the_queue_limit_until_the_final_page() {
+        let mut model = Model {
+            filter: "river".to_owned(),
+            ..Model::default()
+        };
+        model.path.push(Folder {
+            root: "r".to_owned(),
+            id: "set".to_owned(),
+            title: "Water".to_owned(),
+            music: false,
+            entries: vec![json!({"id":"1","title":"Sea"})],
+            next: Some(FOLDER_READ_AHEAD + 1),
+            filter_locally: true,
+            partial: Default::default(),
+            loading: false,
+            filter: String::new(),
+        });
+        assert!(model.filtering_pages());
+        assert!(model.wanted_search().is_none());
+        model.filter.clear();
+        assert!(!model.filtering_pages());
+        model.filter = "r".to_owned();
+        assert!(model.filtering_pages());
+        model.path[0].next = None;
+        assert!(!model.filtering_pages());
+    }
+
+    #[test]
     fn a_filter_searches_inside_the_open_folder_once_that_is_listed() {
         let mut model = Model {
             filter: " gtr-osmo ".to_owned(),
@@ -5935,6 +6210,8 @@ mod tests {
             music: false,
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
+            partial: Default::default(),
             loading: true,
             filter: String::new(),
         });

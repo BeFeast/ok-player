@@ -15,7 +15,27 @@ struct Addition {
 }
 
 impl IncomingQueue {
-    pub(super) fn new(choice: Choice, lane: MediaLane) -> Self {
+    pub(super) fn replace(
+        incoming: &mut Option<Self>,
+        choice: Choice,
+        lane: MediaLane,
+        private: bool,
+    ) -> Option<String> {
+        let mut next = Self::new(choice, lane);
+        let warning = incoming.take().and_then(|mut previous| {
+            if lane == MediaLane::Music {
+                // These additions only exist here. Others were already queued in a lane.
+                (next.added, previous.added) = previous.added.into_iter().partition(|addition| {
+                    addition.waiting_album.is_some() && (!addition.private || private)
+                });
+            }
+            previous.waiting_failure(private)
+        });
+        *incoming = Some(next);
+        warning
+    }
+
+    fn new(choice: Choice, lane: MediaLane) -> Self {
         Self {
             choice,
             lane,
@@ -31,6 +51,13 @@ impl IncomingQueue {
     }
 
     pub(super) fn failure(&self, reason: &str, private: bool) -> String {
+        match self.waiting_failure(private) {
+            Some(warning) => format!("{reason} {warning}"),
+            None => reason.to_owned(),
+        }
+    }
+
+    fn waiting_failure(&self, private: bool) -> Option<String> {
         let names = self
             .added
             .iter()
@@ -43,11 +70,7 @@ impl IncomingQueue {
                 }
             })
             .collect::<Vec<_>>();
-        if names.is_empty() {
-            reason.to_owned()
-        } else {
-            format!("{reason} Could not queue {}.", names.join(", "))
-        }
+        (!names.is_empty()).then(|| format!("Could not queue {}.", names.join(", ")))
     }
 }
 
@@ -81,6 +104,48 @@ impl LibrarySurface {
             }
             open.added.retain(|addition| !addition.items.is_empty());
         }
+    }
+
+    /// A move can split a batch, even an album. Keep each row's privacy flag with it.
+    /// Albums waiting for their first queue have no visible rows to move.
+    pub(crate) fn remember_order(&self, state: &PlayerState) {
+        let mut incoming = self.incoming.borrow_mut();
+        let Some(open) = incoming.as_mut().filter(|open| {
+            state.last_choice.is_last(open.choice) && open.lane == state.lanes.active()
+        }) else {
+            return;
+        };
+        if open.added.is_empty() {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = state
+            .playlist
+            .list()
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item, index))
+            .collect();
+        let mut rows = Vec::new();
+        for addition in std::mem::take(&mut open.added) {
+            if addition.waiting_album.is_some() {
+                rows.push(addition);
+            } else {
+                rows.extend(addition.items.into_iter().map(|item| Addition {
+                    items: vec![item],
+                    private: addition.private,
+                    waiting_album: None,
+                }));
+            }
+        }
+        rows.sort_by_key(|row| {
+            row.items
+                .first()
+                .and_then(|item| positions.get(item))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        open.added = rows;
     }
 
     /// Read back the `count` rows that were accepted, after deduplication and URL normalization,
@@ -215,5 +280,43 @@ impl LibrarySurface {
             QueueOutcome::NothingQueueable => "Could not add this album.",
         };
         self.show_toast(message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okp_core::last_choice::LastChoice;
+
+    #[test]
+    fn up_next_added_before_the_first_album_opens_survives_a_new_album_choice() {
+        let mut choices = LastChoice::default();
+        let mut incoming = Some(IncomingQueue::new(choices.make(), MediaLane::Music));
+        let track = PlaylistItem::Local("extra.flac".into());
+        incoming.as_mut().unwrap().remember(
+            Addition {
+                items: vec![track.clone()],
+                private: false,
+                waiting_album: Some("Extra".to_owned()),
+            },
+            QueueInsertMode::Append,
+        );
+
+        let replacement = choices.make();
+        assert_eq!(
+            IncomingQueue::replace(&mut incoming, replacement, MediaLane::Music, false),
+            None
+        );
+        let opening = incoming.as_ref().unwrap();
+        assert_eq!(opening.choice, replacement);
+        assert_eq!(opening.added.len(), 1);
+        assert_eq!(opening.added[0].items, [track]);
+
+        let film = choices.make();
+        assert_eq!(
+            IncomingQueue::replace(&mut incoming, film, MediaLane::Video, false).as_deref(),
+            Some("Could not queue Extra.")
+        );
+        assert!(incoming.unwrap().added.is_empty());
     }
 }

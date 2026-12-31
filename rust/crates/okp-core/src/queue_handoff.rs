@@ -454,12 +454,11 @@ impl ShellQueueResume {
         }
     }
 
-    /// History was cleared or something was removed from it. A queue that is
-    /// still being read may hold it, so that queue does not come back.
+    /// History was cleared or something was removed from it. Any unseen queue may
+    /// hold it, even if a later launch already stopped the read.
     pub fn discard_unread(&mut self) {
-        let read = self.pending.is_some();
         self.discard_unshown();
-        if read {
+        if self.kept_unseen {
             self.drop_kept();
         }
     }
@@ -779,7 +778,10 @@ impl ShellQueueResume {
             // What waits for its account is on disk already, unless something was opened
             // or forgotten since, and so is what nobody has seen.
             let on_disk = self.kept || self.aside || unread;
-            let left = !self.held && (!on_disk || self.waiting_row_left(front));
+            // A failed private open may leave a place without a row. It cannot be
+            // a move away from a waiting row that was never shown.
+            let left = !self.held
+                && (!on_disk || (!unread && !self.kept_unseen && self.waiting_row_left(front)));
             if left || !front.resume_enabled {
                 self.clear();
             } else if unread {
@@ -986,10 +988,46 @@ fn save(
     taken_back: &Mutex<bool>,
     ask: impl FnOnce(&Path) -> std::io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> std::io::Result<()> {
+    save_with_sync(
+        profile,
+        queue,
+        deadline,
+        taken_back,
+        ask,
+        std::fs::File::sync_all,
+    )
+}
+
+fn save_with_sync(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    taken_back: &Mutex<bool>,
+    ask: impl FnOnce(&Path) -> std::io::Result<Option<Fingerprint>> + Send + 'static,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
     let slot = queue.slot();
     // Half of the time: the document has to be written after that.
     let wait = deadline.saturating_duration_since(Instant::now()) / 2;
-    let prepared = queue_resume::prepare_with(profile, slot, queue, Some(wait), ask)?;
+    // All bytes are written before sync. Reserve half the remaining grace for rename and
+    // cleanup. A slow flush may finish afterwards, but it can never publish a stale queue.
+    let prepared = queue_resume::prepare_and_sync(profile, slot, queue, Some(wait), ask, |file| {
+        let file = file.try_clone()?;
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new()
+            .name("queue-sync".into())
+            .spawn(move || {
+                let _ = send.send(sync(&file));
+            })?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(left / 2) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(std::io::Error::other("queue sync stopped"))
+            }
+        }
+    })?;
     let taken_back = lock(taken_back);
     if *taken_back {
         return Ok(());
@@ -1120,6 +1158,32 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn a_slow_sync_at_quit_keeps_the_latest_up_next() {
+        let dir = closed_in_a_page();
+        let mut list = pages();
+        assert!(list.reorder(1, 0));
+        let queue = ResumeQueue::capture(&list, 42.0).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let result = save_with_sync(
+            dir.path(),
+            &queue,
+            deadline,
+            &Mutex::default(),
+            Fingerprint::of,
+            move |file| {
+                let _ = held.recv_timeout(Duration::from_secs(2));
+                file.sync_all()
+            },
+        );
+        drop(release);
+        let (restored, position) = start(dir.path()).1.unwrap();
+        assert_eq!((restored.current_index(), position), (Some(1), 42.0));
+        assert_eq!(restored.items(), list.items());
+        result.unwrap();
     }
 
     #[test]
@@ -1429,8 +1493,13 @@ mod tests {
     fn what_a_private_session_opened_goes_without_the_queue_that_nobody_has_seen() {
         let leaves: Act = |side| side.leaves();
         let replaces: Act = |side| side.replaces();
-        let cases: [(&str, &[Act], bool); 7] = [
+        let cases: [(&str, &[Act], bool); 8] = [
             ("an empty window is closed", &[leaves], true),
+            (
+                "History loses a row after a choice that opened nothing",
+                &[|side| side.leave_unread(), |side| side.discard_unread()],
+                false,
+            ),
             (
                 "a choice opens nothing, and the window is closed",
                 &[|side| side.leave_unread(), leaves],
@@ -1488,6 +1557,20 @@ mod tests {
         assert!(shown.is_some());
         side.leaves();
         assert_eq!(queue_resume::latest(dir.path()), None);
+    }
+
+    #[test]
+    fn a_private_failure_card_is_not_a_move_away_from_an_unseen_queue() {
+        let shelf = shelf();
+        let (mut side, _answer) = shelf.silent();
+        PRIVATE(&mut side);
+        for _ in 0..2 {
+            side.leaves();
+            side.opens(url(PAGE), 0.0);
+        }
+        PUBLIC(&mut side);
+        quit(&mut side, &idle(&Playlist::default()));
+        assert_eq!(shelf.next(), ["one.mkv", "two.mkv"]);
     }
 
     /// Windows, while a virus scanner has the document open.

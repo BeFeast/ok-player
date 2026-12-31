@@ -68,6 +68,7 @@ impl AlbumPlayer {
             ("audio-file-auto", "no"),
             ("gapless-audio", "yes"),
             ("prefetch-playlist", "yes"),
+            ("title", "OK Player"),
         ] {
             mpv.set_option(name, value).ok()?;
         }
@@ -266,5 +267,36 @@ impl Drop for AlbumPlayer {
         for grant in &self.grants {
             discard_music_stream(grant);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlbumPlayer;
+
+    #[test]
+    fn the_album_player_names_the_player_in_the_sound_stream() {
+        if !super::super::tests::enter_real_mpv_case(
+            "album-player-title",
+            "player::album::tests::the_album_player_names_the_player_in_the_sound_stream",
+        ) {
+            return;
+        }
+        let player = AlbumPlayer::open(
+            "okpjellyfin://00000000000000000000000000000001/Music.flac",
+            0,
+            1,
+            true,
+            50.0,
+        )
+        .expect("the album player initializes");
+        player
+            .mpv
+            .command(&["set", "force-media-title", "Private Song"])
+            .unwrap();
+        assert_eq!(
+            player.mpv.reader().get_string("title").unwrap().as_deref(),
+            Some("OK Player")
+        );
     }
 }

@@ -44,6 +44,7 @@ for part in os.environ["FAIL"].splitlines():
 PACKAGES = "ci-linux-deps.sh"
 PLAYER = "cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk"
 HANDOFF = "cargo test --workspace --test real_mpv_local_handoff"
+WEB = "cargo test --workspace --test real_mpv_web"
 
 
 def condition(step, failed, cancelled, reused):
@@ -142,6 +143,7 @@ class LinuxSmokes(unittest.TestCase):
             self.assertIn(f"\n{len(run.calls)} passed, 0 failed, 0 not run", run.report)
         self.assertGreater(len(self.smokes(self.green)), 20)
         self.assertIn(HANDOFF, self.packaging.calls)
+        self.assertIn(WEB, self.packaging.calls)
 
     def test_a_check_runs_in_one_of_the_two_jobs(self):
         both = set(self.green.calls) & set(self.packaging.calls)

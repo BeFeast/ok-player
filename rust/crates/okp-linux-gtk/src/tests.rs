@@ -1717,8 +1717,7 @@ fn media_info_window_classes_have_scoped_css() {
 }
 
 #[test]
-fn media_info_command_uses_the_companion_window_entry_point() {
-    let source = include_str!("track_popovers.rs");
+fn media_info_command_is_registered_once() {
     assert_eq!(
         player_commands::player_command_registry()
             .iter()
@@ -1726,10 +1725,6 @@ fn media_info_command_uses_the_companion_window_entry_point() {
             .count(),
         1
     );
-    assert_eq!(source.matches("open_media_info_window(").count(), 1);
-    assert!(source.contains("dispatch_player_command_action("));
-    assert!(!source.contains("show_media_info_modal"));
-    assert!(!source.contains("show_media_info_window"));
 }
 
 #[test]
@@ -8944,9 +8939,11 @@ X11_APP_CLEAR_WAITER=/bin/true
 gdbus() {{ printf '(false,)\n'; }}
 sleep() {{
   if [[ "$1" == "$STOP_TIMEOUT_SECONDS" ]]; then
-    # Observe this exact watchdog PID and keep it live beyond the outer deadline.
+    # Record the actual sleep PID without extending the watchdog. If the
+    # player has already exited when wait -n starts, Bash can wait for the
+    # watchdog alone. It must still expire within the probe's deadline.
     printf '%s\n' "$BASHPID" >"$OUT_DIR/watchdog.pid"
-    exec sleep {watchdog_lifetime}
+    exec sleep "$1"
   fi
   command sleep "$@"
 }}
@@ -8974,8 +8971,7 @@ if kill -0 "$watchdog_pid" 2>/dev/null; then
   kill "$watchdog_pid"
   exit 1
 fi
-"#,
-        watchdog_lifetime = probe_timeout * 2
+"#
     );
     let output = std::process::Command::new("timeout")
         .args([

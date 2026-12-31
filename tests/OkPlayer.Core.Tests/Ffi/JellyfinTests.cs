@@ -7,6 +7,7 @@ namespace OkPlayer.Core.Tests.Ffi;
 public sealed class JellyfinTests : IDisposable
 {
     private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const string Library = "00000000000000000000000000000001";
     private const string Edition = "abcdeabcdeabcdeabcdeabcdeabcde00";
     private const string Actor = "0123456789abcdef0123456789abcdef";
 
@@ -39,6 +40,10 @@ public sealed class JellyfinTests : IDisposable
             {"Items":[{"Id":"{{{Film}}}","Trickplay":{"{{{Edition}}}":{"64":{"Width":64,"Height":32,
             "TileWidth":2,"TileHeight":2,"ThumbnailCount":4,"Interval":2500} } } }]}
             """),
+        var target when target.Contains("Views") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
+        var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
+            $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
         var target when target.StartsWith("/Items?") => HttpAnswer.Json(
             $$"""
             {"Items":[{"Id":"{{Film}}","Name":"Ночь в море","Type":"Movie","RunTimeTicks":100000000,

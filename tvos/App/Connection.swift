@@ -11,6 +11,10 @@ final class TVConnection: @unchecked Sendable {
     private let places: DispatchQueue?
     private let lists = DispatchQueue(label: "OKPlayer.Library", qos: .userInitiated, attributes: .concurrent)
 
+    private let lock = NSLock()
+    /// The last sign-out, as the core has numbered it. A sign-in says after which one it was asked for.
+    private var lastSignOut: UInt64 = 0
+
     init(keepsPlaces: Bool = false) {
         places = keepsPlaces ? DispatchQueue(label: "OKPlayer.Places", qos: .userInitiated) : nil
     }
@@ -22,7 +26,19 @@ final class TVConnection: @unchecked Sendable {
         if let handle { okp_remote_set_jellyfin(server, handle) }
     }
 
+    /// Only for a device that keeps no places: the core does this itself for one that asks it ahead.
+    /// What the last account gave out ends here, not when the worker comes to this request.
+    private func leavesAccount(_ request: [String: Any]) -> [String: Any] {
+        guard places == nil, let action = request["action"] as? String, let handle else { return request }
+        return lock.withLock {
+            if ["logout", "disconnect", "connect", "login"].contains(action) { lastSignOut = okp_jellyfin_sign_out(handle) }
+            guard ["connect", "login", "restore"].contains(action) else { return request }
+            return request.merging(["after": lastSignOut]) { _, new in new }
+        }
+    }
+
     func send(_ request: [String: Any]) async -> TVReply {
+        let request = leavesAccount(request)
         let failure = TVReply(error: "Could not read the server response.")
         guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return failure }
         return await withCheckedContinuation { continuation in

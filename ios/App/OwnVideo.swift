@@ -34,6 +34,12 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var note: UILabel?
     /// Subtitles that are loading or did not load.
     @ObservationIgnored private var captionNote: UILabel?
+    @ObservationIgnored private var notes: UIStackView?
+    @ObservationIgnored private var subtitles: SubtitleButton?
+    /// Shown while the first frame is loading so the screen never sits blank.
+    @ObservationIgnored private var loadingOverlay: UIView?
+    /// Once the current runner has shown a picture, mid-playback buffering uses AVKit's own indicator.
+    @ObservationIgnored private var hadPicture = false
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -62,7 +68,10 @@ final class OwnVideo: NSObject {
     // MARK: One video after another
 
     private func follow() {
-        guard session.presentation?.id != runner?.request.id else { return }
+        if let runner, session.presentation?.id == runner.request.id {
+            tellLoading(runner, runner.controller)
+            return
+        }
         if let old = runner {
             runner = nil
             end(old)
@@ -86,6 +95,7 @@ final class OwnVideo: NSObject {
         controller.updatesNowPlayingInfoCenter = false
         self.runner = runner
         failure = nil
+        hadPicture = false
         presence = VideoPresence()
         rest = VideoRest()
         turns = VideoTurns()
@@ -102,13 +112,15 @@ final class OwnVideo: NSObject {
         isFloating = false
         note = nil
         captionNote = nil
+        notes = nil
+        subtitles?.removeFromSuperview()
+        subtitles = nil
+        loadingOverlay?.removeFromSuperview()
+        loadingOverlay = nil
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
-        Task {
-            await session.settled()
-            if runner == nil || !isInBackground { giveTimeBack() }
-        }
+        giveTimeBackWhenSettled()
         takeDown(old.controller)
     }
 
@@ -141,6 +153,8 @@ final class OwnVideo: NSObject {
     private func look(at runner: VideoRunner) {
         let controller = runner.controller
         guard runner.failure == nil else {
+            loadingOverlay?.removeFromSuperview()
+            loadingOverlay = nil
             lockScreen.clear()
             // The message is below the player. So the player has to arrive first and then to go.
             guard !isComing, !controller.isBeingPresented else { return }
@@ -172,15 +186,21 @@ final class OwnVideo: NSObject {
         wasPlaying = playing
         rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
+        tellLoading(runner, controller)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
+        offerSubtitles(runner, controller)
+        // As long as the player is the first responder, every menu over it brings the keyboard up.
+        if controller.isFirstResponder { controller.resignFirstResponder() }
     }
 
     // MARK: Out of sight
 
     func enterBackground() {
-        // Without this the app stops at once when the video is paused. One that failed needs nothing.
-        if let runner, runner.failure == nil { takeTime() }
+        // Without this the app stops at once when the video is paused.
+        takeTime()
+        // One that was closed or failed a moment ago: the server still copies it until it hears of that.
+        if runner?.failure != nil || runner == nil { giveTimeBackWhenSettled() }
     }
 
     func enterForeground() {
@@ -211,6 +231,13 @@ final class OwnVideo: NSObject {
     private func takeTime() {
         guard time == .invalid else { return }
         time = UIApplication.shared.beginBackgroundTask(withName: "Video") { [weak self] in self?.giveTimeBack() }
+    }
+
+    private func giveTimeBackWhenSettled() {
+        Task {
+            await session.settled()
+            if runner == nil || runner?.failure != nil || !isInBackground { giveTimeBack() }
+        }
     }
 
     private func giveTimeBack() {
@@ -257,6 +284,8 @@ final class OwnVideo: NSObject {
                 } else if let top = Self.top, !(top is AVPlayerViewController), !top.isBeingPresented, !top.isBeingDismissed,
                           top.transitionCoordinator == nil {
                     // A sheet that is just closing cannot present anything, nor can the player of the film before.
+                    // The keyboard of the search would stay over the film.
+                    top.view.window?.endEditing(true)
                     top.present(controller, animated: true)
                 }
                 if !isInBackground { looks += 1 }
@@ -274,29 +303,118 @@ final class OwnVideo: NSObject {
         return top
     }
 
-    private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
-        guard note == nil, session.opening.picture != nil, let missing, let overlay = controller.contentOverlayView else { return }
-        let label = Self.label(over: overlay)
-        label.text = missing
-        label.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -90).isActive = true
-        note = label
-        UIAccessibility.post(notification: .announcement, argument: missing)
-        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 }
+    private func tellLoading(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        if !runner.loading, session.presentation?.id == runner.request.id, session.opening.picture != nil {
+            hadPicture = true
+        }
+        let show = runner.loading && !hadPicture && runner.failure == nil && !isFloating
+        guard show else {
+            if let existing = loadingOverlay {
+                loadingOverlay = nil
+                UIView.animate(withDuration: 0.15, animations: { existing.alpha = 0 }) { _ in
+                    existing.removeFromSuperview()
+                }
+            }
+            return
+        }
+        guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
+        let compact = controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
+        let pill = UIView()
+        pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        pill.layer.cornerRadius = compact ? 12 : 16
+        pill.isUserInteractionEnabled = false
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = UIActivityIndicatorView(style: compact ? .medium : .large)
+        spinner.color = .white
+        spinner.startAnimating()
+
+        let title = UILabel()
+        title.text = compact ? "Opening \(runner.request.item.title)…" : runner.request.item.title
+        title.font = .preferredFont(forTextStyle: compact ? .footnote : .headline)
+        title.adjustsFontForContentSizeCategory = true
+        title.textColor = .white
+        title.textAlignment = .center
+        title.numberOfLines = compact ? 1 : 2
+
+        let stack: UIStackView
+        if compact {
+            stack = UIStackView(arrangedSubviews: [spinner, title])
+            stack.axis = .horizontal
+            stack.alignment = .center
+            stack.spacing = 8
+        } else {
+            let subtitle = UILabel()
+            subtitle.text = "Opening video…"
+            subtitle.font = .preferredFont(forTextStyle: .subheadline)
+            subtitle.adjustsFontForContentSizeCategory = true
+            subtitle.textColor = UIColor.white.withAlphaComponent(0.78)
+            subtitle.textAlignment = .center
+            subtitle.numberOfLines = 0
+            stack = UIStackView(arrangedSubviews: [spinner, title, subtitle])
+            stack.axis = .vertical
+            stack.alignment = .center
+            stack.spacing = 10
+        }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(stack)
+        overlay.addSubview(pill)
+        let padV: CGFloat = compact ? 10 : 20
+        let padH: CGFloat = compact ? 16 : 24
+        let topOffset: CGFloat = compact ? 16 : 88
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: padV),
+            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -padV),
+            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: padH),
+            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -padH),
+            pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            pill.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: topOffset),
+            pill.bottomAnchor.constraint(lessThanOrEqualTo: overlay.centerYAnchor, constant: -48),
+            pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
+        ])
+        loadingOverlay = pill
+        UIAccessibility.post(notification: .announcement, argument: "Opening \(runner.request.item.title)")
     }
 
-    /// Below the buttons at the top: the lines themselves come at the bottom.
+    private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
+        guard note == nil, session.opening.picture != nil, let missing, let overlay = controller.contentOverlayView else { return }
+        let label = addNote(over: overlay, controller)
+        label.text = missing
+        note = label
+        UIAccessibility.post(notification: .announcement, argument: missing)
+        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 } completion: { _ in label.isHidden = true }
+    }
+
+    private func offerSubtitles(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        guard let rows = runner.captionRows else {
+            subtitles?.isHidden = true
+            return
+        }
+        let button = subtitles ?? SubtitleButton(over: controller.view) { [weak runner] in runner?.choose($0) }
+        subtitles = button
+        button.isHidden = false
+        button.show(rows)
+        // AVKit hides the status bar with its buttons, and says so on its side too, where there is no bar.
+        button.follow(controlsShown: !controller.prefersStatusBarHidden)
+    }
+
     private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
         guard captionNote?.text != text, let overlay = controller.contentOverlayView else { return }
-        let label = captionNote ?? Self.label(over: overlay)
-        if captionNote == nil {
-            label.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 70).isActive = true
-            captionNote = label
-        }
+        let label = captionNote ?? addNote(over: overlay, controller)
+        captionNote = label
         label.text = text
+        label.isHidden = text == nil
         if let text { UIAccessibility.post(notification: .announcement, argument: text) }
     }
 
-    private static func label(over overlay: UIView) -> UILabel {
+    /// AVKit gives its overlay no safe area, and a note would stand under the Dynamic Island.
+    private static func safeArea(of overlay: UIView, in controller: AVPlayerViewController) -> UILayoutGuide {
+        overlay.isDescendant(of: controller.view) ? controller.view.safeAreaLayoutGuide : overlay.safeAreaLayoutGuide
+    }
+
+    /// Between the buttons at the top and those in the middle, one note under the other. The buttons at
+    /// the bottom would cover them there, and so would the lines of the subtitles.
+    private func addNote(over overlay: UIView, _ controller: AVPlayerViewController) -> UILabel {
         let label = UILabel()
         label.font = .preferredFont(forTextStyle: .footnote)
         label.textColor = .white
@@ -304,11 +422,20 @@ final class OwnVideo: NSObject {
         label.numberOfLines = 0
         label.shadowColor = .black
         label.shadowOffset = CGSize(width: 0, height: 1)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        overlay.addSubview(label)
+        let stack = notes ?? UIStackView()
+        stack.addArrangedSubview(label)
+        guard notes == nil else { return label }
+        notes = stack
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 6
+        stack.isUserInteractionEnabled = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(stack)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            label.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
+            stack.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: 70),
+            stack.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         return label
     }
@@ -316,6 +443,7 @@ final class OwnVideo: NSObject {
     func tryAgain() {
         guard let runner else { return }
         failure = nil
+        hadPicture = false
         presence = VideoPresence()
         runner.tryAgain()
         show(runner.controller)

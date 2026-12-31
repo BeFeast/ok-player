@@ -303,9 +303,9 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             guard case .tracks(let view)? = client.query(.tracks) else { return [] }
             return view.subtitles
         }
-        func film() async throws {
+        func film(_ id: String = "c30fc5b63d8e4a96a5a930e70298a452") async throws {
             let before = client.store.snapshot.source
-            app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", fromStart: true, wanted: { true },
+            app.jellyfinLibrary.playChosen(id, fromStart: true, wanted: { true },
                                            failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
             try await wait("both server tracks are in the menu") {
                 client.store.snapshot.source != before && subtitles.count == 3
@@ -323,12 +323,26 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         try await film()
         XCTAssertEqual(subtitles.count, 3, "the file the player has is taken, not loaded again")
         try await wait("both are back") { subtitles.last?.selected == true && abs(client.store.snapshot.subtitleDelay + 2) < 0.001 }
+        // Something else in another film, so that the last choice is not the one of this film.
+        let library = app.jellyfinLibrary
+        library.openLibrary(try XCTUnwrap(library.libraries.first { $0.title == "Shows" }))
+        for title in ["Midnight Line", "Season 1"] {
+            try await wait(title) { library.directory?.entries.contains { $0.title == title } == true }
+            library.openFolder(try XCTUnwrap(library.directory?.entries.first { $0.title == title }))
+        }
+        try await wait("the episode") { library.directory?.entries.first?.id == "5f7f511162bd420abe5bf5d3d76b28fb" }
+        try await film("5f7f511162bd420abe5bf5d3d76b28fb")
+        let other = subtitles[1]
+        XCTAssertNotEqual(other.label, russian.label)
+        app.tracks.choose(.select(kind: .subtitle, id: other.id))
+        try await wait("the other language") { subtitles[1].selected }
         app.jellyfinLibrary.signOut()
         try await wait("the film leaves with its account") { app.jellyfinLibrary.user == nil }
         try await signIn(as: "Another")
         try await film()
         try await Task.sleep(nanoseconds: 500_000_000)
-        XCTAssertEqual(subtitles.first(where: \.selected)?.label, "Off", "another account has its own choices")
+        XCTAssertEqual(subtitles.first(where: \.selected)?.label, other.label,
+                       "the last choice belongs to the player, the choice for a film to its account")
         XCTAssertEqual(client.store.snapshot.subtitleDelay, 0)
         client.dispatch(.selectTrack(kind: .subtitle, id: russian.id)) // as Settings does
         try await wait("Russian") { subtitles.last?.selected == true }
@@ -396,9 +410,10 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             }
             library.subtitleIndex = choice
             if next {
+                library.playNext = { [app] in app?.queueNext(fromLibrary: $0) }
                 library.queueNext(film)
-                try await wait("it is queued: \(library.problem ?? "")") { !library.queued.isEmpty }
-                library.playQueued(ready: { [app] in _ = app?.play($0, resumeFrom: $1) }, unavailable: { XCTFail("not queued") })
+                try await wait("it is queued: \(library.problem ?? "")") { library.isUpNext(film) }
+                client.dispatch(.playlist(action: .next))
             } else {
                 library.play(film, fromStart: true) { [app] in _ = app?.play($0, resumeFrom: $1) }
             }

@@ -57,6 +57,8 @@ struct TVReply: Decodable {
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
+    /// The server may still copy a film that was closed.
+    var ending: Bool?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -115,7 +117,7 @@ final class TVSession {
     /// Grows with every change of what may be shown. An answer to an older question is void.
     private(set) var policies = 0
     private(set) var privateSession = false
-    /// Somebody signed in on this phone, and that is not in the store yet.
+    /// Somebody signed in, and that is not in the store yet.
     @ObservationIgnored private var unsaved = false
     private(set) var presentation: TVPresentation? {
         didSet {
@@ -317,7 +319,7 @@ final class TVSession {
         }
         user = name
         verifiedLAN = reply.verifiedLAN == true
-        unsaved = remember && device.own != nil
+        unsaved = remember
         await refresh(remember: remember)
     }
 
@@ -628,6 +630,12 @@ extension TVSession {
         return presentation?.id == request.id ? captions : nil
     }
 
+    /// The viewer chose a track. A text that was refused just now is asked for again at once.
+    func askAgainForCaptions(_ request: TVPresentation) async {
+        guard presentation?.id == request.id else { return }
+        _ = await send(["action": "tvtext"])
+    }
+
     /// The subtitles that the viewer chose for this film. Nil: the settings of the device decide.
     /// They come back with the next stream of it, after sleep or when it is opened again.
     func subtitles(of request: TVPresentation) -> TVSubtitleChoice? { chosenSubtitles[request.item.id] }
@@ -732,6 +740,7 @@ extension TVSession {
         var play: [String: Any] = [
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
+        if case .picture(let index) = subtitles(of: request) { play["picture"] = index }
         if device.own != nil {
             play["iphone"] = true
             play["resume"] = request.resumes && !resumed
@@ -804,10 +813,16 @@ extension TVSession {
         }
     }
 
-    /// The last place and the end of the stream have reached the core.
+    /// The last place and the end of the stream have reached the core, and the server has heard of the
+    /// end too. For an app that is about to sleep. A server that does not answer is given three
+    /// seconds, and nothing else waits for it.
     func settled() async {
         await samples?.value
         await stopping?.value
+        for _ in 0..<60 {
+            guard await send(["action": "tvtimes"]).ending == true else { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {

@@ -665,7 +665,7 @@ fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
         login(&mut client, &address);
         request(
             &mut client,
-            json!({"action":"visibility","libraries":true,"show_adult":false,
+            json!({"action":"visibility","libraries":true,"show_adult":true,
             "private_libraries":[]}),
         );
         children(&mut client, 1, 1, 0);
@@ -1069,7 +1069,16 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     }
     let segment = main.lines().find(|line| line.ends_with(".ts")).unwrap();
     assert_eq!(get(&format!("{base}{segment}")), "media");
+    assert_eq!(
+        request(&mut client, json!({"action":"tvtimes"}))["ending"],
+        false
+    );
     assert_eq!(request(&mut client, json!({"action":"tvstop"})), json!({}));
+    let asked = std::time::Instant::now();
+    while request(&mut client, json!({"action":"tvtimes"}))["ending"] == true {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let requests = calls.join().unwrap();
     let start = &requests[4].line;
     assert!(start.starts_with(&format!(
@@ -1097,6 +1106,159 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     for req in &requests[3..] {
         assert!(req.auth.contains("private-token"));
         assert!(!req.line.contains("api_key") && !req.line.contains("/Sessions/Playing"));
+    }
+}
+
+/// The clock and the picture were minutes apart after a seek: the server lists equal parts.
+#[test]
+fn a_copied_mp4_film_is_listed_by_its_key_frames() {
+    let item = format!("{:032x}", 2);
+    let index = crate::jellyfin::mp4::tests::index(&[1, 11, 41]);
+    let film = |container: &str| {
+        json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+            "RunTimeTicks":1_000_000_000_u64,"Container":container,"Size":index.len(),
+            "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+                "Width":1920,"Height":1080,"VideoRangeType":"SDR"}]}]})
+        .to_string()
+    };
+    let equal = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:6,\nhls1/main/1.mp4?runtimeTicks=60000000\n#EXT-X-ENDLIST\n";
+    // What the server lists when it cannot read the key frames of a Matroska film.
+    let made_up = "#EXTM3U\n#EXTINF:1.000000, nodesc\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:1.000000, nodesc\nhls1/main/1.mp4?runtimeTicks=10000000\n\
+        #EXTINF:0.5, nodesc\nhls1/main/2.mp4?runtimeTicks=20000000\n#EXT-X-ENDLIST\n";
+    for (container, own, unread) in [
+        ("mov,mp4,m4a,3gp,3g2,mj2", true, false),
+        ("mkv", false, false),
+        ("mkv", false, true),
+    ] {
+        let mut replies = vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film(container)),
+        ];
+        if own {
+            // The first answer is lost, and it is asked for once more.
+            replies.push((503, vec![]));
+            replies.push((206, index[..16].to_vec()));
+            replies.push((206, index[8..].to_vec()));
+        }
+        replies.push(body(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1&SegmentLength=1&y=1\n",
+        ));
+        if unread {
+            replies.push(body(made_up));
+        }
+        replies.push(body(equal));
+        replies.push(body("part"));
+        replies.push((204, vec![]));
+        let (origin, calls) = serve(replies);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let reply = request(&mut client, json!({"action":"tvplay","id":item}));
+        assert_eq!(reply["copied"], true, "{reply}");
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call().unwrap();
+            response.body_mut().read_to_string().unwrap()
+        };
+        let url = reply["stream"].as_str().unwrap();
+        let origin = &url[..url[7..].find('/').unwrap() + 7];
+        let list = get(&format!("{origin}{}", get(url).lines().last().unwrap()));
+        let lengths: Vec<_> = list
+            .lines()
+            .filter_map(|line| line.strip_prefix("#EXTINF:"))
+            .collect();
+        if own {
+            assert_eq!(
+                lengths,
+                ["10.000000,", "30.000000,", "60.000000,"],
+                "{list}"
+            );
+        } else {
+            assert_eq!(lengths, ["6,", "6,"], "{list}");
+        }
+        // It is asked for ahead of the player.
+        let first = list.lines().find(|line| line.starts_with('/')).unwrap();
+        assert_eq!(get(&format!("{origin}{first}")), "part");
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = calls.join().unwrap();
+        let master = asked
+            .iter()
+            .find(|c| c.line.contains("master.m3u8"))
+            .unwrap();
+        // Also Matroska: after a seek the parts have to be the same as from the beginning.
+        assert!(master.line.contains("SegmentLength=1&"), "{}", master.line);
+        let lists = asked.iter().filter(|c| c.line.contains("main.m3u8"));
+        let long: Vec<_> = lists.map(|c| c.line.contains("SegmentLength=6&")).collect();
+        let expected: &[bool] = if unread { &[false, true] } else { &[false] };
+        assert_eq!(long, expected, "{container}");
+    }
+}
+
+#[test]
+fn the_server_draws_a_track_of_pictures_into_the_film_when_it_is_chosen() {
+    let item = format!("{:032x}", 2);
+    let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+        "RunTimeTicks":1_250_000_000_u64,
+        "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+            "Width":1920,"Height":1080,"VideoRangeType":"SDR"},
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng"},
+            {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"}]}]})
+    .to_string();
+    // The number of a text track, or of none, changes nothing.
+    for (picture, drawn) in [
+        (None, false),
+        (Some(2), false),
+        (Some(9), false),
+        (Some(3), true),
+    ] {
+        let (origin, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film),
+            body("#EXTM3U\n"),
+            (204, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let play = json!({"action":"tvplay","id":item,"picture":picture});
+        let reply = request(&mut client, play);
+        assert_eq!(reply["copied"], !drawn, "{picture:?}: {reply}");
+        let master = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(reply["stream"].as_str().unwrap())
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        // The text of another track does not stand over the drawn one.
+        assert_eq!(master.contains("TYPE=SUBTITLES"), !drawn, "{master}");
+        let captions = &request(&mut client, json!({"action":"tvtimes"}))["captions"];
+        assert_eq!(
+            captions["pictureTracks"],
+            json!([{"index":3,"name":"English"}])
+        );
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = &calls.join().unwrap()[4].line;
+        assert_eq!(
+            asked.contains("&SubtitleStreamIndex=3&SubtitleMethod=Encode"),
+            drawn,
+            "{asked}"
+        );
+        assert_eq!(asked.contains("Subtitle"), drawn, "{asked}");
     }
 }
 
@@ -1347,6 +1509,7 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
                 "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
             .to_string(),
         ),
+        body("#EXTM3U\n"),
         refusal(),
         refusal(),
     ]);
@@ -1356,11 +1519,59 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
     children(&mut client, 1, 1, 0);
     let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
     let reply = request(&mut client, play);
-    assert!(reply["stream"].is_string(), "{reply}");
+    let stream = reply["stream"].as_str().expect("missing stream");
+    // Let tv-hls-prime consume its master.m3u8 mock reply before issuing folder requests.
+    let _ = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(stream)
+        .call();
     assert_eq!(children(&mut client, 8, 8, 0)["accessDenied"], true);
     assert!(client.tv_stream.is_some());
     assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
     assert!(client.tv_stream.is_none());
+    // The app hears of it before it sleeps.
+    assert_eq!(client.tv_ending.len(), 1);
+}
+
+#[test]
+fn a_tv_stream_that_a_new_choice_of_libraries_ends_is_still_told_to_the_server() {
+    let (address, _calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Clips", "homevideos"),
+            root(8, "Attic", "movies"),
+        ]),
+        page(vec![child(1, 2, "Clip", "Video")]),
+        body(
+            &json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+                "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
+            .to_string(),
+        ),
+        body("#EXTM3U\n"),
+        page(vec![root(1, "Clips", "homevideos")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
+    let reply = request(&mut client, play);
+    let stream = reply["stream"].as_str().expect("missing stream");
+    // Let tv-hls-prime consume its master.m3u8 mock reply before issuing folder requests.
+    let _ = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(stream)
+        .call();
+    assert!(client.tv_stream.is_some() && client.tv_ending.is_empty());
+    configure(&mut client, false);
+    assert!(client.tv_stream.is_none());
+    assert_eq!(client.tv_ending.len(), 1);
 }
 
 /// The queued title was found in another folder too, and its own one is refused.
@@ -1913,4 +2124,242 @@ fn a_folder_says_how_much_of_it_the_viewer_can_open() {
     assert!(private["entries"][0]["itemCount"].is_null());
     let calls = calls.join().unwrap();
     assert!(calls[2].line.contains("RecursiveItemCount"));
+}
+
+#[test]
+fn gathered_filter_needs_every_page_before_reporting_no_match() {
+    for (kind, collection) in [("BoxSet", "boxsets"), ("Playlist", "playlists")] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Gathered", collection)]),
+            page(vec![child(1, 2, "Water", kind)]),
+            body(&json!({"Items":[node(3,"Sea","Movie")],"TotalRecordCount":2}).to_string()),
+            body(
+                &json!({"Items":[node(4,"River","Movie")],"StartIndex":1,"TotalRecordCount":2})
+                    .to_string(),
+            ),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        everything(&mut client);
+        assert_eq!(children(&mut client, 1, 1, 0)["filterLocally"], true);
+        let first = children(&mut client, 1, 2, 0);
+        assert_eq!(first["filterLocally"], true);
+        let next = first["nextOffset"].as_u64().unwrap();
+        let last = children(&mut client, 1, 2, next as u32);
+        assert_eq!(last["entries"][0]["title"], "River");
+        assert!(last["nextOffset"].is_null());
+        calls.join().unwrap();
+    }
+}
+
+#[test]
+fn collection_failure_is_local_and_an_album_can_prove_a_set() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Collections", "boxsets"),
+            root(2, "Records", "music"),
+        ]),
+        page(vec![
+            child(1, 3, "Offline", "BoxSet"),
+            child(1, 4, "Works", "BoxSet"),
+        ]),
+        body("{}"),
+        page(vec![child(2, 5, "Quartets", "MusicAlbum")]),
+        body(&json!([root(2, "Records", "music")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let sets = children(&mut client, 1, 1, 0);
+    assert_eq!(sets["entries"].as_array().unwrap().len(), 1);
+    assert!(sets["missing"].is_string());
+    let calls = calls.join().unwrap();
+    let kept = sets["entries"][0]["id"].as_str().unwrap();
+    assert!(calls[4].line.contains(&format!("parentId={kept}")));
+    assert!(!calls[3].line.contains(kept));
+}
+
+#[test]
+fn window_playlist_filters_hidden_ancestry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Lists", "playlists"),
+            root(2, "Films", "movies"),
+        ]),
+        page(vec![child(1, 3, "Both", "Playlist")]),
+        page(vec![
+            child(4, 5, "Secret", "Movie"),
+            child(2, 6, "Public", "Movie"),
+        ]),
+        body(&json!([node(4, "Adult", "Folder"), root(2, "Films", "movies")]).to_string()),
+        body(&json!([root(2, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    children(&mut client, 1, 1, 0);
+    let rows = children(&mut client, 1, 3, 0);
+    assert_eq!(rows["entries"][0]["title"], "Public", "{rows}");
+    assert_eq!(rows["entries"].as_array().unwrap().len(), 1);
+    assert!(client.catalogue.title(&format!("{:032x}", 5)).is_err());
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_complete_empty_folder_check_still_checks_member_labels_without_ancestry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Collections", "boxsets")]),
+        page(vec![]),
+        page(vec![
+            child(1, 2, "Shows", "BoxSet"),
+            child(1, 3, "More", "BoxSet"),
+        ]),
+        page(vec![child(4, 5, "Season", "Season")]),
+        page(vec![child(4, 6, "Album", "MusicAlbum")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    let deadline = Instant::now() + SERVER_WAIT;
+    while request(&mut client, json!({"action":"folders"}))["folders"] == "loading" {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let sets = children(&mut client, 1, 1, 0);
+    assert_eq!(sets["entries"].as_array().unwrap().len(), 2);
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(!calls.iter().any(|call| call.line.contains("/Ancestors")));
+}
+
+#[test]
+fn empty_folder_list_never_exposes_a_set_of_labelled_films() {
+    for phone in [false, true] {
+        let mut set = child(1, 2, "Private Set", "BoxSet");
+        set["ImageTags"] = json!({"Primary":"cover"});
+        let mut film = child(4, 3, "Private Film", "Movie");
+        film["Tags"] = json!(["Adult"]);
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![
+                root(1, "Collections", "boxsets"),
+                root(4, "Films", "movies"),
+            ]),
+            page(vec![]),
+            page(vec![set]),
+            page(vec![film]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+        );
+        let deadline = Instant::now() + SERVER_WAIT;
+        while request(&mut client, json!({"action":"folders"}))["folders"] == "loading" {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let root = Uuid::from_u128(1);
+        let id = format!("{:032x}", 2);
+        if phone {
+            let page = client.remote_children(root, root, 0).unwrap();
+            assert!(page.rows.is_empty(), "{:?}", page.rows);
+            assert!(!client.remote.catalogue.allows_artwork(&id));
+        } else {
+            let page = children(&mut client, 1, 1, 0);
+            assert_eq!(page["entries"], json!([]), "{page}");
+            assert!(!client.catalogue.allows_artwork(&id));
+        }
+        assert_eq!(calls.join().unwrap().len(), 5);
+    }
+}
+
+/// #1864 review: a set whose member's ancestry got a 500 is reported as
+/// missing, and asking again restores it and clears the notice.
+#[test]
+fn a_set_whose_member_ancestry_got_a_500_is_missing_then_restored() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Collections", "boxsets"),
+            root(4, "Films", "movies"),
+        ]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        (500, vec![]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        body(&json!([root(4, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"], json!([]), "{first}");
+    assert!(first["missing"].is_string(), "{first}");
+    let second = children(&mut client, 1, 1, 0);
+    assert_eq!(second["entries"][0]["title"], "Unverified", "{second}");
+    assert!(second["missing"].is_null(), "{second}");
+    calls.join().unwrap();
+}
+
+/// #1864 review, without a restricted policy: a set whose member's ancestry
+/// got a 500 is missing, and the next ask, answered with a 200, shows it and
+/// clears the notice. The unchecked mark must not outlive the 200.
+#[test]
+fn a_set_whose_member_ancestry_got_a_500_is_missing_then_restored_without_a_policy() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Collections", "boxsets"),
+            root(4, "Films", "movies"),
+        ]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        (500, vec![]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        body(&json!([root(4, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"], json!([]), "{first}");
+    assert!(first["missing"].is_string(), "{first}");
+    let second = children(&mut client, 1, 1, 0);
+    assert_eq!(second["entries"][0]["title"], "Unverified", "{second}");
+    assert!(second["missing"].is_null(), "{second}");
+    calls.join().unwrap();
+}
+
+#[test]
+fn failed_set_members_are_reported_for_retry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Collections", "boxsets")]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        (429, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let reply = children(&mut client, 1, 1, 0);
+    assert_eq!(reply["entries"], json!([]));
+    assert!(reply["missing"].is_string(), "{reply}");
+    calls.join().unwrap();
 }

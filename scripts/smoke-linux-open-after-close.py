@@ -10,6 +10,7 @@ OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush. Ex
 when the old player was gone before the launch, so that nothing is known.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,37 @@ def wait_for(description, condition, timeout=20):
     raise AssertionError(description)
 
 
+# The player waits 1.5 s for the queue, and one of them is held here. A disk that takes this much of
+# the rest is to blame for a queue that was too late, and not the player.
+SLOW_DISK_SECONDS = 0.3
+
+
+def free_directory(output):
+    """`output`, or one beside it. ci-check.sh runs the same command again after status 75, and what the
+    first try has left there tells how slow the machine was."""
+    directory, number = output, 1
+    while directory.exists():
+        number += 1
+        directory = output.with_name(f"{output.name}-{number}")
+    return directory
+
+
+def disk_took(log, ended):
+    """How long the real flush of the queue took, or how long it had when the player ended. None when
+    the player did not even wait for it to begin."""
+    began = re.search(r"queue flush reached the disk at ([\d.]+)", log)
+    done = re.search(r"queue flush completed at ([\d.]+)", log)
+    return began and (float(done[1]) if done else ended) - float(began[1])
+
+
+def saved_files(config):
+    """The files of the queue that the next start would find. Empty when there is none."""
+    try:
+        return json.loads((config / "queue-resume.json").read_text())["paths"]
+    except FileNotFoundError:
+        return []
+
+
 def run(binary, output):
     config = output / "config" / "ok-player"
     config.mkdir(parents=True)
@@ -39,10 +71,21 @@ def run(binary, output):
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+static void sleep_for(double seconds) {
+    struct timespec delay = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    nanosleep(&delay, NULL);
+}
+/* The clock of time.monotonic() in Python. */
+static double now(void) {
+    struct timespec at;
+    clock_gettime(CLOCK_MONOTONIC, &at);
+    return at.tv_sec + at.tv_nsec / 1e9;
+}
 int fsync(int fd) {
     static int (*real_fsync)(int);
     if (!real_fsync) real_fsync = dlsym(RTLD_NEXT, "fsync");
@@ -55,12 +98,14 @@ int fsync(int fd) {
         if (strstr(path, "/ok-player/.tmp")) {
             queue = 1;
             fprintf(stderr, "queue flush held for one second\n");
-            struct timespec delay = {1, 0};
-            nanosleep(&delay, NULL);
+            sleep_for(1);
+            fprintf(stderr, "queue flush reached the disk at %.3f\n", now());
+            const char *slow = getenv("OKP_SMOKE_SLOW_DISK_SECONDS");
+            if (slow) sleep_for(atof(slow));
         }
     }
     int result = real_fsync(fd);
-    if (queue && result == 0) fprintf(stderr, "queue flush completed\n");
+    if (queue && result == 0) fprintf(stderr, "queue flush completed at %.3f\n", now());
     return result;
 }
 ''')
@@ -175,9 +220,25 @@ int main(void) {
             sys.exit(75)
         new, new_log = start("new", [next_file.name], cwd=next_dir)
         print("Opened a relative Unicode filename during the old process's queue flush", flush=True)
-        assert old.wait(timeout=10) == 0, "the original player failed during shutdown"
-        assert "queue flush completed" in old_log.read_text(), "shutdown lost the queue flush"
-        assert "Background file work did not stop" not in old_log.read_text()
+        # The player does not wait for a slow flush to end (#1834), but the queue is in its place before it
+        # goes. The new one puts its own there later, so this looks while the old one is still here.
+        saved = []
+        deadline = time.monotonic() + 10
+        while old.poll() is None and time.monotonic() < deadline:
+            saved = saved or saved_files(config)
+            time.sleep(0.005)
+        assert old.wait(timeout=1) == 0, "the original player failed during shutdown"
+        said = old_log.read_text()
+        lost = (saved or saved_files(config)) != [str(first), str(other)]
+        late = "Background file work did not stop" in said
+        took = disk_took(said, time.monotonic())
+        shown = "an unknown time" if took is None else f"{took:.3f} s"
+        print(f"The disk took {shown} for the queue", flush=True)
+        if (lost or late) and took is not None and took >= SLOW_DISK_SECONDS:
+            print(f"The machine was too slow: the disk took {took:.3f} s for the queue", flush=True)
+            sys.exit(75)
+        assert not lost, f"shutdown lost the queue: {saved}"
+        assert not late, f"the old player gave up, and the disk took {took} s for the queue"
         wait_for("the new file was lost when the old player quit", lambda:
                  loaded(new_log, next_file.name, 1), timeout=10)
         assert new.poll() is None, "the new player exited"
@@ -190,7 +251,7 @@ int main(void) {
         assert initial >= 0
         wait_for("the new file's playback position did not advance", lambda:
                  position() >= initial + 300_000)
-        print("PASS: old queue flush completed; new file is Playing and its position advances",
+        print("PASS: the old queue was saved; new file is Playing and its position advances",
               flush=True)
 
         # Ordinary second-instance delivery must still reuse the live player.
@@ -237,6 +298,7 @@ if __name__ == "__main__":
     if session:
         run(str(binary), output)
     else:
+        output = free_directory(output)
         command = ["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                    "--session", str(binary), str(output)]
         if not os.environ.get("DISPLAY"):

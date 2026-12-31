@@ -26,6 +26,8 @@ final class TrackControls: NSObject {
     var query: (() -> TracksView?)?
     /// The session's extended `subtitle_settings` view.
     var querySubtitles: (() -> SubtitleSettingsView?)?
+    /// The subtitles that YouTube has for the open video and that are no track yet.
+    var queryCaptions: (() -> [CaptionOffer])?
     /// Search cues in the active supported external text subtitle track.
     var searchSubtitles: ((String) -> SubtitleSearchView?)?
     /// Opens Settings → Subtitles.
@@ -75,11 +77,16 @@ final class TrackControls: NSObject {
     /// The latest readout shown, as a toast or in `readout` (smoke evidence).
     private(set) var lastShown: String?
     private var smokeSubtitle: URL?
+    /// The subtitles of YouTube that the viewer waits for. A failure of others is not theirs.
+    private var awaited: CaptionOffer?
 
     override init() {
         super.init()
         panel.onAction = { [weak self] action in
-            if case .select = action { self?.dismissPopover() }
+            switch action {
+            case .select, .selectCaption: self?.dismissPopover()
+            default: break
+            }
             self?.choose(action)
         }
         audioButton.target = self
@@ -198,7 +205,7 @@ final class TrackControls: NSObject {
         present(text, following: id)
         if let panelKind {
             panel.update(kind: panelKind, tracks: view,
-                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil, captions: captions(for: panelKind),
                          secondaryGuardDisabled: verifySecondaryGuardDisabled)
         }
     }
@@ -214,6 +221,8 @@ final class TrackControls: NSObject {
             refresh()
         case .select:
             if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
+        case .selectCaption(let language, let automatic):
+            chooseCaption(language, automatic: automatic)
         case .selectSecondary(let id):
             let result = dispatch?(.subtitles(action: .selectSecondary(id: id)))
             if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
@@ -246,6 +255,36 @@ final class TrackControls: NSObject {
             dismissPopover()
             openSubtitleSettings?()
         }
+    }
+
+    /// The session reads the text. The film and the subtitles that are on go on meanwhile.
+    private func chooseCaption(_ language: String, automatic: Bool) {
+        let offer = queryCaptions?().first { ($0.language, $0.automatic) == (language, automatic) }
+        guard let offer, case .applied? = dispatch?(.selectCaption(language: language, automatic: automatic)) else {
+            // Another video opened while the menu was open.
+            showFailure(Self.changeFailed)
+            return
+        }
+        awaited = offer
+        present("Loading subtitles: \(offer.label)", following: nil)
+        // A text that is there at once, or fails at once, has already said so.
+        captionsChanged()
+    }
+
+    /// The session said that the subtitles of YouTube, or the state of one, changed.
+    func captionsChanged() {
+        if let awaited {
+            let now = queryCaptions?().first { ($0.language, $0.automatic) == (awaited.language, awaited.automatic) }
+            if now?.state != .loading {
+                self.awaited = nil
+                if let now, now.state == .failed { showFailure(now.message ?? Self.changeFailed) }
+            }
+        }
+        if panelKind == .subtitle { refresh() }
+    }
+
+    private func captions(for kind: TrackKind) -> [CaptionOffer] {
+        kind == .subtitle ? queryCaptions?() ?? [] : []
     }
 
     func handleReplayShortcut(_ event: NSEvent) -> Bool {
@@ -425,7 +464,7 @@ final class TrackControls: NSObject {
         panelKind = kind
         updateButtonTint()
         panel.update(kind: kind, tracks: query?(),
-                     subtitles: kind == .subtitle ? querySubtitles?() : nil,
+                     subtitles: kind == .subtitle ? querySubtitles?() : nil, captions: captions(for: kind),
                      secondaryGuardDisabled: verifySecondaryGuardDisabled)
         panelAnchor?.isActive = false
         let anchor: NSLayoutConstraint
@@ -456,7 +495,7 @@ final class TrackControls: NSObject {
         let view = query?()
         if let panelKind {
             panel.update(kind: panelKind, tracks: view,
-                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil, captions: captions(for: panelKind),
                          secondaryGuardDisabled: verifySecondaryGuardDisabled)
         }
         if let view, let id = readoutCommand, let text = TrackMenus.readout(after: id, in: view) { readout.update(text) }
@@ -539,7 +578,8 @@ final class TrackControls: NSObject {
     func menuItems(_ kind: TrackKind) -> [NSMenuItem] {
         let items: [TrackMenuItem]
         if kind == .subtitle, let view = querySubtitles?() {
-            items = TrackMenus.extendedSubtitleItems(view, secondaryGuardDisabled: verifySecondaryGuardDisabled)
+            items = TrackMenus.extendedSubtitleItems(view, captions: captions(for: kind),
+                                                     secondaryGuardDisabled: verifySecondaryGuardDisabled)
         } else {
             items = TrackMenus.items(kind, query?())
         }
@@ -563,6 +603,7 @@ final class TrackControls: NSObject {
             entry.state = item.checked ? .on : .off
             entry.isEnabled = item.enabled && (window as? PlayerWindow)?.isBrowsingLibrary != true
             entry.representedObject = item.action.map { TrackActionBox($0) }
+            entry.toolTip = item.help
             return entry
         }
     }

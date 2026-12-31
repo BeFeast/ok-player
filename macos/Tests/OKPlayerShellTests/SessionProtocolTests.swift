@@ -90,6 +90,7 @@ final class SessionProtocolTests: XCTestCase {
         "playlist-command-move.json": .playlist(action: .move(from: 2, to: 0)),
         "playlist-command-remove.json": .playlist(action: .remove(index: 1)),
         "playlist-command-clear-queue.json": .playlist(action: .clearQueue),
+        "playlist-command-library-changed.json": .playlist(action: .libraryChanged(change: .signedOut)),
         "playlist-command-set-repeat.json": .playlist(action: .setRepeat(mode: .one)),
         "playlist-command-set-shuffle.json": .playlist(action: .setShuffle(enabled: true, seed: 42)),
         "playlist-command-set-shuffle-unseeded.json": .playlist(action: .setShuffle(enabled: false)),

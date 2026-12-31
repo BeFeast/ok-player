@@ -30,6 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/history_poster.rs");
     println!("cargo:rerun-if-changed=src/remote.rs");
     println!("cargo:rerun-if-changed=src/jellyfin.rs");
+    println!("cargo:rerun-if-changed=src/jellyfin_subtitle_memory.rs");
     println!("cargo:rerun-if-changed=src/library_navigation.rs");
     println!("cargo:rerun-if-changed=src/playlist_library.rs");
     println!("cargo:rerun-if-changed=src/poster_rules.rs");

@@ -358,6 +358,11 @@ impl HwdecGuard {
         self.anchor = None;
     }
 
+    /// Whether the player itself has chosen how to decode.
+    pub const fn is_automatic(&self) -> bool {
+        self.source.allows_runtime_demotion()
+    }
+
     /// Whether this guard has already demoted hardware decoding.
     pub const fn has_demoted(&self) -> bool {
         self.demoted

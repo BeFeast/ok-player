@@ -18,7 +18,7 @@ pub(super) struct Track {
     forced: bool,
     #[serde(rename = "hearingImpaired", skip_serializing_if = "is_false")]
     hearing_impaired: bool,
-    /// The file has a layout of its own, which only [`subtitle_as_written`] keeps.
+    /// The file has a layout of its own, which an ASS reader can keep.
     #[serde(skip)]
     styled: bool,
 }
@@ -225,8 +225,8 @@ pub(super) const PAGE_FILE: &str = ".okp-jellyfin-";
 
 /// A subtitle chosen on the page of a film opens with the film, and libmpv names it after its
 /// file. So the name of that file says whose it is.
-pub(super) fn page_file(language: &str) -> Option<String> {
-    let path = super::subtitle_loader::SubtitleFile::place(PAGE_FILE, language, "srt");
+pub(super) fn page_file(language: &str, format: &str) -> Option<String> {
+    let path = super::subtitle_loader::SubtitleFile::place(PAGE_FILE, language, format);
     Some(path.to_str()?.to_owned())
 }
 
@@ -234,9 +234,10 @@ pub(super) fn page_file(language: &str) -> Option<String> {
 #[must_use]
 pub fn page_subtitle_language(path: &str) -> Option<&str> {
     let name = std::path::Path::new(path).file_name()?.to_str()?;
-    let (_, language) = name
-        .strip_prefix(PAGE_FILE)?
-        .strip_suffix(".srt")?
+    let stem = name.strip_prefix(PAGE_FILE)?;
+    let (_, language) = stem
+        .strip_suffix(".srt")
+        .or_else(|| stem.strip_suffix(".ass"))?
         .rsplit_once('.')?;
     Some(language)
 }
@@ -244,7 +245,7 @@ pub fn page_subtitle_language(path: &str) -> Option<&str> {
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index
 /// makes a request. A late response cannot outlive its reader or sign-in.
 pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
-    answer(location, index, false)
+    answer(location, index, None)
 }
 
 /// The same for an engine that draws ASS: such a file comes as it was written, under `ass`. When
@@ -261,37 +262,59 @@ pub(super) fn subtitle_as_written_while(
     index: Option<i32>,
     goes_on: &dyn Fn() -> bool,
 ) -> Option<Value> {
-    let styled = index.is_some_and(|index| {
-        current(location).is_some_and(|source| {
-            let mut tracks = source.tracks.iter();
-            tracks.any(|track| track.index == index && track.styled)
-        })
-    });
-    styled
-        .then(|| answer(location, index, true))
-        .flatten()
-        .or_else(|| {
-            let asks = !styled || goes_on();
-            asks.then(|| answer(location, index, false)).flatten()
-        })
+    answer(location, index, Some(goes_on))
 }
 
-fn answer(location: &str, index: Option<i32>, as_written: bool) -> Option<Value> {
+impl Track {
+    /// Both path components were validated when preparing Direct Play.
+    pub(super) fn read(
+        &self,
+        server: &Server,
+        item: Uuid,
+        version: &str,
+        as_written: Option<&dyn Fn() -> bool>,
+    ) -> Result<(&'static str, String), Failure> {
+        let fetch = |format: &str| {
+            let path = format!(
+                "/Videos/{}/{version}/Subtitles/{}/0/Stream.{format}",
+                item.simple(),
+                self.index
+            );
+            String::from_utf8(server.get_bytes(&path, &[])?).map_err(|_| Failure::InvalidReply)
+        };
+        if self.styled
+            && let Some(goes_on) = as_written
+        {
+            match fetch("ass") {
+                Ok(text) if valid_ass(&text) => return Ok(("ass", text)),
+                Err(error @ (Failure::Expired | Failure::Denied | Failure::AccountClosed)) => {
+                    return Err(error);
+                }
+                _ if !goes_on() => return Err(Failure::Unavailable),
+                _ => {}
+            }
+        }
+        let text = fetch("srt")?;
+        if !valid_srt(&text) {
+            return Err(Failure::InvalidReply);
+        }
+        Ok(("srt", srt::without_reversed_cues(&text).into_owned()))
+    }
+}
+
+fn answer(
+    location: &str,
+    index: Option<i32>,
+    as_written: Option<&dyn Fn() -> bool>,
+) -> Option<Value> {
     let source = current(location)?;
     let server = source.server.upgrade().filter(|s| !s.stopped())?;
     let reply = if let Some(index) = index {
-        if !source.tracks.iter().any(|track| track.index == index) {
-            return None;
-        }
-        // Both path components were validated when preparing Direct Play.
-        let format = if as_written { "ass" } else { "srt" };
-        let path = format!(
-            "/Videos/{}/{}/Subtitles/{index}/0/Stream.{format}",
-            source.item.simple(),
-            source.version
-        );
-        let bytes = match server.get_bytes(&path, &[]) {
-            Ok(bytes) => bytes,
+        let track = source.tracks.iter().find(|track| track.index == index)?;
+        let still_reading = || as_written.is_some_and(|go| go()) && is_current(location, &source);
+        let styled = as_written.map(|_| &still_reading as &dyn Fn() -> bool);
+        match track.read(&server, source.item, &source.version, styled) {
+            Ok((format, text)) => json!({(format):text}),
             Err(Failure::Expired | Failure::Denied) => {
                 let mut active = sources();
                 if let Some(readers) = active.get_mut(location) {
@@ -307,12 +330,6 @@ fn answer(location: &str, index: Option<i32>, as_written: bool) -> Option<Value>
                 return None;
             }
             Err(_) => return None,
-        };
-        let text = std::str::from_utf8(&bytes).ok()?;
-        if as_written {
-            valid_ass(text).then(|| json!({"ass":text}))?
-        } else {
-            valid_srt(text).then(|| json!({"srt":srt::without_reversed_cues(text)}))?
         }
     } else {
         // The film and the edition by names of their own, the same however it was opened.

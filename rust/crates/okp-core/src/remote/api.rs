@@ -583,6 +583,19 @@ fn picture(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// #1827: the queue takes the address of a film that the library gave out for Play Next. A phone
+    /// has no command that puts any address into it.
+    #[test]
+    fn a_phone_cannot_put_an_address_into_the_queue() {
+        let row = serde_json::json!("okpjellyfin://0123/Jellyfin.mkv");
+        for action in ["queue", "queuerow", "playnext", "open", "playlist"] {
+            assert!(
+                super::parse_command(action, row.clone()).is_none(),
+                "{action}"
+            );
+        }
+    }
+
     use super::*;
     use crate::remote::tests::{CLIENT, OTHER, Player};
 

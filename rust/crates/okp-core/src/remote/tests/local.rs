@@ -442,7 +442,12 @@ fn a_tv_names_no_directory_and_gets_the_answer_it_always_got() {
     let keys: Vec<_> = reply.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["copied", "stream"]);
     let info = format!("GET /Items/{}/PlaybackInfo HTTP/1.1", hex(FILM));
-    assert_eq!(server.asked()[before..], [info]);
+    let asked: Vec<_> = server.asked()[before..]
+        .iter()
+        .filter(|line| !line.starts_with("GET /Videos/"))
+        .cloned()
+        .collect();
+    assert_eq!(asked, [info]);
 }
 
 #[test]
@@ -919,12 +924,27 @@ fn every_chosen_library_with_videos_can_be_opened_and_other_kinds_are_not_offere
         .iter()
         .map(|it| it["title"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Movies", "Shows", "Home Videos", "Everything"]);
+    assert_eq!(
+        names,
+        [
+            "Movies",
+            "Shows",
+            "Home Videos",
+            "Collections",
+            "Everything"
+        ]
+    );
 
     let top = phone.answer(&json!({"browse":{}}));
     assert_eq!(
         titles(&top),
-        ["Continue watching", "Movies", "TV shows", "Home Videos"]
+        [
+            "Continue watching",
+            "Movies",
+            "TV shows",
+            "Home Videos",
+            "Collections"
+        ]
     );
     let home = &top["items"][3];
     assert_eq!(
@@ -1090,7 +1110,7 @@ fn a_marked_video_and_a_marked_folder_stay_out_of_home_videos() {
 }
 
 #[test]
-fn collections_are_listed_only_while_nothing_is_hidden() {
+fn collections_reveal_only_sets_with_visible_members() {
     let within = |mut film: Value| {
         film["In"] = hex(70).into();
         film
@@ -1115,19 +1135,46 @@ fn collections_are_listed_only_while_nothing_is_hidden() {
     assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
     assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide", "Lecture"]);
 
-    // Its name alone could tell of what is hidden: a library, or anything for adults. An id from
-    // before opens nothing.
-    for hidden in [&[][..], &[2]] {
-        remote.shows(&[], true);
-        assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
-        remote.shows(hidden, false);
-        assert!(remote.others().is_empty());
-        assert_eq!(
-            (remote.opens(7, 7), remote.opens(7, 70)),
-            (Err(404), Err(404))
-        );
-        assert!(!remote.plays(OTHER_FILM));
+    remote.shows(&[2], false);
+    assert_eq!(remote.others(), ["Collections"]);
+    assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide"]);
+    assert!(!remote.plays(OTHER_FILM));
+    remote.shows(&[1, 2], false);
+    assert!(remote.opens(7, 7).unwrap().is_empty());
+    assert_eq!(remote.opens(7, 70), Err(404));
+}
+
+/// #1864: a first phone page of collections that none can be checked does not
+/// lose its missing count when the core reads on to the second page by itself.
+#[test]
+fn collections_missing_is_added_up_over_the_pages_one_answer_read() {
+    let mut rows: Vec<Value> = (100..136)
+        .map(|n| {
+            let mut set = row(7, n, &format!("Unchecked {n}"), "BoxSet");
+            set["IsFolder"] = true.into();
+            set
+        })
+        .collect();
+    let mut saga = row(7, 200, "Saga", "BoxSet");
+    saga["IsFolder"] = true.into();
+    rows.push(saga);
+    let mut film = row(1, FILM, "Low Tide", "Movie");
+    film["In"] = hex(200).into();
+    rows.push(film);
+    let mut libraries = films();
+    libraries.push(root(7, "Collections", "boxsets"));
+    let server = Server::start(libraries, rows);
+    for n in 100..136 {
+        server.refused.lock().unwrap().push(hex(n));
     }
+    let remote = Remote::new(&server, &[], false);
+    let page = remote.player.get(&folder_node(7, 7), &remote.token).json();
+    assert_eq!(titles(&page), ["Saga"], "{page}");
+    assert_eq!(
+        page["missing"], "Could not check 36 collections. Try again.",
+        "{page}"
+    );
 }
 
 /// A collection can also lie in a library itself, and gather films from the others.

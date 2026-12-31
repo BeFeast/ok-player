@@ -102,6 +102,12 @@ pub(super) struct Format {
 }
 
 impl Format {
+    /// Short parts, for a list that is made here.
+    pub(super) fn cut_at_every_key_frame(&mut self) {
+        use super::tv_parts::{LENGTH, LONG};
+        self.query = self.query.replace(LONG, LENGTH);
+    }
+
     /// What the times of its segments count from.
     pub(super) fn clock(&self) -> super::tv_subtitles::Clock {
         if self.query.contains("SegmentContainer=mp4") {
@@ -110,6 +116,15 @@ impl Format {
             super::tv_subtitles::Clock::TransportStream
         }
     }
+}
+
+/// The encoded film with a track of pictures drawn into it. A copy cannot have that.
+pub(super) fn draw(source: &Value, tv: &Tv, track: u32) -> Format {
+    let mut format = choose(source, tv, true);
+    format.query.push_str(&format!(
+        "&SubtitleStreamIndex={track}&SubtitleMethod=Encode"
+    ));
+    format
 }
 
 /// `safe`: a copy has failed before.
@@ -132,9 +147,11 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     };
     // The first codec is what the server would encode to if it disagreed.
     let container = if tv.fmp4 { "mp4" } else { "ts" };
+    // A film whose key frames are known gets shorter parts, see `cut_at_every_key_frame`.
+    let parts = super::tv_parts::LONG;
     let mut query = format!(
         "VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10,HDR10Plus,HLG\
-         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength=6\
+         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&{parts}\
          &MinSegments=1&BreakOnNonKeyFrames=false&EnableAutoStreamCopy=true"
     );
     // With a limit the server refuses to copy a stream of unknown bitrate.
@@ -314,6 +331,7 @@ mod tests {
             assert!(format.copies_video, "{video}");
             for part in [
                 "SegmentContainer=mp4",
+                "SegmentLength=6",
                 "VideoCodec=h264,hevc",
                 "MaxVideoBitDepth=10",
             ] {

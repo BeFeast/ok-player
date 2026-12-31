@@ -82,7 +82,8 @@ private final class CaptionMenu {
         switch kept {
         case .off: wanted = .some(nil)
         case .track(let name): wanted = names.firstIndex(of: name).map { .some($0) }
-        case nil: break
+        // Pictures are offered only where the film has no text, and then this menu is not made.
+        case .picture, nil: break
         }
         let changed = AVPlayerItem.mediaSelectionDidChangeNotification
         changes = NotificationCenter.default.addObserver(forName: changed, object: item, queue: .main) { [weak self] _ in
@@ -144,12 +145,19 @@ final class VideoRunner {
     let request: TVPresentation
     /// Made when it is first shown: SwiftUI can make a runner that it then throws away.
     @ObservationIgnored private(set) lazy var controller = AVPlayerViewController()
+    /// Another number, another `controller`.
+    private(set) var screen = 0
+    @ObservationIgnored private var screenIsUsed = false
 
     private(set) var failure: String?
     private(set) var loading = true
     private(set) var attempt = 0
     /// What to tell about the subtitles. The film goes on under it.
     private(set) var note: String?
+    /// The subtitles to choose from on a phone. Nil: there are none, or it is not known yet.
+    private(set) var captionRows: TVCaptionRows?
+    /// From the menu of the phone, until `watchCaptions` takes it.
+    @ObservationIgnored private var asked: TVSubtitleChoice?
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
@@ -168,6 +176,14 @@ final class VideoRunner {
         self.request = request
     }
 
+    /// The menu of a phone. Choosing the track that is on asks for its text again.
+    func choose(_ choice: TVSubtitleChoice) {
+        guard captionRows != nil else { return }
+        asked = choice
+        if case .track(let name) = choice { captionRows?.chosen = name } else { captionRows?.chosen = nil }
+        captionRows?.failed = false
+    }
+
     func tryAgain() {
         session.release()
         failure = nil
@@ -180,6 +196,8 @@ final class VideoRunner {
     func fellAsleep() {
         guard failure == nil else { return }
         releasePlayer()
+        // Now, while nobody looks. Made after the sleep, it would hold the picture back a little.
+        renewScreen()
         loading = true
     }
 
@@ -195,6 +213,7 @@ final class VideoRunner {
 
     func run() async {
         guard !session.asleep, failure == nil else { return }
+        renewScreen()
         let url = await session.stream(request, safe: safe)
         guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
@@ -218,6 +237,7 @@ final class VideoRunner {
         prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
+        screenIsUsed = true
         session.attach(transport, for: request)
         let captions = Task { await watchCaptions(of: player) }
         defer { captions.cancel() }
@@ -292,26 +312,52 @@ final class VideoRunner {
                                isShown: { [session] in session.opening.picture != nil },
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
         var watch = TVCaptionWatch()
+        var memory = TVCaptionMemory()
         while !Task.isCancelled, controller.player === player {
-            if let captions = await session.captions(request), !Task.isCancelled, controller.player === player {
+            if var captions = await session.captions(request), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
                 menu?.look()
                 if menu == nil, session.opening.picture != nil {
                     // Not before the picture, see `CaptionMenu.look`.
-                    if case .track(let name) = kept, let at = names.firstIndex(of: name) { item.select(group.options[at], in: group) }
-                    kept = nil
+                    if asked != nil {
+                        await session.askAgainForCaptions(request)
+                        guard !Task.isCancelled, controller.player === player else { break }
+                        // What failed was the choice before.
+                        captions.failed = false
+                        item.select(nil, in: group)
+                    }
+                    if let choice = asked ?? kept {
+                        memory.applied(choice)
+                        switch choice {
+                        case .off: item.select(nil, in: group)
+                        case .track(let name): if let at = names.firstIndex(of: name) { item.select(group.options[at], in: group) }
+                        // The server draws it into the film.
+                        case .picture: break
+                        }
+                    }
+                    (asked, kept) = (nil, nil)
                 }
                 let option = item.currentMediaSelection.selectedMediaOption(in: group)
-                let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
-                let at = chosen ? option.flatMap { group.options.firstIndex(of: $0) } : nil
-                // The menu of AVKit also changes the settings of the device, so there Off needs no memory.
-                if menu == nil, session.opening.picture != nil { session.keepSubtitles(at.map { .track(names[$0]) }, of: request) }
+                let on = option.flatMap { group.options.firstIndex(of: $0) }
+                let isForced = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) ?? false
+                let at = on.flatMap { !isForced || memory.isAskedFor(names[$0]) ? $0 : nil }
+                let chosen = at != nil
+                if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
                 let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
                 if again, let option {
                     item.select(nil, in: group)
                     item.select(option, in: group)
                 }
                 if self.note != note { self.note = note }
+                #if !os(tvOS)
+                // A choice that came meanwhile is already in the menu, and the next round takes it.
+                if asked == nil, session.opening.picture != nil {
+                    // Also a track with only the foreign lines, and the check mark is on it when the system shows it.
+                    let rows = names.isEmpty ? nil : TVCaptionRows(names: names, chosen: on.map { names[$0] },
+                                                                   failed: captions.failed, pictures: captions.pictures)
+                    if captionRows != rows { captionRows = rows }
+                }
+                #endif
             }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
         }
@@ -331,13 +377,46 @@ final class VideoRunner {
         #if os(tvOS)
         guard let absence = captions.absence else { return }
         guard controller.transportBarCustomMenuItems.isEmpty else { return }
-        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         let image = UIImage(systemName: "captions.bubble")
+        guard captions.drawable.isEmpty else {
+            let chosen = session.subtitles(of: request)
+            let isDrawn = captions.drawable.contains { chosen == .picture($0.index) }
+            var rows = [drawing("Off", .off, isOn: !isDrawn)]
+            rows += captions.drawable.map { drawing($0.name, .picture($0.index), isOn: chosen == .picture($0.index)) }
+            controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+            return
+        }
+        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
         #endif
     }
 
-    /// The core's server is gone, because the app was suspended. The core starts another one.
+    #if os(tvOS)
+    /// The server draws the subtitles into the film, so another choice is another stream. It opens
+    /// at the same place.
+    private func drawing(_ title: String, _ choice: TVSubtitleChoice, isOn: Bool) -> UIAction {
+        UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
+            guard let self, !isOn, controller.player != nil else { return }
+            session.keepSubtitles(choice, of: request)
+            reopen()
+        }
+    }
+    #endif
+
+    /// A player screen remembers how much of it the transport bar covered. A film that opens again
+    /// paused has no bar, and its subtitles would stay above the place of the last one. A phone
+    /// presents its screen, so it keeps the one it has.
+    private func renewScreen() {
+        #if os(tvOS)
+        guard screenIsUsed else { return }
+        screenIsUsed = false
+        controller = AVPlayerViewController()
+        screen += 1
+        #endif
+    }
+
+    /// The core's server is gone, because the app was suspended, or the film is to come with other
+    /// subtitles in its picture. The core starts another one.
     private func reopen() {
         session.lostStream(request)
         releasePlayer()
@@ -350,6 +429,7 @@ final class VideoRunner {
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
         note = nil
+        (captionRows, asked) = (nil, nil)
         session.attach(nil, for: request)
         // The next video already needs the audio when this one was replaced.
         if audioActive, session.presentation == nil || session.presentation?.id == request.id {

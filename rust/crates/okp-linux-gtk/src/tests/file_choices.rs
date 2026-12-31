@@ -1,7 +1,9 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
+mod last_subtitle;
 mod live_statistics;
 mod page_repeat;
+mod youtube_captions;
 
 use super::*;
 use crate::file_choices::{looped, pick_track};
@@ -345,7 +347,7 @@ fn the_row_for_the_subtitle_language_shows_and_saves_the_choice() {
         };
         let on_disk = || settings::SettingsStore::open_at(path.clone()).subtitle_default_language();
         let list = row(None);
-        assert_eq!(shown(&list), "Auto (file default)");
+        assert_eq!(shown(&list), "Last chosen language");
         list.set_selected(3);
         assert_eq!(shown(&list), "Hebrew");
         assert_eq!(on_disk().as_deref(), Some("he,heb"));
@@ -376,9 +378,11 @@ fn tracks_picked_by_hand_go_on_and_delays_and_the_loop_end_with_their_file() {
     player.has(tracks_only, "the next episode");
     assert_eq!(player.in_history(1), (all.audio, all.first, None, None));
 
-    // A film that is opened by itself has nothing of them, and episode 1 has all of its own.
+    // A film that is opened by itself has only the language that was chosen last, and not as its own
+    // choice. Episode 1 has all of its own.
     player.queue(&[2]);
-    assert_eq!(player.shown(), own);
+    let first = all.first;
+    player.has(Shown { first, ..own }, "a film by itself");
     assert_eq!(player.in_history(2), (None, None, None, None));
     player.queue(&[0]);
     let without_loop = Shown {
@@ -518,13 +522,286 @@ fn a_file_of_subtitles_that_is_added_ends_the_wish_for_none() {
     player.queue(&[0, 1]);
     assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
     player.has(Shown { first: None, ..own }, "no subtitles");
-    let added = player.root.path().join("added.srt");
-    fs::write(&added, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
-    assert!(load_subtitle_path(&player.state, added));
+    player.add("added.srt");
     let first = Some(3);
     player.has(Shown { first, ..own }, "the added ones");
     player.next(1);
     assert_eq!(player.shown(), own);
+}
+
+#[test]
+fn adding_a_subtitle_file_reports_completion_through_the_engine_events() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let added = player.root.path().join("added.srt");
+    fs::write(&added, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, added.clone()));
+    let mut result = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while result.is_none() && Instant::now() < deadline {
+        for event in player.mpv(Mpv::take_lifecycle_events) {
+            if let MpvEvent::CommandReply { request_id, error } = event
+                && let Some(added) =
+                    complete_subtitle_import(&mut player.state.borrow_mut(), request_id, error)
+            {
+                result = Some(added);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(result, Some(true));
+    assert!(player.mpv(Mpv::observed_tracks).iter().any(|track| {
+        track.external_filename.as_deref().map(Path::new) == Some(added.as_path())
+    }));
+}
+
+#[test]
+fn an_imported_youtube_caption_keeps_its_name_and_leaves_the_offers() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let page = "https://www.youtube.com/watch?v=gtk00000002";
+    okp_core::youtube_captions::remember_for_tests(
+        page,
+        &[("ru", true, "https://www.youtube.com/api/timedtext?lang=ru")],
+    );
+    player
+        .state
+        .borrow_mut()
+        .choices
+        .youtube_captions_mut()
+        .follow(Some(page));
+    let offers = |tracks: &[Track]| crate::youtube_captions::offers(tracks, &player.state.borrow());
+    assert_eq!(offers(&[]).len(), 1);
+    let file = player.add(".okp-youtube-subtitle-fixture.auto.ru.srt");
+    player.engine_has_answered();
+    let tracks = player.mpv(Mpv::observed_tracks);
+    let track = tracks
+        .iter()
+        .find(|track| track.external_filename.as_deref().map(Path::new) == Some(file.as_path()))
+        .unwrap();
+    assert_eq!(track.title.as_deref(), Some("YouTube, automatic"));
+    assert_eq!(track.lang.as_deref(), Some("ru"));
+    assert!(offers(&tracks).is_empty());
+}
+
+impl Player {
+    fn subtitle_pipe(&self) -> PathBuf {
+        let file = self.root.path().join("slow.srt");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        file
+    }
+
+    fn delayed_subtitle(&self) -> fs::File {
+        let file = self.subtitle_pipe();
+        assert!(load_subtitle_path(&self.state, file.clone()));
+        Self::subtitle_writer(file)
+    }
+
+    fn subtitle_writer(file: PathBuf) -> fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(writer) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&file)
+            {
+                fs::remove_file(&file).unwrap();
+                return writer;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn finish_subtitles(&self, mut writer: fs::File, count: usize) {
+        use std::io::Write;
+        writer
+            .write_all(b"1\n00:00:00,000 --> 00:00:50,000\nSlow\n\n")
+            .unwrap();
+        drop(writer);
+        self.wait_for_imports(count);
+    }
+
+    fn wait_for_imports(&self, count: usize) {
+        let mut done = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done < count {
+            poll_playlist(&self.state);
+            try_pending_subtitles(&self.state);
+            for event in self.mpv(Mpv::take_lifecycle_events) {
+                if let MpvEvent::CommandReply { request_id, error } = event
+                    && let Some(ok) =
+                        complete_subtitle_import(&mut self.state.borrow_mut(), request_id, error)
+                {
+                    assert!(ok);
+                    done += 1;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.engine_has_answered();
+    }
+}
+
+#[test]
+fn delayed_subtitle_cannot_replace_a_track_or_off() {
+    for choice in [None, Some(1)] {
+        let player = Player::new();
+        player.queue(&[0]);
+        let writer = player.delayed_subtitle();
+        assert!(pick_track(&player.state, TrackSlot::Subtitle, choice));
+        player.finish_subtitles(writer, 1);
+        assert_eq!(player.shown().first, choice);
+        assert_eq!(player.in_history(0).1, choice);
+    }
+}
+
+#[test]
+fn only_the_last_subtitle_choice_returns_with_a_local_film() {
+    for off in [false, true] {
+        let player = Player::new();
+        player.queue(&[0, 1]);
+        let file = player.root.path().join("mine.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+        assert!(load_subtitle_path(&player.state, file));
+        if off {
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+        }
+        // No command reply has reached the window, even for the initial read.
+        let song = vec![player.song.clone()];
+        assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+        player.has_loaded(&player.song);
+        assert_eq!(player.number_of("mine.srt"), None);
+        assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+        player.has_loaded(&player.films[0]);
+        if off {
+            assert_eq!(player.shown().first, None);
+        } else {
+            player.wait_for_imports(1);
+            let chosen = player
+                .number_of("mine.srt")
+                .expect("the added file is back");
+            assert_eq!(player.shown().first, Some(chosen));
+        }
+        player.next(1);
+        assert_eq!(player.number_of("mine.srt"), None);
+    }
+}
+
+#[test]
+fn a_second_file_chosen_during_a_slow_read_returns_with_the_film() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let second = player.root.path().join("second.srt");
+    fs::write(&second, "1\n00:00:00,000 --> 00:00:50,000\nSecond\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, second));
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    drop(writer);
+    player.has_loaded(&player.song);
+    assert_eq!(player.number_of("second.srt"), None);
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    player.has_loaded(&player.films[0]);
+    player.wait_for_imports(1);
+    let selected = player.number_of("second.srt").unwrap();
+    assert_eq!(player.shown().first, Some(selected));
+}
+
+#[test]
+fn a_slow_subtitle_on_return_leaves_the_window_free_to_turn_it_off() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.add("slow.srt");
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    player.has_loaded(&player.song);
+    fs::remove_file(file).unwrap();
+    let pipe = player.subtitle_pipe();
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    player.has_loaded(&player.films[0]);
+
+    // The film has loaded and the window accepts Off while the engine still waits for bytes.
+    let writer = Player::subtitle_writer(pipe);
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+    player.finish_subtitles(writer, 1);
+    assert!(player.number_of("slow.srt").is_some());
+    assert_eq!(player.shown().first, None);
+}
+
+#[test]
+fn a_subtitle_waiting_for_media_keeps_a_later_off_choice() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.root.path().join("waiting.srt");
+    fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nWaiting\n\n").unwrap();
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+    assert!(load_subtitle_path(&player.state, file));
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    try_pending_subtitles(&player.state);
+    player.wait_for_imports(1);
+    assert_eq!(player.shown().first, None);
+}
+
+#[test]
+fn a_missing_playlist_still_adds_subtitles_to_the_open_film() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let file = player.root.path().join("launch.srt");
+    fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nLaunch\n\n").unwrap();
+    let launch = LaunchArgs {
+        playlists: vec![player.root.path().join("gone.m3u")],
+        subtitles: vec![file],
+        ..LaunchArgs::default()
+    };
+    assert!(apply_launch_args(&player.state, &launch));
+    player.wait_for_imports(1);
+    assert_eq!(player.shown().first, Some(3));
+    assert_eq!(player.number_of("launch.srt"), Some(3));
+}
+
+#[test]
+fn an_unanswered_subtitle_does_not_block_a_later_file() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let fast = player.root.path().join("fast.srt");
+    fs::write(&fast, "1\n00:00:00,000 --> 00:00:50,000\nFast\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, fast));
+    // The first file is still held when the second one comes on.
+    player.wait_for_imports(1);
+    assert_eq!(player.number_of("fast.srt"), Some(3));
+    assert_eq!(player.shown().first, Some(3));
+    player.finish_subtitles(writer, 1);
+    assert_eq!(player.number_of("slow.srt"), Some(4));
+    assert_eq!(player.shown().first, Some(3));
+}
+
+#[test]
+fn delayed_subtitle_files_follow_request_order() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let fast = player.root.path().join("fast.srt");
+    fs::write(&fast, "1\n00:00:00,000 --> 00:00:50,000\nFast\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, fast));
+    player.engine_has_answered();
+    thread::sleep(Duration::from_millis(100));
+    player.finish_subtitles(writer, 2);
+    // libmpv numbers tracks in completion order. The viewer chose fast.srt last.
+    let slow = player.number_of("slow.srt").unwrap();
+    let fast = player.number_of("fast.srt").unwrap();
+    assert_ne!(slow, fast);
+    assert_eq!(player.shown().first, Some(fast));
 }
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
@@ -645,6 +922,17 @@ impl Player {
         let file = self.root.path().join(name);
         fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
         assert!(load_subtitle_path(&self.state, file.clone()));
+        self.until("the subtitle import completes", || {
+            self.mpv(Mpv::take_lifecycle_events)
+                .into_iter()
+                .any(|event| match event {
+                    MpvEvent::CommandReply { request_id, error } => {
+                        complete_subtitle_import(&mut self.state.borrow_mut(), request_id, error)
+                            == Some(true)
+                    }
+                    _ => false,
+                })
+        });
         file
     }
 
@@ -754,4 +1042,207 @@ fn a_refused_stream_leaves_the_subtitles_that_the_viewer_added() {
         player.page_loads(PAGE);
         player.has_files(&files, Some("b.srt"), None, what);
     }
+}
+
+fn late_sub_add(song: bool, same_path: bool) {
+    use std::io::Write;
+
+    let player = Player::new();
+    player.queue(&[0, 1]);
+    let mut writer = player.delayed_subtitle();
+    // Keep the pipe open. When playback stops, libmpv interrupts the read but
+    // FFmpeg can still finish parsing the cues it already has for the old film.
+    let cues = b"1\n00:00:00,000 --> 00:00:50,000\nOld film\n\n".repeat(100_000);
+    let mut rest = cues.as_slice();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rest.is_empty() {
+        match writer.write(rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+            Err(error) => panic!("could not feed the old film's subtitles: {error}"),
+        }
+        assert!(Instant::now() < deadline, "the pipe stopped draining");
+    }
+    if song {
+        assert!(start_lane(
+            &player.state,
+            MediaLane::Music,
+            vec![player.song.clone()],
+            0,
+            0.0
+        ));
+    } else {
+        assert!(advance_playlist_on_eof(&player.state));
+    }
+    drop(writer);
+
+    // The pipe was unlinked as soon as the reader opened it. The new file
+    // can therefore be chosen under exactly the same name while it parses.
+    let name = if same_path { "slow.srt" } else { "mine.srt" };
+    let path = player.root.path().join(name);
+    fs::write(&path, "1\n00:00:00,000 --> 00:00:50,000\nNew film\n\n").unwrap();
+    let mut replies = std::collections::HashSet::new();
+    let mut chosen = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while replies.len() < 2 || chosen.is_none() {
+        for event in player.mpv(Mpv::take_lifecycle_events_with_entries) {
+            match event.event {
+                MpvEvent::FileLoaded { .. }
+                    if !is_stale_engine_entry(&player.state, event.playlist_entry_id) =>
+                {
+                    player.state.borrow_mut().media_load_state =
+                        network_media::MediaLoadState::Playing;
+                    assert!(load_subtitle_path(&player.state, path.clone()));
+                }
+                MpvEvent::CommandReply { request_id, error } if request_id >= 1 << 63 => {
+                    replies.insert(request_id);
+                    let result =
+                        complete_subtitle_import(&mut player.state.borrow_mut(), request_id, error);
+                    if let Some(ok) = result {
+                        assert!(ok);
+                        chosen = Some(player.number_of(name).expect("the user's new track"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for both sub-add replies"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    player.engine_has_answered();
+    let tracks = player.mpv(Mpv::observed_tracks);
+    let subs: Vec<_> = tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    assert_eq!(subs.len(), if song { 1 } else { 3 }, "{subs:?}");
+    assert_eq!(player.number_of(name), chosen);
+    assert_eq!(player.shown().first, chosen);
+    assert_eq!(
+        subs.iter()
+            .find(|track| Some(track.id) == chosen)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some(name)
+    );
+    assert!(same_path || player.number_of("slow.srt").is_none());
+}
+
+#[test]
+fn late_sub_add_leaves_the_song_alone() {
+    late_sub_add(true, false);
+}
+
+#[test]
+fn late_sub_add_leaves_the_next_film_alone() {
+    late_sub_add(false, false);
+}
+
+#[test]
+fn late_sub_add_keeps_the_same_file_chosen_for_the_next_film() {
+    late_sub_add(false, true);
+}
+
+/// Read the text the decoder actually gave libmpv, independently of the
+/// window's subtitle search (which decodes files itself).
+fn subtitle_on_screen(socket: &Path) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut ipc = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        ipc.get_mut()
+            .write_all(b"{\"command\":[\"get_property\",\"sub-text\"]}\n")
+            .unwrap();
+        loop {
+            assert!(Instant::now() < deadline, "no subtitle on screen");
+            let mut line = Vec::new();
+            assert_ne!(ipc.read_until(b'\n', &mut line).unwrap(), 0);
+            let reply: serde_json::Value =
+                serde_json::from_str(&String::from_utf8_lossy(&line)).unwrap();
+            if let Some(text) = reply["data"].as_str().filter(|s| !s.is_empty()) {
+                return text.to_owned();
+            }
+            if reply.get("error").is_some() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn utf16_import_preserves_the_first_letter_and_the_file_label() {
+    let text = "Вы здесь?\nВы видите?";
+    let mut results = Vec::new();
+    for big in [false, true] {
+        for select in [false, true] {
+            let player = Player::new();
+            let socket = player.root.path().join("mpv.sock");
+            player
+                .mpv(|mpv| {
+                    mpv.apply_options(&[("input-ipc-server".into(), socket.display().to_string())])
+                })
+                .unwrap();
+            player.queue(&[0]);
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+            let name = "my subtitles.srt";
+            let file = player.root.path().join(name);
+            let cue = format!("\u{feff}1\n00:00:00,000 --> 00:00:50,000\n{text}\n\n");
+            let bytes: Vec<_> = cue
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if big {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    }
+                })
+                .collect();
+            fs::write(&file, bytes).unwrap();
+            if select {
+                assert!(load_subtitle_path(&player.state, file));
+            } else {
+                restore_subtitles(&mut player.state.borrow_mut(), vec![file], None);
+            }
+            player.wait_for_imports(1);
+            let id = player.number_of(name).unwrap();
+            assert_eq!(player.shown().first, select.then_some(id));
+            if !select {
+                assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(id)));
+                player.engine_has_answered();
+            }
+            let tracks = player.mpv(Mpv::observed_tracks);
+            let track = tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Subtitle && t.id == id)
+                .unwrap();
+            assert_eq!(
+                crate::track_popovers::track_label(track),
+                "my subtitles.srt · SRT · External"
+            );
+            let info = player.mpv(Mpv::observed_media_info).unwrap();
+            assert!(
+                info.tracks
+                    .iter()
+                    .any(|t| t.kind == TrackKind::Subtitle && t.id == id && t.title == name)
+            );
+            let shown = subtitle_on_screen(&socket);
+            eprintln!(
+                "UTF16 big={big} select={select} shown={shown:?} title={:?}",
+                track.title
+            );
+            results.push(shown);
+        }
+    }
+    assert_eq!(results, [text; 4]);
 }

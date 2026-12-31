@@ -1413,6 +1413,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
         av1: streams.av1,
     };
     crate::page_facts::remember_stream(&resolved, true);
+    crate::youtube_captions::remember_extractor(original_url, trimmed);
     Ok(resolved)
 }
 

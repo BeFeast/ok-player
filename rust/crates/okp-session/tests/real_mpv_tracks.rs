@@ -13,7 +13,7 @@ use common::{engine_lock, headless_config, wait_for, write_media_fixture, write_
 use okp_session::Session;
 use okp_session::protocol::{
     Command, DispatchResult, Event, MediaSource, MpvOption, Query, QueryResult, SourceKind, Status,
-    TrackKind, TracksView,
+    SubtitleAction, TrackKind, TracksView,
 };
 use okp_test_fixtures::unique_temp_dir;
 
@@ -659,7 +659,7 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
         ffmpeg.args(["-map", "1:s"]);
         ffmpeg.args([format!("-metadata:s:s:{at}"), format!("title={title}")]);
         ffmpeg.args([format!("-metadata:s:s:{at}"), "language=rus".to_owned()]);
-        let flag = if [0, 4].contains(&at) { "forced" } else { "0" };
+        let flag = ["default+forced", "0", "0", "0", "forced"][at];
         ffmpeg.args([format!("-disposition:s:{at}"), flag.to_owned()]);
     }
     let made = ffmpeg.args(["-c:s", "srt"]).arg(&film).output();
@@ -676,6 +676,68 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
         .collect();
     let (forced, full, deaf) = ((true, false), (false, false), (false, true));
     assert_eq!(kinds, [forced, full, forced, deaf, full]);
+
+    // #1770: nobody asked for subtitles, and libmpv takes the ones that the film marks.
+    let chosen = || {
+        let snapshot = session.snapshot();
+        let mut tracks = snapshot.tracks.iter();
+        let own = tracks.find(|track| track.kind == TrackKind::Subtitle && track.selected);
+        own.map(|track| track.id)
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(chosen(), None, "no choice and no language in the settings");
+
+    session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::UpdateSettings {
+            scale: None,
+            position: None,
+            style: None,
+            default_language: Some("ru,rus".to_owned()),
+            clear_default_language: false,
+            auto_load_external: None,
+        },
+    });
+    let next = root.path().join("next.mkv");
+    fs::copy(&film, &next).unwrap();
+    open(&session, &next);
+    assert!(wait_for(|| subtitle_count(&session) == 5));
+    assert!(wait_for(|| chosen() == Some(2)), "the full text");
     drop(session);
     root.close().expect("fixture directory is removed");
+}
+
+#[test]
+fn an_untitled_subtitle_keeps_its_file_label_in_the_menu_and_media_information() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-subtitle-label");
+    let mut config = headless_config(root.path());
+    config.app.platform = okp_core::app::Platform::MacOs;
+    let session = Session::new(&config).unwrap();
+    open(&session, &write_media_fixture(root.path()));
+    let file = root.path().join("my subtitles.srt");
+    fs::write(&file, CUE).unwrap();
+    accepted(session.dispatch(&Command::AddSubtitle {
+        path: file.to_string_lossy().into_owned(),
+    }));
+    assert!(wait_for(|| tracks(&session).subtitles.iter().any(|row| {
+        row.selected && row.label == "my subtitles.srt · SRT · External"
+    })));
+    assert!(wait_for(|| {
+        let QueryResult::MediaInformation {
+            information: Some(sheet),
+            ..
+        } = session.query(&Query::MediaInformation {
+            app_build: "test".into(),
+            platform: "macOS / libmpv".into(),
+        })
+        else {
+            return false;
+        };
+        sheet
+            .track_groups
+            .iter()
+            .flat_map(|group| &group.tracks)
+            .any(|row| row.selected && row.title == "my subtitles.srt")
+            && !sheet.clipboard_text.contains("okp-sub:")
+    }));
 }

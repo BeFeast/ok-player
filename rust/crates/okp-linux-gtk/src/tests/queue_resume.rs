@@ -454,7 +454,18 @@ fn a_film_left_for_the_next_one_in_a_playlist_file_keeps_its_place_after_a_new_s
     fs::create_dir(&lists).unwrap();
     let list = lists.join("films.m3u");
     fs::write(&list, "../media/track-0.wav\n../media/track-1.wav\n").unwrap();
-    let run = Run::start(folder.root.path(), &[&list]);
+    let run = {
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let run = Run::start(folder.root.path(), &[&list]);
+        assert!(!run.delivery.borrow().is_idle());
+        run_main_context_until(&context, || run.delivery.borrow().is_idle());
+        assert!(run.delivery.borrow().is_idle());
+        run
+    };
     run.until_loaded();
     seek_absolute(&run.state, 77.0);
     run.until("the first one plays past 77 s", |run| run.position() > 77.0);
@@ -3122,6 +3133,44 @@ fn the_waiting_video_that_a_session_tried_under_a_song_comes_back_with_its_publi
 }
 
 #[test]
+fn history_reopens_the_same_private_page_with_its_public_av1_choice() {
+    for av1 in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        run.history_has_it_at(60.0);
+        run.state.borrow_mut().history.record_source_preferences(
+            &page,
+            okp_core::history::Preferences {
+                av1: Some(av1),
+                ..Default::default()
+            },
+            false,
+        );
+        let copy = run.save_a_copy(&folder);
+        run.answer_with(&folder, "exit 1");
+        run.private(true);
+        load_media_url(&run.state, PAGE.to_owned());
+        run.until_refused();
+        run.private(false);
+        {
+            let state = run.state.borrow();
+            assert_eq!(state.current_url.as_deref(), Some(PAGE));
+            assert!(names_nothing(&state));
+            assert!(!crate::av1_choice::is_chosen(&state, PAGE));
+        }
+
+        run.answer_with(&folder, NEVER);
+        assert!(crate::history_view::load_history_source(&run.state, page));
+        let state = run.state.borrow();
+        assert!(!names_nothing(&state));
+        assert_eq!(state.replay_engine_path.as_ref(), (!av1).then_some(&copy));
+        assert_eq!(state.url_resolver.is_resolving(), av1);
+        assert_eq!(crate::av1_choice::is_chosen(&state, PAGE), av1);
+    }
+}
+
+#[test]
 fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
     for private in [true, false] {
         let folder = Folder::new();
@@ -3383,6 +3432,38 @@ fn a_private_page_under_a_song_that_cannot_come_back_is_not_named() {
         assert_eq!(state.current_url.as_deref(), Some(page));
         assert_eq!(state.remote.is_unnamed(state.source_generation), private);
         assert_eq!(names_nothing(&state), private);
+    }
+}
+
+#[test]
+fn only_a_public_queue_resumes_the_next_track_after_a_private_session() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let next = folder.item(2);
+        run.state.borrow_mut().history.record_source_with_title(
+            &next,
+            60.0,
+            120.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        run.session(true);
+        if !private {
+            run.session(false);
+        }
+        assert!(play_list(&run.state, vec![folder.item(1), next.clone()]));
+        run.until_loaded();
+        run.session(false);
+        assert_eq!(run.state.borrow().playlist.is_private(), private);
+        assert!(advance_playlist_on_eof(&run.state));
+        let state = run.state.borrow();
+        assert_eq!(current_history_source(&state), Some(next));
+        assert_eq!(
+            state.pending_resume.map(|p| p.target.seconds),
+            (!private).then_some(60.0)
+        );
     }
 }
 
@@ -4333,4 +4414,52 @@ fn a_press_over_a_refused_link_after_the_end_pauses_nothing_that_follows() {
     run.until_loaded();
     run.plays_on(true);
     run.stop();
+}
+
+#[test]
+fn a_forgotten_video_in_an_unseen_queue_does_not_come_back_after_an_empty_launch() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    deliver_launch_request(
+        &run.delivery,
+        &run.state,
+        LaunchRequest::Open(PlaylistItem::Local(folder.root.path().join("notes.txt"))),
+    );
+    assert!(folder.page_document().exists());
+    forget_source(
+        &mut run.state.borrow_mut(),
+        &PlaylistItem::Url(PAGE.to_owned()),
+    );
+    run.stop();
+    assert!(!folder.page_document().exists());
+    folder.start().stays_empty();
+}
+
+#[test]
+fn an_unseen_queue_outlives_two_immediate_refusals_in_private() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    let run = folder.start();
+    run.state
+        .borrow_mut()
+        .url_resolver
+        .configure(okp_core::url_resolver::UrlResolverMode::Missing, None, None)
+        .unwrap();
+    run.private(true);
+    load_media_url(&run.state, PAGE.to_owned());
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    clear_loaded_media_state(&run.state); // dismiss the first failure card
+    load_media_url(&run.state, PAGE.to_owned());
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    run.private(false);
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    run.stop();
+    assert!(folder.document().exists());
+    let next = folder.start();
+    next.until_loaded();
+    assert_eq!(
+        next.items(),
+        [folder.item(0), folder.item(1), folder.item(2)]
+    );
 }

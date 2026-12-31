@@ -6,11 +6,23 @@ struct TVCaptions: Decodable, Equatable {
     var tracks = 0
     /// Tracks that are pictures. AVPlayer cannot show them.
     var pictures = 0
+    /// Those of them that the server can draw into the film.
+    var pictureTracks: [TVPictureTrack]?
     var loading = false
     var failed = false
     /// Goes up when a text came after the player had been answered without it. The player keeps
     /// the empty parts until the track is chosen again.
     var late = 0
+    /// Tracks with only the foreign lines of a film.
+    var forced: Int?
+
+    /// Not offered yet. On an Apple TV the film with a drawn track had grey blacks and was softer than
+    /// the film itself, and the menu does not say so.
+    static let offersPictures = false
+
+    /// What the menu offers when the film has no text at all. A drawn track costs the server an
+    /// encoder and the film its 4K and HDR, so a film with text keeps to that.
+    var drawable: [TVPictureTrack] { Self.offersPictures && tracks == 0 ? pictureTracks ?? [] : [] }
 
     /// What the menu says when there is nothing to choose.
     var absence: String? {
@@ -19,11 +31,19 @@ struct TVCaptions: Decodable, Equatable {
     }
 }
 
+/// Subtitles that are pictures, by the number that the server has for them.
+struct TVPictureTrack: Decodable, Equatable {
+    let index: Int
+    let name: String
+}
+
 /// What the viewer chose for a film.
 enum TVSubtitleChoice: Equatable {
     case off
     /// By the name of the core.
     case track(String)
+    /// The server draws it into the film.
+    case picture(Int)
 }
 
 /// The menu of AVKit has one row for each language and shows the first track of it. The others,
@@ -65,5 +85,45 @@ struct TVCaptionWatch {
         failedSince = since
         // Long enough to read. The film goes on under it.
         return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+    }
+}
+
+/// What the menu of a phone shows. The one of AVKit has a single row for each language there, and an
+/// app cannot put its own into it.
+struct TVCaptionRows: Equatable {
+    var names: [String]
+    var chosen: String?
+    /// The text of the chosen track did not come.
+    var failed = false
+    var pictures = 0
+
+    /// Under the row that is on.
+    var trouble: String? { failed && chosen != nil ? "Did not load. Choose it again to retry." : nil }
+
+    /// A row that cannot be chosen, about the tracks that are not there.
+    var remark: String? {
+        switch pictures {
+        case 0: nil
+        case 1: "1 more is pictures, which this iPhone cannot show"
+        default: "\(pictures) more are pictures, which this iPhone cannot show"
+        }
+    }
+}
+
+/// What to keep for a film. Off in the menu of AVKit changes the settings of the device and needs no
+/// memory. Off in the menu of the app does: the device would choose a track again for the next stream.
+struct TVCaptionMemory {
+    private var last: TVSubtitleChoice?
+
+    mutating func applied(_ choice: TVSubtitleChoice) { last = choice }
+
+    /// Whether the viewer asked for this track in the menu of the app. The system shows one with only the
+    /// foreign lines by itself, and that is no choice.
+    func isAskedFor(_ name: String) -> Bool { last == .track(name) }
+
+    /// `chosen`: the track that is on now, whichever menu has chosen it.
+    mutating func keep(_ chosen: String?) -> TVSubtitleChoice? {
+        if let chosen, last != .track(chosen) { last = nil }
+        return chosen.map(TVSubtitleChoice.track) ?? (last == .off ? .off : nil)
     }
 }

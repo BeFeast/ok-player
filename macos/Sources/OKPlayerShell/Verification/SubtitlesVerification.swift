@@ -89,17 +89,28 @@ extension VerifyRun {
         }
     }
 
+    /// Nothing inside a film comes on until the viewer has chosen a language.
+    private func chooseEmbeddedSubtitle(_ language: String) async throws {
+        guard let track = snapshot.tracks.first(where: { $0.kind == .subtitle && $0.lang == language }) else {
+            throw VerifyError("No embedded \(language) subtitle")
+        }
+        _ = app.client?.dispatch(.selectTrack(kind: .subtitle, id: track.id))
+        try await wait("embedded \(language) subtitle selected") {
+            self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected && $0.lang == language }
+        }
+    }
+
     private func subtitleExtendedDualAndNav() async throws {
         let dual = options.fixture
         let before = swaps
         app.application(NSApp, open: [dual])
-        try await wait("dual-track fixture playing with an active embedded subtitle") {
+        try await wait("dual-track fixture playing") {
             self.snapshot.source?.location == dual.path &&
                 self.snapshot.status == .playing &&
                 self.swaps > before &&
-                self.snapshot.tracks.filter { $0.kind == .subtitle && !$0.external }.count == 2 &&
-                self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected && $0.lang == "eng" }
+                self.snapshot.tracks.filter { $0.kind == .subtitle && !$0.external }.count == 2
         }
+        try await chooseEmbeddedSubtitle("eng")
         try await wait("played through the opening embedded subtitle packet") {
             (self.snapshot.timePos ?? -1) >= 2.5
         }
@@ -418,12 +429,13 @@ extension VerifyRun {
         let clip = options.fixture
         let before = swaps
         app.application(NSApp, open: [clip])
-        try await wait("settings-subtitles fixture playing with subtitle track") {
+        try await wait("settings-subtitles fixture playing") {
             self.snapshot.source?.location == clip.path &&
                 self.snapshot.status == .playing &&
                 self.swaps > before &&
-                self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected }
+                self.snapshot.tracks.contains { $0.kind == .subtitle }
         }
+        try await chooseEmbeddedSubtitle("eng")
         try await wait("OSC auto-hidden before measuring baseline caption pixels") {
             !self.app.osc.isRevealed && self.app.osc.panel.alphaValue < 0.01
         }

@@ -2,6 +2,7 @@
 //! No redirect or server-provided URL may move an authenticated request to
 //! another origin.
 
+use super::copies::FilmCopy;
 use super::tv_subtitles::Subtitles;
 use super::visibility::Visibility;
 use serde_json::Value;
@@ -10,7 +11,7 @@ use std::{
     io::Read,
     net::Ipv4Addr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -89,6 +90,13 @@ pub(super) enum Failure {
     /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
     /// the content policy hides it. Which one is not said.
     NotListed,
+    Hidden,
+    /// A 500 for one title's ancestry. That title is not shown now, and is
+    /// asked again on the next request; it is never cached as hidden.
+    AncestryRefused,
+    FoldersUnavailable,
+    FoldersLoading,
+    CollectionsUnavailable,
 }
 
 impl Failure {
@@ -134,6 +142,13 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::CollectionsUnavailable => "Some collections could not be checked. Try again.",
+            Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
+            Self::FoldersUnavailable => {
+                "Jellyfin could not list the folders. Try again to load all movies."
+            }
+            Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
+            Self::AncestryRefused => "Jellyfin could not check this title. Try again.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
@@ -172,6 +187,8 @@ pub(super) struct Server {
     /// How long a request for a list may take.
     pub(super) patience: Duration,
     stopped: AtomicBool,
+    /// The sign-in that this is of.
+    pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
 }
 
@@ -278,6 +295,7 @@ impl Server {
             user: None,
             patience: Duration::from_secs(12),
             stopped: AtomicBool::new(false),
+            term: Default::default(),
             visibility: RwLock::default(),
         })
     }
@@ -382,7 +400,7 @@ impl Server {
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         let bytes = match self.get_bytes(path, params) {
             Err(refusal @ (Failure::Expired | Failure::Denied))
-                if params.iter().any(|(name, _)| *name == "parentId") && !self.stopped() =>
+                if params.iter().any(|(name, _)| *name == "parentId") && !self.closed() =>
             {
                 self.refused_folder(&refusal, || self.get_bytes(path, params))?
             }
@@ -415,6 +433,53 @@ impl Server {
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// A 500 or a refusal of this set does not end the checks of the other sets.
+    pub(super) fn collection_members(&self, params: &[(&str, &str)]) -> Result<Value, Failure> {
+        let path = "/Items";
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied());
+        let response = self.ask(request, self.patience);
+        match response.as_ref().ok().map(|r| r.status().as_u16()) {
+            Some(500) => return Err(Failure::InvalidReply),
+            Some(404) => return Err(Failure::NotListed),
+            Some(401) => {
+                self.account()?;
+                return Err(Failure::Denied);
+            }
+            Some(201..=299) => return Err(Failure::InvalidReply),
+            _ => {}
+        }
+        let body = Self::read(path, response)?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
+    }
+
+    /// What is above `item`. A 500 concerns that one title, as with a title
+    /// itself and with a set's members: the others can still be checked. A
+    /// 503, a timeout and no connection are a server that is away.
+    pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::AncestryRefused);
+        }
+        // As in `get`: a 403 here is the hours of the account, or a gateway.
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// An HTTP 5xx answers this probe, so the other items can still be checked.
@@ -527,7 +592,13 @@ impl Server {
         self.stopped.store(true, Ordering::Release);
     }
 
+    /// Nothing opens or goes on: the viewer has signed out, or the client has left this server.
     pub(super) fn stopped(&self) -> bool {
+        self.closed() || self.term.is_over()
+    }
+
+    /// The client has left it. Before that it still saves what the account has to save.
+    pub(super) fn closed(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
@@ -543,6 +614,28 @@ impl Server {
     pub(super) fn set_visibility(&self, visibility: Visibility) -> Result<(), Failure> {
         *self.visibility.write().map_err(|_| Failure::Expired)? = Arc::new(visibility);
         Ok(())
+    }
+
+    /// Fetch `/Items/{item}/Ancestors` for a batch check: HTTP 500 concerns only
+    /// that title, while 502..=599, 429, timeouts and connection errors report an outage.
+    pub(super) fn probe_ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// Trickplay uses the signed-in origin and a short timeout. Fetch the JPEG
@@ -652,7 +745,8 @@ impl Server {
 
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
-    /// `source` is one that [`tv_source`] found.
+    /// `source` is one that [`tv_source`] found. `drawn`: the track of pictures that the server
+    /// is to draw into the film.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
@@ -660,44 +754,144 @@ impl Server {
         start: f64,
         tv: &super::tv_format::Tv,
         safe: bool,
+        drawn: Option<u32>,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
-        let format = super::tv_format::choose(source, tv, safe);
+        let drawn = super::tv_subtitles::drawable(source, drawn);
+        let mut format = match drawn {
+            Some(track) => super::tv_format::draw(source, tv, track),
+            None => super::tv_format::choose(source, tv, safe),
+        };
+        // Only a copy is cut where the film allows it. An encoder can cut anywhere.
+        let copied = format.copies_video && tv.is_avplayer();
+        let cuts = if copied && super::tv_parts::is_listed(source) {
+            super::tv_parts::Cuts::Listed
+        } else if copied && super::tv_parts::wanted(source) {
+            self.tv_parts(item, source, id)
+        } else {
+            super::tv_parts::Cuts::Unknown
+        };
+        if !matches!(cuts, super::tv_parts::Cuts::Unknown) {
+            format.cut_at_every_key_frame();
+        }
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
-            Subtitles::of(source, id, format.clock())
+            Subtitles::of(source, id, format.clock(), drawn.is_some())
         } else {
             Subtitles::default()
         };
-        let session = Uuid::new_v4().simple();
+        let session = Uuid::new_v4().simple().to_string();
         let device = self.device_id;
         let master = format!(
             "/Videos/{}/master.m3u8?MediaSourceId={id}&DeviceId={device}&PlaySessionId={session}&{}",
             item.simple(),
             format.query
         );
-        let reader = Arc::clone(self);
-        let owner = Arc::clone(self);
+        let (reader, first) = (Arc::clone(self), session.clone());
+        // Another copy of the film is another session with files of its own. The server deletes those
+        // of a session a while after its end, also what the same one has written since.
+        let asks = move |copy: &Arc<FilmCopy>| {
+            let (reader, copy) = (Arc::clone(&reader), Arc::clone(copy));
+            let session = session.clone();
+            move |path: &str, range: Option<&str>| {
+                let path = path.replace(&session, &copy.session);
+                // The header too: the server begins a copy for it as well.
+                if !path.contains("/hls1/main/") {
+                    return reader.tv_resource(&path, range);
+                }
+                let answer = copy.ask(|| reader.tv_resource(&path, range));
+                answer.unwrap_or(Err(Failure::Unavailable))
+            }
+        };
+        let first = Arc::new(FilmCopy::new(first));
+        let get = asks(&first);
+        let current = Arc::new(Mutex::new(first));
+        let end = {
+            let owner = Arc::clone(self);
+            // Scope cancellation to this player even when a new session on the same device has
+            // already started.
+            move |copy: &FilmCopy| {
+                copy.end(|| {
+                    let answer = owner
+                        .agent()
+                        .delete(format!("{}/Videos/ActiveEncodings", owner.base))
+                        .header("Authorization", owner.auth.clone())
+                        .query("deviceId", device.to_string())
+                        .query("playSessionId", &copy.session)
+                        .call();
+                    match answer {
+                        Ok(_) => true,
+                        // Something in between can answer for a server that is away.
+                        Err(ureq::Error::StatusCode(status)) => status < 500,
+                        Err(_) => false,
+                    }
+                });
+            }
+        };
+        let (stopped, ended) = (Arc::clone(&current), end.clone());
+        let anew: super::tv_proxy::Anew = Box::new(move || {
+            let next = Arc::new(FilmCopy::new(Uuid::new_v4().simple().to_string()));
+            let get: Arc<super::tv_proxy::Get> = Arc::new(asks(&next));
+            let before = std::mem::replace(&mut *current.lock().unwrap(), next);
+            before.close(); // what waits for it is decided again, and not sent there
+            let ended = ended.clone();
+            // The part that is waited for does not wait for this as well.
+            let end = std::thread::Builder::new()
+                .name("tv-hls-end".into())
+                .spawn(move || ended(&before));
+            (get, end.ok())
+        });
         super::tv_proxy::Proxy::start(
             self.origin(),
             item,
             &master,
-            start,
+            super::tv_proxy::Opening {
+                start,
+                cuts,
+                anew: format.copies_video.then_some(anew),
+            },
             subtitles,
-            move |path, range| reader.tv_resource(path, range),
+            get,
             move || {
-                // Scope cancellation to this player even when a new session
-                // on the same device has already started.
-                let _ = owner
-                    .agent()
-                    .delete(format!("{}/Videos/ActiveEncodings", owner.base))
-                    .header("Authorization", owner.auth.clone())
-                    .query("deviceId", device.to_string())
-                    .query("playSessionId", session.to_string())
-                    .call();
+                let session = Arc::clone(&stopped.lock().unwrap());
+                end(&session);
             },
         )
         .map(|stream| (stream, format.copies_video))
+    }
+
+    /// Unknown if the index of the film cannot be read. Then it plays by the list of the server.
+    fn tv_parts(&self, item: Uuid, source: &Value, id: &str) -> super::tv_parts::Cuts {
+        let length = source["Size"].as_u64().unwrap_or(0);
+        let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
+        let once = |from: u64, to: u64| {
+            let wrong = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+            let route = MediaRoute::Video;
+            let reply = self
+                .media_range(item, id, route, from, to - 1, None)
+                .map_err(|_| wrong())?;
+            let mut bytes = Vec::new();
+            let mut body = reply.into_body().into_reader().take(to - from + 1);
+            body.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 == to - from {
+                Ok(bytes)
+            } else {
+                Err(wrong())
+            }
+        };
+        // Without the index the clock of the whole film is wrong, so one lost answer is asked for again.
+        // Not one that took long: the viewer waits.
+        let read = |from, to| {
+            let asked = Instant::now();
+            once(from, to).or_else(|lost| {
+                let is_quick = asked.elapsed() < Duration::from_secs(3);
+                if is_quick { once(from, to) } else { Err(lost) }
+            })
+        };
+        super::mp4::keyframes(length, read)
+            .ok()
+            .and_then(|keys| super::tv_parts::Parts::of(keys, seconds))
+            .map_or(super::tv_parts::Cuts::Unknown, super::tv_parts::Cuts::Here)
     }
 
     fn tv_resource(

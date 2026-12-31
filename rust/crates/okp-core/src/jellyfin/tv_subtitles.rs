@@ -31,12 +31,24 @@ struct Track {
     kind: SubtitleKind,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+/// A track of pictures. The server draws it into the film when it is chosen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Pictures {
+    index: u32,
+    name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Report {
     /// Tracks to choose from. One with only the foreign lines of a film is not among them.
     tracks: usize,
-    /// Tracks that are pictures, which this player cannot show.
+    /// Tracks with only the foreign lines of a film.
+    forced: usize,
+    /// Tracks that are pictures, which this player cannot show by itself.
     pictures: usize,
+    /// Those of them that the server can draw into the film.
+    picture_tracks: Vec<Pictures>,
     /// The text of a chosen track is on its way from the server.
     pub(super) loading: bool,
     /// The text of the track chosen last did not come.
@@ -77,6 +89,7 @@ pub(super) struct Subtitles {
     source: String,
     tracks: Vec<Track>,
     pictures: usize,
+    picture_tracks: Vec<Pictures>,
     seconds: f64,
     clock: Clock,
     loads: Mutex<Loads>,
@@ -90,12 +103,13 @@ pub(super) enum Asked {
 }
 
 impl Subtitles {
-    /// `source`: the edition of `PlaybackInfo` that plays. `id`: its checked name.
-    pub(super) fn of(source: &Value, id: &str, clock: Clock) -> Self {
+    /// `source`: the edition of `PlaybackInfo` that plays. `id`: its checked name. `drawn`: the
+    /// server draws a track into the film, and no other one belongs over it.
+    pub(super) fn of(source: &Value, id: &str, clock: Clock, drawn: bool) -> Self {
         let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
-        let (tracks, pictures) = tracks(&source["MediaStreams"]);
+        let (tracks, pictures, picture_tracks) = tracks(&source["MediaStreams"]);
         // The parts of a film of unknown length cannot be listed.
-        let tracks = if seconds > 0.0 && seconds < 360_000.0 {
+        let tracks = if !drawn && seconds > 0.0 && seconds < 360_000.0 {
             tracks
         } else {
             Vec::new()
@@ -105,6 +119,7 @@ impl Subtitles {
             source: id.to_owned(),
             tracks,
             pictures,
+            picture_tracks,
             seconds,
             clock,
             loads: Mutex::new(Loads {
@@ -121,13 +136,12 @@ impl Subtitles {
     pub(super) fn report(&self) -> Report {
         let loads = self.loads.lock().unwrap();
         let last = loads.last.map(|track| &loads.texts[track]);
+        let forced = self.tracks.iter().filter(|track| track.kind.forced).count();
         Report {
-            tracks: self
-                .tracks
-                .iter()
-                .filter(|track| !track.kind.forced)
-                .count(),
+            tracks: self.tracks.len() - forced,
+            forced,
             pictures: self.pictures,
+            picture_tracks: self.picture_tracks.clone(),
             loading: matches!(last, Some(Text::Asked)),
             failed: matches!(last, Some(Text::Failed(_))),
             late: loads.late,
@@ -211,6 +225,16 @@ impl Subtitles {
             self.source,
             self.tracks[track].index
         ))
+    }
+
+    /// The viewer chose a track. A text that was refused just now is asked for at once then; only the
+    /// parts that AVPlayer asks for by itself wait for [`REFUSED`].
+    pub(super) fn ask_again(&self) {
+        for text in &mut self.loads.lock().unwrap().texts {
+            if matches!(text, Text::Failed(_)) {
+                *text = Text::Unasked;
+            }
+        }
     }
 
     pub(super) fn arrived(&self, track: usize, bytes: Result<Vec<u8>, Failure>) {
@@ -317,24 +341,33 @@ fn direct(cues: &mut [srt::SrtCue]) {
     }
 }
 
-/// The text tracks in the order of the film, and how many are pictures.
-fn tracks(streams: &Value) -> (Vec<Track>, usize) {
+/// `wanted`, if it is a track of pictures in this film. The number can come from an earlier look
+/// at the film, and the server would draw whatever has it now.
+pub(super) fn drawable(source: &Value, wanted: Option<u32>) -> Option<u32> {
+    let (_, _, pictures) = tracks(&source["MediaStreams"]);
+    wanted.filter(|wanted| pictures.iter().any(|track| track.index == *wanted))
+}
+
+/// The text tracks in the order of the film, how many are pictures, and those of them that have a
+/// number of their own.
+fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
     let rows = streams.as_array().map(Vec::as_slice).unwrap_or_default();
     let rows = rows.iter().filter(|row| row["Type"] == "Subtitle");
     let (mut tracks, mut pictures) = (Vec::<Track>::new(), 0);
     let (mut names, mut indices) = (HashSet::new(), HashSet::new());
+    let (mut picture_tracks, mut picture_names) = (Vec::<Pictures>::new(), HashSet::new());
     for row in rows {
         let codec = row["Codec"].as_str();
-        if row["IsTextSubtitleStream"] == false || subtitle_format::is_image_subtitle(codec) {
-            pictures += 1;
-            continue;
-        }
+        let is_picture =
+            row["IsTextSubtitleStream"] == false || subtitle_format::is_image_subtitle(codec);
+        pictures += usize::from(is_picture);
         let Some(index) = row["Index"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
             continue;
         };
         // Two of one number: which one the server would send is not known.
         if !indices.insert(index) {
             tracks.retain(|track| track.index != index);
+            picture_tracks.retain(|track| track.index != index);
             continue;
         }
         let title = row["Title"].as_str().map(plain).filter(|t| !t.is_empty());
@@ -358,13 +391,25 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize) {
         {
             name.push_str(" (SDH)");
         }
+        if kind.forced && !kind_of(SubtitleKind::default(), Some(&name)).forced {
+            name.push_str(" (Forced)");
+        }
+        let names = if is_picture {
+            &mut picture_names
+        } else {
+            &mut names
+        };
         // The names of a group differ, or the player shows one of the tracks.
         let (base, mut count) = (name.clone(), 1);
         while !names.insert(name.clone()) {
             count += 1;
             name = format!("{base} {count}");
         }
-        if tracks.len() < MAX_TRACKS {
+        if is_picture {
+            if picture_tracks.len() < MAX_TRACKS {
+                picture_tracks.push(Pictures { index, name });
+            }
+        } else if tracks.len() < MAX_TRACKS {
             tracks.push(Track {
                 index,
                 name,
@@ -373,7 +418,7 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize) {
             });
         }
     }
-    (tracks, pictures)
+    (tracks, pictures, picture_tracks)
 }
 
 /// A title that fits into a quoted attribute and into a menu.
@@ -397,7 +442,7 @@ mod tests {
 
     fn film(streams: Value) -> Subtitles {
         let source = json!({"RunTimeTicks": 1_250_000_000_u64, "MediaStreams": streams});
-        Subtitles::of(&source, "edition", Clock::Film)
+        Subtitles::of(&source, "edition", Clock::Film, false)
     }
 
     fn one(srt: &str) -> Subtitles {
@@ -466,7 +511,7 @@ mod tests {
             assert!(film(streams).is_empty());
         }
         let source = json!({"MediaStreams":[{"Type":"Subtitle","Index":1,"Codec":"subrip"}]});
-        assert!(Subtitles::of(&source, "edition", Clock::Film).is_empty());
+        assert!(Subtitles::of(&source, "edition", Clock::Film, false).is_empty());
     }
 
     #[test]
@@ -531,7 +576,7 @@ mod tests {
                    2\n00:20:03,500 --> 00:20:05,000\nafter a jump\n\n\
                    3\n01:30:30,125 --> 01:30:32,000\nlate\n";
         for (clock, ahead) in [(Clock::Film, 0.0), (Clock::TransportStream, 10.0)] {
-            let film = Subtitles::of(&source, "edition", clock);
+            let film = Subtitles::of(&source, "edition", clock, false);
             film.arrived(0, Ok(srt.as_bytes().to_vec()));
             // The player asks for the part of the place where it is, and for no other.
             for said in [5430.125, 5.25, 1203.5] {
@@ -587,8 +632,46 @@ mod tests {
             {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng","IsForced":true},
             {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"},
         ]));
-        assert!(film.media("/p").contains("FORCED=YES"));
-        assert_eq!((film.report().tracks, film.report().pictures), (0, 1));
+        let media = film.media("/p");
+        assert!(media.contains("FORCED=YES") && media.contains("NAME=\"English (Forced)\""));
+        let report = film.report();
+        assert_eq!((report.tracks, report.forced, report.pictures), (0, 1, 1));
+    }
+
+    #[test]
+    fn pictures_have_names_to_choose_from_and_only_they_can_be_drawn() {
+        let source = json!({"RunTimeTicks": 1_250_000_000_u64, "MediaStreams": [
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng"},
+            {"Type":"Subtitle","Index":5,"Codec":"PGSSUB","Language":"eng"},
+            {"Type":"Subtitle","Index":6,"Codec":"PGSSUB","Language":"eng"},
+            {"Type":"Subtitle","Index":7,"Codec":"PGSSUB","Language":"rus","Title":"Full"},
+            {"Type":"Subtitle","Index":8,"Codec":"PGSSUB","Language":"heb"},
+            {"Type":"Subtitle","Index":8,"Codec":"DVDSUB","Language":"fre"},
+        ]});
+        let report = Subtitles::of(&source, "edition", Clock::Film, false).report();
+        assert_eq!((report.tracks, report.pictures), (1, 5));
+        // The text track of the same language takes no name away from them.
+        assert_eq!(
+            json!(report)["pictureTracks"],
+            json!([
+                {"index":5,"name":"English"},
+                {"index":6,"name":"English 2"},
+                {"index":7,"name":"Russian · Full"},
+            ])
+        );
+        for (wanted, drawn) in [
+            (Some(5), Some(5)),
+            (Some(2), None),
+            (Some(8), None),
+            (Some(9), None),
+            (None, None),
+        ] {
+            assert_eq!(drawable(&source, wanted), drawn, "{wanted:?}");
+        }
+        // No text goes over a film that has one drawn into it.
+        let drawn = Subtitles::of(&source, "edition", Clock::Film, true);
+        assert!(drawn.is_empty() && drawn.media("/p").is_empty());
+        assert_eq!(drawn.report().picture_tracks.len(), 3);
     }
 
     #[test]
@@ -606,6 +689,13 @@ mod tests {
         film.arrived(0, Ok(b"<html>no</html>".to_vec()));
         assert!(film.report().failed && !film.report().loading);
         assert_eq!(film.wanted(id, 0), None, "not once for each part");
+        film.ask_again();
+        assert!(!film.report().failed);
+        assert!(film.wanted(id, 0).is_some(), "the viewer does not wait");
+        film.ask_again();
+        assert_eq!(film.wanted(id, 0), None, "one request is enough");
+        film.arrived(0, Err(Failure::Unavailable));
+        assert_eq!(film.wanted(id, 0), None, "the parts wait again");
         later(&film);
         assert!(film.wanted(id, 0).is_some());
         film.arrived(0, Err(Failure::Unavailable));
