@@ -352,7 +352,7 @@ fn a_film_that_goes_on_from_its_middle_is_measured() {
 }
 
 /// The process ends right after, as an app is put to sleep. Nothing may be left at the server.
-/// `OKP_BACK_PARTS`: first two minutes ahead, and at once so many parts back from there.
+/// `OKP_BACK_PARTS`: first to the second `OKP_TO`, or two minutes ahead, and at once so many parts back from there.
 /// `OKP_WATCH`: seconds. A player that keeps 40 s ahead, with two parts asked for at once: how soon
 /// does it begin, and how often does it stand still?
 #[test]
@@ -385,7 +385,9 @@ fn a_film_is_watched() {
         let part = |index: usize| format!("{origin}{}", parts[index]);
         load(&part(0));
         load(&part(1));
-        let to = starts.iter().rposition(|at| *at <= 120.0).unwrap();
+        let place = std::env::var("OKP_TO").ok().and_then(|at| at.parse().ok());
+        let place = place.unwrap_or(120.0);
+        let to = starts.iter().rposition(|at| *at <= place).unwrap();
         let left = part(to);
         std::thread::spawn(move || {
             let agent = ureq::Agent::config_builder()
