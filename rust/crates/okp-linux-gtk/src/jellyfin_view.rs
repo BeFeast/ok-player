@@ -388,10 +388,12 @@ struct Folder {
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
     /// on screen is `Model::filter`.
     filter: String,
+    /// The number of the news that these rows are right for, when the client follows them.
+    since: Option<u64>,
 }
 
-/// Rows already drawn for an active local filter. A later page can insert matches
-/// between them when the viewer chose a sort order.
+/// The rows on screen. With an active local filter a later page can insert matches between them when
+/// the viewer chose a sort order, and new titles of the server come between them too.
 struct FilteredPage {
     folder: String,
     list: bool,
@@ -936,6 +938,8 @@ pub(crate) struct LibrarySurface {
     retry_pages: gtk::Box,
     grid: gtk::FlowBox,
     filtered_page: RefCell<Option<FilteredPage>>,
+    live: live::Live,
+    sleep: RefCell<Option<gio::SignalSubscription>>,
     status: gtk::Label,
     model: RefCell<Model>,
     /// A video plays: the disk, the network and the decoder are its own, so no frames are made.
@@ -1232,6 +1236,8 @@ impl LibrarySurface {
             retry_pages,
             grid,
             filtered_page: RefCell::default(),
+            live: live::Live::default(),
+            sleep: RefCell::default(),
             status,
             model: RefCell::new(Model::default()),
             stills_wait: Arc::default(),
@@ -1281,6 +1287,8 @@ impl LibrarySurface {
             me: RefCell::new(Weak::new()),
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
+        surface.follow_news();
+        surface.follow_network();
         let me = Rc::downgrade(&surface);
         surface.viewing.set_notice(Rc::new(move |message: &str| {
             if let Some(me) = me.upgrade() {
@@ -2639,6 +2647,7 @@ impl LibrarySurface {
         *self.model.borrow_mut() = Model::default();
         self.show_filter("");
         self.queue.sign_out(self.client.take());
+        self.follow_news();
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
@@ -2747,6 +2756,7 @@ impl LibrarySurface {
             partial: Default::default(),
             loading: false,
             filter: String::new(),
+            since: None,
         }];
         self.show_filter("");
         self.render_collections();
@@ -3079,6 +3089,9 @@ impl LibrarySurface {
             if retry.is_some() && !folder.partial.contains_key(&offset) {
                 return;
             }
+            if retry.is_none() && offset > 0 && !self.may_read_page() {
+                return;
+            }
             let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
             });
@@ -3128,6 +3141,7 @@ impl LibrarySurface {
                         folder.partial.insert(offset, why.to_owned());
                     }
                     if retry.is_none() {
+                        folder.since = reply["news"].as_u64();
                         folder.filter_locally = reply["filterLocally"] == true;
                         folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                     }
@@ -3347,6 +3361,7 @@ impl LibrarySurface {
             partial: Default::default(),
             loading: false,
             filter: String::new(),
+            since: None,
         };
         self.epoch.set(self.epoch.get() + 1);
         let text = self.toolbar.filter.text().to_string();
@@ -3619,8 +3634,15 @@ impl LibrarySurface {
                     .is_some_and(|folder| folder.filter_locally)
         };
         let folder = self.view_key();
-        let previous = self.filtered_page.take().filter(|page| {
-            local && page.folder == folder && page.list == list && page.extended_by(&entries)
+        let patching = self.live.patching.get();
+        let previous = self.filtered_page.take().and_then(|mut page| {
+            if !(local || patching) || page.folder != folder || page.list != list {
+                return None;
+            }
+            if patching {
+                self.take_out(&mut page, &entries);
+            }
+            page.extended_by(&entries).then_some(page)
         });
         if previous.is_none() {
             self.clear_grid();
@@ -3642,13 +3664,11 @@ impl LibrarySurface {
             wanted.extend(entry_cover(entry).map(str::to_owned));
             bare.extend(entry_without_picture(entry).map(str::to_owned));
         }
-        if local {
-            self.filtered_page.replace(Some(FilteredPage {
-                folder,
-                list,
-                rows: entries,
-            }));
-        }
+        self.filtered_page.replace(Some(FilteredPage {
+            folder,
+            list,
+            rows: entries,
+        }));
         self.fetch_artwork(wanted);
         self.make_stills(bare);
         if read_next && !self.policy_owed.get() && !self.showing_computer.get() {
@@ -5940,6 +5960,7 @@ pub(crate) fn visibility_request(
         "check_folders": true,
         "private_libraries": [],
         "libraries": true,
+        "live": true,
     });
     if private {
         request["private_session"] = Value::Bool(true);
@@ -5949,6 +5970,7 @@ pub(crate) fn visibility_request(
     request
 }
 
+mod live;
 mod resumed_queue;
 #[cfg(test)]
 mod shelf_tests;
@@ -6185,6 +6207,7 @@ mod tests {
             partial: Default::default(),
             loading: false,
             filter: String::new(),
+            since: None,
         });
         assert!(model.filtering_pages());
         assert!(model.wanted_search().is_none());
@@ -6214,6 +6237,7 @@ mod tests {
             partial: Default::default(),
             loading: true,
             filter: String::new(),
+            since: None,
         });
         assert!(model.wanted_search().is_none());
         model.path[0].next = None;

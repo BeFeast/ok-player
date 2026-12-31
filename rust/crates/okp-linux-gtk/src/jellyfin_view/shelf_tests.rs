@@ -4,6 +4,7 @@
 //! scripts/smoke-linux-toast-behaviour.sh.
 
 mod folder_queue;
+mod live;
 mod resumed_queue;
 mod server_subtitles;
 
@@ -108,6 +109,9 @@ struct Host {
     fail_folders: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
+    /// Those who listen for its events. None may while it is deaf.
+    peers: Mutex<Vec<tungstenite::WebSocket<TcpStream>>>,
+    deaf: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -161,6 +165,8 @@ impl Server {
             slow_folders: AtomicBool::new(false),
             fail_folders: AtomicBool::new(false),
             music: AtomicBool::new(false),
+            peers: Mutex::default(),
+            deaf: AtomicBool::new(true),
             stop: AtomicBool::new(false),
         });
         let served = Arc::clone(&host);
@@ -171,7 +177,16 @@ impl Server {
                         stream.set_nonblocking(false).unwrap();
                         let host = Arc::clone(&served);
                         // A reader may hang up in the middle of an answer.
-                        std::thread::spawn(move || drop(answer(&stream, &host)));
+                        std::thread::spawn(move || {
+                            if wants_events(&stream) {
+                                if !host.deaf.load(Ordering::SeqCst) {
+                                    let peer = tungstenite::accept(stream).unwrap();
+                                    host.peers.lock().unwrap().push(peer);
+                                }
+                                return;
+                            }
+                            drop(answer(&stream, &host));
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -207,6 +222,16 @@ impl Drop for Server {
         self.host.stop.store(true, Ordering::SeqCst);
         let _ = self.thread.take().unwrap().join();
     }
+}
+
+fn wants_events(stream: &TcpStream) -> bool {
+    let question = b"GET /socket";
+    let mut head = [0; 11];
+    while stream
+        .peek(&mut head)
+        .is_ok_and(|read| (1..head.len()).contains(&read))
+    {}
+    head == *question
 }
 
 const FOLDER_LIST: &str = "includeItemTypes=Folder";
@@ -346,6 +371,11 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         .find(|(id, _)| query.contains(&format!("parentId={id}")));
     if let Some((_, rows)) = inside {
         let start = first_row(query);
+        if let Some(ids) = query.split('&').find_map(|part| part.strip_prefix("ids=")) {
+            let named = |row: &&Value| ids.contains(row["Id"].as_str().unwrap());
+            let page: Vec<_> = rows.iter().filter(named).collect();
+            return json!({"TotalRecordCount":page.len(),"StartIndex":0,"Items":page});
+        }
         let page: Vec<_> = rows.iter().skip(start).take(36).collect();
         return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
     }
