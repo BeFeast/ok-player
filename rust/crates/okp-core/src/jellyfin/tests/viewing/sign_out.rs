@@ -1014,5 +1014,9 @@ fn a_restore_that_gives_way_and_comes_late_asks_nobody() {
     let term = sign_out.term(Some(0));
     assert_eq!(term.unless_left(|| 1), Some(1));
     sign_out.now();
-    assert_eq!(term.unless_left(|| panic!("asked")), None::<u8>);
+    let (tell, asked) = channel();
+    let left = term.unless_left(move || tell.send(()));
+    assert!(left.is_none());
+    // The other end is gone without a word when the work was never begun.
+    assert!(asked.recv_timeout(SERVER_WAIT).is_err());
 }
