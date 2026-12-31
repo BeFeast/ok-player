@@ -98,12 +98,9 @@ impl LibrarySurface {
         waits || !(ends || crate::music_lane::holds_library_songs(&state))
     }
 
-    /// Whether [`Self::resume_queue`] would send a policy that did not get through.
+    /// Whether browsing can retry a policy that did not get through.
     pub(super) fn sends_owed_policy(&self) -> bool {
-        self.policy_owed.get()
-            && self.is_signed_in()
-            && !self.state.borrow().private_session
-            && self.takes_a_policy()
+        self.policy_owed.get() && self.is_signed_in() && self.takes_a_policy()
     }
 
     /// A title whose address came during a private session did not load then.
@@ -128,8 +125,17 @@ impl LibrarySurface {
             });
             let Some(streams) = streams else {
                 // One title that the account may not see refuses them all.
-                let current = me.state.borrow().playlist.list().current().cloned();
-                if let Some(one) = current.and_then(|row| asked.only(&row)) {
+                let one = if let Some(chosen) = &chosen {
+                    asked.only(chosen.row())
+                } else {
+                    let state = me.state.borrow();
+                    state
+                        .playlist
+                        .list()
+                        .current()
+                        .and_then(|row| asked.only(row))
+                };
+                if let Some(one) = one {
                     me.ask_for(one, chosen);
                     return;
                 }
@@ -137,6 +143,9 @@ impl LibrarySurface {
                 return;
             };
             if !asked.still_in(me.state.borrow().playlist.list()) {
+                if let Some(chosen) = &chosen {
+                    queue_resume::title_given_up(&mut me.state.borrow_mut(), Some(chosen));
+                }
                 return; // something else was opened
             }
             let activate = json!({"action":"activateplaylist","batch":reply["playlistBatch"]});
@@ -260,9 +269,8 @@ impl LibrarySurface {
         if self.policy_sent.get().is_none()
             && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
             && (film || self.viewing.followed().is_some() || self.albums_failed.get().is_some())
-            && self.sends_owed_policy()
         {
-            self.resume_queue(None);
+            self.send_owed_policy();
         }
     }
 
@@ -315,6 +323,7 @@ impl LibrarySurface {
     pub(super) fn renew_client(&self) {
         if self.unusable_client.take() {
             self.client.take();
+            self.album_reads.borrow_mut().clear();
             self.plays_asked.set(0); // nobody hears the answers
         }
     }

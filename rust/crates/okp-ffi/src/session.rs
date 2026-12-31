@@ -18,6 +18,19 @@ use okp_session::{JellyfinAuthorizer, Session};
 use crate::c_text::copy_text;
 use crate::jellyfin::OkpJellyfin;
 
+/// Whether a viewer leaving during a seek should keep its target. The shell times
+/// the pending target with its monotonic clock, in seconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_seek_is_place_on_leaving(elapsed_seconds: f64) -> bool {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    Duration::try_from_secs_f64(elapsed_seconds)
+        .ok()
+        .and_then(|elapsed| now.checked_sub(elapsed))
+        .is_some_and(|since| okp_mpv::SeekUnderWay::since(since).is_place_on_leaving(now))
+}
+
 /// Opaque session handle. Create with [`okp_session_new`], release with
 /// [`okp_session_free`].
 pub struct OkpSession {
@@ -391,6 +404,16 @@ fn into_c_string(text: String) -> *mut c_char {
 mod tests {
     use super::*;
     use crate::okp_string_free;
+
+    #[test]
+    fn seek_on_leaving_uses_the_engine_deadline() {
+        let limit = okp_mpv::SeekUnderWay::ANSWERS_WITHIN.as_secs_f64();
+        assert!(okp_seek_is_place_on_leaving(0.0));
+        assert!(okp_seek_is_place_on_leaving(limit - 0.001));
+        assert!(!okp_seek_is_place_on_leaving(limit));
+        assert!(!okp_seek_is_place_on_leaving(f64::NAN));
+        assert!(!okp_seek_is_place_on_leaving(-1.0));
+    }
 
     unsafe extern "C" fn ignore_update(_ctx: *mut c_void) {}
 
