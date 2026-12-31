@@ -1,11 +1,12 @@
 //! The viewer plays one YouTube video in AV1 (#797).
 
 use super::*;
-use crate::av1_choice::{Av1Choice, row, toggle};
+use crate::av1_choice::{Av1Choice, is_chosen, leaves, row, toggle};
 use okp_core::url_resolver::{Av1Video, ResolvedUrlStream, UrlResolverMode, parse_yt_dlp_json};
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture0797";
 const OTHER: &str = "https://www.youtube.com/watch?v=fixture0798";
+const PLACE: &str = "https://www.youtube.com/watch?v=fixture0799";
 
 /// The player's own tools, up to date, so that no open waits for a download. yt-dlp finds
 /// nothing: the stream comes from the guest resolver of the test.
@@ -114,6 +115,103 @@ fn a_video_plays_in_av1_only_when_the_viewer_chose_that_for_it() {
         toggle(&state, &toast);
         assert_eq!(plays(&state), ("h264", None));
         assert_eq!(remembered(&state, PAGE), Some(false));
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn av1_plays_by_itself_where_the_graphics_card_decodes_it() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        let toast = StatusToast::new();
+        state.borrow_mut().av1_by_itself = Some(true);
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state), ("av1", None));
+        let label = "1080p · AV1".to_owned();
+        assert_eq!(row(&state.borrow()), Some((label.clone(), true)));
+        assert_eq!(remembered(&state, PAGE), None, "nobody has chosen it");
+        assert!(
+            !is_chosen(&state.borrow(), PAGE),
+            "its saved copy is as good"
+        );
+
+        // It does not open: H.264 plays without a word, and the next video begins in AV1 again.
+        let failed = state.borrow().resolved_engine_url.clone();
+        assert!(fallback_guest_or_kept_stream(&state, failed.as_deref()));
+        assert_eq!(plays(&state), ("h264", None));
+        assert_eq!(row(&state.borrow()), Some((label, false)));
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "av1");
+        // This one is not tried again, except when the viewer asks for it.
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state), ("h264", None));
+        toggle(&state, &toast);
+        assert_eq!(plays(&state).0, "av1");
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "av1");
+
+        // The viewer wants H.264 for this one.
+        toggle(&state, &toast);
+        assert_eq!(plays(&state), ("h264", None));
+        assert_eq!(remembered(&state, OTHER), Some(false));
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state).0, "av1");
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "h264");
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn av1_that_the_processor_has_to_decode_gives_way_to_h264() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        state.borrow_mut().av1_by_itself = Some(true);
+        route_open_url_text(&state, PAGE.to_owned());
+        assert_eq!(plays(&state).0, "av1");
+        let polls = |hwdec: Option<&str>, times| {
+            let mut player = state.borrow_mut();
+            (0..times).any(|_| leaves(&mut player, hwdec))
+        };
+        assert!(!polls(Some("no"), 20), "it still loads");
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        assert!(!polls(Some("vaapi"), 20));
+        assert!(!polls(None, 20), "no frame yet");
+        assert!(!polls(Some("no"), 2), "of the video before");
+        assert!(!polls(Some("vaapi"), 1));
+        assert!(polls(Some("no"), 20));
+        assert_eq!(plays(&state), ("h264", None));
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "h264", "this computer cannot");
+
+        // A link to a place in the video still begins there.
+        state.borrow_mut().av1_by_itself = Some(true);
+        route_open_url_text(&state, format!("{PLACE}&t=90"));
+        assert_eq!(plays(&state).0, "av1");
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        // The engine has been asked for that place, and is not there yet.
+        let asked = state.borrow_mut().pending_resume.take().unwrap();
+        assert_eq!(asked.target.seconds, 90.0);
+        assert!(polls(Some("no"), 20));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let from = loop {
+            if let Some(completion) = state.borrow_mut().url_resolver.poll() {
+                break completion.resume_from;
+            }
+            assert!(Instant::now() < deadline, "the page was not resolved");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(from, Some(90.0));
+        route_open_url_text(&state, OTHER.to_owned());
+        assert_eq!(plays(&state).0, "h264");
+
+        // Whoever asks for it has it all the same.
+        toggle(&state, &StatusToast::new());
+        assert_eq!(plays(&state).0, "av1");
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        assert!(!polls(Some("no"), 20));
     });
 }
 

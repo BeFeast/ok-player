@@ -457,6 +457,10 @@ struct PlayerState {
     choices: file_choices::ViewerChoices,
     /// Whether the open YouTube video can play in AV1, and does.
     av1: av1_choice::Av1Choice,
+    /// Whether YouTube videos play in AV1 by themselves. None: ask the graphics card.
+    av1_by_itself: Option<bool>,
+    /// The videos whose AV1 did not open, until the player closes.
+    av1_refused: HashSet<String>,
     /// The same for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.

@@ -511,8 +511,8 @@ pub(crate) fn load_saved_copy(
     keeps_queue: bool,
 ) -> bool {
     let url = &split.url;
-    // The copy is of the track that the player takes by itself.
-    if crate::av1_choice::wanted(&state.borrow(), url) {
+    // The copy is of the track that yt-dlp takes by itself.
+    if crate::av1_choice::is_chosen(&state.borrow(), url) {
         return false;
     }
     let cached = {
@@ -1995,7 +1995,8 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
 pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    let enabled = state.settings.replay_cache_enabled() && !crate::av1_choice::wanted(&state, &url);
+    let enabled =
+        state.settings.replay_cache_enabled() && !crate::av1_choice::is_chosen(&state, &url);
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);
