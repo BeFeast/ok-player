@@ -1244,10 +1244,11 @@ pub(super) fn open(location: &str) -> Option<Pending> {
         Ok(entry) => return Some(entry),
         Err(error) => error,
     };
-    // The answer to a question from before a new policy says nothing about the row.
+    // The answer to a question from before a new policy says nothing about the row. Nor does a
+    // sign-out: the row opens nothing, but its last place is still to be saved.
     if let Some(entry) = registry()
         .get_mut(location)
-        .filter(|entry| !entry.held && Some(entry.policies) == before)
+        .filter(|entry| !entry.held && entry.lives() && Some(entry.policies) == before)
     {
         entry.open_error = match error {
             Failure::AccountClosed => Some(OpenError::Closed),

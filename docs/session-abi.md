@@ -1473,7 +1473,7 @@ after its turn here needs no message. A shell that never calls
 At a sign-out, and when the viewer goes to another account, what the last account gave
 out opens nothing from that moment, also while the client waits for its server. A shell that
 sends its requests through `okp_jellyfin_ahead` has nothing to do for that. Any other
-calls `okp_jellyfin_sign_out` before it sends `logout`, `connect` or `login`, and adds the
+calls `okp_jellyfin_sign_out` before `logout`, `disconnect`, `connect` or `login`, and adds the
 number it returns as `after` to every `connect`, `login` and `restore` from then on.
 What the account still has to save is saved until its request has its turn.
 

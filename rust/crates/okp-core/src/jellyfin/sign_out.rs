@@ -30,7 +30,8 @@ impl SignOut {
 
     /// A sign-in that was asked for after so many of them. None: just now.
     pub(super) fn term(&self, after: Option<u64>) -> Term {
-        let after = after.unwrap_or_else(|| self.number());
+        let now = self.number();
+        let after = after.map_or(now, |after| after.min(now));
         Term(self.clone(), after)
     }
 }

@@ -62,12 +62,14 @@ pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
     pub(crate) missing: Option<&'static str>,
     answers: Weak<()>,
+    server: Weak<Server>,
 }
 
 impl RemoteShows {
     /// Whether nothing was hidden or refused since they were found. Never waits.
     pub(crate) fn may_be_shown(&self) -> bool {
-        self.answers.strong_count() > 0
+        let server = self.server.upgrade();
+        self.answers.strong_count() > 0 && server.is_some_and(|server| !server.stopped())
     }
 }
 
@@ -238,10 +240,14 @@ impl Jellyfin {
         })?;
         // Only now: a refusal of this question has had its say in `missing`.
         let answers = Arc::downgrade(&self.remote.answers);
+        let Session::Ready(server) = &self.session else {
+            return Err(RemoteFailure::SignedOut);
+        };
         Ok(RemoteShows {
             found,
             missing,
             answers,
+            server: Arc::downgrade(server),
         })
     }
 
@@ -511,6 +517,9 @@ impl Jellyfin {
         let Session::Ready(server) = &self.session else {
             return Err(RemoteFailure::SignedOut);
         };
+        if server.stopped() {
+            return Err(RemoteFailure::SignedOut); // `logout` has not had its turn
+        }
         // Before the player's own policy check nothing may be listed.
         match self.scope {
             Scope::Configured => {}
@@ -525,6 +534,10 @@ impl Jellyfin {
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
         self.remote.untold.extend(closed);
+        if server.stopped() {
+            // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
+            return Err(RemoteFailure::SignedOut);
+        }
         if matches!(&result, Err(error) if error.expired()) {
             // As in `request`: the window learns of it from its next request.
             self.clear_playback();

@@ -35,8 +35,15 @@ fn begins(client: &Arc<Mutex<Jellyfin>>, payload: Value) -> thread::JoinHandle<V
     thread::spawn(move || request(&mut client.lock().unwrap(), payload))
 }
 
+/// The decoder asks for it.
 fn opens(stream: &Value) -> bool {
-    direct::resume_pin(stream.as_str().unwrap()).is_some()
+    DirectStream::open(stream.as_str().unwrap()).is_some()
+}
+
+fn is_kept(dir: &tempfile::TempDir, place: &str) -> bool {
+    let files = std::fs::read_dir(dir.path()).unwrap();
+    let mut texts = files.filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok());
+    texts.any(|text| text.contains(place))
 }
 
 fn logouts(calls: &[Request]) -> usize {
@@ -57,6 +64,8 @@ fn an_address_ends_while_the_server_is_silent_and_the_last_place_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut replies = vec![(200, account(1), ""), (200, page(), "")];
         replies.extend(film());
+        let block = "Content-Range: bytes 0-1048575/2097155\r\nETag: \"one\"\r\n";
+        replies.push((206, vec![7; 1_048_576], block));
         replies.extend([(200, page(), ""), (204, vec![], "")]);
         let server = silent(replies, "/Items?", 2);
         let client = Arc::new(Mutex::new(Jellyfin::default()));
@@ -68,18 +77,29 @@ fn an_address_ends_while_the_server_is_silent_and_the_last_place_is_saved() {
             request(client, json!({"action":"history"}));
             request(client, json!({"action":"play","id":ID}))["stream"].clone()
         };
-        assert!(opens(&stream));
+        let mut film = DirectStream::open(stream.as_str().unwrap()).unwrap();
+        assert_eq!(film.read_chunk(2).unwrap(), [7, 7]);
         let reads = begins(&client, json!({"action":"history"}));
         server.asked.recv_timeout(SERVER_WAIT).unwrap();
         if leaves {
             sign_out.now();
         }
-        assert_eq!(opens(&stream), !leaves, "the server still says nothing");
+        // What has been read already is not given either.
+        assert!(film.seek_to(0));
+        assert_eq!(
+            film.read_chunk(1).is_ok(),
+            !leaves,
+            "the server still says nothing"
+        );
+        let pin = direct::resume_pin(stream.as_str().unwrap());
+        assert_eq!(pin.is_some(), !leaves);
         server.go.send(()).unwrap();
         reads.join().unwrap();
         let client = &mut client.lock().unwrap();
         request(client, observe(&stream, 3190.0, false));
+        assert!(!is_kept(&dir, "3200"));
         said.push(request(client, observe(&stream, 3200.0, true)));
+        assert!(is_kept(&dir, "3200"), "{leaves}");
         request(client, json!({"action":"logout"}));
         assert_eq!(logouts(&server.calls.join().unwrap()), 1);
     }
@@ -149,6 +169,12 @@ fn an_address_that_comes_after_the_sign_out_opens_nothing() {
 /// when no `logout` came between: that is how a shell changes the account.
 #[test]
 fn a_sign_in_that_was_left_gives_nothing_out_and_the_next_one_does() {
+    for goes_ahead in [false, true] {
+        changes_the_account(goes_ahead);
+    }
+}
+
+fn changes_the_account(goes_ahead: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut replies = vec![(200, account(1), ""), (200, page(), "")];
     replies.push(film()[0].clone());
@@ -159,9 +185,26 @@ fn a_sign_in_that_was_left_gives_nothing_out_and_the_next_one_does() {
     let sign_out = client.lock().unwrap().sign_out();
     let sign_in =
         json!({"action":"login","server":server.url,"username":"Ada","password":"a secret"});
-    let first = begins(&client, sign_in.clone());
+    let places = client.lock().unwrap().places();
+    let numbered = |mut request: Value| {
+        let reply = places.ahead(request.to_string().as_bytes()).unwrap();
+        request["ask"] = reply["ask"].clone();
+        request
+    };
+    let first = if goes_ahead {
+        numbered(sign_in.clone())
+    } else {
+        sign_in.clone()
+    };
+    let first = begins(&client, first);
     server.asked.recv_timeout(SERVER_WAIT).unwrap();
-    let after = sign_out.now();
+    let next = if goes_ahead {
+        numbered(sign_in)
+    } else {
+        let mut next = sign_in;
+        next["after"] = sign_out.now().into();
+        next
+    };
     server.go.send(()).unwrap();
     first.join().unwrap();
     let client = &mut client.lock().unwrap();
@@ -175,8 +218,6 @@ fn a_sign_in_that_was_left_gives_nothing_out_and_the_next_one_does() {
         reply["stream"].is_null() || !opens(&reply["stream"]),
         "{reply}"
     );
-    let mut next = sign_in;
-    next["after"] = after.into();
     request(client, next);
     let reply = play(client);
     assert!(opens(&reply["stream"]), "{reply}");
@@ -246,4 +287,189 @@ fn a_request_for_another_account_ends_the_last_one_before_its_turn() {
         assert!(places.term(Some(next), None).is_over());
         request(&mut client, json!({"action":"logout","ask":last}));
     }
+}
+
+/// A row of Up Next that the decoder asks for after the sign-out opens nothing, and is still the row whose
+/// place is to be saved.
+#[test]
+fn a_row_that_does_not_open_after_the_sign_out_keeps_what_its_place_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = sources["MediaSources"].clone();
+    let listed = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+    replies.extend(film());
+    replies.extend([(200, listed, ""), (204, vec![], "")]);
+    let (url, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let pin = direct::resume_pin(play["stream"].as_str().unwrap()).unwrap();
+    let film = crate::queue_resume::JellyfinRef {
+        profile: pin.0,
+        item: pin.1,
+        edition: pin.2,
+    };
+    let rows = client
+        .authorize_resume_pins(std::slice::from_ref(&film))
+        .unwrap();
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out");
+    };
+    let server = Arc::clone(server);
+    assert!(direct::saved::can_follow(&server, &rows[0]));
+    client.sign_out().now();
+    // Nor does what Play has given out and nobody has opened yet.
+    assert!(!opens(&play["stream"]));
+    assert!(DirectStream::open(&rows[0]).is_none());
+    assert!(direct::resume_pin(&rows[0]).is_none());
+    assert!(direct::saved::can_follow(&server, &rows[0]));
+    request(&mut client, json!({"action":"logout"}));
+    assert!(!direct::saved::can_follow(&server, &rows[0]));
+    assert_eq!(logouts(&calls.join().unwrap()), 1);
+}
+
+/// A phone browses with the same client. It is told of the sign-out, and does not end the account for the
+/// `logout` that is still to come.
+#[test]
+fn a_phone_sees_nothing_after_the_sign_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve(vec![(200, account(1)), (204, vec![])]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    assert!(client.remote_libraries().is_ok());
+    client.sign_out().now();
+    assert!(client.remote_libraries().is_err());
+    request(&mut client, json!({"action":"logout"}));
+    assert_eq!(logouts(&calls.join().unwrap()), 1);
+}
+
+/// The Mac leaves the account when a private session begins and when it ends, and takes the saved sign-in
+/// up again. The rows of Up Next open then, and a phone sees the library, also after two in a row and
+/// after a server that was away at the first try.
+#[test]
+fn a_saved_sign_in_that_is_taken_up_again_is_a_new_one() {
+    for goes_ahead in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = movie();
+        let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+        row["MediaSources"] = sources["MediaSources"].clone();
+        let listed = (
+            200,
+            serde_json::to_vec(&json!({"Items":[row]})).unwrap(),
+            "",
+        );
+        let public = json!({"Id":Uuid::from_u128(801)}).to_string().into_bytes();
+        let me = json!({"Id":Uuid::from_u128(1),"Name":"Viewer"})
+            .to_string()
+            .into_bytes();
+        let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+        replies.extend(film());
+        replies.push(listed.clone());
+        // How often the viewer leaves, and whether the server is away at the first try.
+        let turns = [(1, false), (2, false), (1, true)];
+        for (_, away) in turns {
+            if away {
+                replies.push((503, vec![], ""));
+            }
+            replies.extend([
+                (200, public.clone(), ""),
+                (200, me.clone(), ""),
+                listed.clone(),
+            ]);
+        }
+        replies.extend(film());
+        replies.push((204, vec![], ""));
+        let (url, calls) = serve_with_headers(replies);
+        let mut client = Jellyfin::default();
+        let (places, sign_out) = (client.places(), client.sign_out());
+        let mut last = 0;
+        let mut asks = |mut request: Value| {
+            if goes_ahead {
+                if let Some(reply) = places.ahead(request.to_string().as_bytes()) {
+                    request["ask"] = reply["ask"].clone();
+                }
+            } else if request["action"] == "disconnect" {
+                last = sign_out.now();
+            } else {
+                request["after"] = last.into();
+            }
+            request
+        };
+        login(&mut client, &url);
+        request(&mut client, scope(&dir, false));
+        request(&mut client, json!({"action":"history"}));
+        let play = request(&mut client, json!({"action":"play","id":ID}));
+        let pin = direct::resume_pin(play["stream"].as_str().unwrap()).unwrap();
+        let film = [crate::queue_resume::JellyfinRef {
+            profile: pin.0,
+            item: pin.1,
+            edition: pin.2,
+        }];
+        let saved = request(&mut client, json!({"action":"credential"}));
+        let restore =
+            json!({"action":"restore","server":saved["server"],"credential":saved["credential"]});
+        let mut rows = client.authorize_resume_pins(&film).unwrap();
+        for (leaves, away) in turns {
+            let said = format!("ahead: {goes_ahead}, {leaves} {away}");
+            assert!(direct::resume_pin(&rows[0]).is_some(), "{said}");
+            for _ in 0..leaves {
+                let disconnect = asks(json!({"action":"disconnect"}));
+                assert!(direct::resume_pin(&rows[0]).is_none(), "{said}");
+                assert_eq!(request(&mut client, disconnect), json!({}), "{said}");
+            }
+            if away {
+                let reply = request(&mut client, asks(restore.clone()));
+                assert!(reply["error"].is_string(), "{said}");
+            }
+            let reply = request(&mut client, asks(restore.clone()));
+            assert_eq!(reply["user"], "Viewer", "{said}: {reply}");
+            request(&mut client, scope(&dir, false));
+            assert!(client.remote_libraries().is_ok(), "{said}");
+            rows = client.authorize_resume_pins(&film).unwrap();
+        }
+        assert!(DirectStream::open(&rows[0]).is_some());
+        request(&mut client, json!({"action":"logout"}));
+        assert_eq!(logouts(&calls.join().unwrap()), 1);
+    }
+}
+
+/// The same for a film that was opened a second time from the address that Play had given it.
+#[test]
+fn a_film_that_was_opened_again_keeps_what_its_place_needs() {
+    let _only = crate::jellyfin::tests::again::only_player();
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = sources["MediaSources"].clone();
+    let listed = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+    replies.extend(film());
+    replies.push((200, listed, ""));
+    replies.extend(film());
+    replies.push((204, vec![], ""));
+    let (url, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let stream = play["stream"].as_str().unwrap();
+    drop(DirectStream::open(stream).unwrap());
+    drop(DirectStream::open(stream).unwrap());
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out");
+    };
+    let server = Arc::clone(server);
+    assert!(direct::again::can_follow(&server, stream));
+    client.sign_out().now();
+    assert!(DirectStream::open(stream).is_none());
+    assert!(direct::again::can_follow(&server, stream));
+    request(&mut client, json!({"action":"logout"}));
+    assert!(!direct::again::can_follow(&server, stream));
+    assert_eq!(logouts(&calls.join().unwrap()), 1);
 }

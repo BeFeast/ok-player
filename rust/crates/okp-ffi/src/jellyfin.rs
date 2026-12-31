@@ -51,7 +51,7 @@ pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin)
 }
 
 /// The viewer leaves the account: what it has given out opens nothing from now on, whatever the client
-/// waits for. The request that leaves it, `logout`, `connect` or `login`, follows as usual. Add the number
+/// waits for. The request that leaves it, `logout`, `disconnect`, `connect` or `login`, follows. Add the number
 /// that this returns as `after` to every `connect`, `login` and `restore` that is made later. Not for a
 /// shell that uses `okp_jellyfin_ahead`: that does all of this. This does not wait for a request.
 ///
