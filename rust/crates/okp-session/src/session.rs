@@ -3603,6 +3603,7 @@ impl State {
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
         let direction = &mut self.text_direction;
+        let mut second_back = None;
         self.history.refresh(
             Report {
                 loaded,
@@ -3615,6 +3616,7 @@ impl State {
             &mut self.queue,
             now,
             &mut |chosen| {
+                second_back = chosen.secondary_subtitle;
                 if (chosen.subtitle, chosen.secondary_subtitle) == (None, None)
                     || !engine.offers_subtitle_text_direction()
                 {
@@ -3635,6 +3637,9 @@ impl State {
                 });
             },
         );
+        if let Some(id) = second_back {
+            self.tracks.set_asked_secondary(id);
+        }
         if loaded {
             self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);

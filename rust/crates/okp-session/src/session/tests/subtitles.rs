@@ -902,7 +902,7 @@ fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {
         &handle,
         "/media/test.mkv",
         vec![
-            mpv_sub(1, "en", "subrip", true, None, false),
+            mpv_sub(1, "en", "subrip", false, None, true),
             mpv_sub(9, "he", "subrip", false, None, false),
         ],
     );

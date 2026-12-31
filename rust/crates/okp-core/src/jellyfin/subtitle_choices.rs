@@ -273,8 +273,12 @@ impl Change {
         if let Some(delays) = entry["delays"].as_object_mut() {
             for (name, (moved, _)) in &self.delays {
                 match moved.now {
-                    // It is there for the sake of the one that was moved.
-                    Some(_) if !moved.is_own && delays.contains_key(name) => None,
+                    // It only comes to stand beside the one that was moved.
+                    Some(_)
+                        if !moved.is_own && moved.before.is_none() && delays.contains_key(name) =>
+                    {
+                        None
+                    }
                     Some(delay) => delays.insert(name.clone(), delay.into()),
                     None => delays.remove(name),
                 };
