@@ -40,9 +40,23 @@ impl Album {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", tag = "op", deny_unknown_fields)]
 enum Request {
-    Park { album: Album },
-    Read { profile: String },
+    Park {
+        album: Album,
+    },
+    Read {
+        profile: String,
+    },
+    Resolve {
+        profile: String,
+        available: Vec<bool>,
+    },
     Forget,
+}
+
+#[derive(Serialize)]
+struct RestoredQueue {
+    slots: Vec<usize>,
+    index: Option<usize>,
 }
 
 #[derive(Default)]
@@ -102,10 +116,67 @@ impl AlbumHandoff {
                 let album = self.held.as_ref().filter(|it| it.profile == profile)?;
                 serde_json::to_string(album).ok()
             }
+            Request::Resolve { profile, available } => {
+                // Keep the original handoff intact until the fresh stream grant arrives.
+                let album = self.held.as_ref().filter(|it| it.profile == profile)?;
+                if available.len() != album.songs.len() {
+                    return None;
+                }
+                let slots: Vec<_> = available
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(slot, present)| present.then_some(slot))
+                    .collect();
+                let index = slots.iter().position(|&slot| slot == album.index);
+                serde_json::to_string(&RestoredQueue { slots, index }).ok()
+            }
             Request::Forget => {
                 self.clear(directory);
                 Some("true".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn resolve(available: [bool; 3]) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handoff = AlbumHandoff::default();
+        let profile = "a".repeat(64);
+        let album = json!({
+            "profile": profile, "path": ["1".repeat(32)],
+            "songs": ["4".repeat(32), "5".repeat(32), "3".repeat(32)],
+            "index": 1, "position": 17.25, "parked": false, "canReturn": true
+        });
+        let mut exchange = |request: Value| {
+            let reply = handoff
+                .exchange(dir.path(), false, true, request.to_string().as_bytes())
+                .unwrap();
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        assert_eq!(exchange(json!({"op":"park", "album":album})), json!(true));
+        let result = exchange(json!({"op":"resolve", "profile":profile, "available":available}));
+        assert_eq!(exchange(json!({"op":"read", "profile":profile})), album);
+        result
+    }
+
+    #[test]
+    fn missing_predecessor_shifts_selection_in_saved_order() {
+        assert_eq!(
+            resolve([false, true, true]),
+            json!({"slots":[1,2], "index":0})
+        );
+    }
+
+    #[test]
+    fn missing_selection_does_not_select_its_successor() {
+        assert_eq!(
+            resolve([true, false, true]),
+            json!({"slots":[0,2], "index":null})
+        );
     }
 }

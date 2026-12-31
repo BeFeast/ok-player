@@ -278,11 +278,11 @@ final class JellyfinMusicSession {
 
     var recoveryTurn: Int { request }
 
-    func restore(_ album: AlbumReturn, root grid: JellyfinDirectory, page: JellyfinDirectory,
+    func restore(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory, page: JellyfinDirectory,
                  library: JellyfinLibrary, turn: Int) {
         guard let decoder = decoder as? MusicResuming, request == turn, playing == nil, !loading,
-              page.entries.indices.contains(album.index) else { return }
-        let song = page.entries[album.index]
+              page.entries.indices.contains(index) else { return }
+        let song = page.entries[index]
         library.requestSong(root: grid, album: page.node, track: song) { [weak self, weak library] reply in
             guard let self, let stream = reply.stream else { return }
             guard let library, request == turn, playing == nil, !loading,
@@ -294,7 +294,7 @@ final class JellyfinMusicSession {
             playing = page
             canReturn = album.canReturn
             level = volume()
-            decoder.openPaused(stream, index: album.index, count: page.entries.count,
+            decoder.openPaused(stream, index: index, count: page.entries.count,
                                position: album.position, volume: level)
             if album.parked { parkedTrack = song } else { track = song }
             library.forgetAlbum()

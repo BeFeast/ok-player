@@ -1537,6 +1537,11 @@ final class JellyfinLibrary {
         readAlbum(album, path: [JellyfinDirectory(root)], turn: musicSession.recoveryTurn)
     }
 
+    private struct RestoredQueue: Decodable {
+        let slots: [Int]
+        let index: Int?
+    }
+
     private func readAlbum(_ album: AlbumReturn, path: [JellyfinDirectory], turn: Int) {
         guard let root = path.first, let page = path.last, let offset = page.nextOffset else { return }
         var request: [String: Any] = ["action": "children", "root": root.node.id,
@@ -1557,13 +1562,21 @@ final class JellyfinLibrary {
                 readAlbum(album, path: path, turn: turn)
             } else if path.count == album.path.count {
                 let tracks = Dictionary(uniqueKeysWithValues: page.entries.filter(\.playableTrack).map { ($0.id, $0) })
-                let ordered = album.songs.compactMap { tracks[$0] }
-                guard ordered.count == album.songs.count, pendingAlbum() == album else { return }
+                let saved = album.songs.map { tracks[$0] }
+                guard pendingAlbum() == album,
+                      let data = albumRequest(["op": "resolve", "profile": album.profile,
+                                               "available": saved.map { $0 != nil }]),
+                      let restored = try? JSONDecoder().decode(RestoredQueue.self, from: data) else { return }
+                guard let index = restored.index else {
+                    forgetAlbum()
+                    problem = "The saved song is no longer available in this album."
+                    return
+                }
                 let queue = JellyfinDirectory(page.node)
-                queue.entries = ordered
+                queue.entries = restored.slots.compactMap { saved[$0] }
                 queue.nextOffset = nil
                 trackLists[ObjectIdentifier(page.node)] = path
-                musicSession.restore(album, root: root, page: queue, library: self, turn: turn)
+                musicSession.restore(album, index: index, root: root, page: queue, library: self, turn: turn)
             }
         }
     }
