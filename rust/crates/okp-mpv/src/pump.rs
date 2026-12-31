@@ -2874,6 +2874,43 @@ mod tests {
     }
 
     #[test]
+    fn a_web_seek_after_a_connection_loss_keeps_the_decoded_landing_for_retry() {
+        let mut snapshot = Snapshot {
+            location: Some("http://127.0.0.1/film".to_owned()),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let sample = |snapshot: &mut Snapshot, seconds, read, restarted, millis| {
+            snapshot.follow_clock(
+                PlaybackState {
+                    time_pos: Some(seconds),
+                    duration: Some(900.0),
+                    ..PlaybackState::default()
+                },
+                Some([Some(read), Some(100_000_000)]),
+                Some("no"),
+                true,
+                restarted,
+                start + Duration::from_millis(millis),
+            );
+        };
+        sample(&mut snapshot, 30.0, 3_000_000, false, 0);
+        snapshot.loses_connection();
+        assert!(snapshot.web.lost);
+        assert_eq!(snapshot.place, Some(30.0));
+
+        snapshot.seeks(&["seek", "120", "absolute+exact"], true, start);
+        assert!(snapshot.web.landing.seeks(snapshot.place));
+        sample(&mut snapshot, 120.0, 12_000_000, true, 50);
+
+        // The decoded picture is the last one. The clock never advances after the seek.
+        snapshot.ends_web(true, Some(900.0));
+        assert_eq!(snapshot.web_end, WebEnd::Lost);
+        assert_eq!(snapshot.place, Some(120.0));
+    }
+
+    #[test]
     fn a_failed_web_seek_keeps_the_previous_confirmed_landing_for_history() {
         let mut snapshot = Snapshot {
             location: Some("http://127.0.0.1/film".to_owned()),
