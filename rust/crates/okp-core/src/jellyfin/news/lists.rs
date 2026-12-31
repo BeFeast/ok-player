@@ -89,6 +89,9 @@ struct State {
     /// Whether with details and with the newest films, and what was listed of both.
     recent: Option<((bool, bool), HashSet<Uuid>)>,
     home: Option<Tape>,
+    /// Whether with details, and what is begun on the server.
+    begun: Option<(bool, HashSet<Uuid>)>,
+    begun_anew: Option<Tape>,
     gone: HashSet<Uuid>,
     /// Other folders are hidden than the shell knows of.
     hides_others: bool,
@@ -113,6 +116,8 @@ pub(in crate::jellyfin) struct Lists(Option<Arc<Mutex<State>>>);
 #[derive(Default)]
 pub(in crate::jellyfin) struct Ready {
     pub(in crate::jellyfin) home: Option<((bool, bool), Tape)>,
+    /// What is begun, after one of these titles got another number.
+    pub(in crate::jellyfin) begun: Option<(bool, Tape)>,
     pub(in crate::jellyfin) gone: HashSet<Uuid>,
     /// All that is shown is to be looked at again.
     pub(in crate::jellyfin) hides_others: bool,
@@ -150,6 +155,13 @@ impl Lists {
         }
     }
 
+    pub(in crate::jellyfin) fn read_begun(&self, browse: bool, page: &Value) {
+        if let Some(mut state) = self.state() {
+            let rows = page["items"].as_array().into_iter().flatten();
+            state.begun = Some((browse, rows.filter_map(|row| id(row, "id")).collect()));
+        }
+    }
+
     /// One page of all films. `rows` are those of the server.
     pub(in crate::jellyfin) fn read_movies(&self, browse: bool, page: &Value, rows: &[Uuid]) {
         if let Some(mut state) = self.state() {
@@ -181,11 +193,14 @@ impl Lists {
             return;
         };
         let reading = state.reading();
+        let known = state.folders.contains_key(&key);
         let folder = state.folders.entry(key).or_default();
         if offset == 0 {
             *folder = Folder::default();
             folder.sort = sort;
         }
+        // The shell has rows before these that nobody here knows of.
+        folder.unsure |= offset > 0 && !known;
         folder.unsure |= reply["missing"].is_string();
         folder.mark = number;
         folder
@@ -211,6 +226,8 @@ impl Lists {
         let Some(mut state) = self.state() else {
             return Ready::default();
         };
+        let browse = state.begun.as_ref().is_some_and(|(browse, _)| *browse);
+        let begun = state.begun_anew.take().map(|tape| (browse, tape));
         let how = state.recent.as_ref().map(|(how, _)| *how);
         let how = how.unwrap_or_default();
         let movies = state.movies.as_mut();
@@ -228,6 +245,7 @@ impl Lists {
         }
         Ready {
             home: state.home.take().map(|tape| (how, tape)),
+            begun,
             gone: std::mem::take(&mut state.gone),
             hides_others: std::mem::take(&mut state.hides_others),
             movies,
@@ -324,17 +342,35 @@ impl Lists {
                 server::record(|| recent(server, &visibility, browse, films, &Viewing::default()));
             let newest = page?;
             let rows = newest.ids();
-            if let Some(Err(error)) = newest.films {
-                return Err(error);
-            }
+            let (_, _) = (newest.titles?, newest.films.transpose()?);
             let mut state = lock(state);
             state.recent = Some(((browse, films), rows));
             state.home = Some(tape);
             told = true;
         }
+        // A film whose file is replaced goes and comes back under another number, with its place.
+        let begun = {
+            let state = lock(state);
+            let begun = state.begun.as_ref();
+            begun.and_then(|(browse, rows)| {
+                let lost = rows.iter().any(|row| change.removed.contains(row));
+                lost.then_some(*browse)
+            })
+        };
+        if let Some(browse) = begun {
+            let nobody = Viewing::default();
+            let (page, tape) = server::record(|| {
+                super::super::catalogue(server, &visibility, None, true, None, browse, &nobody)
+            });
+            let (page, _) = page?;
+            self.read_begun(browse, &page);
+            lock(state).begun_anew = Some(tape);
+            told = true;
+        }
         if !change.removed.is_empty() {
             let mut state = lock(state);
-            state.gone.extend(&change.removed);
+            let gone = change.removed.difference(&change.added);
+            state.gone.extend(gone);
             told |= state.recent.is_some();
         }
 

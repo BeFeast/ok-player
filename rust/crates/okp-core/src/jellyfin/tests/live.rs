@@ -32,6 +32,8 @@ struct World {
     slow_folders: AtomicBool,
     /// It does not list films alone.
     no_films: AtomicBool,
+    /// It does not list films and episodes together.
+    no_titles: AtomicBool,
     /// This film was begun, unless it is 0.
     resumes: AtomicU64,
     stop: AtomicBool,
@@ -113,6 +115,10 @@ impl World {
                 return None;
             }
             films.retain(|film| film["Type"] == "Movie");
+        } else if query("sortBy").as_deref() == Some("DateCreated")
+            && self.no_titles.load(Ordering::SeqCst)
+        {
+            return None;
         }
         if query("sortBy").as_deref() == Some("DateCreated") {
             films.reverse();
@@ -864,4 +870,92 @@ fn a_library_that_changes_among_the_rows_of_a_view_stays_open() {
     grown(&client, 0);
     shell.news(&mut client);
     Shell::open(&mut client, 1); // which was refused after that
+}
+
+#[test]
+fn titles_that_do_not_come_leave_the_newest_films_on_home() {
+    let fake = Fake::new(&[(1, "Zoe"), (2, "Anna")]);
+    let mut client = fake.client();
+    fake.world.no_titles.store(true, Ordering::SeqCst);
+    let recent = json!({"action":"recent","browse":true,"films":true});
+    let reply = good(&mut client, recent);
+    assert_eq!(titles(&reply["home"]["films"]), ["Anna", "Zoe"]);
+    assert_eq!(reply["filmsMissing"], true, "it is asked again later");
+}
+
+/// Its file is replaced by a better one: the server gives it another number and keeps its place.
+#[test]
+fn a_begun_film_with_another_file_goes_on_from_home() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    let home = good(&mut client, json!({"action":"recent","browse":true}))["home"].clone();
+    assert_eq!(home["continuing"][0]["id"], hex(2));
+    fake.remove(2);
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .push(film(9, DISK, "Berta"));
+    fake.world.resumes.store(9, Ordering::SeqCst);
+    let message = json!({"MessageType":"LibraryChanged","Data":{"ItemsRemoved":[hex(2)],
+        "ItemsAdded":[hex(9)],"CollectionFolders":[hex(LIBRARY)]}});
+    let peer = Message::text(message.to_string());
+    fake.world
+        .peers
+        .lock()
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .send(peer)
+        .unwrap();
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(home["continuing"][0]["id"], hex(9), "{home}");
+    assert_eq!(home["continuing"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_page_after_a_folder_was_forgotten_gives_no_row_twice() {
+    let films: Vec<_> = (0..90)
+        .map(|n| (0x100 + n, format!("Film {n:02}")))
+        .collect();
+    let fake = fake_with(&films);
+    let mut client = fake.client();
+    let mut shell = Shell::open(&mut client, 2);
+    // The order is another one, so the shell is to read it again, and that fails.
+    fake.world.films.lock().unwrap()[3]["Name"] = "Film 70 b".into();
+    fake.say("ItemsAdded", &[0x999]);
+    grown(&client, 0);
+    let (_, patched) = shell.news(&mut client);
+    assert!(!patched);
+    shell.more(&mut client);
+    let before = client.news().number();
+    fake.add(0x500, "Film 00 b", DISK);
+    fake.say("ItemsAdded", &[0x500]);
+    grown(&client, before);
+    let (reply, patched) = shell.news(&mut client);
+    assert!(!patched, "{reply}");
+}
+
+#[test]
+fn no_connection_while_the_viewer_is_private_and_what_was_missed_comes_afterwards() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    client.news().rest(true);
+    until("the end of the connection", || {
+        let mut peers = fake.world.peers.lock().unwrap();
+        peers.last_mut().unwrap().read().is_err()
+    });
+    fake.add(2, "Berta", DISK);
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(fake.world.peers.lock().unwrap().len(), 1, "it came back");
+    assert_eq!(client.news().number(), 0);
+    client.news().rest(false);
+    fake.connected(2);
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(titles(&home["recent"]), ["Berta", "Anna"]);
 }

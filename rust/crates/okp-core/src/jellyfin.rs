@@ -1000,6 +1000,30 @@ impl Jellyfin {
                             self.remote.catalogue.withdraw_title(&id);
                         }
                         let mut fits = true;
+                        if let Some((browse, tape)) = ready.begun {
+                            let begun = server::replay(tape, || {
+                                catalogue(
+                                    server,
+                                    visibility,
+                                    None,
+                                    true,
+                                    None,
+                                    browse,
+                                    &self.viewing,
+                                )
+                            });
+                            match begun {
+                                Ok((page, identities)) => {
+                                    self.catalogue.update_with_identities(
+                                        Shelf::Resume,
+                                        page,
+                                        identities,
+                                        &self.viewing,
+                                    )?;
+                                }
+                                Err(_) => fits = false,
+                            }
+                        }
                         if let Some(((browse, films), tape)) = ready.home {
                             let newest = server::replay(tape, || {
                                 recent(server, visibility, browse, films, &self.viewing)
@@ -1526,6 +1550,7 @@ impl Jellyfin {
                     Action::Resume { browse } => {
                         let (page, identities) =
                             catalogue(server, visibility, None, true, None, browse, &self.viewing)?;
+                        self.libraries.lists.read_begun(browse, &page);
                         (Shelf::Resume, browse, page, identities)
                     }
                     Action::Recent { browse, films } => {
@@ -2221,15 +2246,14 @@ type Listed = (
 
 /// What was added last.
 struct Newest {
-    titles: Listed,
+    titles: Result<Listed, Failure>,
     films: Option<Result<Listed, Failure>>,
 }
 
 impl Newest {
     /// The titles and the films. A film can be on its shelf alone.
     fn ids(&self) -> std::collections::HashSet<Uuid> {
-        let films = self.films.iter().flatten();
-        let pages = std::iter::once(&self.titles).chain(films);
+        let pages = self.titles.iter().chain(self.films.iter().flatten());
         pages
             .flat_map(|(page, _)| page["items"].as_array().into_iter().flatten())
             .filter_map(|row| Uuid::parse_str(row["id"].as_str()?).ok())
@@ -2243,7 +2267,16 @@ impl Newest {
         catalogue: &mut Catalogue,
         viewing: &viewing::Viewing,
     ) -> Result<Listed, Failure> {
-        let (mut page, identities) = self.titles;
+        let (mut page, identities) = match self.titles {
+            Ok(titles) => titles,
+            // The films came all the same. The titles that were listed before stay.
+            Err(_) if matches!(self.films, Some(Ok(_))) => {
+                let (mut page, identities) = catalogue.as_read(Shelf::Recent);
+                page["filmsMissing"] = true.into();
+                (page, identities)
+            }
+            Err(error) => return Err(error),
+        };
         match self.films {
             None => {}
             Some(Ok((films, who))) => {
@@ -2264,7 +2297,10 @@ fn recent(
     films: bool,
     viewing: &viewing::Viewing,
 ) -> Result<Newest, Failure> {
-    let titles = catalogue(server, visibility, None, false, None, browse, viewing)?;
+    let titles = match catalogue(server, visibility, None, false, None, browse, viewing) {
+        Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+        titles => titles,
+    };
     let films = films.then(|| {
         catalogue_of(
             "Movie",

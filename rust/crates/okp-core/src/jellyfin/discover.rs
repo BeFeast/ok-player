@@ -845,6 +845,15 @@ impl Catalogue {
         map
     }
 
+    /// A shelf as it was read.
+    pub(super) fn as_read(&self, shelf: Shelf) -> (Value, HashMap<String, MovieIdentity>) {
+        let identities = self.pages.get(&shelf).map(|page| page.identities.clone());
+        (
+            json!({"items":self.rows(shelf)}),
+            identities.unwrap_or_default(),
+        )
+    }
+
     fn rows(&self, shelf: Shelf) -> &[Value] {
         self.pages.get(&shelf).map_or(&[], |page| &page.rows)
     }

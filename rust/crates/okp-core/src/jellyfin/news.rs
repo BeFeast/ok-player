@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
@@ -52,6 +52,8 @@ struct Shared {
     number: AtomicU64,
     watchers: Mutex<Vec<Watcher>>,
     line: Mutex<Weak<Line>>,
+    /// Changed together with the line only.
+    rests: AtomicBool,
 }
 
 /// How a shell learns that there is something new. It stays valid for as long as the client, whoever
@@ -76,6 +78,19 @@ impl News {
     pub fn network_changed(&self) {
         if let Some(line) = lock(&self.0.line).upgrade() {
             line.begin_again();
+        }
+    }
+
+    /// No connection while the viewer is private. Afterwards what was missed is compared. It says
+    /// nothing to the server and ends nothing else, so what plays goes on.
+    pub fn rest(&self, rests: bool) {
+        let line = lock(&self.0.line);
+        self.0.rests.store(rests, Ordering::Release);
+        if let Some(line) = line.upgrade() {
+            line.cut(|position| {
+                position.rests = rests;
+                position.again |= !rests;
+            });
         }
     }
 
@@ -155,6 +170,7 @@ impl Change {
 struct Position {
     over: bool,
     again: bool,
+    rests: bool,
     stream: Option<TcpStream>,
 }
 
@@ -191,12 +207,24 @@ impl Line {
     /// From now on whoever ends the line ends this stream. Not when it is over already.
     fn holds(&self, stream: &TcpStream) -> bool {
         let mut position = lock(&self.position);
-        if position.over {
+        if position.over || position.rests {
             return false;
         }
         position.again = false; // this is the new attempt
         position.stream = stream.try_clone().ok();
         position.stream.is_some()
+    }
+
+    /// Wait until there may be a connection. True when that took any time.
+    fn awake(&self) -> bool {
+        let position = lock(&self.position);
+        let rested = position.rests;
+        drop(
+            self.moved
+                .wait_while(position, |now| now.rests && !now.over)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        rested
     }
 
     /// Whether the pause was cut short because the network is another one.
@@ -290,7 +318,9 @@ impl Listener {
         // server collects its changes for longer than it takes to connect. After that they can be
         // missed.
         let mut missed = self.missed;
-        while let Some(server) = self.server() {
+        loop {
+            missed |= self.line.awake();
+            let Some(server) = self.server() else { return };
             let begun = Instant::now();
             match open(&server, &self.line) {
                 Ok(socket) => {
@@ -450,7 +480,11 @@ impl News {
     ) -> Option<Connection> {
         let line = Arc::new(Line::default());
         server.term.ends_with(&line);
-        *lock(&self.0.line) = Arc::downgrade(&line);
+        {
+            let mut current = lock(&self.0.line);
+            lock(&line.position).rests = self.0.rests.load(Ordering::Acquire);
+            *current = Arc::downgrade(&line);
+        }
         let listener = Listener {
             line: Arc::clone(&line),
             server: Arc::downgrade(server),
