@@ -288,6 +288,7 @@ struct Served {
 
 /// How the next start of a page resolves after its stream was given up.
 struct RetryHint {
+    parallel_guest_refusal: bool,
     page: String,
     /// Skip the resolved-stream cache.
     fresh: bool,
@@ -2054,6 +2055,9 @@ impl SessionUrlResolver {
             AccessMaterial {
                 po_token,
                 guest_visionos_replied,
+                parallel_guest_refusal: retry
+                    .as_ref()
+                    .is_some_and(|hint| hint.parallel_guest_refusal),
                 ..AccessMaterial::default()
             },
             SpawnExtras {
@@ -3111,12 +3115,47 @@ impl SessionUrlResolver {
         okp_core::open_trace::mark("stream refused by the host: resolving afresh");
         self.streams.remove(&served.original_url, &served.format);
         self.retry_hint = Some(RetryHint {
+            parallel_guest_refusal: false,
             page: resolved_stream_cache::page_key(&served.original_url),
             fresh: true,
             start: AccessStep::after_engine_refusal(served.produced_by),
             account_epoch: served.account_epoch,
             refusal_retry: true,
             allow_ephemeral: served.account_epoch.is_none(),
+        });
+        true
+    }
+
+    pub(crate) fn can_retry_guest_403_in_parallel(&self, url: &str) -> bool {
+        std::env::var_os("OKP_1871_VARIANT").is_some_and(|value| value == "B")
+            && !self.private
+            && !self.account_connected
+            && self.external_cookies.is_none()
+            && !self.has_session_po_token()
+            && self
+                .serves(url)
+                .is_some_and(|served| served.guest && !served.refusal_retry)
+            && youtube_access::is_managed_vod_target(url, &self.select_format_for(url))
+            && self
+                .discover()
+                .is_some_and(|executable| self.managed_directory_extractor(&executable))
+            && self.managed_js_runtime().is_some()
+    }
+
+    fn retry_guest_403_in_parallel(&mut self, url: &str) -> bool {
+        if !self.can_retry_guest_403_in_parallel(url) {
+            return false;
+        }
+        self.forget_refused_stream(url);
+        self.cancel_active();
+        self.retry_hint = Some(RetryHint {
+            parallel_guest_refusal: true,
+            page: resolved_stream_cache::page_key(url),
+            fresh: true,
+            start: AccessStep::Default,
+            account_epoch: None,
+            refusal_retry: true,
+            allow_ephemeral: false,
         });
         true
     }
@@ -3143,6 +3182,7 @@ impl SessionUrlResolver {
         self.forget_refused_stream(url);
         self.served = None;
         self.retry_hint = Some(RetryHint {
+            parallel_guest_refusal: false,
             page: resolved_stream_cache::page_key(url),
             fresh: true,
             start: AccessStep::Default,
@@ -3199,6 +3239,7 @@ impl SessionUrlResolver {
             self.streams.remove(&served.original_url, &served.format);
         }
         self.retry_hint = Some(RetryHint {
+            parallel_guest_refusal: false,
             page: resolved_stream_cache::page_key(&served.original_url),
             fresh: !served.guest,
             start: AccessStep::Default,

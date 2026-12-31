@@ -20,12 +20,15 @@ impl SessionUrlResolver {
         &mut self,
         url: &str,
         interrupted: bool,
-        refused: bool,
+        refusal: Option<u16>,
     ) -> StreamRecovery {
+        if refusal == Some(403) && self.retry_guest_403_in_parallel(url) {
+            return StreamRecovery::Resolve;
+        }
         if self.fall_back_from_guest(url) {
             return StreamRecovery::Guest;
         }
-        let retry = if refused {
+        let retry = if refusal.is_some() {
             self.retry_after_engine_refusal(url)
         } else {
             self.retry_after_engine_failure(url) || (interrupted && self.retry_interrupted_vod(url))
@@ -227,12 +230,12 @@ impl ResolvedPlayback {
         }
     }
 
-    fn recover(&mut self, resolver: &mut SessionUrlResolver, refused: bool) -> bool {
+    fn recover(&mut self, resolver: &mut SessionUrlResolver, refusal: Option<u16>) -> bool {
         let active = &mut self.active;
         if active.used || !active.vod {
             return false;
         }
-        match resolver.recover_stream(&active.page, true, refused) {
+        match resolver.recover_stream(&active.page, true, refusal) {
             StreamRecovery::Guest => {}
             StreamRecovery::Resolve => resolver.start_when_ready(
                 active.page.clone(),
@@ -243,7 +246,7 @@ impl ResolvedPlayback {
         }
         active.used = true;
         active.recovering = true;
-        active.refused = refused;
+        active.refused = refusal.is_some();
         true
     }
 
@@ -261,7 +264,7 @@ impl ResolvedPlayback {
         {
             return VodEnd::Complete;
         }
-        if self.recover(resolver, false) {
+        if self.recover(resolver, None) {
             VodEnd::Recovering
         } else {
             VodEnd::Truncated
@@ -342,11 +345,12 @@ impl ResolvedPlayback {
         if !self.active.used
             && !resolver.is_resolving()
             && (held || !playback.paused)
-            && youtube_stream::handoff_refusal(&self.active.uris).is_some()
+            && let Some(code) = youtube_stream::handoff_refusal(&self.active.uris)
             && (held
+                || (code == 403 && resolver.can_retry_guest_403_in_parallel(&self.active.page))
                 || !resolver.waiting_for_guest_replacement()
                 || playback.cache_duration.is_none_or(|s| s <= 2.0))
-            && self.recover(resolver, true)
+            && self.recover(resolver, Some(code))
         {
             if held {
                 self.active.start = None;

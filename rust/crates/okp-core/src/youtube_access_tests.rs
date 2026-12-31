@@ -1141,6 +1141,41 @@ wall
     }
 
     #[test]
+    fn parallel_guest_refusal_waits_briefly_for_the_better_format() {
+        for (hd_delay, expected_height) in [("0.2", 1080), ("3", 360)] {
+            let fake = Fake::new();
+            fake.write_script(&format!(r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+    *player_client=tv_samsung,tv*)
+        # A sequential resolver cannot release this gate.
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ -f "$dir/recovery-started" ] && break
+            sleep 0.1
+        done
+        [ -f "$dir/recovery-started" ] || exit 1
+        height=360 ;;
+    *player_client=android_vr,web_embedded*)
+        touch "$dir/recovery-started"
+        sleep {hd_delay}
+        height=1080 ;;
+    *) exit 1 ;;
+esac
+printf '{{"title":"Guest retry","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":%s}}\n' "$height"
+"#));
+            let settings = AccessMaterial {
+                parallel_guest_refusal: true,
+                ..managed(&fake)
+            };
+            let outcome = open_managed(&fake, URL, &settings);
+            assert_eq!(outcome.result.unwrap().video_height, Some(expected_height));
+            assert_eq!(fake.calls().len(), 2);
+            assert!(!outcome.recovered_hd);
+        }
+    }
+
+    #[test]
     fn paired_clients_open_once_and_only_skip_a_confirmed_guest_refusal() {
         let fake = Fake::new();
         fake.enable("tv-works");

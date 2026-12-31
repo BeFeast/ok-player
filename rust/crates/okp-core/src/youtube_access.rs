@@ -1170,6 +1170,8 @@ pub struct AccessMaterial {
     pub prefer_direct_vod: bool,
     /// A recent managed HD load in this session needed the recovery clients.
     pub recovery_first: bool,
+    /// Opt-in experiment for a refused guest VOD handoff.
+    pub parallel_guest_refusal: bool,
     /// Shared flag set by [`crate::youtube_direct::GuestPlayer`] only when its
     /// direct guest request actually returned LOGIN_REQUIRED.
     pub guest_visionos_replied: Option<Arc<AtomicBool>>,
@@ -1760,6 +1762,139 @@ pub fn resolve_with_recovery(
     material: &AccessMaterial,
     mut started: impl FnMut(AccessStep),
 ) -> RecoveryOutcome {
+    if material.parallel_guest_refusal
+        && material.prefer_direct_vod
+        && material.js_on_default
+        && !material.js_runtime.is_empty()
+        && !material.no_cache
+        && material.cookies.is_none()
+        && material.external_cookies.is_none()
+        && material.po_token.is_none()
+        && start == AccessStep::Default
+        && is_managed_vod_target(url, format)
+    {
+        started(AccessStep::Default);
+        started(AccessStep::AlternativeClients);
+        return race_guest_refusal(executable, url, format, timeout, control, material);
+    }
+    resolve_recovery_steps(
+        executable, url, format, timeout, control, start, material, started, None,
+    )
+}
+
+fn race_guest_refusal(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &ResolveControl,
+    material: &AccessMaterial,
+) -> RecoveryOutcome {
+    let budget = timeout.min(Duration::from_secs(4));
+    let deadline = Instant::now() + budget;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let controls = [
+        Arc::new(ResolveControl::new()),
+        Arc::new(ResolveControl::new()),
+    ];
+    for (recovery, child) in [false, true].into_iter().zip(&controls) {
+        let (executable, url, format) =
+            (executable.to_path_buf(), url.to_owned(), format.to_owned());
+        let (sender, child, mut material) = (sender.clone(), Arc::clone(child), material.clone());
+        material.standby = None;
+        std::thread::spawn(move || {
+            let outcome = resolve_recovery_steps(
+                &executable,
+                &url,
+                &format,
+                budget,
+                &child,
+                AccessStep::Default,
+                &material,
+                |_| {},
+                Some(recovery),
+            );
+            let _ = sender.send(outcome);
+        });
+    }
+    drop(sender);
+
+    let mut best: Option<RecoveryOutcome> = None;
+    let mut failure = None;
+    let mut remaining = controls.len();
+    let mut cutoff = deadline;
+    while remaining > 0 && !control.is_cancelled() {
+        let wait = cutoff.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(wait.min(Duration::from_millis(20))) {
+            Ok(candidate) => {
+                remaining -= 1;
+                match &candidate.result {
+                    Ok(stream) => {
+                        let height = stream.video_height;
+                        if best.is_none() {
+                            cutoff = cutoff.min(Instant::now() + Duration::from_millis(1500));
+                        }
+                        if best.as_ref().is_none_or(|best| {
+                            height
+                                > best
+                                    .result
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|stream| stream.video_height)
+                        }) {
+                            best = Some(candidate);
+                        }
+                        if height.is_some_and(|height| height >= 1080) {
+                            break;
+                        }
+                    }
+                    Err(_) => failure = Some(candidate),
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < cutoff => {}
+            Err(_) => break,
+        }
+    }
+    for child in controls {
+        child.cancel();
+    }
+
+    let tried = vec![AccessStep::Default, AccessStep::AlternativeClients];
+    if !control.is_cancelled()
+        && let Some(mut outcome) = best.or(failure)
+    {
+        if outcome.tried.last() == Some(&AccessStep::Default) {
+            outcome.tried = vec![AccessStep::AlternativeClients, AccessStep::Default];
+        } else {
+            outcome.tried = tried;
+        }
+        return outcome;
+    }
+    RecoveryOutcome {
+        result: Err(if control.is_cancelled() {
+            UrlResolveError::Cancelled
+        } else {
+            UrlResolveError::TimedOut
+        }),
+        tried,
+        rotated_cookies: Vec::new(),
+        recovered_hd: false,
+        probed_tracks: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_recovery_steps(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &Arc<ResolveControl>,
+    start: AccessStep,
+    material: &AccessMaterial,
+    mut started: impl FnMut(AccessStep),
+    single_pass: Option<bool>,
+) -> RecoveryOutcome {
     // After a timeout the fallback steps get half the previous budget, so a
     // chain of slow steps stays bounded instead of costing a full timeout
     // per step (#1345).
@@ -1995,6 +2130,24 @@ pub fn resolve_with_recovery(
         checked(plain_with_standby(&args, budget, allow_standby))
     };
     let run = |extra: &[String], budget: Duration| run_with_standby(extra, budget, false);
+    if let Some(recovery) = single_pass {
+        let (result, probed_tracks) = match run(&paired_first_clients_args(recovery), step_timeout)
+        {
+            Ok((stream, tracks)) => (Ok(stream), tracks),
+            Err(error) => (Err(error), None),
+        };
+        return RecoveryOutcome {
+            result,
+            tried: vec![if recovery {
+                AccessStep::AlternativeClients
+            } else {
+                AccessStep::Default
+            }],
+            rotated_cookies: Vec::new(),
+            recovered_hd: false,
+            probed_tracks,
+        };
+    }
     let withdrawn = || material.external_cookies.is_some() && control.viewer_cookies_withdrawn();
     let mut next = 0;
     while let Some(step) = AccessStep::ORDER.get(next).copied() {
