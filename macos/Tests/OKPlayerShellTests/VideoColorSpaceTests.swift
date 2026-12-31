@@ -16,7 +16,50 @@ final class VideoColorSpaceTests: XCTestCase {
         video.hasVideo = false
         XCTAssertTrue(video.videoLayer.isHidden)
         video.hasVideo = true
+        XCTAssertTrue(video.videoLayer.isHidden, "nothing of the new video is drawn yet")
+        drain(video)
         XCTAssertFalse(video.videoLayer.isHidden)
+    }
+
+    /// Core Animation draws a layer that is hidden, so the frame of a closed film is wiped there.
+    func testAHiddenLayerIsWiped() throws {
+        _ = NSApplication.shared
+        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        defer { video.shutdown() }
+        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        video.hasVideo = true
+        drain(video)
+        let before = video.videoLayer.surface.contextUse.drawnInto.count
+        XCTAssertEqual(before, 0, "without a session there is nothing to draw")
+        video.hasVideo = false
+        drain(video)
+        XCTAssertTrue(video.videoLayer.isHidden)
+        XCTAssertEqual(video.videoLayer.surface.contextUse.drawnInto.count, 1)
+    }
+
+    /// A draw that was asked for by a film which is gone by now shows nothing.
+    func testALateDrawDoesNotShowTheLayerAgain() throws {
+        _ = NSApplication.shared
+        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        defer { video.shutdown() }
+        video.hasVideo = true
+        video.hasVideo = false
+        drain(video)
+        XCTAssertTrue(video.videoLayer.isHidden)
+        video.hasVideo = true
+        drain(video)
+        XCTAssertFalse(video.videoLayer.isHidden)
+        video.redraw()
+        video.hasVideo = true
+        XCTAssertFalse(video.videoLayer.isHidden, "a redraw, a seek or full screen hides nothing")
+    }
+
+    /// Wait for what the render queue has to do and for what it hands to the main queue.
+    private func drain(_ video: VideoView) {
+        video.videoLayer.renderQueue.sync {}
+        let done = expectation(description: "main queue")
+        DispatchQueue.main.async { done.fulfill() }
+        wait(for: [done], timeout: 5)
     }
 
     func testTheVideoLayerTagsItsFramesAsSRGBWhateverItsPixelFormat() throws {

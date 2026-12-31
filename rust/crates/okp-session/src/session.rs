@@ -11000,6 +11000,7 @@ impl State {
                             .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
             seeking: loaded && observation.seeking,
+            presented: loaded && self.presented_generation == Some(self.source_generation),
         }
     }
 }

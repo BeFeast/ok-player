@@ -5,6 +5,7 @@ final class VideoFrameVisibilityTests: XCTestCase {
     private func snapshot(_ status: Status) -> SessionSnapshot {
         var snapshot = SessionSnapshot()
         snapshot.status = status
+        snapshot.presented = true
         snapshot.source = MediaSource(kind: .local, location: "/Users/example/Movies/next.mkv")
         // The geometry of the source before: it lingers until the new one decodes.
         snapshot.video = VideoGeometry(width: 1920, height: 1080, displayAspect: 16.0 / 9.0)
@@ -13,6 +14,15 @@ final class VideoFrameVisibilityTests: XCTestCase {
 
     func testAnOpeningSourceDoesNotShowThePreviousSourcesFrame() {
         XCTAssertFalse(snapshot(.opening).presentsVideoFrame)
+    }
+
+    /// Loaded, its size is known, and libmpv has not shown a frame of it.
+    func testALoadedSourceWithoutAFrameDoesNotShowThePreviousSourcesFrame() {
+        for status in [Status.playing, .paused] {
+            var next = snapshot(status)
+            next.presented = false
+            XCTAssertFalse(next.presentsVideoFrame)
+        }
     }
 
     func testPlayingAndPausedSourcesShowTheirFrames() {

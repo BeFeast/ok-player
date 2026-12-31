@@ -444,7 +444,7 @@ final class SessionProtocolTests: XCTestCase {
             chapters: [Chapter(index: 0, time: 0, title: "Opening"), Chapter(index: 1, time: 300, title: nil)],
             endReason: nil, title: "film.mkv",
             video: VideoGeometry(width: 1920, height: 800, displayAspect: 2.4),
-            buffering: false, cacheAhead: 20, seeking: true)
+            buffering: false, cacheAhead: 20, seeking: true, presented: true)
         XCTAssertEqual(reply.result, .snapshot(snapshot: expected))
     }
 
@@ -482,6 +482,7 @@ final class SessionProtocolTests: XCTestCase {
         XCTAssertTrue(snapshot.buffering)
         XCTAssertEqual(snapshot.cacheAhead, 3.5)
         XCTAssertTrue(snapshot.seeking)
+        XCTAssertTrue(snapshot.presented)
         XCTAssertEqual(store.lastError, "property unavailable", "the latest error wins")
         XCTAssertTrue(store.shutDown)
     }

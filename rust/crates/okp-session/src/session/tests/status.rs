@@ -240,3 +240,62 @@ fn user_pause_hides_a_stalled_stream_until_resumed() {
     session.dispatch(&Command::Close {});
     assert_eq!(surface(&session), StatusSurface::Clear {});
 }
+
+/// #1922: a file that has loaded has a size, and the surface of a shell can still hold the picture of
+/// the film before. A late word about that film does not count for the next one.
+#[test]
+fn a_source_is_presented_from_its_own_first_frame_to_its_end() {
+    let (session, engine) = fake_session();
+    engine.report_loads.store(true, Ordering::SeqCst);
+    let restart = |load: i64| {
+        let first = MpvEvent::PlaybackRestart { path: None };
+        engine.publish_for_loads(|_| {}, vec![(first, Some(load))]);
+        publish_and_settle(&engine, |_| {});
+    };
+    let load = |load: i64| {
+        engine.publish_for_loads(
+            |observation| {
+                observation.video = Some(VideoDimensions {
+                    width: 1920,
+                    height: 1080,
+                });
+                observation.playback.duration = Some(60.0);
+            },
+            vec![(file_loaded(), Some(load))],
+        );
+        assert!(wait_for(|| {
+            let snapshot = session.snapshot();
+            snapshot.status == Status::Playing && snapshot.video.is_some()
+        }));
+    };
+    let _ = session.dispatch(&open("/media/red.mkv"));
+    load(1);
+    assert!(!session.snapshot().presented);
+    session.drain_events();
+    restart(1);
+    assert!(session.snapshot().presented);
+    let told = changes(&session.drain_events());
+    assert!(told.contains(&SnapshotChange::Presented { value: true }));
+
+    // A jump and a pause keep the picture.
+    publish_and_settle(&engine, |observation| {
+        observation.seeking = true;
+        observation.playback.paused = true;
+    });
+    assert!(session.snapshot().presented);
+    publish_and_settle(&engine, |observation| {
+        observation.seeking = false;
+        observation.playback.paused = false;
+    });
+
+    let _ = session.dispatch(&open("/media/blue.mkv"));
+    assert!(!session.snapshot().presented);
+    restart(1);
+    load(2);
+    assert!(!session.snapshot().presented, "that was the red film");
+    restart(2);
+    assert!(session.snapshot().presented);
+
+    let _ = session.dispatch(&Command::Close {});
+    assert!(!session.snapshot().presented);
+}

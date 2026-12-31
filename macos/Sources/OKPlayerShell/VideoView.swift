@@ -121,6 +121,11 @@ final class VideoLayer: CAOpenGLLayer {
 
     // Render-queue state.
     private var session: OpaquePointer?
+    /// No frame stays in the layer: libmpv draws as ever, and what it drew is wiped at once. So a hidden
+    /// layer never holds the last frame of a film that was closed.
+    private var concealed = true
+    /// This draw only wipes, and takes no frame from libmpv.
+    private var wiping = false
     private var drawing = false
     private var drewFrame = false
     private var renderFailed = false
@@ -223,8 +228,33 @@ final class VideoLayer: CAOpenGLLayer {
         if pacer.with({ $0.updateFinished(frameDue: due) }) { startLink?() }
     }
 
+    /// Wipe the frame that the layer holds, and keep it empty until `reveal`.
+    func conceal() {
+        renderQueue.async { [self] in
+            concealed = true
+            (drawing, wiping) = (true, true)
+            display()
+            CATransaction.flush()
+            (drawing, wiping) = (false, false)
+        }
+    }
+
+    /// Draw the frame that libmpv shows now. `drawn` runs on the main queue after that, also when there
+    /// was nothing to draw: the layer is empty then.
+    func reveal(_ drawn: @escaping () -> Void) {
+        renderQueue.async { [self] in
+            concealed = false
+            present()
+            DispatchQueue.main.async(execute: drawn)
+        }
+    }
+
     private func drawFrame() {
         defer { pacer.with { $0.drawFinished() } }
+        present()
+    }
+
+    private func present() {
         guard let session else { return }
         drawing = true
         drewFrame = false
@@ -277,12 +307,17 @@ final class VideoLayer: CAOpenGLLayer {
         // Core Animation sets the viewport to the layer's size in pixels.
         var viewport = [GLint](repeating: 0, count: 4)
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
-        if let session, viewport[2] > 0, viewport[3] > 0 {
+        if !wiping, let session, viewport[2] > 0, viewport[3] > 0 {
             if okp_session_render(session, viewport[2], viewport[3]) {
                 drewFrame = true
             } else {
                 renderFailed = true
             }
+        }
+        if concealed {
+            glDisable(GLenum(GL_SCISSOR_TEST))
+            glClearColor(0, 0, 0, 0)
+            glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
         }
         // The default implementation flushes the context.
         super.draw(inCGLContext: ctx, pixelFormat: pf, forLayerTime: t, displayTime: ts)
@@ -380,7 +415,7 @@ extension SessionSnapshot {
     /// Whether the video surface shows this source's frames. While a source
     /// opens, the layer still holds the last frame of the one before it.
     var presentsVideoFrame: Bool {
-        source != nil && video != nil && status != .ended && status != .opening
+        source != nil && video != nil && presented && status != .ended && status != .opening
     }
 }
 
@@ -395,10 +430,23 @@ final class VideoView: NSView {
     /// layout and keyboard focus.
     var hasVideo = false {
         didSet {
+            guard hasVideo != oldValue else { reconcileVideoVisibility(); return }
+            frameIsDrawn = false
+            reveals += 1
             reconcileVideoVisibility()
-            if hasVideo && !oldValue { redraw() }
+            guard !tornDown else { return }
+            guard hasVideo else { videoLayer.conceal(); return }
+            // What the layer holds is from before. It is shown once this source is drawn into it.
+            videoLayer.reveal { [weak self, turn = reveals] in
+                guard let self, turn == reveals else { return }
+                frameIsDrawn = true
+                reconcileVideoVisibility()
+            }
         }
     }
+    private var frameIsDrawn = false
+    /// Counts the changes of `hasVideo`. Only the last `reveal` shows the layer.
+    private var reveals = 0
     var hidesInactiveVideo = true {
         didSet { reconcileVideoVisibility() }
     }
@@ -406,7 +454,7 @@ final class VideoView: NSView {
     /// The layer hosts the last GL frame even after playback has stopped.
     /// Reconcile it after AppKit reveals a previously hidden ancestor.
     func reconcileVideoVisibility() {
-        let hidden = hidesInactiveVideo && !hasVideo
+        let hidden = hidesInactiveVideo && !(hasVideo && frameIsDrawn)
         if videoLayer.isHidden != hidden { videoLayer.isHidden = hidden }
     }
 

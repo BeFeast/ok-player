@@ -35,7 +35,8 @@
           { "video": { "value": null } },
           { "buffering": { "value": true } },
           { "cache_ahead": { "value": 3.5 } },
-          { "seeking": { "value": true } }
+          { "seeking": { "value": true } },
+          { "presented": { "value": true } }
         ]
       }
     },

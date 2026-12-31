@@ -516,6 +516,9 @@ struct SessionSnapshot: Codable, Equatable {
     var cacheAhead: Double?
     /// `timePos` is where the player is going. It has not arrived, so that is no place to keep.
     var seeking = false
+    /// The first frame of this source has been shown, or its sound has begun. Before that the video
+    /// layer can still hold the picture of the source before.
+    var presented = false
 
     /// Apply one change of a `snapshot_changed` event, as the Rust
     /// `SessionSnapshot::apply` does.
@@ -537,6 +540,7 @@ struct SessionSnapshot: Codable, Equatable {
         case .buffering(let value): buffering = value
         case .cacheAhead(let value): cacheAhead = value
         case .seeking(let value): seeking = value
+        case .presented(let value): presented = value
         }
     }
 }
@@ -559,6 +563,7 @@ enum SnapshotChange: Codable, Equatable {
     case buffering(value: Bool)
     case cacheAhead(value: Double?)
     case seeking(value: Bool)
+    case presented(value: Bool)
 }
 
 /// One entry of a drained batch: at most one `snapshotChanged`, first; then at

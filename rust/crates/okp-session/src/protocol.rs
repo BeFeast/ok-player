@@ -968,6 +968,9 @@ pub struct SessionSnapshot {
     /// `time_pos` is where the player is going, and it has not arrived: a server can still refuse
     /// it. Nobody may keep that as the place.
     pub seeking: bool,
+    /// The engine has shown the first frame of this source, or begun its sound. Until then the
+    /// surface of a shell can still hold the picture of the source before.
+    pub presented: bool,
 }
 
 impl Default for SessionSnapshot {
@@ -989,6 +992,7 @@ impl Default for SessionSnapshot {
             buffering: false,
             cache_ahead: None,
             seeking: false,
+            presented: false,
         }
     }
 }
@@ -1015,6 +1019,7 @@ impl SessionSnapshot {
             SnapshotChange::Buffering { value } => self.buffering = *value,
             SnapshotChange::CacheAhead { value } => self.cache_ahead = *value,
             SnapshotChange::Seeking { value } => self.seeking = *value,
+            SnapshotChange::Presented { value } => self.presented = *value,
         }
     }
 }
@@ -1039,6 +1044,7 @@ pub enum SnapshotChange {
     Buffering { value: bool },
     CacheAhead { value: Option<f64> },
     Seeking { value: bool },
+    Presented { value: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
