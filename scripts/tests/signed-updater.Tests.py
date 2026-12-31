@@ -1722,7 +1722,8 @@ class FirstStart:
                 self.assertEqual(self.launch("next.mkv"), 0)
                 self.assertEqual(self.opened()[-1], f"{build}|next.mkv")
                 left = {int(folder.name) for folder in (self.work / "builds").iterdir()}
-                self.assertEqual(left, {self.running, build})
+                # The first one has no mark of an updater, so it is not for this one to remove.
+                self.assertEqual(left, {OLD_BUILD, self.running, build})
                 self.assert_settled()
 
     def test_click_that_has_waited_for_a_first_start_does_not_begin_another(self):
