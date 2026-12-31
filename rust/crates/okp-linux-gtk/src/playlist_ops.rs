@@ -2062,8 +2062,7 @@ pub(crate) fn load_m3u_playlist(
         status_toast.show("Choose an M3U playlist");
         return false;
     }
-    read_m3u_for_open(state, path, None, Vec::new(), Some(status_toast));
-    true
+    read_m3u_for_open(state, path, None, Vec::new(), Some(status_toast))
 }
 
 /// A possible replacement resolves independently. A missing or empty playlist
@@ -2072,6 +2071,8 @@ pub(crate) fn load_m3u_playlist(
 pub(crate) struct M3uOpening {
     reader: SessionPlaylist,
     pending: Option<M3uOpen>,
+    /// Keep one preceding read until the replacement proves playable.
+    previous: Option<(SessionPlaylist, M3uOpen)>,
 }
 
 struct M3uOpen {
@@ -2092,6 +2093,7 @@ impl M3uOpening {
     fn cancel(&mut self) {
         self.reader.stop_opening();
         self.pending = None;
+        self.previous = None;
     }
 }
 
@@ -2101,7 +2103,7 @@ pub(crate) fn read_m3u_for_open(
     directives: Option<LaunchDirectives>,
     subtitles: Vec<PathBuf>,
     toast: Option<Rc<StatusToast>>,
-) {
+) -> bool {
     let mut state = state.borrow_mut();
     let choice = state
         .carries_out
@@ -2116,10 +2118,23 @@ pub(crate) fn read_m3u_for_open(
         toast,
     };
     let opening = &mut state.m3u_opening;
+    if opening.choice().is_some_and(|later| later > choice) {
+        return false;
+    }
+    if let Some(mut previous) = opening.pending.take() {
+        previous.in_delivery = false;
+        let spare = opening
+            .previous
+            .take()
+            .map(|(reader, _)| reader)
+            .unwrap_or_default();
+        opening.previous = Some((std::mem::replace(&mut opening.reader, spare), previous));
+    }
     opening
         .reader
         .open(&[PlaylistItem::Local(path)], Vec::new());
     opening.pending = Some(pending);
+    true
 }
 
 /// The launch queue must not release a subsequent request until the read has
@@ -2178,7 +2193,14 @@ fn poll_m3u_open(state: &Rc<RefCell<PlayerState>>) -> bool {
         if opening.reader.is_opening() {
             return false;
         }
-        (opening.pending.take().unwrap(), step)
+        let open = opening.pending.take().unwrap();
+        if let Some((reader, previous)) = opening.previous.take()
+            && !matches!(step, Some(Background::Open(_)))
+        {
+            opening.reader = reader;
+            opening.pending = Some(previous);
+        }
+        (open, step)
     };
     let mut played = false;
     let message = if let Some(Background::Open(plan)) = step {
@@ -2288,10 +2310,11 @@ pub(crate) fn queue_playlist_items(
         && state.m3u_opening.choice().is_some()
         && let Some(current) = &current
     {
-        state
-            .m3u_opening
-            .reader
-            .queued_during_open(asked.clone(), current);
+        let opening = &mut state.m3u_opening;
+        opening.reader.queued_during_open(asked.clone(), current);
+        if let Some((reader, _)) = &mut opening.previous {
+            reader.queued_during_open(asked.clone(), current);
+        }
     }
     if let (Some(added), Some(library)) = (added, state.library.upgrade()) {
         library.remember_queued(&state, &asked, added, mode);
@@ -4409,6 +4432,42 @@ mod folder_up_next_tests {
     }
 
     #[test]
+    fn an_empty_missing_or_older_playlist_does_not_cancel_a_pending_list() {
+        for other in ["empty", "missing", "older"] {
+            let root = tempfile::tempdir().unwrap();
+            let list = root.path().join("first.m3u");
+            let next = root.path().join("next.m3u");
+            std::fs::write(&list, "first.mkv").unwrap();
+            let reader = HeldReader::new(&list);
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            state.borrow_mut().m3u_opening.reader =
+                SessionPlaylist::with_reader(Arc::new(|| {}), reader.clone());
+            let earlier = state.borrow_mut().last_choice.arrives();
+            read_m3u_for_open(&state, list, None, Vec::new(), None);
+            wait_until_entered(&reader, 1);
+            if other != "missing" {
+                let text = if other == "older" { "other.mkv" } else { "" };
+                std::fs::write(&next, text).unwrap();
+            }
+            let ask = || read_m3u_for_open(&state, next, None, Vec::new(), None);
+            if other == "older" {
+                opens_as(&state, earlier, ask);
+            } else {
+                ask();
+            }
+            reader.release();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.borrow().m3u_opening.choice().is_some() {
+                assert!(Instant::now() < deadline);
+                poll_playlist(&state);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let film = root.path().join("first.mkv");
+            assert_eq!(state.borrow().current_file, Some(film), "{other}");
+        }
+    }
+
+    #[test]
     fn a_late_playlist_does_not_replace_a_newer_choice() {
         let root = tempfile::tempdir().unwrap();
         let list = root.path().join("queue.m3u");
@@ -4417,7 +4476,7 @@ mod folder_up_next_tests {
         let state = Rc::new(RefCell::new(PlayerState {
             m3u_opening: M3uOpening {
                 reader: SessionPlaylist::with_reader(Arc::new(|| {}), reader.clone()),
-                pending: None,
+                ..Default::default()
             },
             ..PlayerState::default()
         }));

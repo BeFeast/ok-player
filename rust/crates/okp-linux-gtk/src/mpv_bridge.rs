@@ -2075,14 +2075,13 @@ pub(crate) fn apply_launch_args(
         if launch_args.items.is_empty()
             && let Some(path) = launch_args.playlists.first()
         {
-            read_m3u_for_open(
+            return read_m3u_for_open(
                 state,
                 path.clone(),
                 Some(launch_args.directives),
                 launch_args.subtitles.clone(),
                 None,
             );
-            return true;
         }
         state.borrow_mut().next_launch_directives = Some(launch_args.directives);
     }
