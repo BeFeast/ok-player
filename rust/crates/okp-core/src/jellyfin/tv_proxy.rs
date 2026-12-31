@@ -589,6 +589,17 @@ impl Asking {
         self.last.abs_diff(part) < ROW
     }
 
+    /// Whether `part` follows one that was asked for before it, that the player still wants and that
+    /// may begin another copy itself. A copy for `part` would begin too far on for that one.
+    fn follows(&self, part: usize, far: usize) -> bool {
+        let mut before = self.open.iter().take_while(|open| **open != part);
+        before.any(|open| {
+            (open + 1..=open + NEAR).contains(&part)
+                && self.wants(*open)
+                && self.patience(*open, far).is_some()
+        })
+    }
+
     /// How long to wait for `part`. None if the copy that runs is about to get there.
     fn patience(&self, part: usize, far: usize) -> Option<Duration> {
         let ahead = part.saturating_sub(self.copy?);
@@ -1024,29 +1035,36 @@ impl Session {
         if asked.is_err() {
             return Answer::Came(self.call(get, path, range));
         }
-        let response = match answered.recv_timeout(jump.patience) {
-            Ok(response) => response,
-            Err(_) => {
-                {
-                    let mut asking = self.asking.lock().unwrap();
-                    if asking.restarts != jump.restarts {
-                        return Answer::Ended;
-                    }
-                    if asking.wants(jump.part)
-                        && asking.patience(jump.part, jump.far).is_some()
-                        && !self.done.load(Ordering::Acquire)
-                    {
-                        self.begin(&mut asking, anew, jump.part, jump.begins);
-                        return Answer::Anew(self.in_line(
-                            &mut asking,
-                            jump.part,
-                            jump.begins,
-                            jump.far,
-                        ));
-                    }
-                }
-                answered.recv().unwrap_or(Err(Failure::Unavailable))
+        let response = loop {
+            match answered.recv_timeout(jump.patience) {
+                Ok(response) => break response,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(Failure::Unavailable),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            {
+                let mut asking = self.asking.lock().unwrap();
+                if asking.restarts != jump.restarts {
+                    return Answer::Ended;
+                }
+                let is_open = !self.done.load(Ordering::Acquire);
+                // It has only waited in line, while the one before is asked for again.
+                if is_open && asking.follows(jump.part, jump.far) {
+                    continue;
+                }
+                if is_open
+                    && asking.wants(jump.part)
+                    && asking.patience(jump.part, jump.far).is_some()
+                {
+                    self.begin(&mut asking, anew, jump.part, jump.begins);
+                    return Answer::Anew(self.in_line(
+                        &mut asking,
+                        jump.part,
+                        jump.begins,
+                        jump.far,
+                    ));
+                }
+            }
+            break answered.recv().unwrap_or(Err(Failure::Unavailable));
         };
         if self.done.load(Ordering::Acquire) {
             (self.stop)();
@@ -2408,6 +2426,13 @@ mod tests {
             })
         }
 
+        /// Waits until the server is asked for something.
+        fn is_asked(&self) {
+            while self.log.lock().unwrap().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         /// What the server was asked for since.
         fn asked(&self) -> Vec<String> {
             std::mem::take(&mut *self.log.lock().unwrap())
@@ -2665,7 +2690,7 @@ mod tests {
         film.fails.store(1, Ordering::Release);
         thread::scope(|scope| {
             let wanted = scope.spawn(|| film.plays(12));
-            thread::sleep(Duration::from_millis(80));
+            film.is_asked();
             assert!(film.plays(13));
             assert!(wanted.join().unwrap());
         });
@@ -2673,11 +2698,49 @@ mod tests {
         film.fails.store(1, Ordering::Release);
         thread::scope(|scope| {
             let wanted = scope.spawn(|| film.plays(39));
-            thread::sleep(Duration::from_millis(80));
+            film.is_asked();
             assert!(film.plays(40));
             assert!(wanted.join().unwrap(), "the player hears nothing of it");
         });
         assert_eq!(film.asked(), ["39", "39", "40"]);
+    }
+
+    /// The time of the next part runs out while the one before is asked for again.
+    #[test]
+    fn a_part_that_waits_behind_a_second_request_begins_no_copy() {
+        let film = Copying::start(close_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        film.fails.store(1, Ordering::Release);
+        film.odd.lock().unwrap().slow = Some((12, Duration::from_millis(900)));
+        thread::scope(|scope| {
+            let wanted = scope.spawn(|| film.plays(12));
+            film.is_asked();
+            assert!(film.plays(13));
+            assert!(wanted.join().unwrap());
+        });
+        assert_eq!(film.asked(), ["11", "11", "12", "13"]);
+    }
+
+    #[test]
+    fn only_a_part_right_behind_one_that_is_wanted_waits_for_its_decision() {
+        let asking = |copy: usize, open: Vec<usize>| Asking {
+            last: *open.last().unwrap(),
+            copy: Some(copy),
+            open,
+            ..Asking::default()
+        };
+        assert!(asking(0, vec![12, 13]).follows(13, 24));
+        assert!(!asking(0, vec![12, 13]).follows(12, 24));
+        assert!(!asking(0, vec![12, 20]).follows(20, 24), "another jump");
+        assert!(
+            !asking(0, vec![13, 12]).follows(12, 24),
+            "it would begin first"
+        );
+        // The player has jumped on, and nobody waits for the first ones.
+        assert!(!asking(0, vec![12, 13, 30]).follows(13, 24));
+        // Quick steps ahead: those before wait for the copy that runs, and begin none.
+        assert!(!asking(100, (101..=105).collect()).follows(105, 24));
     }
 
     /// A key frame each second, and later one too many: ffmpeg counts right only from the beginning.
