@@ -219,7 +219,8 @@ pub struct Playing {
     pub delay: f64,
     pub asked_delay: f64,
     pub film: Film,
-    /// The language list of Settings, such as `ru,rus`.
+    /// The languages for a film that nothing is known of, the first one first, such as `he,ru,rus`:
+    /// see [`crate::hand_picked_tracks::HandPickedTracks::languages`].
     pub preferred: Option<String>,
 }
 
@@ -908,9 +909,10 @@ impl Rules {
         };
         let known = own.or_else(saved).or_else(carried);
         let preferred = now.preferred.as_deref().unwrap_or_default().split(',');
-        let languages = preferred
+        let mut languages: Vec<_> = preferred
             .filter_map(|it| Language::name_of_tag(Some(it)))
             .collect();
+        languages.dedup();
         playback.wish = Wish {
             languages,
             ..Wish::default()
@@ -1212,15 +1214,31 @@ impl Wish {
             return;
         }
         // The film's own track gives way only when it is known to be in another language.
-        if own.is_some_and(|own| own.is_none_or(|own| self.languages.contains(&own))) {
+        if matches!(own, Some(None)) {
             self.languages.clear();
             self.unfound = false;
             return;
         }
-        if let Some(best) = now.best(&self.languages, 0)
-            && let Some(file) = now.file_of(best.index)
-        {
-            self.select_file(file, now, actions);
+        let is_listed = now.listing.as_ref().is_some_and(|it| it.tracks.is_some());
+        for at in 0..self.languages.len() {
+            let language = &self.languages[at];
+            if own
+                .as_ref()
+                .is_some_and(|own| own.as_ref() == Some(language))
+            {
+                // The server can still tell of one that goes before it.
+                if at == 0 || is_listed || now.loads == Loads::No {
+                    self.languages.clear();
+                    self.unfound = false;
+                }
+                return;
+            }
+            if let Some(best) = now.best(std::slice::from_ref(language), 0) {
+                if let Some(file) = now.file_of(best.index) {
+                    self.select_file(file, now, actions);
+                }
+                return;
+            }
         }
     }
 }

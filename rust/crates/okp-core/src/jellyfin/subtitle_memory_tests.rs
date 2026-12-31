@@ -1845,3 +1845,53 @@ fn of_two_files_in_one_language_the_remembered_one_is_on_again_in_a_private_sess
     player.load_again_with(&[first, second]);
     assert_eq!(player.on(), Some(3));
 }
+
+/// The languages come in their order, the one that was chosen last before those of Settings.
+#[test]
+fn the_language_that_was_chosen_last_goes_before_that_of_settings() {
+    let mut player = Player::new("he,ru,rus");
+    player.open(&["heb"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "Hebrew inside, Russian on the server");
+    // Both are on the server, and the Russian one is its first.
+    player.server = vec![listed((3, "rus"), 0), listed((4, "heb"), 0)];
+    player.film("both");
+    player.open(&["rus"]);
+    player.arrive((3, "rus"));
+    assert_eq!(player.on(), Some(1), "it waits for the Hebrew one");
+    player.arrive((4, "heb"));
+    assert_eq!(player.on(), Some(3));
+    // Without Hebrew that of Settings counts.
+    player.server = vec![listed((3, "rus"), 0)];
+    player.film("russian");
+    player.open(&["eng"]);
+    player.arrive((3, "rus"));
+    assert_eq!(player.on(), Some(2));
+}
+
+/// The list of the server can be late. The film's own track in the second language does not settle it.
+#[test]
+fn a_list_that_comes_late_can_still_have_the_first_language() {
+    let mut player = Player::new("he,ru");
+    player.open_with(&["rus"], None);
+    player.now.listing = Some(player.listing());
+    player.look();
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+}
+
+/// Off names no language, so nothing of the server comes on.
+#[test]
+fn after_off_no_file_of_the_server_comes_on() {
+    let mut tracks = crate::hand_picked_tracks::HandPickedTracks::default();
+    tracks.set_wish(crate::hand_picked_tracks::SubtitleWish::new(
+        Some("off"),
+        Some("ru"),
+    ));
+    let mut player = Player::new("");
+    player.now.preferred = tracks.languages();
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+}

@@ -2039,7 +2039,7 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
     mpv
 }
 
-/// The languages that subtitles are chosen by, and None for Auto.
+/// The languages that subtitles are chosen by after the last choice of the viewer, if there are any.
 pub(crate) fn subtitle_languages(settings: &settings::SettingsStore) -> Option<String> {
     if !names_subtitle_language(settings) {
         return settings.subtitle_default_language();

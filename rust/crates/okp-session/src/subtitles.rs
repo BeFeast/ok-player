@@ -209,7 +209,8 @@ pub struct SubtitleSettingsView {
     pub style: String,
     /// User-facing label for `style`.
     pub style_label: String,
-    /// Persisted preferred subtitle language list (`slang`), `null` = Auto.
+    /// Persisted preferred subtitle language list (`slang`). `null`: only the language
+    /// that was chosen last counts.
     pub default_language: Option<String>,
     /// Whether same-stem and tagged sidecar subtitles load automatically.
     pub auto_load_external: bool,

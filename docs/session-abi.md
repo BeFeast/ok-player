@@ -131,7 +131,8 @@ subtitles from the inside, not even those it marks as default or forced; a
 subtitle file beside it comes on as before.
 What a file got this way is no choice of its own, `scene_selection` does not call it
 carried, and the next choice counts for it too. `add_subtitle` ends a `null`. A
-private session uses the last choice and does not change it.
+private session uses the last choice and does not change it. None of this counts
+for a film whose subtitles, or Off, were chosen on its page in the library.
 
 A position before the start of the media (a negative `resume_from` or absolute
 `seek`) means the start.
@@ -500,8 +501,9 @@ it again after `subtitles_changed`. Send advanced actions through
 
 - `update_settings` edits the supplied defaults only. `scale`, `position`
   and `style` apply live. `default_language` and `auto_load_external` affect
-  future opens. Use `clear_default_language: true` to restore automatic
-  language selection. Track choices and `set_subtitle_delay` are per-file.
+  future opens. `clear_default_language: true` leaves no language and forgets
+  the last choice: until the viewer makes one, a film shows no subtitles from
+  the inside. Track choices and `set_subtitle_delay` are per-file.
 - `select_secondary {id}` selects an additional track. A null ID turns it
   off. The primary and secondary selections cannot share a track.
 - `secondary_on_pause {enabled}` changes when libmpv shows the second track.

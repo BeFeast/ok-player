@@ -8457,6 +8457,10 @@ impl State {
         } else {
             Opens::NewQueue
         };
+        // Asked before the engine takes the options of the load, which say it.
+        let subtitles_are_named = matches!(&*command, Command::Open { source, .. }
+            if source.kind == SourceKind::Url
+                && okp_core::jellyfin::names_subtitles(&source.location));
         // What the open itself names is not told: the layout changes for it later, as it always did.
         // So it does for the address of a page that is resolved first: that load comes later, from
         // somewhere else, and the word is taken back below.
@@ -8469,6 +8473,9 @@ impl State {
         {
             let mut hand_picked = self.hand_picked.clone();
             hand_picked.opening(opens, is_private);
+            if subtitles_are_named {
+                hand_picked.subtitles_are_named();
+            }
             let given = self.history.will_give(&source.to_item(), hand_picked);
             engine.expect_subtitles(Some(given));
         }
@@ -8922,6 +8929,9 @@ impl State {
                 self.subtitle_run += 1;
             } else {
                 self.hand_picked.opening(opens, is_private);
+                if subtitles_are_named {
+                    self.hand_picked.subtitles_are_named();
+                }
                 // The queue of a private session is private to its end, so it ends with a new one.
                 if opens == Opens::NewQueue || is_private {
                     self.subtitle_run += 1;

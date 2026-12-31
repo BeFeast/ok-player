@@ -192,6 +192,11 @@ fn movie_page_starts_with_selected_external_audio_and_subtitles() {
 /// A server that answers any number of requests until it goes away. While it hangs, the middle of
 /// the film does not come, and after a while the connection closes.
 fn serve_film(data: Vec<u8>, container: &'static str) -> (String, Flag, Flag) {
+    serve_film_with(data, container, json!([]))
+}
+
+/// `streams`: what the server tells about the tracks of the film.
+fn serve_film_with(data: Vec<u8>, container: &'static str, streams: Value) -> (String, Flag, Flag) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -209,6 +214,7 @@ fn serve_film(data: Vec<u8>, container: &'static str) -> (String, Flag, Flag) {
             let gone = std::sync::Arc::clone(&gone);
             let hangs = std::sync::Arc::clone(&hanging);
             let data = std::sync::Arc::clone(&data);
+            let streams = streams.clone();
             std::thread::spawn(move || {
                 let mut input = BufReader::new(client.try_clone().unwrap());
                 let mut line = String::new();
@@ -241,7 +247,7 @@ fn serve_film(data: Vec<u8>, container: &'static str) -> (String, Flag, Flag) {
                         json!({"User":{"Name":"Harbour"},"AccessToken":"synthetic-secret"})
                     } else if line.contains("PlaybackInfo") {
                         json!({"MediaSources":[{"Id":EDITION,"Protocol":"File",
-                            "SupportsDirectPlay":true,"Container":container,"MediaStreams":[]}]})
+                            "SupportsDirectPlay":true,"Container":container,"MediaStreams":streams}]})
                     } else {
                         json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]})
                     };
@@ -719,6 +725,112 @@ fn a_refused_seek_never_tells_the_end_as_the_place() {
         );
         drop(film);
         root.close().unwrap();
+    }
+}
+
+/// #1848: what the viewer picks on the page of a film is the choice for it. Neither the language that
+/// was chosen last nor its absence changes that, also when the film opens once more.
+#[test]
+fn what_was_picked_on_the_page_goes_before_the_last_choice() {
+    use okp_session::protocol::{SubtitleAction, TrackKind};
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-page");
+    let text = root.path().join("text.srt");
+    std::fs::write(&text, "1\n00:00:00,100 --> 00:00:01,500\nHarbour\n").unwrap();
+    let path = root.path().join("film.mkv");
+    let made = std::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=s=176x100:r=24:d=2", "-i"])
+        .arg(&text)
+        .args(["-map", "0", "-map", "1", "-map", "1", "-c:v", "mpeg4"])
+        .args(["-c:s", "srt", "-metadata:s:s:0", "language=eng"])
+        .args(["-metadata:s:s:1", "language=rus", "-disposition:s:0", "0"])
+        .args(["-disposition:s:1", "default"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let streams = json!([{"Type":"Video","Index":0,"Codec":"mpeg4"},
+        {"Type":"Subtitle","Index":1,"Codec":"subrip","Language":"eng","IsExternal":false},
+        {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"rus","IsExternal":false,
+            "IsDefault":true}]);
+    let (server, _, _) = serve_film_with(std::fs::read(path).unwrap(), "mkv", streams);
+    let mut library = Jellyfin::default();
+    let mut send = |payload: Value| library.request(payload.to_string().as_bytes());
+    send(json!({"action":"login","server":server,"username":"Harbour","password":"demo"}));
+    send(json!({"action":"recent"}));
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    let open = |stream: &str| {
+        let before = generation(&session);
+        let reply = session.dispatch(&Command::Open {
+            source: MediaSource::url(stream),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        });
+        assert!(
+            matches!(reply, DispatchResult::Accepted { .. }),
+            "{reply:?}"
+        );
+        assert!(wait_for(|| {
+            let snapshot = session.snapshot();
+            let tracks = snapshot.tracks.iter();
+            generation(&session) != before
+                && snapshot.status == Status::Paused
+                && tracks.filter(|t| t.kind == TrackKind::Subtitle).count() == 2
+        }));
+        // What the rule sends comes after the tracks.
+        std::thread::sleep(Duration::from_millis(400));
+        let snapshot = session.snapshot();
+        let mut tracks = snapshot.tracks.iter();
+        let on = tracks.find(|t| t.kind == TrackKind::Subtitle && t.selected);
+        on.map(|track| track.id)
+    };
+    for last in [None, Some("ru,rus")] {
+        session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::UpdateSettings {
+                scale: None,
+                position: None,
+                style: None,
+                default_language: last.map(str::to_owned),
+                clear_default_language: last.is_none(),
+                auto_load_external: None,
+            },
+        });
+        for (picked, expected) in [
+            (None, last.map(|_| 2)),
+            (Some(1), Some(1)),
+            (Some(-1), None),
+        ] {
+            let mut play = json!({"action":"play","id":MOVIE});
+            if let Some(subtitle) = picked {
+                let page = send(json!({"action":"details","id":MOVIE}));
+                play["version"] = EDITION.into();
+                play["selection"] =
+                    json!({"revision":page["versions"][0]["revision"],"subtitle":subtitle});
+            }
+            let prepared = send(play);
+            let stream = prepared["stream"].as_str().expect("a stream");
+            assert_eq!(open(stream), expected, "{last:?}, picked {picked:?}");
+            if picked.is_some() {
+                assert_eq!(open(stream), expected, "{last:?}, {picked:?} once more");
+            }
+        }
+    }
+    drop(session);
+    drop(library);
+    root.close().unwrap();
+}
+
+fn generation(session: &Session) -> u64 {
+    match session.query(&Query::SceneSelection {}) {
+        QueryResult::SceneSelection {
+            source_generation, ..
+        } => source_generation,
+        other => panic!("missing playback generation: {other:?}"),
     }
 }
 
