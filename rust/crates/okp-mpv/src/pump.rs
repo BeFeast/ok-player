@@ -2403,6 +2403,44 @@ mod tests {
         }
     }
 
+    /// A web address whose connection broke at 60 of 200 seconds, looked at when libmpv said that it was at
+    /// its end. Nobody knew of the break then.
+    fn looked_at_too_early() -> Snapshot {
+        let mut snapshot = Snapshot {
+            location: Some("http://a/b.wav".to_owned()),
+            place: Some(60.0),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        snapshot.web = LastSeen {
+            position: Some(60.0),
+            duration: Some(200.0),
+            read: Some(30_000_000),
+            size: Some(100_000_000),
+            ..LastSeen::default()
+        };
+        let web = &mut snapshot.web;
+        web.held(Some(30_000_000), Some(100_000_000), Some(200.0), false);
+        let end = web.end();
+        assert_eq!(end, WebEnd::Whole, "nothing says otherwise yet");
+        snapshot.hold = Hold::LetGo {
+            since: Instant::now(),
+            end,
+            tries: 0,
+        };
+        snapshot
+    }
+
+    /// libmpv gives its log after everything else, so the line of the lost connection can come after the
+    /// look at the end.
+    #[test]
+    fn a_break_that_is_told_after_the_look_is_one() {
+        let mut snapshot = looked_at_too_early();
+        snapshot.web.lost = true;
+        snapshot.ends_web(true, None);
+        assert_eq!(snapshot.web_end, WebEnd::Lost);
+    }
+
     /// The look came so early that the file still had its size.
     #[test]
     fn a_refusal_that_is_known_only_after_the_look_counts() {
