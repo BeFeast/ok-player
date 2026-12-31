@@ -59,14 +59,17 @@ fn asked(server: &Server) -> usize {
     files.count()
 }
 
+/// The stream broke off.
+fn breaks_off(player: &Player) {
+    let state = &mut *player.state.borrow_mut();
+    let film = state.current_url.clone().unwrap();
+    state.media_load_state = network_media::MediaLoadState::Failed;
+    state.retry_load_source = Some(network_media::LoadFailureSource::Url(film));
+}
+
 /// The stream broke off, and the viewer presses Retry.
 fn retry(player: &Player) {
-    {
-        let state = &mut *player.state.borrow_mut();
-        let film = state.current_url.clone().unwrap();
-        state.media_load_state = network_media::MediaLoadState::Failed;
-        state.retry_load_source = Some(network_media::LoadFailureSource::Url(film));
-    }
+    breaks_off(player);
     crate::playlist_ops::retry_failed_media(&player.state);
     player.settle();
     film_has_loaded(player);
@@ -684,5 +687,234 @@ fn a_file_that_could_not_be_read_comes_after_a_private_session_with_a_retry() {
             later.iter().all(|it| it.contains("/Subtitles/1/")),
             "{later:?}"
         );
+    });
+}
+
+/// #1829: a new player on the same disk, and then the next episode.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn both_subtitles_come_back_after_a_new_start_and_go_on_to_the_next_episode() {
+    on_gtk_thread(|| {
+        // A file of the server, a track inside the film, and Off after one was on.
+        for second in [Some("heb"), Some("eng"), None] {
+            let films = [FILM, OTHER].map(|id| with_files(id, &[HEBREW, RUSSIAN]));
+            let server = Server::start_with(films.to_vec(), matroska(LENGTH as u32, "eng"));
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            pick(&player, TrackSlot::Subtitle, "rus");
+            has(&player, Some("rus"), None, "the first is on");
+            pick(
+                &player,
+                TrackSlot::SecondarySubtitle,
+                second.unwrap_or("heb"),
+            );
+            has(&player, Some("rus"), second.or(Some("heb")), "both are on");
+            if second.is_none() {
+                let slot = TrackSlot::SecondarySubtitle;
+                assert!(crate::file_choices::pick_track(&player.state, slot, None));
+                has(&player, Some("rus"), None, "it is off");
+            }
+            crate::file_choices::settle_server_film(&mut player.state.borrow_mut());
+            player.state.borrow_mut().mpv.take();
+            drop(player);
+
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM, OTHER]);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            has(&player, Some("rus"), second, "after a new start");
+            go_to_next_row(&player);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            has(&player, Some("rus"), second, "in the next episode");
+        }
+    });
+}
+
+/// The player closes at once, before a poll has shown the second subtitle.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_second_subtitle_chosen_right_before_the_player_closes_is_kept() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        for (language, index) in [("rus", 1), ("heb", 0), ("rus", 1), ("heb", 0)] {
+            pick(&player, TrackSlot::SecondarySubtitle, language);
+            crate::file_choices::settle_server_film(&mut player.state.borrow_mut());
+            let kept = fs::read(folder.path().join("jellyfin-subtitles.json")).unwrap();
+            let kept: Value = serde_json::from_slice(&kept).unwrap();
+            let film = kept.as_object().unwrap().values().next().unwrap();
+            let expected = json!({"sidecar":{"index":index,"language":language}});
+            assert_eq!(film["second"], expected);
+        }
+    });
+}
+
+/// Two subtitles inside the episodes, which both have the same tracks. Nothing is written down.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn both_subtitles_go_on_to_the_next_episode_in_a_private_session() {
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER].map(|id| with_files(id, &[]));
+        let server = Server::start_with(films.to_vec(), matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM, OTHER]);
+        film_has_loaded(&player);
+        crate::playback::switch_private_session(&player.state);
+        let first = subtitle_on(&player).expect("the engine turns one on by itself");
+        let mut tracks = crate::track_popovers::read_tracks(&player.state);
+        tracks.retain(|it| it.kind == TrackKind::Subtitle && it.id != first);
+        let (first, second) = (Some(first), Some(tracks[0].id));
+        let on = |what: &str| {
+            after_polls(&player, what, || {
+                let state = player.state.borrow();
+                let mpv = state.mpv.as_ref().unwrap();
+                mpv.observed_secondary_subtitle_id() == second
+            });
+        };
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            TrackSlot::Subtitle,
+            first
+        ));
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, second));
+        on("both are on");
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        on("in the next episode");
+        retry(&player);
+        on("after Retry there");
+        assert!(!folder.path().join("jellyfin-subtitles.json").exists());
+    });
+}
+
+/// The card is on the screen, and the pages of Settings still offer the subtitles.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn subtitles_that_are_chosen_on_the_card_are_there_after_retry() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        pick(&player, TrackSlot::Subtitle, "rus");
+        pick(&player, TrackSlot::SecondarySubtitle, "heb");
+        has(&player, Some("rus"), Some("heb"), "both are on");
+        breaks_off(&player);
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, None));
+        pick(&player, TrackSlot::Subtitle, "heb");
+        retry(&player);
+        there(&player, &["heb", "rus"]);
+        has(&player, Some("heb"), None, "as it was chosen on the card");
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        has(&player, Some("heb"), None, "and it is remembered");
+    });
+}
+
+/// The second subtitle on the screen, by its number in the engine.
+fn second_on(player: &Player) -> Option<i64> {
+    crate::track_popovers::read_secondary_subtitle_id(&player.state)
+}
+
+/// Nothing but its number tells the track: both are without a language. A new player gives it to the
+/// film, and the next episode has it too.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_very_same_second_subtitle_goes_on_after_a_new_start() {
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER, EPISODE].map(|id| with_files(id, &[]));
+        let server = Server::start_with(films.to_vec(), matroska(LENGTH as u32, "und"));
+        let folder = tempfile::tempdir().unwrap();
+        let open = || {
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM, OTHER, EPISODE]);
+            film_has_loaded(&player);
+            player
+        };
+        let player = open();
+        let tracks = crate::track_popovers::read_tracks(&player.state).into_iter();
+        let tracks = tracks.filter(|it| it.kind == TrackKind::Subtitle);
+        let tracks: Vec<_> = tracks.map(|it| it.id).collect();
+        let (first, second) = (Some(tracks[0]), Some(tracks[1]));
+        for (slot, id) in [
+            (TrackSlot::Subtitle, first),
+            (TrackSlot::SecondarySubtitle, second),
+        ] {
+            assert!(crate::file_choices::pick_track(&player.state, slot, id));
+        }
+        after_polls(&player, "it is on", || second_on(&player) == second);
+        player.state.borrow_mut().mpv.take();
+        drop(player);
+
+        let player = open();
+        after_polls(&player, "after a new start", || {
+            second_on(&player) == second
+        });
+        for what in ["in the next episode", "and in the one behind it"] {
+            go_to_next_row(&player);
+            film_has_loaded(&player);
+            after_polls(&player, what, || second_on(&player) == second);
+        }
+    });
+}
+
+/// Settings name English, so the track inside is the first subtitle of the second episode, and the second
+/// one waits for it. The viewer presses Off there, and the third episode has the same tracks.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_text_that_was_turned_off_is_not_the_second_one_of_the_next_episode() {
+    on_gtk_thread(|| {
+        let films = vec![
+            with_files(FILM, &[RUSSIAN]),
+            with_files(OTHER, &[]),
+            with_files(EPISODE, &[]),
+        ];
+        let server = Server::start_with(films, matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let languages = Some("en,eng");
+        player
+            .state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
+        open_on_page(&player, &[FILM, OTHER, EPISODE]);
+        film_has_loaded(&player);
+        there(&player, &["rus"]);
+        let inside = subtitle_on(&player);
+        assert!(inside.is_some());
+        pick(&player, TrackSlot::Subtitle, "rus");
+        has(&player, Some("rus"), None, "the first is on");
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, inside));
+        after_polls(&player, "both are on", || second_on(&player) == inside);
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        after_polls(&player, "it is the first one there", || {
+            subtitle_on(&player) == inside && second_on(&player).is_none()
+        });
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            TrackSlot::Subtitle,
+            None
+        ));
+        has(&player, None, None, "nothing is on");
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        has(&player, None, None, "nor in the next episode");
     });
 }
