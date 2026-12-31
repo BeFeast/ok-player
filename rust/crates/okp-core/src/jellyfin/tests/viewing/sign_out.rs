@@ -235,26 +235,37 @@ fn changes_the_account(goes_ahead: bool) {
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);
 }
 
-/// The same when the sign-in had no turn until after the sign-out, also with a saved credential.
+/// The same when the sign-in had no turn until after the sign-out: with a password, with a code from
+/// another device, and with a saved credential.
 #[test]
 fn a_sign_in_that_has_its_turn_after_the_sign_out_opens_nothing() {
-    for saved in [false, true] {
+    for way in ["login", "connect", "restore"] {
         let dir = tempfile::tempdir().unwrap();
-        let mut replies = vec![(200, account(1), "")];
-        if saved {
-            let public = json!({"Id":Uuid::from_u128(801)});
-            let me = json!({"Id":Uuid::from_u128(1),"Name":"Viewer"});
-            replies.push((200, public.to_string().into_bytes(), ""));
-            replies.push((200, me.to_string().into_bytes(), ""));
-        }
-        replies.push((200, page(), ""));
+        let json = |value: Value| (200, value.to_string().into_bytes(), "");
+        let me = json(json!({"Id":Uuid::from_u128(1),"Name":"Viewer"}));
+        let mut replies = match way {
+            "connect" => vec![
+                json(json!({"Secret":"hidden","Code":"012345"})),
+                json(json!({"Authenticated":true})),
+                (200, account(1), ""),
+                me,
+            ],
+            "restore" => vec![
+                (200, account(1), ""),
+                json(json!({"Id":Uuid::from_u128(801)})),
+                me,
+            ],
+            _ => vec![(200, account(1), "")],
+        };
         // The file is not asked for.
-        replies.extend([film()[0].clone(), (204, vec![], "")]);
+        replies.extend([(200, page(), ""), film()[0].clone(), (204, vec![], "")]);
         let (url, calls) = serve_with_headers(replies);
         let mut client = Jellyfin::default();
-        let mut sign_in =
-            json!({"action":"login","server":url,"username":"Ada","password":"a secret"});
-        if saved {
+        let mut sign_in = match way {
+            "connect" => json!({"action":"connect","server":url}),
+            _ => json!({"action":"login","server":url,"username":"Ada","password":"a secret"}),
+        };
+        if way == "restore" {
             assert!(request(&mut client, sign_in)["user"].is_string());
             let kept = request(&mut client, json!({"action":"credential"}));
             sign_in = json!({"action":"restore","server":kept["server"],
@@ -263,15 +274,19 @@ fn a_sign_in_that_has_its_turn_after_the_sign_out_opens_nothing() {
         }
         sign_in["after"] = 0.into();
         client.sign_out().now();
-        let reply = request(&mut client, sign_in);
-        assert!(reply["user"].is_string(), "{saved}: {reply}");
+        let mut reply = request(&mut client, sign_in);
+        if way == "connect" {
+            assert_eq!(reply["code"], "012345", "{reply}");
+            reply = request(&mut client, json!({"action":"poll"}));
+        }
+        assert!(reply["user"].is_string(), "{way}: {reply}");
         request(&mut client, scope(&dir, false));
         request(&mut client, json!({"action":"history"}));
         let reply = request(&mut client, json!({"action":"play","id":ID}));
         let stream = &reply["stream"];
-        assert!(stream.is_null() || !opens(stream), "{saved}: {reply}");
+        assert!(stream.is_null() || !opens(stream), "{way}: {reply}");
         request(&mut client, json!({"action":"logout"}));
-        assert_eq!(logouts(&calls.join().unwrap()), 1, "{saved}");
+        assert_eq!(logouts(&calls.join().unwrap()), 1, "{way}");
     }
 }
 
@@ -430,11 +445,41 @@ fn a_phone_sees_nothing_after_the_sign_out() {
     login(&mut client, &url);
     request(&mut client, scope(&dir, false));
     assert!(client.remote_libraries().is_ok());
+    let found = client.remote_search_shows("Sea").ok().unwrap();
+    assert!(found.may_be_shown());
     client.sign_out().now();
+    assert!(!found.may_be_shown(), "nor what was found before");
     assert!(client.remote_libraries().is_err());
     assert!(client.remote_search("Sea").is_err());
     request(&mut client, json!({"action":"logout"}));
     assert_eq!(logouts(&calls.join().unwrap()), 1);
+}
+
+/// The server answers a phone when the viewer has just signed out.
+#[test]
+fn a_phone_does_not_get_an_answer_that_comes_after_the_sign_out() {
+    for leaves in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let left = Arc::new(Mutex::new(None::<SignOut>));
+        let leave = Arc::clone(&left);
+        let replies = vec![(200, account(1), ""), (200, page(), ""), (204, vec![], "")];
+        let (url, calls) = serve_with_hook(replies, move |request| {
+            if request.line.contains("searchTerm=")
+                && let Some(leave) = leave.lock().unwrap().take()
+            {
+                leave.now();
+            }
+        });
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        request(&mut client, scope(&dir, false));
+        if leaves {
+            *left.lock().unwrap() = Some(client.sign_out());
+        }
+        assert_eq!(client.remote_search("Sea").is_ok(), !leaves);
+        request(&mut client, json!({"action":"logout"}));
+        assert_eq!(logouts(&calls.join().unwrap()), 1);
+    }
 }
 
 /// The Mac leaves the account when a private session begins and when it ends, and takes the saved sign-in
