@@ -14,7 +14,7 @@ use okp_session::seek_details::SeekDetailsAction;
 use okp_test_fixtures::unique_temp_dir;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SECOND: usize = 8_000 * 2;
@@ -70,7 +70,8 @@ fn with_header(song: &[u8], frames: u32) -> Vec<u8> {
 
 #[derive(Clone, Default)]
 struct Page {
-    body: Vec<u8>,
+    // Each HTTP range needs its own copy of the page settings, but shares the media bytes.
+    body: Arc<[u8]>,
     /// Nothing comes from this byte on, however often it is asked for.
     wall: Option<usize>,
     /// The server is back after it was asked once for what lies behind.
@@ -226,12 +227,26 @@ fn made(name: &str, options: &[&str]) -> Vec<u8> {
 const SOUND: &str = "sine=frequency=330:sample_rate=48000:duration=900";
 
 /// 900 seconds of sound in an MP4 file, with its index in front.
-fn mp4() -> Vec<u8> {
-    let front = ["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"];
-    made(
-        "film.mp4",
-        &[&["-f", "lavfi", "-i", SOUND][..], &front].concat(),
-    )
+fn mp4() -> Arc<[u8]> {
+    static FILM: OnceLock<Arc<[u8]>> = OnceLock::new();
+    Arc::clone(FILM.get_or_init(|| {
+        made(
+            "film.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                SOUND,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ],
+        )
+        .into()
+    }))
 }
 
 /// `body` in blocks that are only stored, as a gzip file.
@@ -393,7 +408,7 @@ impl Web {
 
 fn whole(seconds: usize) -> Page {
     Page {
-        body: wav(seconds),
+        body: wav(seconds).into(),
         ..Page::default()
     }
 }
@@ -469,7 +484,7 @@ fn a_break_is_told_beside_an_engine_that_was_there_first() {
 fn a_whole_address_ends_and_the_next_one_follows_at_once() {
     let _lock = engine_lock();
     let packed = Page {
-        body: gzip(&wav(4)),
+        body: gzip(&wav(4)).into(),
         gzip: true,
         ..Page::default()
     };
@@ -519,7 +534,7 @@ fn a_whole_address_ends_and_the_next_one_follows_at_once() {
 fn a_song_without_a_length_ends_with_or_without_a_good_guess() {
     let _lock = engine_lock();
     let with_a_header = Page {
-        body: with_header(&mp3(&[(128, 250)]), 250),
+        body: with_header(&mp3(&[(128, 250)]), 250).into(),
         ..Page::default()
     };
     let mut web = Web::plays(vec![with_a_header, whole(1)], RepeatMode::Off);
@@ -535,7 +550,7 @@ fn a_song_without_a_length_ends_with_or_without_a_good_guess() {
         vec![(192, 84), (64, 250)],
     ] {
         let song = Page {
-            body: mp3(&parts),
+            body: mp3(&parts).into(),
             ..Page::default()
         };
         let mut web = Web::plays(vec![song, whole(1)], RepeatMode::Off);
@@ -555,7 +570,7 @@ fn a_song_without_a_length_ends_with_or_without_a_good_guess() {
 fn a_song_without_a_length_whose_connection_came_back_ends() {
     let _lock = engine_lock();
     let song = Page {
-        body: mp3(&[(64, 84), (192, 250)]),
+        body: mp3(&[(64, 84), (192, 250)]).into(),
         wall: Some(70_000),
         once: true,
         ..Page::default()
@@ -578,7 +593,7 @@ fn a_song_of_a_wrong_size_gets_a_card() {
     let body = with_header(&mp3(&[(128, 500)]), 500);
     let song = Page {
         lie: body.len(),
-        body,
+        body: body.into(),
         ..Page::default()
     };
     let mut web = Web::plays(vec![song, whole(2)], RepeatMode::Off);
@@ -768,12 +783,12 @@ fn a_quit_keeps_the_place_that_was_played() {
 /// not sent yet then ends an MP4 at once, and libmpv logs no lost connection.
 #[test]
 fn a_seek_to_a_server_that_is_gone_is_no_end() {
-    let _lock = engine_lock();
     let film = Page {
         body: mp4(),
         stalls: Some(2 * 1024 * 1024),
         ..Page::default()
     };
+    let _lock = engine_lock();
     for refuses in ["", "404 Not Found", "503 Busy"] {
         let mut web = Web::plays(vec![film.clone(), whole(3)], RepeatMode::Off);
         web.seek(20.0);
@@ -830,12 +845,12 @@ fn a_seek_to_a_server_that_is_gone_is_no_end() {
 /// the viewer goes back to what has not come yet. That second end is none.
 #[test]
 fn a_seek_back_from_a_paused_end_is_looked_at_too() {
-    let _lock = engine_lock();
     let film = Page {
         body: mp4_with_a_picture(),
         stalls: Some(2 * 1024 * 1024),
         ..Page::default()
     };
+    let _lock = engine_lock();
     let mut web = Web::plays(vec![film, whole(3)], RepeatMode::Off);
     web.seek(20.0);
     web.until("it plays", |web| web.at() > 20.4);
@@ -865,27 +880,29 @@ fn a_seek_back_from_a_paused_end_is_looked_at_too() {
 }
 
 /// The same with a picture. libmpv looks for a last one at an end, and shows its place meanwhile.
-fn mp4_with_a_picture() -> Vec<u8> {
-    let picture = "testsrc2=s=128x72:r=5:d=900";
-    let made_of = ["-f", "lavfi", "-i", SOUND, "-f", "lavfi", "-i", picture];
-    let how = ["-c:v", "mpeg4", "-g", "10", "-b:v", "60k"];
-    let sound = ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"];
-    made("film.mp4", &[&made_of[..], &how, &sound].concat())
+fn mp4_with_a_picture() -> Arc<[u8]> {
+    static FILM: OnceLock<Arc<[u8]>> = OnceLock::new();
+    Arc::clone(FILM.get_or_init(|| {
+        let picture = "testsrc2=s=128x72:r=5:d=900";
+        let made_of = ["-f", "lavfi", "-i", SOUND, "-f", "lavfi", "-i", picture];
+        let how = ["-c:v", "mpeg4", "-g", "10", "-b:v", "60k"];
+        let sound = ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"];
+        made("film.mp4", &[&made_of[..], &how, &sound].concat()).into()
+    }))
 }
 
 /// The file on the server is not whole. A seek to what is not there says that it stopped, and nothing of
 /// a connection, and one Retry is one try.
 #[test]
 fn a_seek_to_what_the_file_does_not_have_says_that_it_stopped() {
-    let _lock = engine_lock();
-    let mut body = mp4();
-    body.truncate(body.len() * 6 / 10);
+    let body = mp4();
     let half = Page {
-        body,
+        body: Arc::from(&body[..body.len() * 6 / 10]),
         // Otherwise all of it has come before the seek, and the end is taken for one.
         stalls: Some(2 * 1024 * 1024),
         ..Page::default()
     };
+    let _lock = engine_lock();
     let mut web = Web::plays(vec![half, whole(1)], RepeatMode::Off);
     web.seek(20.0);
     web.until("it plays", |web| web.at() > 20.4);
@@ -895,12 +912,15 @@ fn a_seek_to_what_the_file_does_not_have_says_that_it_stopped() {
         assert_eq!(web.failures, [WEB_STOPPED]);
         web.until("its end", Web::ended);
         assert_eq!(web.row(), 0);
-        assert!(wait_for(|| web.history(0).is_some_and(
-            |(watched, at)| !watched && (20.0..30.0).contains(&at)
-        )));
-        std::thread::sleep(Duration::from_millis(1000));
-        web.until("nothing more", |_| true);
-        assert_eq!(web.failures.len(), 1);
+        let since = Instant::now();
+        web.until("one card and its place saved", |web| {
+            assert_eq!(web.failures, [WEB_STOPPED]);
+            assert_eq!(web.row(), 0);
+            since.elapsed() >= Duration::from_secs(1)
+                && web
+                    .history(0)
+                    .is_some_and(|(watched, at)| !watched && (20.0..30.0).contains(&at))
+        });
         web.failures.clear();
         let action = PlaylistAction::Jump { index: 0 };
         web.session.dispatch(&Command::Playlist { action });
@@ -913,7 +933,6 @@ fn a_seek_to_what_the_file_does_not_have_says_that_it_stopped() {
 /// What looks like a seek that led nowhere, and is none. All of these are whole.
 #[test]
 fn a_whole_address_ends_however_it_is_watched() {
-    let _lock = engine_lock();
     // Six pictures of a megabyte or so, one in 15 s, and no sound. The last seconds have no picture.
     let slides = [
         "-f",
@@ -933,13 +952,16 @@ fn a_whole_address_ends_however_it_is_watched() {
         &["-disposition:v", "attached_pic"],
     ]
     .concat();
-    let page = |body| Page {
-        body,
+    let page = |body: Vec<u8>| Page {
+        body: body.into(),
         ..Page::default()
     };
     let pictures = page(made("slides.mp4", &front));
     assert!(pictures.body.len() > 1024 * 1024, "{}", pictures.body.len());
-    let film = page(mp4());
+    let film = Page {
+        body: mp4(),
+        ..Page::default()
+    };
     let cases: [(&str, Page, &[f64]); 8] = [
         ("the last gap of the pictures", pictures.clone(), &[82.0]),
         ("the gap before it", pictures.clone(), &[62.0]),
@@ -954,6 +976,7 @@ fn a_whole_address_ends_however_it_is_watched() {
         ("a cover", page(made("song.mp3", &cover)), &[894.0]),
         ("seeks in a row", film.clone(), &[700.0, 300.0, 894.0]),
     ];
+    let _lock = engine_lock();
     for (what, page, seeks) in cases {
         let mut web = Web::plays(vec![page, whole(1)], RepeatMode::Off);
         // A picture that stands still has no clock that goes.
@@ -970,8 +993,12 @@ fn a_whole_address_ends_however_it_is_watched() {
     web.until("it plays", |web| web.at() > 0.3);
     web.session.dispatch(&Command::SetPaused { paused: true });
     web.seek(893.0);
-    web.until("it is there", |web| web.at() > 892.0);
-    std::thread::sleep(Duration::from_millis(700));
+    web.until("the paused seek arrived", |web| {
+        let shown = web.session.snapshot();
+        shown.status == Status::Paused
+            && !shown.seeking
+            && shown.time_pos.is_some_and(|at| at > 892.0)
+    });
     web.session.dispatch(&Command::SetSpeed { speed: 0.25 });
     web.session.dispatch(&Command::SetPaused { paused: false });
     web.until("it plays slowly", |web| web.at() > 893.3);
@@ -1016,11 +1043,11 @@ fn a_whole_address_ends_however_it_is_watched() {
 /// nobody has been to. A pause of the viewer keeps the last picture as before.
 #[test]
 fn nobody_is_told_that_the_end_was_held() {
-    let _lock = engine_lock();
     let film = Page {
         body: mp4_with_a_picture(),
         ..Page::default()
     };
+    let _lock = engine_lock();
     let mut web = Web::plays(vec![whole(2), film.clone(), whole(2)], RepeatMode::Off);
     web.until("it plays", |web| web.at() > 0.3);
     web.statuses.clear();
@@ -1118,19 +1145,20 @@ fn a_held_end_goes_with_a_private_session_a_shuffle_and_a_quit() {
 /// A playlist of parts has its own ends, and is not held.
 #[test]
 fn a_playlist_of_parts_goes_on_to_the_next_row() {
-    let _lock = engine_lock();
     let part = Page {
         body: made(
             "part.ts",
             &["-f", "lavfi", "-i", SOUND, "-t", "12", "-c:a", "aac"],
-        ),
+        )
+        .into(),
         ..Page::default()
     };
     let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXTINF:12.0,\n1.ts\n#EXT-X-ENDLIST\n";
     let list = Page {
-        body: list.as_bytes().to_vec(),
+        body: Arc::from(list.as_bytes()),
         ..Page::default()
     };
+    let _lock = engine_lock();
     let mut web = Web::plays(vec![list, part, whole(1)], RepeatMode::Off);
     web.until("it plays", |web| web.at() > 0.3);
     web.seek(5.0);
@@ -1143,11 +1171,11 @@ fn a_playlist_of_parts_goes_on_to_the_next_row() {
 /// Such a film is over when the viewer goes to its end, and the next one follows.
 #[test]
 fn a_seek_to_the_end_of_a_film_is_its_end() {
-    let _lock = engine_lock();
     let film = Page {
         body: mp4(),
         ..Page::default()
     };
+    let _lock = engine_lock();
     // More than once: the file can end before anybody has seen its clock at the target.
     for to in [899.5, 900.0, 950.0].repeat(3) {
         let mut web = Web::plays(vec![film.clone(), whole(1)], RepeatMode::Off);
@@ -1168,7 +1196,7 @@ fn a_seek_to_the_end_of_a_film_is_its_end() {
 fn a_break_is_not_told_of_the_address_after_it() {
     let _lock = engine_lock();
     let next = Page {
-        body: wav(60)[..44 + 4 * SECOND].to_vec(),
+        body: Arc::from(&wav(60)[..44 + 4 * SECOND]),
         chunked: true,
         ..Page::default()
     };

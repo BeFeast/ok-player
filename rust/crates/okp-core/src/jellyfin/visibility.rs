@@ -318,6 +318,105 @@ impl Visibility {
         self.show_adult && !self.restricted()
     }
 
+    pub(super) const ANCESTOR_PROBES: usize = MAX_PROBES;
+    pub(super) const ANCESTOR_TURN: Duration = CONFIRMATION;
+
+    pub(super) fn has_physical_roots(&self) -> bool {
+        !self.physical.is_empty()
+    }
+
+    pub(super) fn cached_ancestry(&self, item: Uuid, row: &Value, set: u64) -> Option<bool> {
+        if self.restricted() {
+            return self.membership.read().ok()?.get(&item).map(Option::is_some);
+        }
+        let place = Place::of(row)?;
+        let known = self.places.read().ok()?;
+        if known.set == set {
+            known.open.get(&place).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Validate `reply` from `/Items/{item}/Ancestors` and cache the verdict for this policy/set.
+    pub(super) fn record_ancestry(
+        &self,
+        item: Uuid,
+        row: &Value,
+        set: u64,
+        reply: &Value,
+        overwrite: bool,
+    ) -> Result<bool, Failure> {
+        let chain = reply
+            .as_array()
+            .filter(|rows| (1..=MAX_DEPTH).contains(&rows.len()))
+            .ok_or(Failure::InvalidReply)?;
+        let mut seen = HashSet::from([item]);
+        let mut roots = 0usize;
+        for entry in chain {
+            let above = id(entry)?;
+            if !seen.insert(above) {
+                return Err(Failure::InvalidReply);
+            }
+            if entry["Type"] == "CollectionFolder" {
+                roots += 1;
+            }
+        }
+        if roots != 1 {
+            return Err(Failure::InvalidReply);
+        }
+        if self.restricted() {
+            let root = self.public_ancestry(item, reply);
+            if overwrite {
+                if let Ok(mut membership) = self.membership.write()
+                    && (membership.len() < MAX_ENTRIES || membership.contains_key(&item))
+                {
+                    membership.insert(item, root);
+                }
+            } else {
+                self.remember(item, root);
+            }
+            return Ok(root.is_some());
+        }
+        let open = self.open_ancestry(item, reply);
+        if let Some(place) = Place::of(row)
+            && let Ok(mut known) = self.places.write()
+        {
+            if known.set != set {
+                *known = Places {
+                    set,
+                    open: HashMap::new(),
+                };
+            }
+            if known.open.len() < MAX_ENTRIES || known.open.contains_key(&place) {
+                known.open.insert(place, open);
+            }
+        }
+        Ok(open)
+    }
+
+    pub(super) fn record_absent_item(&self, item: Uuid) {
+        if self.restricted() {
+            self.remember(item, None);
+            if let Ok(mut absent) = self.absent.write()
+                && absent.len() < MAX_ENTRIES
+            {
+                absent.insert(item);
+            }
+        }
+    }
+
+    /// Whether `row` itself fails the content policy (closed policy, forbidden item ID,
+    /// or adult label/name on the row itself), independent of its `ParentId`.
+    pub(super) fn refuses_row_itself(&self, row: &Value) -> bool {
+        let folder = row["IsFolder"] == true
+            || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
+        let hidden_name = folder && row["Name"].as_str().is_some_and(explicit);
+        self.closed
+            || !id(row).is_ok_and(|item| !self.forbidden.contains(&item))
+            || (!self.show_adult && (labelled(row) || hidden_name))
+    }
+
     // Keep posters visible for ordinary cinema (including R-rated and unrated
     // films) while still hiding artwork for explicitly adult-labelled titles.
     pub(super) fn permits_poster(&self, row: &Value) -> bool {
@@ -527,7 +626,7 @@ impl Visibility {
             &items,
             || true,
             |item| {
-                if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
                     return Err(Failure::InvalidRequest);
                 }
                 let open = match server.ancestors(item) {
@@ -765,7 +864,7 @@ impl Visibility {
     }
 
     fn check(&self, server: &Server, item: Uuid) -> Result<(), Failure> {
-        if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+        if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
             return Err(Failure::InvalidRequest);
         }
         match server.ancestors(item) {

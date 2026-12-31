@@ -134,6 +134,9 @@ pub(super) fn advance(
         job.validator = Some(tag.clone());
     }
     let bytes = direct::read_body(response, end - first)?;
+    if server.stopped() {
+        return Err(Failure::Expired);
+    }
     file.push(&bytes).map_err(|_| Failure::InvalidRequest)?;
     if end < job.length {
         let progress = job.status();

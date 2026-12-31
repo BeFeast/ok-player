@@ -253,7 +253,7 @@ pub fn is_song(location: &str) -> bool {
 pub fn is_withdrawn_song(location: &str) -> bool {
     is_direct_play(location)
         && location.ends_with("/Music.audio")
-        && queued_music_track(location).is_none()
+        && music::song(location).is_none_or(|song| song.is_left())
 }
 
 /// Whether a film goes on when the client applies a new content policy: the decoder has it, and
