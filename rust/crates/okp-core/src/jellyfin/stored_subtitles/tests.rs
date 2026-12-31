@@ -402,3 +402,100 @@ fn an_open_film_keeps_its_files_when_an_older_player_drops_its_entry() {
     drop(profile.open(&film("b", "cut")));
     assert!(!kept.path.exists());
 }
+
+fn all_files(profile: &Profile) -> usize {
+    let folders = directories(&root(profile.choices.file.as_deref().unwrap())).unwrap();
+    let files = folders.iter().flat_map(|it| fs::read_dir(it).unwrap());
+    files
+        .filter(|it| it.as_ref().unwrap().file_name() != ".open")
+        .count()
+}
+
+/// Another player holds the store for longer than anybody waits, and the viewer signs out or removes a film.
+/// The player is closed before the store is free.
+#[test]
+fn files_that_could_not_be_removed_at_once_go_at_the_next_launch_and_are_offered_to_nobody() {
+    for (item, by_opening) in [
+        (None, false),
+        (None, true),
+        (Some("a"), false),
+        (Some("a"), true),
+    ] {
+        let mut profile = Profile::new();
+        let file = profile.choices.file.clone().unwrap();
+        let edition = film("a", "cut");
+        profile.save(&profile.open(&edition).0);
+        let mut other = film("b", "cut");
+        other.account = "another account".into();
+        profile.save(&profile.open(&other).0);
+        assert_eq!(all_files(&profile), 2);
+
+        let held = lock(&file, LOCK_TRIES).unwrap();
+        let since = Instant::now();
+        let wish = Removal::Films {
+            account: "account".into(),
+            item: item.map(str::to_owned),
+        };
+        note_removal(&file, &wish).unwrap(); // and here the player is closed
+        assert!(since.elapsed() < Duration::from_secs(1));
+        drop(held);
+
+        profile.choices = SubtitleChoices::at(file.clone());
+        if by_opening {
+            assert!(profile.open(&edition).1.is_empty(), "nobody is offered it");
+        } else {
+            profile.choices.reconcile_stored_subtitles(false).unwrap();
+        }
+        assert_eq!(all_files(&profile), 1, "{item:?}");
+        assert_eq!(profile.open(&other).1.len(), 1, "that of the other account");
+        assert_eq!(fs::read_dir(removals(&file)).unwrap().count(), 0);
+        // The wish was for what was there. The account comes back and keeps files as before.
+        profile.save(&profile.open(&edition).0);
+        assert_eq!(profile.open(&edition).1.len(), 1);
+    }
+}
+
+/// The same, and the player goes on. It does not wait for the store, and nothing is left once that is free.
+#[test]
+fn files_go_as_soon_as_the_store_is_free() {
+    let mut profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    profile.save(&profile.open(&film("a", "cut")).0);
+    let held = lock(&file, LOCK_TRIES).unwrap();
+    let since = Instant::now();
+    profile
+        .choices
+        .remove_subtitle_editions("account", None)
+        .unwrap();
+    assert!(since.elapsed() < Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(all_files(&profile), 1, "the other player still holds it");
+    drop(held);
+    while all_files(&profile) > 0 {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The history is cleared, and the disk does not let the files go.
+#[cfg(unix)]
+#[test]
+fn a_cleared_history_removes_the_files_later_when_the_disk_refuses_now() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    let saved = profile.save(&profile.open(&film("a", "cut")).0);
+    let folder = saved.path.parent().unwrap().to_owned();
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    if File::create(folder.join("probe")).is_ok() {
+        return; // root is refused nothing
+    }
+    let mut memory = super::super::SubtitleMemory::new(std::mem::take(&mut profile.choices));
+    assert!(memory.clear_now().is_err(), "the viewer hears of it");
+    allow(0o700);
+    profile.choices = SubtitleChoices::at(file);
+    profile.choices.reconcile_stored_subtitles(false).unwrap();
+    assert_eq!(all_files(&profile), 0);
+}

@@ -1,9 +1,7 @@
 //! User-imported subtitles for one Jellyfin edition.
 
 use super::SubtitleChoices;
-use super::subtitle_choices::{
-    LOCK_TRIES, LOCK_TRIES_TO_CLEAR, lock, now, persist_bounded, persist_films, read_store,
-};
+use super::subtitle_choices::{LOCK_TRIES, lock, now, persist_bounded, persist_films, read_store};
 use crate::sha256sums::sha256_hex;
 use crate::subtitle_sidecars::Language;
 use crate::track_label::subtitle_language;
@@ -176,8 +174,14 @@ fn absent_ok(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// The lock is held. If something keeps the files from going, the wish stays for the next time.
 pub(super) fn clear_files(file: &Path) -> io::Result<()> {
-    absent_ok(fs::remove_dir_all(root(file)))
+    let root = root(file);
+    if root.try_exists()? {
+        note_removal(file, &Removal::All)?;
+        absent_ok(fs::remove_dir_all(root))?;
+    }
+    absent_ok(fs::remove_dir_all(removals(file)))
 }
 
 fn lease(path: &Path) -> Option<Lease> {
@@ -210,8 +214,11 @@ impl SubtitleChoices {
         if !root.try_exists()? {
             return Ok(());
         }
-        let _lock = lock(file, LOCK_TRIES)?;
-        let films = read_store(file, self.legacy.as_deref())?;
+        let Some(_lock) = lock_while(file, &|| true)? else {
+            return Ok(());
+        };
+        let mut films = read_store(file, self.legacy.as_deref())?;
+        finish_removals(file, &mut films)?;
         reconcile(&root, &films)
     }
 
@@ -240,6 +247,7 @@ impl SubtitleChoices {
         private_dir(&root)?;
         let key = edition.key();
         let folder = root.join(&key);
+        finish_removals(file, &mut films)?;
         reconcile(&root, &films)?;
         private_dir(&folder)?;
         let path = folder.join(".open");
@@ -348,11 +356,12 @@ impl SubtitleChoices {
         };
         let key = open.edition.key();
         let folder = open.root.join(&key);
+        let mut films = read_store(file, self.legacy.as_deref())?;
+        finish_removals(file, &mut films)?;
         if !current() || lease(&folder.join(".open")).is_none_or(|info| info.token != open.token) {
             return Ok(None);
         }
         let id = sha256_hex(&bytes);
-        let mut films = read_store(file, self.legacy.as_deref())?;
         reconcile(&open.root, &films)?;
         let added = now();
         let entry = films
@@ -438,48 +447,53 @@ impl SubtitleChoices {
     }
 
     /// Remove all editions of an item, or all files belonging to a signed-out account.
+    ///
+    /// The wish is written down first, and that waits for nobody. When another player holds the store, this
+    /// one goes on: the files are removed as soon as the store is free, or else before the next film opens
+    /// or at the next launch. Until then nobody is offered them.
     pub fn remove_subtitle_editions(
         &mut self,
         account: &str,
         item: Option<&str>,
     ) -> io::Result<()> {
-        let Some(file) = self.file.as_deref() else {
+        let Some(file) = self.file.clone() else {
             return Ok(());
         };
-        // This is not made up for later.
-        let _lock = lock(file, LOCK_TRIES_TO_CLEAR)?;
-        let mut films = read_store(file, self.legacy.as_deref())?;
-        let root = root(file);
-        let matches = |edition: &SubtitleEdition| {
-            edition.account == account && item.is_none_or(|item| item == edition.item)
+        if !root(&file).try_exists()? {
+            return Ok(()); // no player has ever kept a file here
+        }
+        let wish = Removal::Films {
+            account: account.to_owned(),
+            item: item.map(str::to_owned),
         };
-        let mut changed = false;
-        for entry in films.values_mut() {
-            if let Ok(edition) = serde_json::from_value::<SubtitleEdition>(entry["of"].clone())
-                && matches(&edition)
-                && let Some(entry) = entry.as_object_mut()
-            {
-                changed |= entry.remove("files").is_some();
-                entry.remove("of");
-                for field in ["pick", "second"] {
-                    if entry
-                        .get(field)
-                        .is_some_and(|pick| pick.get("kept").is_some())
-                    {
-                        entry.remove(field);
-                    }
+        let noted = note_removal(&file, &wish);
+        let legacy = self.legacy.clone();
+        match lock(&file, LOCK_TRIES) {
+            Ok(_lock) => {
+                let mut films = read_store(&file, legacy.as_deref())?;
+                if noted.is_err() {
+                    carry_out(&file, &mut films, &wish)?;
                 }
+                finish_removals(&file, &mut films)?;
+                reconcile(&root(&file), &films)
             }
-        }
-        if changed {
-            persist_films(file, &films)?;
-        }
-        for folder in directories(&root)? {
-            if lease(&folder.join(".open")).is_some_and(|info| matches(&info.of)) {
-                absent_ok(fs::remove_dir_all(folder))?;
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                noted?;
+                std::thread::Builder::new()
+                    .name("okp-subtitle-removal".into())
+                    .spawn(move || {
+                        let removed = lock_while(&file, &|| true).and_then(|_lock| {
+                            let mut films = read_store(&file, legacy.as_deref())?;
+                            finish_removals(&file, &mut films)
+                        });
+                        if let Err(error) = removed {
+                            eprintln!("Stored subtitles are removed later: {error}");
+                        }
+                    })
+                    .map(|_| ())
             }
+            Err(error) => Err(error),
         }
-        reconcile(&root, &films)
     }
 
     pub(super) fn has_stored_subtitle(&self, film: &str, id: &str) -> bool {
@@ -488,6 +502,7 @@ impl SubtitleChoices {
         };
         digest_name(film)
             && digest_name(id)
+            && fs::read_dir(removals(file)).map_or(true, |mut wishes| wishes.next().is_none())
             && read_store(file, self.legacy.as_deref()).is_ok_and(|films| {
                 films.get(film).is_some_and(|entry| {
                     assets(entry).any(|asset| {
@@ -496,6 +511,88 @@ impl SubtitleChoices {
                 })
             })
     }
+}
+
+/// What is still to be removed. Each wish is a file of its own beside the store, so that it can be written
+/// while another player holds the lock. All that opens or changes the store carries them out first.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Removal {
+    Films {
+        account: String,
+        item: Option<String>,
+    },
+    /// The history was cleared.
+    All,
+}
+
+fn removals(file: &Path) -> PathBuf {
+    file.with_file_name("jellyfin-subtitle-removals")
+}
+
+fn note_removal(file: &Path, wish: &Removal) -> io::Result<()> {
+    let folder = removals(file);
+    private_dir(&folder)?;
+    write_private(
+        &folder.join(format!("{}.json", uuid::Uuid::new_v4())),
+        &serde_json::to_vec(wish)?,
+    )
+}
+
+/// Under the lock. A wish goes only once it is carried out.
+fn finish_removals(file: &Path, films: &mut Map<String, Value>) -> io::Result<()> {
+    let folder = match fs::read_dir(removals(file)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        folder => folder?,
+    };
+    for wish in folder {
+        let path = wish?.path();
+        if path.extension().is_none_or(|it| it != "json") {
+            continue; // it is still being written
+        }
+        // One that a newer version has written stays for that.
+        if let Ok(wish) = serde_json::from_slice(&fs::read(&path)?) {
+            carry_out(file, films, &wish)?;
+            absent_ok(fs::remove_file(path))?;
+        }
+    }
+    Ok(())
+}
+
+fn carry_out(file: &Path, films: &mut Map<String, Value>, wish: &Removal) -> io::Result<()> {
+    let matches = |edition: &SubtitleEdition| match wish {
+        Removal::Films { account, item } => {
+            edition.account == *account && item.as_ref().is_none_or(|item| *item == edition.item)
+        }
+        Removal::All => true,
+    };
+    let mut changed = false;
+    for entry in films.values_mut() {
+        if let Ok(edition) = serde_json::from_value::<SubtitleEdition>(entry["of"].clone())
+            && matches(&edition)
+            && let Some(entry) = entry.as_object_mut()
+        {
+            changed |= entry.remove("files").is_some();
+            entry.remove("of");
+            for field in ["pick", "second"] {
+                if entry
+                    .get(field)
+                    .is_some_and(|pick| pick.get("kept").is_some())
+                {
+                    entry.remove(field);
+                }
+            }
+        }
+    }
+    if changed {
+        persist_films(file, films)?;
+    }
+    for folder in directories(&root(file))? {
+        if lease(&folder.join(".open")).is_some_and(|info| matches(&info.of)) {
+            absent_ok(fs::remove_dir_all(folder))?;
+        }
+    }
+    Ok(())
 }
 
 impl SubtitleEdition {

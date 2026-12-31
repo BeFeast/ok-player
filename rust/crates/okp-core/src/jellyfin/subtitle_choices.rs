@@ -31,7 +31,7 @@ const EPOCH_OF_SWIFT: f64 = 978_307_200.0;
 /// How long another player may hold the lock. What is not written now goes with the next write.
 pub(super) const LOCK_TRIES: u32 = 20;
 /// To clear them is not made up for later, so it waits longer.
-pub(super) const LOCK_TRIES_TO_CLEAR: u32 = 200;
+const LOCK_TRIES_TO_CLEAR: u32 = 200;
 const LOCK_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
