@@ -182,6 +182,9 @@ pub(crate) struct ServerFilm {
     /// The copy in the store of a file that the viewer added, by the film and that file. A film that
     /// loads again still has the file itself, and does not get the copy beside it.
     copies: std::collections::HashMap<(String, PathBuf), PathBuf>,
+    /// Files that were added while nobody could say yet whose film it is, with the opening and the private
+    /// sessions so far.
+    late: Vec<(u64, u64, StoreImport)>,
     known_items: VecDeque<(String, SubtitleEdition)>,
     stored_suppressed: Option<u64>,
 }
@@ -193,6 +196,11 @@ impl ServerFilm {
 
     pub(crate) fn close_stored(&mut self) {
         self.stored = None;
+    }
+
+    /// The history is cleared: nothing from before it is kept after it.
+    pub(crate) fn forget_late(&mut self) {
+        self.late.clear();
     }
 
     pub(crate) fn subtitle_identity(&self, location: &str) -> Option<&SubtitleEdition> {
@@ -215,6 +223,7 @@ impl ServerFilm {
 
     pub(crate) fn suppress_stored(&mut self, source_generation: u64) {
         self.close_stored();
+        self.late.clear();
         self.stored_suppressed = Some(source_generation);
     }
 
@@ -997,6 +1006,14 @@ fn start_stored(state: &mut PlayerState, now: &Playing) {
         state.private_switches,
         already.collect(),
     ));
+    let late = std::mem::take(&mut film.late);
+    if let Some(open) = &film.stored {
+        for (opening, switches, import) in late {
+            if opening == now.opening && switches == state.private_switches {
+                let _ = open.imports.send(import);
+            }
+        }
+    }
 }
 
 fn restore_stored(state: &mut PlayerState, now: &mut Playing) {
@@ -1047,12 +1064,16 @@ pub(crate) fn keep_external_subtitle(
     // An import can finish on the same poll as the engine's FileLoaded reply.
     if let Some(now) = playing(state) {
         start_stored(state, &now);
+        let import = StoreImport {
+            path: path.to_owned(),
+            origin,
+            language: language.to_owned(),
+        };
         if let Some(open) = &state.server_film.stored {
-            let _ = open.imports.send(StoreImport {
-                path: path.to_owned(),
-                origin,
-                language: language.to_owned(),
-            });
+            let _ = open.imports.send(import);
+        } else if now.film == SubtitleFilm::Unknown {
+            let turn = (now.opening, state.private_switches);
+            state.server_film.late.push((turn.0, turn.1, import));
         }
     }
 }

@@ -573,9 +573,11 @@ fn removals(file: &Path) -> PathBuf {
 fn note_removal(file: &Path, wish: &Removal) -> io::Result<()> {
     let folder = removals(file);
     private_dir(&folder)?;
-    write_private(
+    // The thread of a window asks for this. The system has the wish when the player is closed next.
+    stage(
         &folder.join(format!("{}.json", uuid::Uuid::new_v4())),
         &serde_json::to_vec(wish)?,
+        false,
     )
 }
 
@@ -678,9 +680,16 @@ fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, bytes, true)
+}
+
+/// `waits`: for the disk itself, not only for the system.
+fn stage(path: &Path, bytes: &[u8], waits: bool) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     file.write_all(bytes)?;
-    file.as_file().sync_all()?;
+    if waits {
+        file.as_file().sync_all()?;
+    }
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
