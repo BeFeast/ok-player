@@ -2587,7 +2587,7 @@ impl SessionPlaylist {
                         JobKind::Resolve { queued, .. } => queued,
                         JobKind::Folder { .. } => Vec::new(),
                     };
-                    let step = Self::resolved(
+                    let step = self.resolved(
                         visible.unwrap_or(&self.list),
                         resolution,
                         &queued,
@@ -2648,6 +2648,7 @@ impl SessionPlaylist {
     /// What a finished open's read plays: its items, then whatever of
     /// `queued` is still in the playlist, in playlist order.
     fn resolved(
+        &self,
         visible: &Playlist,
         resolution: scan::Resolution,
         queued: &[PlaylistItem],
