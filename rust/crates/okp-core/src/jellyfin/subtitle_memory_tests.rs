@@ -1519,6 +1519,57 @@ fn a_full_track_of_the_server_goes_before_a_forced_one_inside_the_film() {
     assert_eq!(player.on(), Some(1));
 }
 
+/// The film was opened by itself, and the forced track inside it came on for want of another one in the
+/// language that was chosen last or that Settings name.
+#[test]
+fn a_full_track_of_the_server_goes_before_a_forced_one_that_came_on_by_itself() {
+    let forced = (9, "rus");
+    let opens = |server: &[Listed], is_listed: bool| {
+        let mut player = Player::new("rus,heb");
+        player.server = server.to_vec();
+        let mut listing = player.listing();
+        if !is_listed {
+            listing.tracks = None;
+        }
+        player.open_with(&["rus!"], Some(listing));
+        assert_eq!(player.on(), Some(1), "until the full one is there");
+        player
+    };
+    let all = [listed(HEBREW, 0), listed(forced, 2), listed(RUSSIAN, 0)];
+    for is_listed in [true, false] {
+        // The full one comes after others, and also long after the film has begun.
+        for polls in [0, 20] {
+            let mut player = opens(&all, is_listed);
+            player.arrive(HEBREW);
+            assert_eq!(player.on(), Some(1), "another language is no reason");
+            for _ in 0..polls {
+                player.look();
+            }
+            player.arrive(RUSSIAN);
+            assert_eq!(player.on(), Some(3), "listed: {is_listed}, {polls}");
+            player.look();
+            assert_eq!(player.sent, [Action::Select(Some(3))], "once");
+        }
+    }
+    // It does not load, or the server has only another forced one: the one inside stays.
+    let mut player = opens(&all, true);
+    player.fail(&[RUSSIAN.0]);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(1));
+    let mut player = opens(&[listed(forced, 2)], true);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(1));
+
+    // One that the viewer chose is theirs, now and when the film opens again.
+    let mut player = opens(&all, true);
+    player.choose(Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    player.open(&["rus!"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "and in the next opening");
+}
+
 /// The automatic loading of external subtitles is off, and the server still names its files.
 #[test]
 fn nothing_waits_for_a_file_that_nothing_loads() {

@@ -1337,6 +1337,19 @@ impl Wish {
                 .as_ref()
                 .is_some_and(|own| own.as_ref() == Some(language))
             {
+                // A forced one that nobody chose stands in for the full text of the server, and stays
+                // when there is none.
+                if now.rank() == FORCED {
+                    if let Some(full) = now.best(std::slice::from_ref(language), 0) {
+                        if let Some(file) = now.file_of(full.index) {
+                            self.select_file(file, now, actions);
+                        }
+                        return;
+                    }
+                    if !is_listed && now.loads != Loads::No {
+                        return; // the server has not told of its files
+                    }
+                }
                 // The server can still tell of one that goes before it.
                 if at == 0 || is_listed || now.loads == Loads::No {
                     self.languages.clear();
