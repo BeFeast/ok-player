@@ -1131,3 +1131,40 @@ fn private_jellyfin_video_returns_only_after_displacement() {
         assert_ne!(fresh[0], stream);
     }
 }
+
+#[test]
+fn private_1899_play_does_not_use_the_public_policy_for_lookup_or_reporting() {
+    let _player = only_player();
+    let host = Host::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = host.client(&dir, false);
+    assert_eq!(
+        request(&mut client, json!({"action":"consent","enabled":true}))["sync"],
+        true
+    );
+    host.asked();
+    let reply = request(
+        &mut client,
+        json!({"action":"play","id":ID,"lookup":true,"private":true}),
+    );
+    let stream = reply["stream"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let asked = host.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|path| path.contains("enableUserData=false")),
+        "{asked:?}"
+    );
+    assert!(
+        !asked
+            .iter()
+            .any(|path| path.contains("/UserData") || path.contains("enableUserData=true"))
+    );
+    assert_eq!(reply["canResume"], false);
+    assert!(resume_pin(stream).is_none());
+    assert!(DirectStream::open(stream).is_some());
+    // A private choice does not change the policy for a subsequent public one.
+    assert!(resume_pin(&play(&mut client, None)).is_some());
+}

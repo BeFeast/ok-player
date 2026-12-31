@@ -600,7 +600,9 @@ public sealed partial class JellyfinService(
             return;
         EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
-        if (listed && logout)
+        // A private sign-in has no persistent profile to prove ownership on re-entry.
+        // Expiry must retire the old queue even though no logout request is sent.
+        if (listed && (logout || isPrivate()))
             SignedOut?.Invoke();
         (_session, _ready, _owed, _sending, Libraries, _viewing) = (null, false, null, null, [], null);
         var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

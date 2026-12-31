@@ -610,7 +610,7 @@ pub(super) fn prepare(
     }
     *handoff = Some(Handoff(
         location,
-        Some(saved::Pin::new(item, selected.id, title)),
+        (!viewing.private).then(|| saved::Pin::new(item, selected.id, title)),
     ));
     Ok(reply)
 }

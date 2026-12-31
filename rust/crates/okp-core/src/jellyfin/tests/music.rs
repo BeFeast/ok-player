@@ -791,3 +791,33 @@ fn restore_album(active: usize, middle: &str) {
         calls.join().unwrap();
     }
 }
+
+#[test]
+fn private_1899_requeueing_the_public_song_keeps_its_grant_separate() {
+    let mut replies = catalogue();
+    replies[0].1 = serde_json::to_vec(&json!({
+        "User":{"Id":item(91),"Name":"Viewer"},"ServerId":item(92),"AccessToken":"private-token"
+    }))
+    .unwrap();
+    let (address, calls) = serve_with_headers(replies);
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"viewing":{"directory":dir.path()}}),
+    );
+    browse(&mut client, 1);
+    browse(&mut client, 2);
+    let [first, _] = queued(&mut client);
+    let pin = resume_pin(&first).unwrap();
+    let ask = json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(3)],"private":true});
+    let guest = request(&mut client, ask);
+    let song = guest["streams"][0].as_str().unwrap();
+    assert_ne!(song, first);
+    assert!(resume_pin(song).is_none());
+    assert_eq!(resume_pin(&first), Some(pin));
+    assert_eq!(queued(&mut client)[0], first);
+    calls.join().unwrap();
+}

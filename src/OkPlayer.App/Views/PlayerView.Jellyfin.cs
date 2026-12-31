@@ -59,7 +59,14 @@ public sealed partial class PlayerView
             PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
             FromPrivate = _history.IsPrivate,
         };
-        jellyfin.SignedOut += _queueResume.JellyfinSignedOut;
+        jellyfin.SignedOut += () =>
+        {
+            if (_queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate) && !_viewUnloaded)
+            {
+                RebuildUpNext();
+                ApplyPage();
+            }
+        };
         jellyfin.Refused += OnJellyfinRefused;
         return jellyfin;
     }

@@ -182,6 +182,8 @@ enum Action {
         root: Uuid,
         parent: Uuid,
         ids: Vec<Uuid>,
+        #[serde(default)]
+        private: bool,
     },
     /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
     /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
@@ -623,12 +625,41 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
+        self.request_in_session(request, false)
+    }
+
+    /// Apply privacy to the next library request without revoking a live decoder's
+    /// grants or losing the album already listed by the shell. Account and policy
+    /// changes themselves must still reach the permanent viewing state.
+    pub fn request_in_session(&mut self, request: &[u8], private: bool) -> Value {
         let (action, ask) = match Action::read(request) {
             Ok((action, ask)) => (Ok(action), ask),
             Err(error) => (Err(error), None),
         };
         let polling = matches!(action, Ok(Action::Poll));
-        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
+        let result = action.and_then(|action| {
+            let chosen_private = matches!(
+                action,
+                Action::Play { private: true, .. }
+                    | Action::PlayQueued { private: true, .. }
+                    | Action::QueueMusic { private: true, .. }
+            );
+            let private_read = private
+                && !action.changes_what_is_kept()
+                && !matches!(
+                    action,
+                    Action::Poll | Action::Restore { .. } | Action::KeepViewing { .. }
+                );
+            if self.viewing.private || !(chosen_private || private_read) {
+                return self.dispatch(action, ask);
+            }
+            let isolated = self.viewing.private_request();
+            let public = std::mem::replace(&mut self.viewing, isolated);
+            let result = self.dispatch(action, ask);
+            self.viewing = public;
+            result
+        });
+        let reply = match result {
             Ok(response) => response,
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
@@ -897,7 +928,9 @@ impl Jellyfin {
                         }
                         return Ok(reply);
                     }
-                    Action::QueueMusic { root, parent, ids } => {
+                    Action::QueueMusic {
+                        root, parent, ids, ..
+                    } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
                         return self.music.queue(
                             server,

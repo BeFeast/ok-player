@@ -10,7 +10,8 @@ pub(in crate::jellyfin) struct Music {
     scopes: HashMap<Uuid, Arc<()>>,
     handoffs: VecDeque<(Uuid, Handoff)>,
     /// By the album and the song: the same song of another album is another row.
-    queued: HashMap<(Uuid, Uuid), String>,
+    // A private request for the same song must never overwrite a public grant or inherit its pin.
+    queued: HashMap<(Uuid, Uuid, bool), String>,
 }
 
 // A playlist can outlive a view and revisit a song. Only retain a lookup key,
@@ -121,7 +122,7 @@ impl Music {
             || self.queued.len()
                 + ids
                     .iter()
-                    .filter(|id| !self.queued.contains_key(&(album, **id)))
+                    .filter(|id| !self.queued.contains_key(&(album, **id, profile.is_some())))
                     .count()
                 > 16384
         {
@@ -133,7 +134,7 @@ impl Music {
         for item in ids {
             let key = self
                 .queued
-                .entry((album, item))
+                .entry((album, item, profile.is_some()))
                 .or_insert_with(|| format!("{PREFIX}{}/Music.audio", Uuid::new_v4().simple()));
             let edition = songs.get(key).and_then(|song| song.edition.clone());
             songs.insert(

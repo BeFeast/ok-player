@@ -910,6 +910,7 @@ pub(crate) struct LibrarySurface {
     pub(crate) page: gtk::Box,
     state: Rc<RefCell<PlayerState>>,
     client: RefCell<Arc<Mutex<Jellyfin>>>,
+    reports: RefCell<okp_core::jellyfin::ReportCancellation>,
     content: gtk::Stack,
     notice: gtk::Label,
     server_entry: gtk::Entry,
@@ -1206,10 +1207,12 @@ impl LibrarySurface {
         content.set_visible_child_name("signin");
 
         let queue = Rc::new(RequestQueue::default());
+        let client = Jellyfin::default();
         let surface = Rc::new(Self {
             page,
             state,
-            client: Default::default(),
+            reports: RefCell::new(client.report_cancellation()),
+            client: RefCell::new(Arc::new(Mutex::new(client))),
             content,
             notice,
             server_entry,
@@ -1979,6 +1982,20 @@ impl LibrarySurface {
         self.play_video_with_resume(id, resume_at);
     }
 
+    fn take_client(&self) -> Arc<Mutex<Jellyfin>> {
+        let next = Jellyfin::default();
+        self.reports.replace(next.report_cancellation());
+        self.client.replace(Arc::new(Mutex::new(next)))
+    }
+
+    /// The network worker can hold the client lock while validating a report.
+    pub(crate) fn switch_private(&self, private: bool, open: Option<&str>) {
+        if private {
+            self.reports.borrow().cancel();
+        }
+        self.viewing.switch_private(private, open);
+    }
+
     /// The session client, which the server for phones browses as well.
     pub(crate) fn client(&self) -> Arc<Mutex<Jellyfin>> {
         Arc::clone(&self.client.borrow())
@@ -2336,6 +2353,10 @@ impl LibrarySurface {
     }
 
     fn begin_attempt(&self) {
+        // Login and Quick Connect both retire any previous sign-in in the core.
+        if self.is_signed_in() {
+            self.sign_out();
+        }
         self.epoch.set(self.epoch.get() + 1);
         self.set_busy(true);
         self.set_notice(None);
@@ -2598,15 +2619,18 @@ impl LibrarySurface {
     }
 
     fn sign_out(&self) {
-        self.state
-            .borrow_mut()
-            .queue_resume
-            .forget_jellyfin_checkpoint();
         self.leave_account(false);
     }
 
     /// After an expired sign-in a film parked by a song waits for the same account.
     fn leave_account(&self, expired: bool) {
+        // A private login has no persistent profile to verify a returning viewer.
+        if !expired || self.state.borrow().private_session {
+            self.state
+                .borrow_mut()
+                .queue_resume
+                .forget_jellyfin_checkpoint();
+        }
         self.epoch.set(self.epoch.get() + 1);
         // The place belongs to the account that opened the film: it is saved before the
         // sign-out, which is queued after it.
@@ -2642,7 +2666,7 @@ impl LibrarySurface {
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
         self.show_filter("");
-        self.queue.sign_out(self.client.take());
+        self.queue.sign_out(self.take_client());
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
@@ -4798,6 +4822,10 @@ impl LibrarySurface {
         *self.account.borrow_mut() = account.map(str::to_owned);
         let parked = self.parked_account.take();
         if parked.is_some() && parked.as_deref() != account {
+            self.state
+                .borrow_mut()
+                .queue_resume
+                .forget_jellyfin_checkpoint();
             crate::music_lane::retire_jellyfin(&self.state);
         }
     }
@@ -4934,7 +4962,7 @@ impl LibrarySurface {
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
-            json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
+            json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids,"private":private}),
             move |me, reply| {
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
                 // Whatever was chosen since is the later choice.

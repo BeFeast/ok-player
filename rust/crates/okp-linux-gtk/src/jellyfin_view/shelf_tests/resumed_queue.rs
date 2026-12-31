@@ -4049,6 +4049,7 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                 "close",
                 "sign out",
                 "switch account",
+                "replace account",
                 "clear",
                 "crash",
             ] {
@@ -4107,13 +4108,17 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                     "replace" => {
                         player.play_song("guest.wav");
                     }
-                    "sign out" | "switch account" => {
-                        player.library.sign_out();
-                        player.settle();
-                        if action == "switch account" {
+                    "sign out" | "switch account" | "replace account" => {
+                        if action != "replace account" {
+                            player.library.sign_out();
+                            player.settle();
+                        }
+                        if action != "sign out" {
                             server.host.account.store(2, Ordering::SeqCst);
                             player.sign_in(&server);
                             assert!(player.state.borrow().private_session);
+                            assert!(!player.state.borrow().queue_resume.has_public_local());
+                            assert!(!player.document().exists());
                         }
                     }
                     "clear" => {
@@ -4134,7 +4139,7 @@ fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
                         assert_eq!(player.stream(), original);
                         assert!(!player.playback().paused);
                     }
-                    "sign out" | "switch account" | "clear" => {
+                    "sign out" | "switch account" | "replace account" | "clear" => {
                         assert!(player.state.borrow().current_url.is_none());
                         player.close();
                         let restarted = Player::plain_start(folder.path());
@@ -4203,5 +4208,160 @@ fn private_jellyfin_playback_seek_and_quit_send_no_places_with_sync_enabled() {
                 );
             }
         }
+    });
+}
+
+fn sharing_film(server: &Server, folder: &Path) -> Player {
+    let player = Player::plain_start(folder);
+    player.sign_in(server);
+    player
+        .library
+        .send(json!({"action":"consent","enabled":true}), |_, reply| {
+            assert_eq!(reply["sync"], true, "{reply}");
+        });
+    player.settle();
+    player.open(FILM);
+    player.until("the film plays", || player.playback().time_pos.is_some());
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    player.poll_at(30.0);
+    assert!(player.library.viewing.follows(&player.stream()));
+    assert!(
+        server
+            .host
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/UserData"))
+    );
+    server.host.lines.lock().unwrap().clear();
+    player
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_1899_immediate_close_or_end_needs_no_engine_poll() {
+    on_gtk_thread(|| {
+        for end in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = sharing_film(&server, folder.path());
+            let stream = player.stream();
+            assert!(crate::playback::switch_private_session(&player.state));
+            if end {
+                player.library.cut_short(&stream, 45.0);
+                player.library.reached_end(&stream);
+                player.settle();
+            }
+            if let Some(writer) = player.library.finish_viewing() {
+                writer.join().unwrap();
+            }
+            player.close();
+            let lines = server.host.lines.lock().unwrap();
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.contains("/Sessions/Playing") || line.contains("/UserData")),
+                "{lines:?}"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_1899_switch_cancels_a_stop_while_the_client_is_busy() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = sharing_film(&server, folder.path());
+        server.host.slow.store(true, Ordering::SeqCst);
+        player.library.reached_end(&player.stream());
+        player.until("stop is revalidating", || {
+            server
+                .host
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("/PlaybackInfo"))
+        });
+        assert!(crate::playback::switch_private_session(&player.state));
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_1899_first_library_choice_is_private_without_an_engine_poll() {
+    on_gtk_thread(|| {
+        for music in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = sharing_film(&server, folder.path());
+            assert!(crate::playback::switch_private_session(&player.state));
+            player.library.send(
+                json!({"action":"search","query":"Harbour","browse":true}),
+                |_, reply| {
+                    assert_eq!(reply["items"][0]["title"], "Harbour", "{reply}");
+                },
+            );
+            player.settle();
+            assert!(
+                server
+                    .host
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("enableUserData=false")
+                        && line.contains("searchTerm=Harbour"))
+            );
+            let stream = if music {
+                player.play_album()
+            } else {
+                player.open(OTHER)
+            };
+            assert!(okp_core::jellyfin::resume_pin(&stream).is_none());
+            server.never_heard_of_playback();
+            assert!(
+                !server
+                    .host
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("enableUserData=true"))
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_1899_expired_account_cannot_leave_its_checkpoint_for_the_next_user() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = sharing_film(&server, folder.path());
+        assert!(crate::playback::switch_private_session(&player.state));
+        player.until("public checkpoint", || player.document().exists());
+        server.host.expired.store(true, Ordering::SeqCst);
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        player.settle();
+        assert!(!player.library.is_signed_in());
+        server.host.expired.store(false, Ordering::SeqCst);
+        server.host.account.store(2, Ordering::SeqCst);
+        player.sign_in(&server);
+        assert!(!player.state.borrow().queue_resume.has_public_local());
+        assert!(!player.document().exists());
+        assert!(!crate::playback::switch_private_session(&player.state));
+        player.library.resume_queue(None);
+        player.settle();
+        assert!(player.state.borrow().current_url.is_none());
+        player.close();
+        assert!(!folder.path().join(DOCUMENT).exists());
     });
 }

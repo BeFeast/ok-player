@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using OkPlayer.Core.Jellyfin;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Tests.Ffi;
 
@@ -25,11 +26,13 @@ public sealed class JellyfinViewingTests : IDisposable
     private readonly List<JellyfinService> _players = [];
     private readonly LoopbackServer _server;
     private bool _private;
+    private volatile bool _expired;
+    private string _user = Film;
 
     public JellyfinViewingTests() => _server = new LoopbackServer(call =>
     {
         _alive.Wait(TimeSpan.FromSeconds(60));
-        return Answer(call);
+        return _expired ? HttpAnswer.Json("", 401) : Answer(call);
     });
 
     public void Dispose()
@@ -43,10 +46,10 @@ public sealed class JellyfinViewingTests : IDisposable
         TestFolder.Delete(_directory);
     }
 
-    private static HttpAnswer Answer(HttpCall call) => call.Target switch
+    private HttpAnswer Answer(HttpCall call) => call.Target switch
     {
         "/Users/AuthenticateByName" => HttpAnswer.Json(
-            $$"""{"User":{"Name":"Ada","Id":"{{Film}}"},"AccessToken":"private-token","ServerId":"{{Film}}"}"""),
+            $$"""{"User":{"Name":"Ada","Id":"{{_user}}"},"AccessToken":"private-token","ServerId":"{{Film}}"}"""),
         "/Sessions/Logout" or Stopped => HttpAnswer.Json("", 204),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             """
@@ -85,6 +88,64 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     private IEnumerable<HttpCall> Reports => _server.Calls.Where(call => call.Target.Contains("/Playing"));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Private_1899_expiry_or_sign_out_retires_the_old_queue_and_parked_film(bool expired)
+    {
+        using var resume = new QueueResume(_directory, _ => { });
+        resume.Launch(named: true, privateSession: false, resume: true);
+        var lanes = new MediaLanes();
+        var player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => _private, _ => { },
+            new JellyfinHistoryPlace(_directory, () => 0)) { KeepQueuePlaying = () => resume.HoldingJellyfin };
+        _players.Add(player);
+        player.SignedOut += () => resume.JellyfinSignedOut(lanes, path => path, _ => false);
+        await player.SignInAsync(_server.Address, "Ada", "p", remember: false);
+        var film = await OpenAsync(player);
+        var list = new Playlist([film.Stream], film.Stream, sort: false);
+        Assert.True(resume.HoldLocal(new FrontQueue(list, film.Stream, 77, AutoAdvance: true), resume: true));
+        string checkpoint = Path.Combine(_directory, "queue-resume-jellyfin.json");
+        Assert.True(SpinWait.SpinUntil(() => System.IO.File.Exists(checkpoint), Limit));
+        _private = true;
+        resume.PrivateChanged(true);
+        await player.PrivateChangedAsync();
+        lanes.PutBack(new ParkedLane(MediaLane.Video, film.Stream, list) { Title = film.Title });
+        resume.Cancel();
+        Assert.True(resume.ReturnsLocal);
+        if (expired)
+        {
+            _expired = true;
+            var failure = await Assert.ThrowsAsync<JellyfinException>(() => player.SearchAsync("Night"));
+            Assert.Equal(JellyfinFailureKind.Expired, failure.Kind);
+            _expired = false;
+        }
+        else
+            await player.SignOutAsync();
+        _user = "00000000000000000000000000000002";
+        await player.SignInAsync(_server.Address, "Ada", "p", remember: false);
+        Assert.False(resume.ReturnsLocal);
+        Assert.Null(lanes.Parked);
+        _private = false;
+        Assert.Null(resume.PrivateChanged(false));
+        await player.PrivateChangedAsync();
+        resume.Finish();
+        Assert.False(System.IO.File.Exists(checkpoint));
+    }
+
+    [Fact]
+    public void Private_1899_sign_out_preserves_local_rows_beside_a_parked_song()
+    {
+        using var resume = new QueueResume(_directory, _ => { });
+        const string song = "okpjellyfin://1/Music.audio";
+        var local = Path.Combine(_directory, "local.wav");
+        var lanes = new MediaLanes();
+        var queue = new Playlist([song, local], song, sort: false);
+        lanes.PutBack(new ParkedLane(MediaLane.Music, song, queue));
+        resume.JellyfinSignedOut(lanes, path => path, _ => false);
+        Assert.Equal(local, lanes.Parked?.Source);
+        Assert.Equal(local, Assert.Single(queue.Items));
+    }
 
     [Fact]
     public async Task Private_switch_keeps_the_live_grant_until_a_library_request()

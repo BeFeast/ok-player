@@ -319,10 +319,22 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>A public Jellyfin queue is still playing across the switch.</summary>
     public bool HoldingJellyfin { get; private set; }
 
+    public bool JellyfinSignedOut(MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isPrivate)
+    {
+        JellyfinSignedOut();
+        if (lanes.Parked is not { } parked)
+            return false;
+        var gone = (parked.Queue?.Items ?? []).Append(parked.Source)
+            .Where(Jellyfin.JellyfinPlayback.IsStream).ToHashSet(StringComparer.Ordinal);
+        return gone.Count > 0 && lanes.Withdraw(gone, titleOf, isPrivate);
+    }
+
     public void JellyfinSignedOut()
     {
         HoldingJellyfin = false;
         Ask(new SignOutQueue());
+        if (PutAway is { } away && Jellyfin.JellyfinPlayback.IsStream(away.Source))
+            LetPutAwayGo();
     }
 
     /// <summary>Capture the public queue in memory while the video keeps playing.
