@@ -28,7 +28,7 @@ const LARGEST_FILE: u64 = 1 << 20;
 /// Swift counts the seconds of a date from the first day of 2001.
 const EPOCH_OF_SWIFT: f64 = 978_307_200.0;
 /// How long another player may hold the lock. What is not written now goes with the next write.
-const LOCK_TRIES: u32 = 20;
+pub(super) const LOCK_TRIES: u32 = 20;
 /// To clear them is not made up for later, so it waits longer.
 const LOCK_TRIES_TO_CLEAR: u32 = 200;
 const LOCK_PAUSE: Duration = Duration::from_millis(5);
@@ -36,6 +36,9 @@ const LOCK_PAUSE: Duration = Duration::from_millis(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     Off,
+    Kept {
+        id: String,
+    },
     /// A file of the server, by the server's own number.
     Sidecar {
         index: i32,
@@ -52,6 +55,7 @@ impl Pick {
     fn to_json(&self) -> Value {
         match self {
             Self::Off => json!({"off": {}}),
+            Self::Kept { id } => json!({"kept": {"id": id}}),
             Self::Sidecar { index, language } => {
                 json!({"sidecar": {"index": index, "language": language}})
             }
@@ -70,6 +74,9 @@ impl Pick {
         let (kind, it) = value.iter().next()?;
         match kind.as_str() {
             "off" => Some(Self::Off),
+            "kept" => Some(Self::Kept {
+                id: it["id"].as_str()?.to_owned(),
+            }),
             "sidecar" => Some(Self::Sidecar {
                 index: i32::try_from(it["index"].as_i64()?).ok()?,
                 language: it["language"].as_str()?.to_owned(),
@@ -163,7 +170,7 @@ impl Choice {
     pub fn inside(&self, tracks: &[OpenTrack]) -> [Option<Option<i64>>; 2] {
         let track = |pick: &Option<Pick>| match pick.as_ref()? {
             Pick::Off => Some(None),
-            Pick::Sidecar { .. } => None,
+            Pick::Sidecar { .. } | Pick::Kept { .. } => None,
             Pick::Embedded { id, language } => {
                 let mut tracks = tracks.iter();
                 let same =
@@ -293,9 +300,9 @@ pub(super) fn now() -> f64 {
 #[derive(Debug, Default)]
 pub struct SubtitleChoices {
     /// None keeps them until the player quits.
-    file: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
     /// Older macOS versions replace this file without taking the shared lock.
-    legacy: Option<PathBuf>,
+    pub(super) legacy: Option<PathBuf>,
     unsaved: BTreeMap<String, Change>,
     /// The time that each film has in the file since it was last written from here.
     written: BTreeMap<String, f64>,
@@ -432,6 +439,7 @@ impl SubtitleChoices {
         let (Some(file), Some(mut lock)) = (self.file.as_deref(), lock.0) else {
             return Ok(());
         };
+        super::stored_subtitles::clear_files(file)?;
         for path in self.legacy.as_deref().into_iter().chain([file]) {
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -465,7 +473,10 @@ impl SubtitleChoices {
     }
 }
 
-fn read_store(file: &Path, legacy: Option<&Path>) -> std::io::Result<Map<String, Value>> {
+pub(super) fn read_store(
+    file: &Path,
+    legacy: Option<&Path>,
+) -> std::io::Result<Map<String, Value>> {
     if let Some(legacy) = legacy
         && !file.try_exists()?
         && cleared(file).is_none()
@@ -523,7 +534,7 @@ fn cleared(file: &Path) -> Option<f64> {
 }
 
 /// The file itself is replaced by each write, so the lock is one beside it.
-fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
+pub(super) fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -578,19 +589,35 @@ fn write(
     while films.len() > LIMIT || text.len() as u64 > LARGEST_FILE {
         let oldest = films
             .iter()
+            .filter(|(_, entry)| entry["files"].as_array().is_none_or(Vec::is_empty))
             .min_by(|a, b| used(a.1).total_cmp(&used(b.1)))
             .map(|(film, _)| film.clone());
-        let Some(oldest) = oldest else { break };
+        let Some(oldest) = oldest else {
+            return Err(unfamiliar("the subtitle store is full"));
+        };
         films.remove(&oldest);
         text = serde_json::to_vec(&films)?;
     }
+    persist(file, &text)?;
+    written.extend(times);
+    Ok(())
+}
+
+pub(super) fn persist_films(file: &Path, films: &Map<String, Value>) -> std::io::Result<()> {
+    let text = serde_json::to_vec(films)?;
+    if text.len() as u64 > LARGEST_FILE {
+        return Err(unfamiliar("the file is too large"));
+    }
+    persist(file, &text)
+}
+
+fn persist(file: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = file.parent().unwrap_or(Path::new("."));
     // Only the user may read it: that is how a temporary file is made.
     let mut staged = tempfile::NamedTempFile::new_in(folder)?;
-    staged.write_all(&text)?;
+    staged.write_all(text)?;
     staged.as_file().sync_all()?;
     staged.persist(file).map_err(|error| error.error)?;
-    written.extend(times);
     Ok(())
 }
 

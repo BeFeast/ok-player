@@ -68,6 +68,17 @@ fn record_trash_answer(
 fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std::io::Result<bool> {
     let active = current_history_source(state).as_ref() == Some(source);
     let removed = state.history.remove_source_persisted(source, active)?;
+    if let PlaylistItem::Url(location) = source
+        && okp_core::jellyfin::is_direct_play(location)
+        && let Some(library) = state.library.upgrade()
+        && let Some(reply) = okp_core::jellyfin::subtitles(location, None)
+        && let Some(item) = reply["item"].as_str()
+    {
+        library.remove_stored_subtitles(state, item)?;
+        if active {
+            state.server_film.suppress_stored(state.source_generation);
+        }
+    }
     if removed && active {
         state.pending_resume = None;
         state.pending_preferences = None;

@@ -48,9 +48,14 @@ impl Film {
     /// The same digest as in the Mac app.
     #[must_use]
     pub fn of(account: &str, item: &str, edition: &str) -> Self {
-        Self::Known(super::viewing::digest(&format!(
-            "{account}\n{item}\n{edition}"
-        )))
+        Self::Known(
+            super::SubtitleEdition {
+                account: account.into(),
+                item: item.into(),
+                edition: edition.into(),
+            }
+            .key(),
+        )
     }
 
     fn key(&self) -> Option<&str> {
@@ -259,6 +264,10 @@ pub struct Playing {
     pub preferred: Option<String>,
 }
 
+fn transient_file(choices: &SubtitleChoices, film: &str, subtitle: Option<&Subtitle>) -> bool {
+    matches!(subtitle, Some(Subtitle::Kept(id)) if !choices.has_stored_subtitle(film, id))
+}
+
 impl Playing {
     /// The same as the rules for the second subtitle see it. Neither Settings nor the queue of the
     /// engine tell of one.
@@ -404,6 +413,9 @@ impl Playing {
         let known = self.subtitle_of_film(track);
         known.or_else(|| {
             let file = track.file.as_deref()?;
+            if let Some(id) = super::stored_subtitles::id_from_stored_path(file) {
+                return Some(Subtitle::Kept(id.to_owned()));
+            }
             let mut text = Vec::new();
             let read = std::fs::File::open(file)
                 .and_then(|it| it.take(LARGEST_ADDED + 1).read_to_end(&mut text));
@@ -467,6 +479,7 @@ impl Playing {
         };
         match pick {
             Pick::Off => WasOn::Unknown,
+            Pick::Kept { id } => WasOn::Track(Subtitle::Kept(id.clone())),
             Pick::Sidecar { index, language } => {
                 let listed = self.listing.as_ref().and_then(|it| it.tracks.as_ref());
                 let mut listed = listed.into_iter().flatten();
@@ -486,9 +499,16 @@ impl Playing {
         }
     }
 
-    /// What is on, as it is kept. None for a file added by hand, which is not there the next time.
-    fn pick(&self) -> Option<Pick> {
-        self.pick_of(self.selected)
+    fn persisted_pick(&self, track: Option<i64>, choices: &SubtitleChoices) -> Option<Pick> {
+        self.pick_of(track).or_else(|| {
+            let film = self.film.key()?;
+            let Subtitle::Kept(id) = self.subtitle(track?)? else {
+                return None;
+            };
+            choices
+                .has_stored_subtitle(film, &id)
+                .then_some(Pick::Kept { id })
+        })
     }
 
     fn pick_of(&self, track: Option<i64>) -> Option<Pick> {
@@ -896,7 +916,7 @@ impl Rules {
         playback.failed.clear();
         playback.gave_way = false;
         playback.owed = false;
-        playback.own = last.pick_of(id);
+        playback.own = last.persisted_pick(id, choices);
         playback.own_rank = last.rank_of(id);
         playback.habit = match last.track(id) {
             _ if last.film == Film::Nobody => None,
@@ -1061,8 +1081,7 @@ impl Rules {
         let waiting = self.moved.take();
         let mut delays = waiting.map(|it| it.delays).unwrap_or_default();
         delays.extend(kept.since(&before));
-        // An added file is not there the next time, so older players keep what they have.
-        let is_added = of.as_ref().is_some_and(Subtitle::is_added);
+        let is_added = transient_file(choices, film, of.as_ref());
         self.moved = Some(Moved {
             film: film.to_owned(),
             delays,
@@ -1130,7 +1149,7 @@ impl Rules {
             kept.turned_on(owner, &subtitles);
         }
         let changes = kept.since(&before);
-        let is_added = on.is_some_and(Subtitle::is_added);
+        let is_added = transient_file(choices, film, on);
         let on = (!is_added).then(|| on_of(kept, on, &subtitles));
         choices.keep_delays(film, changes, on, time());
     }
@@ -1186,7 +1205,7 @@ impl Rules {
                 }
                 Request::Second(_) | Request::Delay => None,
             };
-            playback.own = track.and_then(|track| now.pick_of(track));
+            playback.own = track.and_then(|track| now.persisted_pick(track, choices));
             playback.own_rank = track.map_or(0, |track| now.rank_of(track));
             playback.asked = Some(request);
             playback.asked_in_private = false;
@@ -1342,6 +1361,7 @@ impl Rules {
         if let Some((pick, rank)) = known {
             playback.habit = match &pick {
                 Pick::Off => Some(Habit::Off),
+                Pick::Kept { .. } => None,
                 Pick::Sidecar { language, .. } => Habit::language(Some(language), false, rank),
                 Pick::Embedded { language, .. } => Habit::language(language.as_deref(), true, rank),
             };
@@ -1408,6 +1428,21 @@ impl Rules {
                 actions.push(Action::Restore(None));
                 return;
             }
+            Some(Pick::Kept { id }) => {
+                if let Some(film) = now.film.key() {
+                    if choices.has_stored_subtitle(film, &id) {
+                        if let Some(track) = now.tracks.iter().find(|track| {
+                            track.file.as_deref().is_some_and(|path| {
+                                super::stored_subtitles::matches_stored_path(path, film, &id)
+                            })
+                        }) {
+                            wish.select(track.id, now, actions);
+                        }
+                        return; // the shell adds saved files without selecting them
+                    }
+                }
+                wish.pick = None;
+            }
             Some(Pick::Embedded { id, language }) => {
                 let mut tracks = now.tracks.iter();
                 if tracks.any(|it| it.id == id && it.file.is_none() && it.language == language) {
@@ -1472,7 +1507,7 @@ impl Rules {
         if taken {
             playback.asked = None;
             playback.owed = false;
-            let pick = now.pick();
+            let pick = now.persisted_pick(now.selected, choices);
             playback.own.clone_from(&pick);
             playback.own_rank = now.rank();
             playback.habit = match now.track(now.selected) {
@@ -1503,7 +1538,7 @@ impl Rules {
             && playback.ready
             && let Some(film) = film
             && let Some(own) = playback.own.clone()
-            && now.pick().as_ref() == Some(&own)
+            && now.persisted_pick(now.selected, choices).as_ref() == Some(&own)
         {
             playback.owed = false;
             choices.keep_pick(self.place, film, own, playback.own_rank);
