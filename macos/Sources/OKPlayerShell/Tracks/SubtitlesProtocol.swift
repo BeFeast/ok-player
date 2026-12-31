@@ -19,6 +19,7 @@ enum SubtitleAction: Codable, Equatable {
     case replayDialogue
     case secondaryOnPause(enabled: Bool)
     case selectSecondary(id: Int64?)
+    case restoreSecondary(id: Int64?)
     case updateSettings(
         scale: Double? = nil,
         position: Int64? = nil,
@@ -122,7 +123,7 @@ struct SubtitleSettingsView: Codable, Equatable {
         defaultLanguage: nil,
         autoLoadExternal: true,
         languageOptions: [
-            SubtitleLanguageChoice(value: nil, label: "Auto (file default)"),
+            SubtitleLanguageChoice(value: nil, label: "Last chosen language"),
             SubtitleLanguageChoice(value: "en,eng", label: "English"),
             SubtitleLanguageChoice(value: "ru,rus", label: "Russian"),
         ],

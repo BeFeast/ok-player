@@ -18,15 +18,15 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
             return index == 2 ? nil : JellyfinSubtitleReply(srt: "1\n00:00:00,100 --> 00:00:02,100\nHello\n")
         }
         var commands: [Command] = []
-        var failures = 0
-        loader.onFailure = { failures += 1 }
+        var changes = 0
+        loader.onChange = { changes += 1 }
         for _ in 0..<2 {
             loader.start(source, generation: 12, files: files) { commands.append($0); return true }
             await loader.pending?.value
         }
         XCTAssertEqual(requests, [-1, 1, 2, 3])
         XCTAssertEqual(loader.failed, [2])
-        XCTAssertEqual(failures, 1, "somebody may wait for that track")
+        XCTAssertEqual(changes, 3, "the rules see both registrations and the failed track")
         let paths = try [Int32(1), 3].map { try XCTUnwrap(files.file(for: $0, at: source)?.url.path) }
         XCTAssertEqual(commands, [
             .subtitles(action: .preloadJellyfin(path: paths[0], language: "rus", sourceGeneration: 12, location: source)),

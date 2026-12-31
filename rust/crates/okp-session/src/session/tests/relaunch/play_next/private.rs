@@ -3,23 +3,23 @@
 use super::*;
 use crate::playlist::LibraryChange;
 
-fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
+pub(super) fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
     session.dispatch(&Command::Playlist { action })
 }
 
-fn waits(session: &Session) -> bool {
+pub(super) fn waits(session: &Session) -> bool {
     playlist(session).waiting_at.is_some()
 }
 
 /// As the shell does it: the session first, and then the library, which has nothing of before there.
-fn begins(player: &Player, session: &Session) {
+pub(super) fn begins(player: &Player, session: &Session) {
     session.dispatch(&private(true));
     let change = LibraryChange::PrivateSession;
     act(session, PlaylistAction::LibraryChanged { change });
     player.library.lock().unwrap().policy(true);
 }
 
-fn ends(player: &Player, session: &Session) {
+pub(super) fn ends(player: &Player, session: &Session) {
     session.dispatch(&private(false));
     player.library.lock().unwrap().policy(false);
 }
@@ -450,7 +450,7 @@ fn a_file_of_a_private_session_stays_one_when_the_films_of_it_leave() {
 }
 
 /// The private session on or off. `told`: the library hears of it, as on a Mac.
-fn switches(player: &Player, session: &Session, on: bool, told: bool) {
+pub(super) fn switches(player: &Player, session: &Session, on: bool, told: bool) {
     match (on, told) {
         (true, true) => begins(player, session),
         (false, true) => ends(player, session),
@@ -727,6 +727,9 @@ fn a_film_that_is_added_again_leaves_the_saved_queue_that_was_not_shown() {
 
         player.library.lock().unwrap().hides("");
         let (session, _) = player.starts(true);
-        assert!(wait_for(|| titles(&session) == ["Film"]), "told: {told}");
+        assert!(
+            wait_for(|| titles(&session) == ["Film", "Second"]),
+            "told: {told}"
+        );
     }
 }

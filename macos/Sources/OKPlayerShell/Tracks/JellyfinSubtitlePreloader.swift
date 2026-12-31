@@ -10,8 +10,8 @@ final class JellyfinSubtitlePreloader {
     private var opening: UInt64?
     /// Tracks of this playback that could not be loaded.
     private(set) var failed: Set<Int32> = []
-    /// A track that somebody may wait for has failed.
-    var onFailure: (() -> Void)?
+    /// A track that somebody may wait for has been handed over or failed.
+    var onChange: (() -> Void)?
     private let read: Read
 
     init(read: @escaping Read = JellyfinSubtitleReply.read) {
@@ -82,7 +82,7 @@ final class JellyfinSubtitlePreloader {
                 guard !Task.isCancelled else { return }
                 guard let file else {
                     self?.failed.insert(track.index)
-                    self?.onFailure?()
+                    self?.onChange?()
                     continue
                 }
                 // Get Subtitles can explicitly select this track during either await.
@@ -91,6 +91,7 @@ final class JellyfinSubtitlePreloader {
                                                            sourceGeneration: generation, location: source)
                 guard submit(.subtitles(action: action)) else { return }
                 files.keep(file, index: track.index, at: source)
+                self?.onChange?()
             }
         }
     }

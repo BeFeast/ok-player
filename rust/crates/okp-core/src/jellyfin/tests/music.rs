@@ -617,3 +617,30 @@ fn a_failed_read_waits_only_for_a_player_that_can_answer() {
         drop(calls);
     }
 }
+
+#[test]
+fn queued_album_reports_closed_hours_and_clears_them_on_retry() {
+    let mut replies = catalogue();
+    replies.extend([
+        (403, vec![], ""),
+        info(vec![source()]),
+        (206, vec![1], PROBE),
+    ]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let reply = request(
+        &mut client,
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(3)]}),
+    );
+    let stream = reply["streams"][0].as_str().unwrap();
+    assert!(DirectStream::open(stream).is_none());
+    assert!(saved_account_closed(stream));
+    assert_eq!(
+        saved_open_failure(stream).unwrap().message,
+        Failure::AccountClosed.message()
+    );
+    assert!(DirectStream::open(stream).is_some());
+    assert!(!saved_account_closed(stream));
+    assert!(saved_open_failure(stream).is_none());
+    calls.join().unwrap();
+}

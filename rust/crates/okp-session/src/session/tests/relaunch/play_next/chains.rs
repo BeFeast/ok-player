@@ -155,6 +155,64 @@ fn a_new_policy_takes_nothing_out() {
     }
 }
 
+/// #1667: losing the policy request and losing only the title check both
+/// leave Play Next in this session, with its order and edition pins intact.
+#[test]
+fn play_next_recovers_from_an_outage_during_a_policy_change_without_relaunch() {
+    use okp_core::jellyfin::{DirectStream, added_row_lives, resume_pin, server_unavailable};
+
+    for needs_views in [true, false] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        player.adds(&session, SECOND);
+        player.adds(&session, FILM);
+        let sources = || {
+            playlist(&session)
+                .items
+                .into_iter()
+                .map(|row| row.source.location)
+                .collect::<Vec<_>>()
+        };
+        let original = sources();
+        assert_eq!(original.len(), 2);
+        let pins: Vec<_> = original
+            .iter()
+            .map(|url| resume_pin(url).unwrap())
+            .collect();
+        says(&session, LibraryChange::Policy);
+        {
+            let mut library = player.library.lock().unwrap();
+            library.adult = !needs_views;
+            library.fails(503);
+        }
+        assert!(wait_for(|| !titles(&session).contains(&"Film".to_owned())));
+        assert_eq!(sources(), original);
+        for url in &original {
+            assert!(added_row_lives(url));
+            assert!(DirectStream::open(url).is_none());
+            if !needs_views {
+                assert!(server_unavailable(url).is_some());
+            }
+        }
+        player.library.lock().unwrap().is_away(false);
+        if needs_views {
+            // The shell retries the outstanding policy. No decoder may bypass it.
+            assert!(DirectStream::open(&original[0]).is_none());
+            player.library.lock().unwrap().policy(false);
+            assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+        }
+        assert_eq!(sources(), original);
+        for (url, (_, item, edition)) in original.iter().zip(pins) {
+            assert!(DirectStream::open(url).is_some());
+            let (_, restored, cut) = resume_pin(url).unwrap();
+            assert_eq!((restored, cut), (item, edition));
+        }
+        play(&session, &engine);
+        assert_eq!(playing(&session).unwrap().location, original[0]);
+        assert_eq!(sources(), original);
+    }
+}
+
 /// The server is away or lets nobody in while the rules change, and the viewer quits.
 #[test]
 fn a_quit_while_the_policy_is_owed_keeps_the_films() {

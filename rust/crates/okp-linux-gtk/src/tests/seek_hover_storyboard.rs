@@ -63,7 +63,7 @@ fn worker(fetches: &Arc<AtomicUsize>) -> SessionPreviewWorker<HoverFrame> {
     );
     SessionPreviewWorker::with_hover_decoders(
         Arc::new(|| {}),
-        file_hover_frame,
+        file_hover_frame(),
         move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
         8,
     )

@@ -51,7 +51,19 @@ fn a_chosen_subtitle_of_youtube_is_read_and_added_unless_the_viewer_turns_to_ano
         PAGE,
         &[("ru", true, &russian), ("iw", false, &hebrew)],
     );
-    let (session, engine) = fake_session();
+    let engine = Arc::new(FakeState::default());
+    lock(&engine.observation).playback.volume = Some(100.0);
+    let profile = tmp.path().join("settings.json");
+    let last = || {
+        let store = SettingsStore::open_at(profile.clone());
+        store.last_subtitle_choice().map(str::to_owned)
+    };
+    let session = Session::start_with_cache(
+        Box::new(FakeEngine(Arc::clone(&engine))),
+        SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+        Some(SettingsStore::open_at(profile.clone())),
+        None,
+    );
     engine.report_loads.store(true, Ordering::SeqCst);
     configure_fake(&session, fake);
     assert_eq!(listed(&session), json!([]), "nothing is open");
@@ -85,6 +97,10 @@ fn a_chosen_subtitle_of_youtube_is_read_and_added_unless_the_viewer_turns_to_ano
     go.send(()).unwrap();
     // Nobody asks the session here: the answer wakes it.
     assert!(wait_for(|| added(&engine).len() == 1));
+    assert!(
+        wait_for(|| last().as_deref() == Some("ru")),
+        "the next films get its language too"
+    );
     let file = added(&engine).remove(0);
     assert_eq!(fs::read_to_string(&file).unwrap(), TEXT);
     let track = okp_mpv::Track {

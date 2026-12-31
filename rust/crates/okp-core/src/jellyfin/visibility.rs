@@ -211,9 +211,9 @@ impl Visibility {
                 if policy.forbidden.contains(&root) || !listed.insert(root) {
                     continue;
                 }
-                // Such a device plays videos only, and an aggregate would be empty there.
+                // Collections filter their members individually, including on a video-only device.
                 let collection = view["CollectionType"].as_str();
-                let own_folder = matches!(collection, Some("movies" | "tvshows"));
+                let own_folder = matches!(collection, Some("movies" | "tvshows" | "boxsets"));
                 let kind = view["Type"].as_str().unwrap_or("");
                 if !own_folder
                     && !(super::libraries::holds_videos(collection)
@@ -287,14 +287,16 @@ impl Visibility {
         id(row).is_ok_and(|root| self.physical.contains(&root))
     }
 
-    /// Whether a phone gets this library. An aggregate such as the collections is only for a viewer
-    /// from whom nothing is hidden: it can name a title of any library and any folder.
+    /// Whether a phone gets this library. Collections prove visibility before naming each set.
     pub(super) fn can_list(&self, root: Uuid) -> bool {
         self.physical.contains(&root)
             || self.roots.iter().any(|view| {
                 id(view).is_ok_and(|view| view == root)
                     && (self.shows_all()
-                        || matches!(view["CollectionType"].as_str(), Some("movies" | "tvshows")))
+                        || matches!(
+                            view["CollectionType"].as_str(),
+                            Some("movies" | "tvshows" | "boxsets")
+                        ))
             })
     }
 
@@ -323,13 +325,22 @@ impl Visibility {
     }
 
     pub(super) fn eligible(&self, row: &Value) -> bool {
+        self.eligible_in(row, false)
+    }
+
+    fn eligible_in(&self, row: &Value, ancestor: bool) -> bool {
         let folder = row["IsFolder"] == true
             || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
+        let hidden_name = if ancestor {
+            row["Name"].as_str().is_some_and(names_hidden)
+        } else {
+            folder && row["Name"].as_str().is_some_and(explicit)
+        };
         !self.closed
             && id(row).is_ok_and(|item| !self.forbidden.contains(&item))
             && (self.show_adult
                 || !(labelled(row)
-                    || folder && row["Name"].as_str().is_some_and(explicit)
+                    || hidden_name
                     || row["ParentId"]
                         .as_str()
                         .and_then(|raw| Uuid::parse_str(raw).ok())
@@ -423,6 +434,34 @@ impl Visibility {
         Self::probe(&pending, wanted, |item| self.check(server, item))
     }
 
+    /// Preserve the normal batched path until the first full folder check fails.
+    pub(super) fn prepare_shelf<'a>(
+        &self,
+        server: &Server,
+        rows: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<(), Failure> {
+        if self.folders.needs_proof() {
+            let rows = rows.into_iter().cloned().collect::<Vec<_>>();
+            self.prove_short(server, &rows)
+        } else {
+            self.prepare_rows(server, rows)
+        }
+    }
+
+    /// When the server cannot list its folders, a short shelf can still prove each place.
+    pub(super) fn prove_short(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
+        match self.prepare_found(server, rows) {
+            Ok(()) | Err(Failure::Unavailable | Failure::RateLimited) => {}
+            Err(error) => return Err(error),
+        }
+        for row in rows.iter().filter(|row| self.permits_found(row)) {
+            if let Ok(item) = id(row) {
+                self.folders.prove(item);
+            }
+        }
+        Ok(())
+    }
+
     /// A search looks into every folder, also into one that browsing hides, and its rows do not say
     /// so. Learn what is above them, once for each folder. Ask [`Self::permits_found`] then.
     pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
@@ -442,7 +481,10 @@ impl Visibility {
                 };
             }
             let mut unique = HashSet::new();
-            for row in rows.iter().filter(|row| self.permits(row)) {
+            for row in rows
+                .iter()
+                .filter(|row| row["Type"] != "BoxSet" && self.permits(row))
+            {
                 if let (Ok(item), Some(place)) = (id(row), Place::of(row))
                     && !known.open.contains_key(&place)
                     && unique.insert(place)
@@ -497,9 +539,8 @@ impl Visibility {
         };
         let mut seen = HashSet::from([item]);
         chain.iter().all(|row| {
-            id(row).is_ok_and(|above| seen.insert(above))
-                && self.permits_child(row)
-                && !row["Name"].as_str().is_some_and(explicit)
+            id(row).is_ok_and(|above| seen.insert(above) && self.not_denied(above))
+                && self.eligible_in(row, true)
         }) && chain.iter().any(|row| row["Type"] == "CollectionFolder")
     }
 
@@ -587,8 +628,6 @@ impl Visibility {
         wanted: impl Fn() -> bool + Sync,
         check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
-        let wanted = &wanted;
-        let check = &check;
         if pending.len() <= WORKERS {
             for &item in pending {
                 if !wanted() {
@@ -598,7 +637,23 @@ impl Visibility {
             }
             return Ok(());
         }
+        Self::probe_parallel(pending, wanted, |id, _| check(id))
+    }
+
+    /// Set listings can each require multiple pages, so share even a small group across workers.
+    pub(super) fn probe_parallel(
+        pending: &[Uuid],
+        wanted: impl Fn() -> bool + Sync,
+        check: impl Fn(Uuid, &AtomicBool) -> Result<(), Failure> + Sync,
+    ) -> Result<(), Failure> {
         let failed = AtomicBool::new(false);
+        match pending {
+            [] => return Ok(()),
+            [only] => return check(*only, &failed),
+            _ => {}
+        }
+        let wanted = &wanted;
+        let check = &check;
         let left = turn_left();
         let late = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -613,7 +668,7 @@ impl Visibility {
                                     if failed.load(Ordering::Acquire) || !wanted() {
                                         break;
                                     }
-                                    if let Err(error) = check(item) {
+                                    if let Err(error) = check(item, failed) {
                                         failed.store(true, Ordering::Release);
                                         return Err(error);
                                     }
@@ -700,10 +755,7 @@ impl Visibility {
         let mut root = None;
         for row in chain {
             let parent = id(row).ok()?;
-            if !seen.insert(parent)
-                || !self.permits_child(row)
-                || row["Name"].as_str().is_some_and(explicit)
-            {
+            if !seen.insert(parent) || !self.not_denied(parent) || !self.eligible_in(row, true) {
                 return None;
             }
             if row["Type"] == "CollectionFolder" {

@@ -3048,6 +3048,54 @@ fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
     }
 }
 
+#[test]
+fn local_waiting_row_appears_on_play_even_before_the_first_sample() {
+    use okp_core::history::HistoryOpenIntent::QueueAdvance;
+    let file = PlaylistItem::Local("film.mkv".into());
+    for private in [false, true] {
+        for early in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            history.open_dispatched(file.clone(), true, QueueAdvance);
+            history.defer_restored_open();
+            if !early {
+                history.observe(
+                    waiting_report(true, PlaybackStatus::Paused),
+                    &mut queue,
+                    now,
+                );
+            }
+            assert!(!history.store().knows(&file));
+            if private {
+                for enabled in [true, false] {
+                    history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+                }
+            }
+            queue.drain();
+            history.play_restored(&mut queue, now);
+            if early {
+                assert!(!history.store().knows(&file));
+                history.observe(
+                    waiting_report(true, PlaybackStatus::Playing),
+                    &mut queue,
+                    now,
+                );
+            }
+            assert_eq!(history.store().knows(&file), !private);
+            let changed = queue.drain().into_iter().any(|event| {
+                matches!(
+                    event,
+                    Event::History {
+                        event: HistoryEvent::Changed {}
+                    }
+                )
+            });
+            assert_eq!(changed, !private);
+        }
+    }
+}
+
 /// A row that nobody has chosen waits for Play. Whatever happens to it before that, nothing is
 /// stored, and then it is listed with its title, its length and what the viewer has set.
 #[test]

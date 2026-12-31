@@ -474,7 +474,11 @@ impl RemoteCatalogue {
             })
             .collect();
         let layout = if episodes { "videos" } else { "posters" };
-        Ok(self.page(title, layout, items, page.next.map(|next| next.to_string())))
+        let mut answer = self.page(title, layout, items, page.next.map(|next| next.to_string()));
+        if let Some(why) = page.missing {
+            answer["missing"] = why.into();
+        }
+        Ok(answer)
     }
 
     fn subscriptions(

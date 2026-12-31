@@ -1199,6 +1199,229 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
     ));
 }
 
+#[test]
+fn server_subtitle_observation_includes_unselected_files_and_identifies_a_retry() {
+    let dir = unique_temp_dir("okp-server-subtitle-observation");
+    let (session, engine) = session_with_profile(dir.path());
+    let source = "okpjellyfin://first/movie.mkv";
+    let playback = || {
+        let QueryResult::JellyfinSubtitlePlayback { playback } =
+            session.query(&Query::JellyfinSubtitlePlayback { at_engine: false })
+        else {
+            panic!("missing subtitle observation");
+        };
+        playback.filter(|playback| playback.active)
+    };
+    let play = || {
+        assert!(matches!(
+            session.dispatch(&Command::Open {
+                source: MediaSource::url(source),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }),
+            DispatchResult::Accepted { .. }
+        ));
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", true, Some("/media/movie.ru.srt"), false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| playback().is_some()));
+        playback().unwrap()
+    };
+    assert!(playback().is_none());
+    let first = play();
+    assert_eq!(first.selected, Some(1));
+    assert_eq!(first.tracks[1].file.as_deref(), Some("/media/movie.ru.srt"));
+    for (last, settings, expected) in [
+        (Some("off"), Some("rus"), None),
+        (Some("heb"), Some("rus"), Some("heb,rus")),
+        (Some("rus"), None, Some("rus")),
+    ] {
+        lock(&session.shared.state).hand_picked.set_wish(
+            okp_core::hand_picked_tracks::SubtitleWish::new(last, settings),
+        );
+        assert_eq!(playback().unwrap().preferred.as_deref(), expected);
+    }
+
+    assert!(!first.again);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::RestoreSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
+    *lock(&engine.subtitle_now) = Some((Some(1), -0.5));
+    let QueryResult::JellyfinSubtitlePlayback {
+        playback: Some(actual),
+    } = session.query(&Query::JellyfinSubtitlePlayback { at_engine: true })
+    else {
+        panic!("missing engine observation");
+    };
+    assert_eq!(
+        (actual.selected, actual.other, actual.delay),
+        (Some(1), Some(2), -0.5)
+    );
+    // A normal open of the same address is a fresh play, while a retry keeps what the viewer asked for.
+    let fresh = play();
+    assert_ne!(fresh.opening, first.opening);
+    assert!(!fresh.again);
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| playback().is_none()));
+    let retry = play();
+    assert_ne!(retry.opening, fresh.opening);
+    assert!(retry.again);
+}
+
+#[test]
+fn the_mac_server_subtitle_rules_receive_the_carried_second_before_the_engine_selects_it() {
+    let dir = unique_temp_dir("okp-mac-carried-second");
+    let (session, engine) = session_with_profile(dir.path());
+    lock(&session.shared.state).defer_server_secondary_subtitle = true;
+    let first = "okpjellyfin://first/movie.mkv";
+    let second = "okpjellyfin://second/movie.mkv";
+    let loaded = |location| {
+        assert!(
+            wait_for(|| session
+                .snapshot()
+                .source
+                .is_some_and(|source| source.location == location)),
+            "never opened {location}"
+        );
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", false, None, false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    };
+    assert!(matches!(
+        session.dispatch(&Command::Open {
+            source: MediaSource::url(first),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    loaded(first);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
+    let told_before = lock(&engine.secondary_subtitles).len();
+    {
+        let mut state = lock(&session.shared.state);
+        let current = PlaylistItem::Url(first.to_owned());
+        assert_eq!(
+            state.playlist.queue_direct_play_items(
+                vec![PlaylistItem::Url(second.to_owned())],
+                Some(&current),
+            ),
+            crate::playlist::QueueOutcome::Queued(1)
+        );
+    }
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    loaded(second);
+    let QueryResult::JellyfinSubtitlePlayback {
+        playback: Some(playback),
+    } = session.query(&Query::JellyfinSubtitlePlayback { at_engine: false })
+    else {
+        panic!("the bridge did not receive the film");
+    };
+    assert_eq!(playback.location, second);
+    assert!(playback.carried_second);
+    assert_eq!(playback.carried_second_id, Some(2));
+    assert_eq!(playback.other, None);
+    assert_eq!(lock(&engine.secondary_subtitles).len(), told_before);
+}
+
+#[test]
+fn restoring_the_second_subtitle_on_one_queue_row_does_not_pick_it_for_the_next() {
+    let dir = unique_temp_dir("okp-server-secondary-restore");
+    let (session, engine) = session_with_profile(dir.path());
+    let films = ["first", "second", "third"].map(|name| {
+        let folder = dir.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let film = folder.join("film.mkv");
+        fs::write(&film, "film").unwrap();
+        film
+    });
+    let loaded = |path: &Path| {
+        let location = path.to_str().unwrap();
+        assert!(
+            wait_for(|| session
+                .snapshot()
+                .source
+                .is_some_and(|source| source.location == location)),
+            "never opened {location}"
+        );
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", false, None, false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    };
+    session.dispatch(&Command::Open {
+        source: MediaSource::local(&films[0]),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    loaded(&films[0]);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Queue {
+            sources: films[1..]
+                .iter()
+                .map(|film| MediaSource::local(film))
+                .collect(),
+            mode: QueueMode::Append,
+        },
+    });
+    let next = || {
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        })
+    };
+    next();
+    loaded(&films[1]);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::RestoreSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
+    let after_restore = lock(&engine.secondary_subtitles).len();
+    assert_eq!(lock(&engine.secondary_subtitles).last(), Some(&Some(2)));
+    next();
+    loaded(&films[2]);
+    assert!(!lock(&engine.secondary_subtitles)[after_restore..].contains(&Some(2)));
+}
+
 /// A film of a server has no subtitles as it loads: they come later.
 #[test]
 fn subtitles_turned_off_stay_off_in_a_row_that_has_none_yet() {
@@ -1707,7 +1930,8 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     };
 
     load(&films[0]);
-    assert_eq!(said(&tracks(&[])), nothing, "nobody has chosen anything");
+    let none = Some([Some(None), None]);
+    assert_eq!(said(&tracks(&[])), none, "nobody has chosen anything");
     let (kind, id) = (TrackKind::Subtitle, Some(1));
     session.dispatch(&Command::SelectTrack { kind, id });
     let result = subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
@@ -1732,9 +1956,10 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     next(&films[1]);
     assert_eq!(said(&tracks(&[])), both, "along the queue");
 
-    // What the viewer opens next has nothing of that queue.
+    // What the viewer opens next has nothing of that queue but the language that was chosen last.
     load(&films[2]);
-    assert_eq!(said(&tracks(&[])), nothing, "a queue of its own");
+    let last = Some([Some(Some(1)), None]);
+    assert_eq!(said(&tracks(&[])), last, "a queue of its own");
 
     // Back from History, and only the tracks that the film has.
     load(&films[0]);
@@ -1797,12 +2022,16 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     let off = said(&tracks(&[])).unwrap();
     assert_eq!(off[0], Some(None), "Off");
 
-    // A private session takes nothing from History, and so nothing is said.
+    // A private session takes nothing from History. That the subtitles are off counts there too.
     session.dispatch(&Command::History {
         action: HistoryAction::SetPrivate { enabled: true },
     });
     session.dispatch(&open(&films[0]));
-    assert_eq!(said(&tracks(&[])), nothing, "a private session");
+    assert_eq!(
+        said(&tracks(&[])),
+        Some([Some(None), None]),
+        "a private session"
+    );
 
     // The page that is open is opened once more: it had its turn, and gets nothing of the queue.
     load(&films[2]);

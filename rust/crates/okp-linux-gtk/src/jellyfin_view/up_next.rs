@@ -106,6 +106,48 @@ impl LibrarySurface {
         }
     }
 
+    /// A move can split a batch, even an album. Keep each row's privacy flag with it.
+    /// Albums waiting for their first queue have no visible rows to move.
+    pub(crate) fn remember_order(&self, state: &PlayerState) {
+        let mut incoming = self.incoming.borrow_mut();
+        let Some(open) = incoming.as_mut().filter(|open| {
+            state.last_choice.is_last(open.choice) && open.lane == state.lanes.active()
+        }) else {
+            return;
+        };
+        if open.added.is_empty() {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = state
+            .playlist
+            .list()
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item, index))
+            .collect();
+        let mut rows = Vec::new();
+        for addition in std::mem::take(&mut open.added) {
+            if addition.waiting_album.is_some() {
+                rows.push(addition);
+            } else {
+                rows.extend(addition.items.into_iter().map(|item| Addition {
+                    items: vec![item],
+                    private: addition.private,
+                    waiting_album: None,
+                }));
+            }
+        }
+        rows.sort_by_key(|row| {
+            row.items
+                .first()
+                .and_then(|item| positions.get(item))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        open.added = rows;
+    }
+
     /// Read back the `count` rows that were accepted, after deduplication and URL normalization,
     /// and those of `asked` that had been in the queue: the viewer was told that they are.
     pub(crate) fn remember_queued(
