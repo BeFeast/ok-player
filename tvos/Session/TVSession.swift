@@ -832,7 +832,7 @@ extension TVSession {
         opening.copied = reply.copied == true
         if let start = reply.start { place = start }
         resumed = true
-        keeper = reply.place
+        keeper = device.own != nil || device.places != nil ? reply.place : nil
         if device.own != nil {
             lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
         }

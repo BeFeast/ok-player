@@ -57,17 +57,22 @@ final class TVPlaces: @unchecked Sendable {
     /// Called after the core has written. An emptied folder says nothing: see `forget`.
     func keep() async {
         await work { [self] in
+            // Nil: the account is being signed out.
+            guard let before = copy.load() else { return }
             var room = Self.limit
             var now: [String: Data] = [:]
+            var hasRead = false
             // The account used last comes first, if there is ever more than one.
             for file in documents() {
-                guard let data = try? Data(contentsOf: file), data.count <= room,
-                      (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { continue }
+                let name = file.lastPathComponent
+                let read = (try? Data(contentsOf: file)).flatMap { Self.isWhole($0) ? $0 : nil }
+                hasRead = hasRead || read != nil
+                // One that is there and cannot be read keeps the copy it has.
+                guard let data = read ?? before[name], data.count <= room else { continue }
                 room -= data.count
-                now[file.lastPathComponent] = data
+                now[name] = data
             }
-            // Nil: the account is being signed out.
-            guard !now.isEmpty, let before = copy.load(), before != now else { return }
+            guard hasRead, before != now else { return }
             copy.save(now)
         }
     }
@@ -100,6 +105,10 @@ final class TVPlaces: @unchecked Sendable {
     /// As the core names them.
     private static func isDocument(_ name: String) -> Bool {
         name.hasPrefix("jellyfin-viewing-v1-") && name.hasSuffix(".json") && !name.contains("/")
+    }
+
+    private static func isWhole(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
     }
 
     private func work(_ body: @escaping @Sendable () -> Void) async {
