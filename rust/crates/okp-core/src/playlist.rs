@@ -477,6 +477,20 @@ impl Playlist {
         Some(self.order[(position + direction).rem_euclid(len) as usize])
     }
 
+    /// The first matching item after the current one in play order, wrapping once.
+    pub fn peek_next_wrapping_matching(
+        &self,
+        playable: impl Fn(&PlaylistItem) -> bool,
+    ) -> Option<usize> {
+        let current = self.current_index.unwrap_or(0);
+        let position = self.order.iter().position(|&index| index == current)?;
+        self.order[position + 1..]
+            .iter()
+            .chain(&self.order[..position])
+            .copied()
+            .find(|&index| playable(&self.items[index]))
+    }
+
     /// Re-point the cursor at `item` if present. A sequential step keeps the order; jumping
     /// elsewhere while shuffled re-shuffles the remaining order (new current first) so a click
     /// never skips the items between, and a wrap reshuffles the next cycle.

@@ -159,6 +159,14 @@ impl Viewing {
         visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
     }
 
+    pub(super) fn playlist_profile_before_adult_labels(
+        &self,
+        visibility: &Visibility,
+    ) -> Option<String> {
+        let identity = self.identity.as_deref().filter(|_| !self.private)?;
+        visibility.playlist_scope_before_adult_labels(identity)
+    }
+
     /// An opaque key for this account's display preferences, such as a
     /// library's order. A private session has none, so it persists nothing.
     pub(super) fn preference_profile(&self) -> Option<String> {

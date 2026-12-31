@@ -333,12 +333,20 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         let item = item.find(|item| route.contains(item["Id"].as_str().unwrap()));
         let above = |row: &&Value| item.is_some_and(|item| row["Id"] == item["ParentId"]);
         let mut chain: Vec<_> = folders.iter().filter(above).cloned().collect();
-        chain.push(json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
+        let views = host.more_views.lock().unwrap();
+        let root = views
+            .iter()
+            .find(above)
+            .cloned()
+            .unwrap_or_else(|| json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
+        chain.push(root);
         return Value::Array(chain);
     }
-    let more = host.more_views.lock().unwrap();
-    if route.ends_with("/UserViews") && !more.is_empty() {
-        return json!({"TotalRecordCount":more.len(),"Items":*more});
+    if route.ends_with("/UserViews") {
+        let more = host.more_views.lock().unwrap();
+        if !more.is_empty() {
+            return json!({"TotalRecordCount":more.len(),"Items":*more});
+        }
     }
     let folders = host.folders.lock().unwrap();
     let inside = folders

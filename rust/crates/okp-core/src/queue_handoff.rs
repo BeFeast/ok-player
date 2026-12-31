@@ -257,6 +257,9 @@ impl ShellQueueResume {
             .name("queue-resume".into())
             .spawn(move || {
                 if let Ok(answer) = read() {
+                    if answer.as_ref().is_some_and(ResumeQueue::has_jellyfin) {
+                        jellyfin::learn_viewers(&profile);
+                    }
                     let _ = send.send(answer);
                 }
             });
@@ -659,7 +662,8 @@ impl ShellQueueResume {
     }
 
     /// [`Self::jellyfin_rows`], also for rows of `earlier` profiles that the same sign-in
-    /// had: a profile changes with the content policy. The client checks each title again.
+    /// had, or that belong to the same authenticated viewer. The client checks each title again
+    /// under the current policy.
     #[must_use]
     pub fn jellyfin_rows_since(
         &self,
@@ -671,7 +675,11 @@ impl ShellQueueResume {
             return JellyfinRows::default();
         };
         let mut rows = queue_resume::unauthorized_rows(list);
-        rows.retain(|(_, row)| row.profile == profile || earlier.contains(&row.profile));
+        rows.retain(|(_, row)| {
+            row.profile == profile
+                || earlier.contains(&row.profile)
+                || jellyfin::same_viewer(profile, &row.profile)
+        });
         for (_, row) in &mut rows {
             profile.clone_into(&mut row.profile);
         }
@@ -1036,6 +1044,14 @@ fn save_with_sync(
         return Err(std::io::ErrorKind::TimedOut.into());
     }
     prepared.commit()?;
+    let refs = queue.jellyfin_refs();
+    if let Err(error) = jellyfin::save_viewers(profile, refs.iter().map(|row| row.profile.as_str()))
+    {
+        eprintln!(
+            "Could not keep the Jellyfin queue viewers: {}",
+            error.kind()
+        );
+    }
     queue_resume::clear_others(profile, slot)
 }
 

@@ -920,6 +920,13 @@ fn check_saved_queue(closed: bool, restored: bool) {
     worker.join().unwrap();
     let view = playlist.queue_view(None);
     assert_eq!(view.rows[3].state, crate::queue::QueueRowState::Next);
+    let Step::Open(next) = playlist.dispatch(&PlaylistAction::Next {}, None) else {
+        panic!("the row with the Next badge should open");
+    };
+    assert_eq!(next.item(), &items[3]);
+    let mut stepped = SessionPlaylist::from(playlist.list.clone());
+    stepped.opened_with(next, &accepted());
+    assert_eq!(stepped.list.current_index(), Some(3));
     let row = serde_json::to_value(&view.rows[1]).unwrap();
     assert_eq!(row["unavailable_reason"], "Jellyfin item unavailable");
     assert_eq!(row["title"], row["unavailable_reason"]);
