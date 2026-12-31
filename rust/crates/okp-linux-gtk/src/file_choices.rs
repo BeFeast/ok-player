@@ -410,10 +410,15 @@ pub(crate) fn loaded(
         choices.merge(given.into());
     }
     choices.merge(state.choices.file.chosen.clone());
-    // A film of a server has rules of its own for its subtitles.
-    if let Some(mpv) = state.mpv.as_ref()
-        && !has_film_of_server(state)
-    {
+    // A local film or a Jellyfin film can have files from a drive that is no longer
+    // answering. Restore them asynchronously, once per load even with two FileLoaded events.
+    if matches!(source, PlaylistItem::Local(_)) || has_film_of_server(state) {
+        let added = &state.choices.file.added;
+        if !again && !added.files.is_empty() {
+            let (files, first) = (added.files.clone(), added.first.clone());
+            crate::playlist_ops::restore_subtitles(state, files, first);
+        }
+    } else if let Some(mpv) = state.mpv.as_ref() {
         state.choices.file.added.give_back(mpv, &mut choices);
     }
     state.choices.file.chosen = per_file(&choices);
@@ -964,7 +969,15 @@ pub(crate) fn subtitle_added(
     follow_settings(state);
     state.choices.hand_picked.subtitle_added(private);
     save_last_subtitle(state);
-    if let Some(file) = file.to_str() {
+    subtitle_restored(state, file);
+}
+
+/// Tell Jellyfin's subtitle rules about the active file. Restoring it is not a new
+/// language choice for the queue or the settings.
+pub(crate) fn subtitle_restored(state: &mut PlayerState, file: &Path) {
+    if has_film_of_server(state)
+        && let Some(file) = file.to_str()
+    {
         asked_for(state, SubtitleRequest::File(file.to_owned()));
     }
 }
