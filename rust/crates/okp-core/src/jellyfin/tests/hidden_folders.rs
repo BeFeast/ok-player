@@ -271,6 +271,15 @@ impl World {
             {
                 roots.push(library(0xa3, "Music", "music"));
             }
+            if self
+                .folders
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|row| row["ParentId"] == hex(0xa4))
+            {
+                roots.push(library(0xa4, "Collections", "boxsets"));
+            }
             roots
         } else if path.contains(FOLDERS) {
             let number = |name| query(name).unwrap().parse().unwrap();
@@ -1599,4 +1608,89 @@ fn flattened_library_keeps_proven_neighbours_of_refused_titles() {
     let again = request(&mut client, list);
     assert_eq!(ids(&again["entries"]).len(), 36);
     assert!(again["missing"].is_null());
+}
+
+#[test]
+fn retry_adds_only_missing_films_without_replacing_later_pages() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    fake.world.folders.lock().unwrap().clear();
+    *fake.world.films.lock().unwrap() = (0..75)
+        .map(|n| {
+            let mut row = film(0x700 + n, 0x900 + n);
+            row["AtRoot"] = true.into();
+            if n == 2 {
+                row["AncestorFailure"] = 500.into();
+            }
+            row
+        })
+        .collect();
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let mut list =
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let first = request(&mut client, list.clone());
+    assert!(first["missing"].is_string(), "{first}");
+    list["offset"] = 36.into();
+    let second = request(&mut client, list.clone());
+    assert_eq!(second["nextOffset"], 72);
+    list["offset"] = 0.into();
+    list["retry"] = true.into();
+    let still_missing = request(&mut client, list.clone());
+    assert!(still_missing["missing"].is_string(), "{still_missing}");
+    assert_eq!(still_missing["entries"], json!([]));
+    fake.world.films.lock().unwrap()[2]["AncestorFailure"] = Value::Null;
+    let retry = request(&mut client, list.clone());
+    assert_eq!(ids(&retry["entries"]), [0x702], "{retry}");
+    assert_eq!(retry["entries"][0]["folderIndex"], 2);
+    assert_eq!(retry["nextOffset"], 72);
+    assert!(retry["missing"].is_null());
+    for n in [0x700, 0x702, 0x730] {
+        assert!(has_cover(&mut client, n));
+    }
+    assert!(request(&mut client, list.clone())["error"].is_string());
+    list["retry"] = false.into();
+    list["offset"] = 72.into();
+    assert_eq!(ids(&request(&mut client, list)["entries"]).len(), 3);
+}
+
+#[test]
+fn retry_recovers_only_the_missing_music_album() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    *fake.world.folders.lock().unwrap() = (0..2).map(|i| json!({"Id":hex(0x600+i),"ParentId":hex(0xa3),"Type":"MusicAlbum","Name":"Album","AncestorFailure":if i==1 {Some(500)} else {None}})).collect();
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let mut list =
+        json!({"action":"children","root":hex(0xa3),"parent":hex(0xa3),"offset":0,"music":true});
+    let page = request(&mut client, list.clone());
+    assert_eq!(ids(&page["entries"]), [0x600], "{page}");
+    assert!(page["missing"].is_string());
+    fake.world.folders.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
+    list["retry"] = true.into();
+    let retry = request(&mut client, list);
+    assert_eq!(ids(&retry["entries"]), [0x601], "{retry}");
+    assert_eq!(retry["entries"][0]["folderIndex"], 1);
+    assert!(retry["missing"].is_null());
+}
+
+#[test]
+fn restricted_virtual_view_cannot_prove_its_own_films() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    fake.world.folders.lock().unwrap().push(film(0x700, 0xa4));
+    let mut client = fake.client(&dir);
+    let answer = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],"allowed_libraries":[hex(0xa4)],"check_folders":true}),
+    );
+    assert!(answer["error"].is_null(), "{answer}");
+    settled(&mut client);
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(0xa4),"parent":hex(0xa4),"offset":0}),
+    );
+    assert_eq!(page["entries"], json!([]), "{page}");
+    assert!(page["error"].is_null());
+    assert!(!has_cover(&mut client, 0x700));
 }
