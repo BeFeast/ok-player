@@ -65,6 +65,7 @@ pub use direct::saved::{
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
 pub use direct::stream_read;
+pub(crate) use direct::{ALBUM_ORIGINAL, resume_placeholder, valid_media_source_id};
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
     chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
@@ -72,7 +73,6 @@ pub use direct::{
     is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
     private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
 };
-pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
@@ -899,7 +899,13 @@ impl Jellyfin {
                     }
                     Action::QueueMusic { root, parent, ids } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
-                        return self.music.queue(server, parent, tracks, ids);
+                        return self.music.queue(
+                            server,
+                            parent,
+                            tracks,
+                            ids,
+                            self.viewing.playlist_profile(visibility),
+                        );
                     }
                     Action::TvPlay {
                         id,

@@ -689,6 +689,22 @@ struct Batch {
     streams: Vec<String>,
 }
 
+// Resolve the album item only after the account and visibility checks. Bind
+// the new ticket to the concrete edition so PlaybackInfo must still match.
+fn listed_edition<'a>(row: Option<&'a Value>, edition: &'a str) -> Result<&'a str, Failure> {
+    if edition != ALBUM_ORIGINAL {
+        return Ok(edition);
+    }
+    let Some(row) = row else { return Ok(edition) };
+    if row["Type"] != "Audio" {
+        return Err(Failure::NoDirectPlay);
+    }
+    let [source] = versions(row)? else {
+        return Err(Failure::NoDirectPlay);
+    };
+    file_source_id(source).ok_or(Failure::NoDirectPlay)
+}
+
 impl Batch {
     /// A row for each pin, and how many of them are discs. What `rows` does not list has a row that
     /// opens nothing.
@@ -706,6 +722,7 @@ impl Batch {
         let mut artwork = HashMap::new();
         let mut discs = 0;
         for (item, edition) in pins {
+            let edition = listed_edition(rows.get(&item), edition)?;
             let found = match resolve(rows.get(&item), edition) {
                 // Automatic advance skips a disc; the other rows still play.
                 Err(Failure::DiscImage) => {
@@ -971,7 +988,7 @@ impl Playlists {
             else {
                 return Err(Failure::InvalidRequest);
             };
-            if owner != profile || !source.valid() {
+            if owner != profile || !source.valid_with_album(true) {
                 return Err(Failure::InvalidRequest);
             }
             pins.push((*item, edition));
@@ -1287,11 +1304,12 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         let item = ticket.pin.item;
         let rows = visible_rows(&server, &[item])?;
         let row = rows.get(&item).ok_or(Failure::NotListed)?;
-        let found = resolve(Some(row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
+        let edition = listed_edition(Some(row), &ticket.pin.edition)?;
+        let found = resolve(Some(row), edition)?.ok_or(Failure::NoDirectPlay)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
             return Err(Failure::InvalidRequest);
         }
-        ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
+        ticket.pin = Pin::new(item, edition, found.title);
         ticket.music = found.music;
         ticket.artwork = if found.music {
             None

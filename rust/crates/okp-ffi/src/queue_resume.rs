@@ -117,6 +117,7 @@ enum Request {
     },
     LetGo,
     DiscardHeld,
+    SignOut,
     SetPrivate {
         private: bool,
     },
@@ -186,6 +187,22 @@ struct State {
     writer: Option<(JoinHandle<()>, Instant)>,
 }
 
+impl Reply {
+    fn restore(&mut self, shell: &mut ShellQueueResume, queue: ResumeQueue) {
+        let (position, waits) = (queue.position, queue.current_waits());
+        let page = queue.current_is_youtube();
+        if let Some((queue, current)) = restored(queue) {
+            if waits {
+                shell.wait(current, position);
+            }
+            self.queue = Some(queue);
+            self.position = position;
+            self.waits = waits;
+            self.waits_for_play = page;
+        }
+    }
+}
+
 impl State {
     fn perform(&mut self, request: Request) -> Reply {
         let Self {
@@ -204,17 +221,7 @@ impl State {
             Request::Ready => shell.player_ready(),
             Request::Take => {
                 if let Some(queue) = shell.take() {
-                    let (position, waits) = (queue.position, queue.current_waits());
-                    let page = queue.current_is_youtube();
-                    if let Some((queue, current)) = restored(queue) {
-                        if waits {
-                            shell.wait(current, position);
-                        }
-                        reply.queue = Some(queue);
-                        reply.position = position;
-                        reply.waits = waits;
-                        reply.waits_for_play = page;
-                    }
+                    reply.restore(shell, queue);
                 }
             }
             Request::Cancel => shell.cancel(),
@@ -254,12 +261,12 @@ impl State {
                 parked,
             } => shell.give_back(item(row), position, parked),
             Request::LetGo => shell.let_go(),
+            Request::SignOut => shell.forget_jellyfin_checkpoint(),
             Request::DiscardHeld => shell.discard_held(),
             Request::SetPrivate { private } => {
                 shell.set_private(private);
                 if let Some(queue) = shell.take_public_local() {
-                    reply.position = queue.position;
-                    reply.queue = restored(queue).map(|(queue, _)| queue);
+                    reply.restore(shell, queue);
                 }
             }
             Request::Restoring { row, position } => shell.restoring(item(row), position),
@@ -404,15 +411,16 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `discardUnread`: History was cleared or something was removed from it.
 /// - `discardKept`: the same, and the queue that waits for its account holds it.
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
-///   back, and what waits stays on disk. On exit the reply may carry a local queue to reopen paused.
+///   back, and what waits stays on disk. On exit the reply may carry a queue to reopen paused after any required grants.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   or supplies an active local `queue`, `position` and `resume` for a bounded checkpoint.
+///   or supplies an active local or Jellyfin `queue`, `position` and `resume`. A worker writes the checkpoint.
 ///   `heldLocal` acknowledges the snapshot. Playback continues. Only `returnsLocal` asks
 ///   the shell to retire guest playback before exiting private mode. For a waiting queue,
 ///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
 ///   was: that item waits, `parked` under a song or in front.
 /// - `letGo`: instead, something else was opened outside of a private session.
+/// - `signOut`: forget an active snapshot containing Jellyfin rows.
 /// - `discardHeld`: History was cleared, or something in the queue that is put away left it.
 /// - `quit` (`queue`, `playing`, `position`, `private`, `resume`, `graceMs`): the
 ///   shell closes. Another thread writes the queue, but not after the grace period.
@@ -420,7 +428,7 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   not loaded yet.
 /// - `finish`: wait for that thread, at most until the grace period is over.
 ///
-/// Only `finish` and a local checkpoint wait, so the other steps may run on the UI thread. The reply is
+/// Only `finish` waits for the writer. The other steps may run on the UI thread. The reply is
 /// `{"queue", "position", "reading", "waits"}`: `queue` is null except after a
 /// successful `take` or return from private playback, and `reading` says that asking again is worth it. A queue is
 /// `items` (paths or addresses), `index`, `repeat` (`off`, `one`, `all`),
@@ -784,6 +792,47 @@ mod tests {
     fn sources(shell: &Shell, queue: &Value, profile: &str) -> Value {
         let profile = profile.repeat(64);
         shell.ask(json!({"op": "rows", "queue": queue, "profile": profile}))["sources"].clone()
+    }
+
+    #[test]
+    fn private_jellyfin_return_waits_for_a_fresh_grant_in_both_lanes() {
+        for lane in ["video", "music"] {
+            for sign_out in [false, true] {
+                let profile = tempfile::tempdir().unwrap();
+                let shell = Shell::start(profile.path(), json!({"explicit":true}));
+                let mut list = queue(profile.path());
+                list["lane"] = json!(lane);
+                list["items"][2] = json!(waiting_row("a"));
+                assert_eq!(sources(&shell, &list, "a").as_array().unwrap().len(), 1);
+                shell.ask(json!({"op":"answered","queue":list,"streams":[FILM]}));
+                list["items"][2] = json!(FILM);
+                let held =
+                    shell.ask(json!({"op":"hold","queue":list,"position":35.0,"resume":true}));
+                assert_eq!(held["heldLocal"], true);
+                shell.ask(json!({"op":"setPrivate","private":true}));
+                shell.ask(json!({"op":"leaves"}));
+                if sign_out {
+                    shell.ask(json!({"op":"signOut"}));
+                }
+                let reply = shell.ask(json!({"op":"setPrivate","private":false}));
+                assert!(!waiting_document(profile.path()).exists());
+                if sign_out {
+                    assert!(reply["queue"].is_null());
+                    continue;
+                }
+                assert_eq!(reply["waits"], true);
+                let back = &reply["queue"];
+                assert_eq!(back["index"], 2);
+                assert_eq!(back["order"], list["order"]);
+                assert_eq!(back["lane"].as_str().unwrap_or("video"), lane);
+                assert_ne!(back["items"][2], FILM);
+                assert_eq!(sources(&shell, back, "b"), json!([]));
+                assert_eq!(sources(&shell, back, "a").as_array().unwrap().len(), 1);
+                let answer = shell
+                    .ask(json!({"op":"answered","queue":back,"streams":["okpjellyfin://2/fresh"]}));
+                assert_eq!(answer["start"], 35.0);
+            }
+        }
     }
 
     const FILM: &str = "okpjellyfin://1/Jellyfin.mkv";

@@ -9,6 +9,7 @@ namespace OkPlayer.Core.Tests.Ffi;
 public sealed class JellyfinViewingTests : IDisposable
 {
     private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const string Library = "00000000000000000000000000000001";
     private const double Length = 7200;
     private const string Stopped = "/Sessions/Playing/Stopped";
     private static readonly byte[] File = new byte[1000];
@@ -54,7 +55,10 @@ public sealed class JellyfinViewingTests : IDisposable
             """),
         $"/UserItems/{Film}/UserData" => HttpAnswer.Json(UserData),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
-        var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
+        var target when target.Contains("Views") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
+        var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
+            $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
             $$"""{"Items":[{"Id":"{{Film}}","Name":"Night","Type":"Movie","RunTimeTicks":72000000000,"UserData":{{UserData}}}]}"""),
         _ => HttpAnswer.Json("", 404),
@@ -81,6 +85,42 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     private IEnumerable<HttpCall> Reports => _server.Calls.Where(call => call.Target.Contains("/Playing"));
+
+    [Fact]
+    public async Task Private_switch_keeps_the_live_grant_until_a_library_request()
+    {
+        var player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => _private, _ => { },
+            new JellyfinHistoryPlace(_directory, () => 0)) { KeepQueuePlaying = () => true };
+        _players.Add(player);
+        await player.SignInAsync(_server.Address, "Ada", "p", remember: false);
+        var profile = Assert.IsType<string>(player.PlaylistProfile);
+        int before = _server.Calls.Count;
+        _private = true;
+        await player.PrivateChangedAsync();
+        Assert.True(player.DeferringPolicy);
+        Assert.Null(player.PlaylistProfile);
+        _private = false;
+        await player.PrivateChangedAsync();
+        Assert.Equal(before, _server.Calls.Count);
+        Assert.Equal(profile, player.PlaylistProfile);
+        _private = true;
+        await player.PrivateChangedAsync();
+        using var browser = new JellyfinBrowser(player, () => true);
+        using var posters = new JellyfinPosters(player);
+        Assert.Null(posters.Get(Film));
+        await posters.Background;
+        Assert.Equal(before, _server.Calls.Count);
+        await browser.SearchAsync("Night");
+        Assert.Equal(JellyfinPageKind.Search, browser.Current.Kind);
+        Assert.Null(browser.Current.Error);
+        Assert.Single(browser.Current.Entries);
+        Assert.False(player.DeferringPolicy);
+        Assert.Null(player.PlaylistProfile);
+        bool forgot = false;
+        player.SignedOut += () => forgot = true;
+        await player.SignOutAsync();
+        Assert.True(forgot);
+    }
 
     [Fact]
     public async Task A_restarted_player_finds_the_place_and_the_server_hears_nothing()

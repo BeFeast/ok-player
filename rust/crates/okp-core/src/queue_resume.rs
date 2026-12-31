@@ -107,7 +107,7 @@ impl JellyfinRef {
     }
 
     pub fn valid(&self) -> bool {
-        self.to_playlist_source().valid()
+        self.to_playlist_source().valid_with_album(true)
     }
 
     /// An unavailable, non-granting row that still persists this reference

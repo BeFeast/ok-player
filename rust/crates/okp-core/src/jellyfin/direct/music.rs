@@ -18,6 +18,7 @@ pub(in crate::jellyfin) struct Music {
 #[derive(Clone)]
 pub(super) struct Song {
     pub(super) account_closed: bool,
+    profile: Option<String>,
     scope: Weak<()>,
     server: Weak<Server>,
     pub(super) item: Uuid,
@@ -29,6 +30,14 @@ static SONGS: LazyLock<Mutex<HashMap<String, Song>>> = LazyLock::new(Default::de
 
 pub(super) fn song(location: &str) -> Option<Song> {
     SONGS.lock().ok()?.get(location).cloned()
+}
+
+pub(super) fn resume_pin(location: &str) -> Option<ResumeRef> {
+    let song = song(location)?;
+    if song.account_closed || song.scope.upgrade().is_none() || song.server.upgrade()?.stopped() {
+        return None;
+    }
+    Some((song.profile?, song.item, ALBUM_ORIGINAL.to_owned()))
 }
 
 impl Drop for Music {
@@ -87,6 +96,7 @@ impl Music {
         album: Uuid,
         tracks: Vec<&Value>,
         ids: Vec<Uuid>,
+        profile: Option<String>,
     ) -> Result<Value, Failure> {
         let titles = tracks
             .into_iter()
@@ -121,6 +131,7 @@ impl Music {
                 key.clone(),
                 Song {
                     account_closed: false,
+                    profile: profile.clone(),
                     scope: scope.clone(),
                     server: Arc::downgrade(server),
                     item,

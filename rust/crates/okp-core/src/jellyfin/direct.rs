@@ -211,6 +211,10 @@ fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
     PINS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Album browsing gives item IDs, not editions. The colon cannot occur in a
+// media source ID. Only a freshly listed Audio row with one original can match.
+pub(crate) const ALBUM_ORIGINAL: &str = "audio:original";
+
 type ResumeRef = (String, Uuid, String);
 
 fn resume_placeholders() -> MutexGuard<'static, HashMap<String, ResumeRef>> {
@@ -274,7 +278,7 @@ pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
     if !is_direct_play(location) {
         return None;
     }
-    if let Some(pin) = saved::resume_pin(location) {
+    if let Some(pin) = saved::resume_pin(location).or_else(|| music::resume_pin(location)) {
         return Some(pin);
     }
     if let Some(pin) = resume_placeholders().get(location) {

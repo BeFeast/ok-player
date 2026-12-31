@@ -644,3 +644,68 @@ fn queued_album_reports_closed_hours_and_clears_them_on_retry() {
     assert!(saved_open_failure(stream).is_none());
     calls.join().unwrap();
 }
+
+#[test]
+fn private_jellyfin_album_rechecks_the_original_before_return() {
+    use crate::playlist::{Playlist, PlaylistItem};
+    use crate::queue_handoff::{FrontQueue, ShellQueueResume};
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = catalogue();
+    replies[0].1 = serde_json::to_vec(&json!({
+        "User":{"Id":item(91),"Name":"Viewer"},"ServerId":item(92),"AccessToken":"private-token"
+    }))
+    .unwrap();
+    replies.push(page(vec![
+        json!({"Id":item(4),"Name":"Finale","Type":"Audio","MediaSources":[source()]}),
+    ]));
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"viewing":{"directory":dir.path()}}),
+    );
+    browse(&mut client, 1);
+    browse(&mut client, 2);
+    let tracks = request(
+        &mut client,
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(4),item(3)]}),
+    );
+    let rows = tracks["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| PlaylistItem::Url(s.as_str().unwrap().to_owned()))
+        .collect::<Vec<_>>();
+    let list = Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+    let mut side = ShellQueueResume::default();
+    assert!(side.hold_local(&FrontQueue {
+        playlist: Some(&list),
+        source: list.current(),
+        position: Some(12.0),
+        lane: crate::media_lanes::MediaLane::Music,
+        private_session: false,
+        resume_enabled: false,
+    }));
+    side.set_private(true);
+    side.replaces();
+    side.set_private(false);
+    let queue = side.take_public_local().unwrap();
+    assert_eq!(queue.lane(), crate::media_lanes::MediaLane::Music);
+    assert_eq!(queue.position, 12.0);
+    let sources = queue
+        .jellyfin_refs()
+        .iter()
+        .map(|r| r.to_playlist_source())
+        .collect::<Vec<_>>();
+    let prepared = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":sources}),
+    );
+    let streams = &prepared["playlistStreams"];
+    assert!(streams[0].as_str().unwrap().contains("/Music."));
+    assert_ne!(streams[0], tracks["streams"][0]);
+    assert!(streams[1].as_str().unwrap().ends_with("/Unavailable"));
+    calls.join().unwrap();
+}

@@ -4037,3 +4037,106 @@ fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
         }
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_jellyfin_switch_keeps_playing_or_returns_paused_with_new_grants() {
+    on_gtk_thread(|| {
+        for music in [false, true] {
+            for action in ["toggle", "replace", "close", "sign out", "clear", "crash"] {
+                let server = two_films_and_an_album();
+                server
+                    .host
+                    .items
+                    .lock()
+                    .unwrap()
+                    .push(json!({"Id":SONG,"Name":"A Song","Type":"Audio","AlbumId":ALBUM}));
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::plain_start(folder.path());
+                player.sign_in(&server);
+                let original = if music {
+                    player.play_album()
+                } else {
+                    player.open(FILM)
+                };
+                player.until("playing", || player.playback().time_pos.is_some());
+                player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+                let generation = player.state.borrow().source_generation;
+                assert!(crate::playback::switch_private_session(&player.state));
+                assert!(
+                    player.state.borrow().queue_resume.has_public_local(),
+                    "{music} {action}"
+                );
+                assert_eq!(generation, player.state.borrow().source_generation);
+                player.until("checkpoint", || player.document().exists());
+                if action == "crash" {
+                    player.play_song("guest.wav");
+                    let disk = fs::read_to_string(player.document()).unwrap();
+                    for secret in [
+                        "guest.wav",
+                        "://",
+                        "private-token",
+                        "A Song",
+                        "Night at Sea",
+                    ] {
+                        assert!(!disk.contains(secret));
+                    }
+                    drop(player); // No quit or exit from the private session.
+                    let restarted = Player::plain_start(folder.path());
+                    let placeholder = restarted.shows_the_film();
+                    assert!(okp_core::jellyfin::is_resume_placeholder(&placeholder));
+                    restarted.sign_in(&server);
+                    restarted.until("paused after restart", || restarted.paused_at(0.0));
+                    assert_ne!(restarted.stream(), original);
+                    assert_eq!(
+                        restarted.state.borrow().lanes.active() == MediaLane::Music,
+                        music
+                    );
+                    continue;
+                }
+                match action {
+                    "toggle" => (),
+                    "replace" => {
+                        player.play_song("guest.wav");
+                    }
+                    "sign out" => {
+                        player.library.sign_out();
+                        player.settle();
+                    }
+                    "clear" => {
+                        crate::playback::clear_history_state(&mut player.state.borrow_mut())
+                            .unwrap();
+                        crate::playlist_ops::clear_loaded_media_state(&player.state);
+                    }
+                    _ => crate::playlist_ops::clear_loaded_media_state(&player.state),
+                }
+                assert!(!crate::playback::switch_private_session(&player.state));
+                player.library.resume_queue(None);
+                player.settle();
+                assert!(!player.document().exists());
+                assert!(!player.state.borrow().queue_resume.has_public_local());
+                match action {
+                    "toggle" => {
+                        assert_eq!(generation, player.state.borrow().source_generation);
+                        assert_eq!(player.stream(), original);
+                        assert!(!player.playback().paused);
+                    }
+                    "sign out" | "clear" => assert!(player.state.borrow().current_url.is_none()),
+                    _ => {
+                        player.until("paused return", || {
+                            player.playback().paused && player.playback().time_pos.is_some()
+                        });
+                        assert_ne!(player.stream(), original);
+                        assert!(okp_core::jellyfin::is_saved_playlist_stream(
+                            &player.stream()
+                        ));
+                        assert_eq!(
+                            player.state.borrow().lanes.active() == MediaLane::Music,
+                            music
+                        );
+                    }
+                }
+            }
+        }
+    });
+}

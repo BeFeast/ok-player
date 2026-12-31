@@ -517,7 +517,7 @@ public sealed class JellyfinQueueReturn(
             KeepLook(); // while it is still the location that plays
         // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
         // may take its time, and what is watched meanwhile is private.
-        if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
+        if (privateSession && !resume.HoldingJellyfin && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
             WaitAgain(all: true);
         if (privateSession)
             BringOver(); // what this session does is not brought over

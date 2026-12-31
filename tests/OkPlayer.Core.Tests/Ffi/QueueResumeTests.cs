@@ -437,6 +437,32 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, answer.Start);
     }
 
+    [Theory]
+    [InlineData(MediaLane.Video, "okpjellyfin://1/Jellyfin.mkv")]
+    [InlineData(MediaLane.Music, "okpjellyfin://1/Music.audio")]
+    public void Private_Jellyfin_return_waits_for_the_right_account(MediaLane lane, string stream)
+    {
+        LeaveInJellyfin();
+        using var player = Start();
+        var list = Taken(player)!.Playlist;
+        string row = list.Current!;
+        Assert.Single(player.JellyfinRows(list, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], list));
+        Assert.True(list.Rename(row, stream));
+        player.Cancel(); // The authorized row opened.
+        Assert.True(player.HoldLocal(Playing(list) with { Lane = lane }, resume: true));
+        player.PrivateChanged(true);
+        player.Cancel();
+        Assert.True(player.ReturnsLocal);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.True(back.Waits);
+        Assert.Equal(lane, back.Lane);
+        Assert.NotEqual(stream, back.Playlist.Current);
+        Assert.Empty(player.JellyfinRows(back.Playlist, new string('b', 64), []));
+        Assert.Single(player.JellyfinRows(back.Playlist, new string('a', 64), []));
+        Assert.Equal(77.5, player.Answered(["okpjellyfin://2/fresh"], back.Playlist)!.Start);
+    }
+
     [Fact]
     public void A_queue_that_still_waits_is_kept_again_also_over_a_private_session()
     {

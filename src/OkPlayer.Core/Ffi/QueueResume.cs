@@ -44,7 +44,7 @@ public sealed record FrontQueue(
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
 /// (<c>okp_core::queue_handoff</c>); this passes it the shell's queue and knows whether that queue may come back.
 /// Without a usable core nothing is kept and nothing comes back. Call it from one thread. Only
-/// <see cref="Finish"/> and <see cref="HoldLocal"/> wait.
+/// <see cref="Finish"/> waits for the writer.
 /// </summary>
 /// <param name="configDirectory">The absolute directory of the settings and the history.</param>
 /// <param name="log">Told once why the core cannot be used.</param>
@@ -316,15 +316,28 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>Only a displaced public queue needs the guest source retired before leaving private mode.</summary>
     public bool ReturnsLocal { get; private set; }
 
-    /// <summary>Checkpoint a public video while it continues playing.</summary>
+    /// <summary>A public Jellyfin queue is still playing across the switch.</summary>
+    public bool HoldingJellyfin { get; private set; }
+
+    public void JellyfinSignedOut()
+    {
+        HoldingJellyfin = false;
+        Ask(new SignOutQueue());
+    }
+
+    /// <summary>Checkpoint public playback without stopping the engine.</summary>
     public bool HoldLocal(FrontQueue front, bool resume)
     {
         if (_private || _guest || _withheld || _across || PutAway is not null
-            || front.Lane != MediaLane.Video || front.Source is not { } path
-            || path.Contains("://", StringComparison.Ordinal) || Document(front) is not { } queue)
+            || front.Source is not { } path
+            || (!Jellyfin.JellyfinPlayback.IsStream(path)
+                && (front.Lane != MediaLane.Video || path.Contains("://", StringComparison.Ordinal)))
+            || Document(front) is not { } queue)
             return false;
         double? position = front.Position is { } at && double.IsFinite(at) ? at : null;
-        return Ask(new HoldQueue(queue, position, resume))?.HeldLocal == true;
+        bool held = Ask(new HoldQueue(queue, position, resume))?.HeldLocal == true;
+        HoldingJellyfin = held && Jellyfin.JellyfinPlayback.IsStream(path);
+        return held;
     }
 
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
@@ -335,6 +348,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         PrivateSwitches++;
         if (privateSession)
             Hold(waiting);
+        else
+            HoldingJellyfin = false;
         (_private, _withheld, _guest) = (privateSession, true, true);
         var reply = Ask(new SetQueuePrivate(privateSession));
         if (privateSession || reply?.Queue is null)
@@ -368,6 +383,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         if (!_holds)
             return;
+        HoldingJellyfin = false;
         Ask(new DiscardHeldQueue());
         if (PutAway is not { } away)
             return;
@@ -495,6 +511,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(HoldQueue), "hold")]
 [JsonDerivedType(typeof(GiveQueueBack), "giveBack")]
 [JsonDerivedType(typeof(LetQueueGo), "letGo")]
+[JsonDerivedType(typeof(SignOutQueue), "signOut")]
 [JsonDerivedType(typeof(DiscardHeldQueue), "discardHeld")]
 [JsonDerivedType(typeof(PageOpens), "pageOpens")]
 [JsonDerivedType(typeof(PagePlays), "pagePlays")]
@@ -539,6 +556,8 @@ internal sealed record HoldQueue(QueueDocument? Queue = null, double? Position =
 internal sealed record GiveQueueBack(string Row, double Position, bool Parked) : QueueResumeRequest;
 
 internal sealed record LetQueueGo : QueueResumeRequest;
+
+internal sealed record SignOutQueue : QueueResumeRequest;
 
 internal sealed record DiscardHeldQueue : QueueResumeRequest;
 

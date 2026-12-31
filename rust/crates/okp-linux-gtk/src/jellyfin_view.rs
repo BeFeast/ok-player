@@ -2598,6 +2598,10 @@ impl LibrarySurface {
     }
 
     fn sign_out(&self) {
+        self.state
+            .borrow_mut()
+            .queue_resume
+            .forget_jellyfin_checkpoint();
         self.leave_account(false);
     }
 

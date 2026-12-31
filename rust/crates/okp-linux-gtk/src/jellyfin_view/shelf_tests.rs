@@ -424,7 +424,12 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             .into_iter()
             .filter(|item| query.contains(&id(item)))
             .map(|mut item| {
-                item["MediaSources"] = json!([{"Id":"edit1","Protocol":"File","Container":"wav"}]);
+                let edition = if item["Type"] == "Audio" {
+                    "song"
+                } else {
+                    "edit1"
+                };
+                item["MediaSources"] = json!([{"Id":edition,"Protocol":"File","Container":"wav"}]);
                 item
             })
             .collect()

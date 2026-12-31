@@ -39,7 +39,7 @@
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).
 //!
-//! **An active local video** keeps playing across both switches. [`ShellQueueResume::hold_local`]
+//! **An active local video or Jellyfin queue** keeps playing across both switches. [`ShellQueueResume::hold_local`]
 //! keeps a public snapshot and, when enabled, a checkpoint for the next launch.
 //! [`ShellQueueResume::take_public_local`] returns it for a paused open only if the video
 //! was closed or replaced in private, even by another occurrence of the same file.
@@ -167,8 +167,8 @@ pub struct ShellQueueResume {
     /// [`Self::discard_held`] drop it.
     held: bool,
     // Independent of the guest playlist, even when both point at the same file.
-    public_local: Option<ResumeQueue>,
-    local_displaced: bool,
+    public_queue: Option<ResumeQueue>,
+    displaced: bool,
     checkpoint: Option<Checkpoint>,
     /// The YouTube page that came back and has not played yet.
     page: Option<PlaylistItem>,
@@ -316,7 +316,8 @@ impl ShellQueueResume {
         self.held |= std::mem::take(&mut self.kept) | std::mem::take(&mut self.aside);
     }
 
-    /// Freeze the active public queue without stopping playback. The in-memory
+    /// Freeze the active public queue without stopping playback. The original
+    /// local-file API also accepts Jellyfin rows with profile-bound references. The in-memory
     /// return works even with resume disabled or a disk that does not answer.
     pub fn hold_local(&mut self, front: &FrontQueue<'_>) -> bool {
         self.hold_local_with_sync(front, std::fs::File::sync_all)
@@ -327,17 +328,22 @@ impl ShellQueueResume {
         front: &FrontQueue<'_>,
         sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
     ) -> bool {
-        let Some(source @ PlaylistItem::Local(_)) = front.source else {
+        let Some(source) = front.source else {
             return false;
         };
         if self.private_session
             || front.private_session
             || self.has_quit
-            || self.public_local.is_some()
+            || self.public_queue.is_some()
             || self.held
             || self.kept
             || self.aside
-            || front.lane != MediaLane::Video
+            || !match source {
+                PlaylistItem::Local(_) => front.lane == MediaLane::Video,
+                PlaylistItem::Url(url) => {
+                    jellyfin::is_direct_play(url) && !jellyfin::is_unavailable_playlist_stream(url)
+                }
+            }
             || self.is_private_place(source)
         {
             return false;
@@ -362,8 +368,8 @@ impl ShellQueueResume {
                 Err(error) => eprintln!("Could not checkpoint the queue: {}", error.kind()),
             }
         }
-        self.local_displaced = false;
-        self.public_local = Some(queue);
+        self.displaced = false;
+        self.public_queue = Some(queue);
         true
     }
 
@@ -414,13 +420,13 @@ impl ShellQueueResume {
     /// A public snapshot exists, whether or not its source is still playing.
     #[must_use]
     pub fn has_public_local(&self) -> bool {
-        self.public_local.is_some()
+        self.public_queue.is_some()
     }
 
     /// Retire guest playback before changing history policy only if a return is due.
     #[must_use]
     pub fn returns_local(&self) -> bool {
-        self.local_displaced && self.has_public_local()
+        self.displaced && self.has_public_local()
     }
 
     /// Consume only this switch's checkpoint, never another player's replacement.
@@ -429,7 +435,7 @@ impl ShellQueueResume {
             return None;
         }
         self.drop_checkpoint();
-        self.public_local.take().filter(|_| self.local_displaced)
+        self.public_queue.take().filter(|_| self.displaced)
     }
 
     fn drop_checkpoint(&mut self) {
@@ -438,6 +444,19 @@ impl ShellQueueResume {
             && Self::refuses(&document, 0)
         {
             self.doomed.push(document);
+        }
+    }
+
+    /// Signing out invalidates the private switch's copy, even if the guest
+    /// has already replaced the public queue. Leave unrelated local queues alone.
+    pub fn forget_jellyfin_checkpoint(&mut self) {
+        if self
+            .public_queue
+            .as_ref()
+            .is_some_and(ResumeQueue::has_jellyfin)
+        {
+            self.public_queue = None;
+            self.drop_checkpoint();
         }
     }
 
@@ -471,7 +490,7 @@ impl ShellQueueResume {
 
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
-        self.public_local = None;
+        self.public_queue = None;
         self.drop_checkpoint();
         if std::mem::take(&mut self.held) && !self.has_quit {
             self.remove(WAITING);
@@ -490,7 +509,7 @@ impl ShellQueueResume {
     /// moves on after it.
     pub fn replaces(&mut self) {
         if self.private_session {
-            self.local_displaced |= self.has_public_local();
+            self.displaced |= self.has_public_local();
             return;
         }
         self.discard_unshown();
@@ -503,7 +522,7 @@ impl ShellQueueResume {
     /// stays on disk: only what [`Self::replaces`] it costs it, and that may have been in front only
     /// for a private session.
     pub fn leaves(&mut self) {
-        self.local_displaced |= self.private_session && self.has_public_local();
+        self.displaced |= self.private_session && self.has_public_local();
         self.leave_unread();
         if self.page_opens {
             return;
@@ -567,8 +586,8 @@ impl ShellQueueResume {
         if self.pending.is_some() {
             self.gone.push(gone.to_owned());
         }
-        self.public_local = self
-            .public_local
+        self.public_queue = self
+            .public_queue
             .take()
             .and_then(|queue| queue.without_file(gone));
         self.remove_doomed(); // first: a document that is changed is another one
@@ -593,7 +612,7 @@ impl ShellQueueResume {
             match checkpoint.cancel() {
                 Publication::Preparing { .. } => {
                     // The old copy includes a trashed file. Start again with the remaining rows.
-                    if let (Some(profile), Some(queue)) = (&self.profile, &self.public_local) {
+                    if let (Some(profile), Some(queue)) = (&self.profile, &self.public_queue) {
                         self.checkpoint = Self::checkpoint(profile, queue, std::fs::File::sync_all)
                             .map_err(&mut refused)
                             .ok();
@@ -958,7 +977,7 @@ impl ShellQueueResume {
                 taken_back: Arc::default(),
             })
         };
-        if self.public_local.is_some() && !front.resume_enabled {
+        if self.public_queue.is_some() && !front.resume_enabled {
             self.discard_held();
         }
         if front.private_session {
