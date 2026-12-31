@@ -59,6 +59,7 @@ impl Store {
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
                 | Event::ChapterFramesChanged {}
+                | Event::CaptionsChanged {}
                 | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
@@ -249,6 +250,7 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
                 | Event::ChapterFramesChanged {}
+                | Event::CaptionsChanged {}
                 | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }

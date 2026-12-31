@@ -164,6 +164,7 @@ mod window;
 mod window_frame;
 mod wrap_row;
 mod xray;
+mod youtube_captions;
 mod youtube_signin;
 mod youtube_view;
 pub(crate) use about::*;
@@ -454,7 +455,9 @@ struct PlayerState {
     choices: file_choices::ViewerChoices,
     /// Whether the open YouTube video can play in AV1, and does.
     av1: av1_choice::Av1Choice,
-    /// The same for the queue that is parked.
+    /// The subtitles that YouTube has for the open video.
+    youtube_captions: okp_session::youtube_captions::YoutubeCaptions,
+    /// The choices for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.
     server_subtitles: okp_core::jellyfin::SubtitleLoader,
