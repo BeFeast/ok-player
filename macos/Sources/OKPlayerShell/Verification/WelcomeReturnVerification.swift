@@ -88,7 +88,7 @@ extension VerifyRun {
         let width = Int((root.bounds.width * 2).rounded())
         let height = Int((root.bounds.height * 2).rounded())
         let compositor = await captureCompositor(width: width, height: height)
-        let videoVisible = !video.isHiddenOrHasHiddenAncestor && !video.videoLayer.isHidden
+        let videoVisible = !video.isHiddenOrHasHiddenAncestor && video.isSeen
         // AppKit cannot cache a CAOpenGLLayer. When the WindowServer cannot
         // supply a capture, composite the last live GL frame if that plane is
         // still visible. A fresh render on idle would miss the retained frame.

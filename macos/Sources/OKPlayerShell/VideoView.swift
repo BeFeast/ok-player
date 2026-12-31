@@ -166,7 +166,8 @@ final class VideoLayer: CAOpenGLLayer {
 
     required init?(coder: NSCoder) { fatalError("Use init(surface:)") }
 
-    /// Frames drawn and presented, also those that a hidden layer does not keep, counted here, and the swaps the session says
+    /// Frames drawn and presented, also those that a hidden layer does not keep,
+    /// counted here, and the swaps the session says
     /// reached libmpv, as `okp_session_render_report_swap` returned last; read
     /// from any thread. Each presented frame reports one swap, so the two match.
     var counts: (renders: Int, swaps: Int) {
@@ -241,8 +242,8 @@ final class VideoLayer: CAOpenGLLayer {
         if pacer.with({ $0.updateFinished(frameDue: due) }) { startLink?() }
     }
 
-    /// Wipe the frame that the layer holds, and keep it empty until `reveal`.
-    func conceal() {
+    /// Wipe the frame that the layer holds, and keep it empty until `reveal`. `wiped` runs on the main queue.
+    func conceal(_ wiped: @escaping () -> Void) {
         renderQueue.async { [self] in
             concealed = true
             revealed = nil
@@ -250,6 +251,7 @@ final class VideoLayer: CAOpenGLLayer {
             display()
             CATransaction.flush()
             (drawing, wiping) = (false, false)
+            DispatchQueue.main.async(execute: wiped)
         }
     }
 
@@ -465,10 +467,18 @@ final class VideoView: NSView {
         didSet {
             guard hasVideo != oldValue else { reconcileVideoVisibility(); return }
             frameIsDrawn = false
+            isWiped = false
             reveals += 1
             reconcileVideoVisibility()
             guard !tornDown else { return }
-            guard hasVideo else { videoLayer.conceal(); return }
+            guard hasVideo else {
+                videoLayer.conceal { [weak self, turn = reveals] in
+                    guard let self, turn == reveals else { return }
+                    isWiped = true
+                    reconcileVideoVisibility()
+                }
+                return
+            }
             // What the layer holds is from before. It is shown once this source is drawn into it.
             videoLayer.reveal { [weak self, turn = reveals] in
                 guard let self, turn == reveals else { return }
@@ -478,7 +488,11 @@ final class VideoView: NSView {
         }
     }
     private var frameIsDrawn = false
+    /// Nothing is in the layer, so it can be taken out of the picture as a whole.
+    private var isWiped = true
     var showsFrame: Bool { hasVideo && frameIsDrawn }
+    /// The layer can be seen. It is also there, but transparent, while it is drawn for the first time or wiped.
+    var isSeen: Bool { !videoLayer.isHidden && videoLayer.opacity > 0 }
     /// Counts the changes of `hasVideo`. Only the last `reveal` shows the layer.
     private var reveals = 0
     var hidesInactiveVideo = true {
@@ -488,13 +502,21 @@ final class VideoView: NSView {
     /// The layer hosts the last GL frame even after playback has stopped.
     /// Reconcile it after AppKit reveals a previously hidden ancestor.
     func reconcileVideoVisibility() {
-        let hidden = hidesInactiveVideo && !(hasVideo && frameIsDrawn)
+        let seen = !hidesInactiveVideo || showsFrame
+        // Core Animation need not draw a hidden layer, so one that is to be drawn or wiped is only
+        // transparent. At once: a fade would show the old frame for its length.
+        let hidden = !seen && !hasVideo && isWiped
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if videoLayer.opacity != (seen ? 1 : 0) { videoLayer.opacity = seen ? 1 : 0 }
         if videoLayer.isHidden != hidden { videoLayer.isHidden = hidden }
+        CATransaction.commit()
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
         reconcileVideoVisibility()
+        redraw() // what could not be drawn before
     }
     private let linkThread = DisplayLinkThread()
     private var linkAttached = false
@@ -504,6 +526,7 @@ final class VideoView: NSView {
         videoLayer = VideoLayer(surface: surface)
         super.init(frame: .zero)
         videoLayer.isHidden = true
+        videoLayer.opacity = 0
         // Layer-hosting: the layer is set before `wantsLayer`, and AppKit never
         // asks it to draw.
         layer = videoLayer

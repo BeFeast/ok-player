@@ -42,7 +42,7 @@ extension PlayerApp {
             && view.alphaValue > 0 && !view.bounds.isEmpty {
             let bounds = view.bounds
             if view === video {
-                if let frame, let video, !video.videoLayer.isHidden {
+                if let frame, let video, video.isSeen {
                     let destination = video.convert(bounds, to: root)
                     let radius = video.layer?.cornerRadius ?? 0
                     context.saveGState()

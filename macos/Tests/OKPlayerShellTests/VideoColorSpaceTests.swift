@@ -7,74 +7,74 @@ import XCTest
 /// screen as 188, measured against QuickTime on the same display).
 final class VideoColorSpaceTests: XCTestCase {
     func testRestoringVisibilityCannotExposeTheLastClosedMovie() throws {
-        _ = NSApplication.shared
-        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        let video = try view { true }
         defer { video.shutdown() }
-        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
-        video.videoLayer.attach { _, _ in true }
         video.hasVideo = true
         video.hasVideo = false
         video.videoLayer.isHidden = false
+        video.videoLayer.opacity = 1
         video.hasVideo = false
+        XCTAssertFalse(video.isSeen, "at once, before anything is wiped")
+        drain(video)
         XCTAssertTrue(video.videoLayer.isHidden)
         video.hasVideo = true
-        XCTAssertTrue(video.videoLayer.isHidden, "nothing of the new video is drawn yet")
+        XCTAssertFalse(video.isSeen, "nothing of the new video is drawn yet")
         drain(video)
-        XCTAssertFalse(video.videoLayer.isHidden)
+        XCTAssertTrue(video.isSeen)
     }
 
-    /// Core Animation draws a layer that is hidden, so the frame of a closed film is wiped there.
-    func testAHiddenLayerIsWiped() throws {
-        _ = NSApplication.shared
-        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+    /// The frame of a closed film is wiped before the layer is hidden.
+    func testTheLayerOfAClosedFilmIsWiped() throws {
+        let video = try view(nil)
         defer { video.shutdown() }
-        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
         video.hasVideo = true
         drain(video)
-        XCTAssertTrue(video.videoLayer.isHidden)
-        let before = video.videoLayer.surface.contextUse.drawnInto.count
-        XCTAssertEqual(before, 0, "without a session there is nothing to draw")
+        XCTAssertFalse(video.isSeen)
+        XCTAssertEqual(video.videoLayer.surface.contextUse.drawnInto.count, 0, "without a session nothing draws")
         video.hasVideo = false
+        XCTAssertFalse(video.videoLayer.isHidden, "Core Animation need not draw a hidden layer")
         drain(video)
-        XCTAssertTrue(video.videoLayer.isHidden)
         XCTAssertEqual(video.videoLayer.surface.contextUse.drawnInto.count, 1)
+        XCTAssertTrue(video.videoLayer.isHidden)
     }
 
     /// A draw that was asked for by a film which is gone by now shows nothing.
     func testALateDrawDoesNotShowTheLayerAgain() throws {
-        _ = NSApplication.shared
-        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        let video = try view { true }
         defer { video.shutdown() }
-        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
-        video.videoLayer.attach { _, _ in true }
         video.hasVideo = true
         video.hasVideo = false
         drain(video)
-        XCTAssertTrue(video.videoLayer.isHidden)
+        XCTAssertFalse(video.isSeen)
         video.hasVideo = true
         drain(video)
-        XCTAssertFalse(video.videoLayer.isHidden)
+        XCTAssertTrue(video.isSeen)
         video.redraw()
         video.hasVideo = true
-        XCTAssertFalse(video.videoLayer.isHidden, "a redraw, a seek or full screen hides nothing")
+        XCTAssertTrue(video.isSeen, "a redraw, a seek or full screen hides nothing")
     }
 
     /// A draw that fails puts nothing into the layer. The next one that does not shows it.
     func testTheLayerIsShownByTheFirstDrawThatSucceeds() throws {
-        _ = NSApplication.shared
-        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
-        defer { video.shutdown() }
-        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
-        let draws = NSLock()
+        let lock = NSLock()
         var works = false
-        video.videoLayer.attach { _, _ in draws.withLock { works } }
+        let video = try view { lock.withLock { works } }
+        defer { video.shutdown() }
         video.hasVideo = true
         drain(video)
-        XCTAssertTrue(video.videoLayer.isHidden)
-        draws.withLock { works = true }
+        XCTAssertFalse(video.isSeen)
+        lock.withLock { works = true }
         video.videoLayer.scheduleDraw() // as a tick of the display link does
         drain(video)
-        XCTAssertFalse(video.videoLayer.isHidden)
+        XCTAssertTrue(video.isSeen)
+    }
+
+    private func view(_ draws: (() -> Bool)?) throws -> VideoView {
+        _ = NSApplication.shared
+        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        if let draws { video.videoLayer.attach { _, _ in draws() } }
+        return video
     }
 
     /// Wait for what the render queue has to do and for what it hands to the main queue.
