@@ -36,14 +36,18 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
 
     private static readonly byte[] File = Tone();
 
-    private readonly LoopbackServer _server = new(Answer);
+    private readonly LoopbackServer _server;
+    private volatile bool _hideFilm;
     private readonly ConcurrentQueue<string> _log = new();
     private readonly JellyfinService _service;
 
     static JellyfinStreamProtocolTests() => MpvContext.SetLibraryPath(LibmpvFactAttribute.Path);
 
-    public JellyfinStreamProtocolTests() =>
+    public JellyfinStreamProtocolTests()
+    {
+        _server = new(Answer);
         _service = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => false, _log.Enqueue);
+    }
 
     public void Dispose()
     {
@@ -51,7 +55,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         _server.Dispose();
     }
 
-    private static HttpAnswer Answer(HttpCall call) => call.Target switch
+    private HttpAnswer Answer(HttpCall call) => call.Target switch
     {
         "/Users/AuthenticateByName" => HttpAnswer.Json(
             $$$"""{"User":{"Name":"Ada","Id":"{{{Film}}}"},"AccessToken":"{{{Token}}}","ServerId":"{{{Film}}}"}"""),
@@ -63,6 +67,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
             $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
         var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
             $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
+        var target when _hideFilm && target.Contains("Items") => HttpAnswer.Json("""{"Items":[]}"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
             $$"""{"Items":[{"Id":"{{Film}}","Name":"Tone","Type":"Movie"}]}"""),
         _ => HttpAnswer.Json("", 404),
@@ -182,7 +187,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
     }
 
     [LibmpvFact]
-    public async Task A_location_opens_once_and_the_log_can_be_kept_clean_of_it()
+    public async Task A_location_opens_again_only_while_the_server_allows_it()
     {
         var playback = await PlayAsync();
         var ticket = playback.Stream["okpjellyfin://".Length..].Split('/')[0];
@@ -191,10 +196,25 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         engine.Open(playback.Stream);
         engine.Until(() => engine.Loaded == 1, "the film loads");
 
+        var beforeReopen = _server.Calls.Count;
         engine.Open(playback.Stream);
-        engine.Until(() => engine.Errors.Count == 1, "the second open fails");
+        engine.Until(() => engine.Loaded == 2, "the film loads again");
+        Assert.Empty(engine.Errors);
+        var requests = _server.Calls.Skip(beforeReopen).ToList();
+        Assert.Contains(requests, call => call.Target == $"/Items/{Film}/Ancestors");
+        Assert.Contains(requests, call => call.Target == $"/Items/{Film}/PlaybackInfo");
 
-        Assert.Equal(1, engine.Loaded);
+        _hideFilm = true;
+        engine.Open(playback.Stream);
+        engine.Until(() => engine.Errors.Count == 1, "the hidden film cannot reopen");
+        Assert.Equal(2, engine.Loaded);
+
+        _hideFilm = false;
+        await _service.SignOutAsync();
+        engine.Open(playback.Stream);
+        engine.Until(() => engine.Errors.Count == 2, "the address fails after sign-out");
+        Assert.Equal(2, engine.Loaded);
+
         Assert.Contains(engine.Log, line => line.Contains(ticket)); // libmpv does quote it
         Assert.DoesNotContain(engine.Log, line => JellyfinPlayback.Redact(line).Contains(ticket));
         Assert.DoesNotContain(_log, line => line.Contains(ticket));
