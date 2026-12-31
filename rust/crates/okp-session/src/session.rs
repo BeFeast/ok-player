@@ -314,6 +314,8 @@ struct State {
     pending_local_handoff: Option<PendingLocalHandoff>,
     /// Deferred external subtitle selection waiting on `sub-add` after handoff.
     pending_handoff_subtitles: Option<PendingHandoffSubtitles>,
+    /// The file that was added last while a handoff waits.
+    handoff_file: Option<HandoffFile>,
     /// Preserved playback state queued across an online fallback after handoff failure.
     pending_rollback_restore: Option<PreservedPlaybackState>,
     /// Resolver metadata for the active online stream used to gate local handoff.
@@ -489,6 +491,16 @@ enum OpenReplayVerifyOutcome {
     TrackMismatch(String),
     TransientIo,
     Cancelled,
+}
+
+struct HandoffFile {
+    request_id: u64,
+    path: String,
+    /// The handoff did not know it before.
+    is_new: bool,
+    /// What the files and the commit of the handoff were to turn on before it. None once the viewer has chosen
+    /// something else.
+    before: Option<(Option<SelectedTrackIntent>, Option<SelectedTrackIntent>)>,
 }
 
 struct PendingCommitHandoff {
@@ -1058,6 +1070,7 @@ impl Session {
                 pending_replay_fallback: None,
                 pending_local_handoff: None,
                 pending_handoff_subtitles: None,
+                handoff_file: None,
                 pending_rollback_restore: None,
                 active_resolved_meta: None,
                 local_handoff_attempted: false,
@@ -4770,6 +4783,11 @@ impl State {
     /// when the copy fails.
     fn handoff_remembers_subtitle(&mut self, place: SubtitlePlace, id: Option<i64>) {
         let intent = self.tracks.subtitle_intent(id);
+        if matches!(place, SubtitlePlace::First)
+            && let Some(file) = &mut self.handoff_file
+        {
+            file.before = None; // the viewer has chosen since
+        }
         if let Some(files) = &mut self.pending_handoff_subtitles {
             match place {
                 SubtitlePlace::First => files.subtitle_intent = intent.clone(),
@@ -4784,17 +4802,20 @@ impl State {
         }
     }
 
-    /// The same for a file that is added now. It comes on by itself.
-    fn handoff_remembers_file(&mut self, path: &str) {
-        if let Some(files) = &mut self.pending_handoff_subtitles {
-            files.subtitle_intent = SelectedTrackIntent::Auto;
-        }
-        if let Some(commit) = &mut self.pending_commit_handoff {
+    /// The same for a file that is added now. It comes on by itself, unless the engine refuses it.
+    fn handoff_remembers_file(&mut self, path: &str, request_id: u64) {
+        let files = self.pending_handoff_subtitles.as_mut();
+        let files = files
+            .map(|files| std::mem::replace(&mut files.subtitle_intent, SelectedTrackIntent::Auto));
+        let mut is_new = false;
+        let commit = self.pending_commit_handoff.as_mut().map(|commit| {
             let known = &mut commit.preserved.external_subtitles;
-            if !known.iter().any(|it| it == path) {
+            is_new = !known.iter().any(|it| it == path);
+            if is_new {
                 known.push(path.to_owned());
             }
-            commit.preserved.subtitle_intent =
+            std::mem::replace(
+                &mut commit.preserved.subtitle_intent,
                 SelectedTrackIntent::Match(okp_core::replay_handoff::TrackDescriptor {
                     id: 0,
                     external: true,
@@ -4803,7 +4824,38 @@ impl State {
                     title: None,
                     lang: None,
                     codec: None,
-                });
+                }),
+            )
+        });
+        // A second file that is refused leaves the first one, which may still come.
+        self.handoff_file = (files.is_some() || commit.is_some()).then(|| HandoffFile {
+            request_id,
+            path: path.to_owned(),
+            is_new,
+            before: Some((files, commit)),
+        });
+    }
+
+    /// The engine has refused the file: what was on before is on, and is what the handoff gives back.
+    fn handoff_file_refused(&mut self, request_id: u64) {
+        let Some(file) = self
+            .handoff_file
+            .take_if(|file| file.request_id == request_id)
+        else {
+            return;
+        };
+        let (files, commit) = file.before.unwrap_or_default();
+        if let (Some(pending), Some(before)) = (&mut self.pending_handoff_subtitles, files) {
+            pending.subtitle_intent = before;
+        }
+        if let Some(pending) = &mut self.pending_commit_handoff {
+            if file.is_new {
+                let known = &mut pending.preserved.external_subtitles;
+                known.retain(|path| *path != file.path);
+            }
+            if let Some(before) = commit {
+                pending.preserved.subtitle_intent = before;
+            }
         }
     }
 
@@ -8994,7 +9046,11 @@ impl State {
                             self.handoff_remembers_subtitle(SubtitlePlace::Second, None);
                         }
                     }
-                    Command::AddSubtitle { path } => self.handoff_remembers_file(path),
+                    Command::AddSubtitle { path } => {
+                        if let CommandOutcome::Accepted { request_id } = outcome {
+                            self.handoff_remembers_file(path, request_id);
+                        }
+                    }
                     Command::SetSubtitleScale { scale } => {
                         if let Some(commit) = &mut self.pending_commit_handoff {
                             commit.preserved.subtitle_scale = Some(*scale);
@@ -10836,6 +10892,7 @@ impl State {
                     }
                     self.dialogue.failed(request_id);
                     self.added_file_refused(request_id);
+                    self.handoff_file_refused(request_id);
                     if self
                         .pending_subtitles
                         .as_ref()

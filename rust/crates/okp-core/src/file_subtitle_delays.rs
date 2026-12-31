@@ -159,6 +159,14 @@ impl FileSubtitleDelays {
         self.now.wanted(track.as_ref(), &shown.subtitles())
     }
 
+    /// Whether the engine has another delay than the one of what is on, as after a file that was moved and could
+    /// not be read. 0 is a delay like any other.
+    #[must_use]
+    pub fn differs(&self, delay: f64, shown: &Shown) -> bool {
+        let track = shown.leading().and_then(|id| shown.subtitle(id));
+        (self.now.wanted(track.as_ref(), &shown.subtitles()) - delay).abs() >= SAME
+    }
+
     /// The viewer has moved the subtitle that is on, and the engine was asked for `delay`.
     pub fn moved(&mut self, delay: f64, shown: &Shown) -> Option<Preferences> {
         let leading = shown.leading();

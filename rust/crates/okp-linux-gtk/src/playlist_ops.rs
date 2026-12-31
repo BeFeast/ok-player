@@ -4107,7 +4107,10 @@ pub(crate) fn complete_subtitle_import(
         eprintln!("Could not add subtitles: libmpv error {error}");
         // A delay that was asked for while it was read is of what is on.
         let delay = crate::file_choices::subtitle_delay(state);
-        if pending.select && delay != 0.0 && pending_subtitle_choice(state).is_none() {
+        if pending.select
+            && pending_subtitle_choice(state).is_none()
+            && crate::file_choices::delay_is_not_of_what_is_on(state, delay)
+        {
             let choice = okp_core::history::Preferences {
                 subtitle_delay: Some(delay),
                 ..Default::default()

@@ -1145,7 +1145,15 @@ fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
     use crate::local_handoff::PendingHandoffSubtitles;
     use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
 
-    for case in ["nothing", "off", "another", "second", "second off"] {
+    for case in [
+        "nothing",
+        "off",
+        "another",
+        "second",
+        "second off",
+        "refused",
+        "refused after off",
+    ] {
         let dir = unique_temp_dir("okp-session-choice-handoff");
         let path = dir.path().join("extra.srt");
         fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
@@ -1186,14 +1194,41 @@ fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
         };
         let (mut first_on, mut second_on) = (Some(1), Some(3));
         match case {
-            "off" => first_on = None,
+            "off" | "refused after off" => first_on = None,
             "another" => first_on = Some(2),
             "second" => second_on = Some(2),
             "second off" => second_on = None,
             _ => {}
         }
+        // A file that the engine refuses changes nothing of what comes back.
+        let refused = case.starts_with("refused").then(|| {
+            let path = "/media/refused.srt".to_owned();
+            let reply = session.dispatch(&Command::AddSubtitle { path });
+            let DispatchResult::Accepted { request_id } = reply else {
+                panic!("{case}: {reply:?}");
+            };
+            request_id
+        });
         if first_on != Some(1) {
             session.dispatch(&primary_command(first_on));
+        }
+        if let Some(request_id) = refused {
+            let error = MpvEvent::CommandReply {
+                request_id,
+                error: -12,
+            };
+            handle.publish(|_| {}, vec![error]);
+            assert!(wait_for(|| lock(&session.shared.state)
+                .handoff_file
+                .is_none()));
+            let state = lock(&session.shared.state);
+            let files = state.pending_handoff_subtitles.as_ref().unwrap();
+            let expected = if first_on.is_none() {
+                SelectedTrackIntent::Off
+            } else {
+                of(1, "en")
+            };
+            assert_eq!(files.subtitle_intent, expected, "{case}");
         }
         if second_on != Some(3) {
             // The engine has the second one of before by now.

@@ -744,6 +744,16 @@ pub(crate) fn delay_waited(state: &mut PlayerState) {
     }
 }
 
+/// See [`FileSubtitleDelays::differs`].
+pub(crate) fn delay_is_not_of_what_is_on(state: &mut PlayerState, delay: f64) -> bool {
+    let Some(delays) = state.choices.file.delays.take() else {
+        return false;
+    };
+    let differs = with_shown(state, |shown| delays.differs(delay, shown));
+    state.choices.file.delays = Some(delays);
+    differs.unwrap_or(false)
+}
+
 /// The viewer moved the subtitle that is on: what History is to keep of it. None when the rules of
 /// a file do not hold.
 fn delay_moved(state: &mut PlayerState, delay: f64) -> Option<Preferences> {
