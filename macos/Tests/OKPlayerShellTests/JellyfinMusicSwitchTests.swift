@@ -123,11 +123,27 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         try musicReturn(relaunch: true, normalQuit: true, missing: .current)
     }
 
+    @MainActor
+    func testAlbumRecoveryProblemSurvivesListRefreshAfterAlbumReply() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current)
+    }
+
+    @MainActor
+    func testAlbumRecoveryProblemAppearsWhenAlbumRepliesAfterListRefresh() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current, delayAlbumReply: true)
+    }
+
+    @MainActor
+    func testUserSearchClearsAlbumRecoveryProblem() throws {
+        try musicReturn(relaunch: true, normalQuit: true, missing: .current, userSearch: true)
+    }
+
     private enum MissingSong { case predecessor, current }
 
     @MainActor
     private func musicReturn(relaunch: Bool, clear: Bool = false, busy: Bool = false,
-                             normalQuit: Bool = false, missing: MissingSong? = nil) throws {
+                             normalQuit: Bool = false, missing: MissingSong? = nil,
+                             delayAlbumReply: Bool = false, userSearch: Bool = false) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -139,6 +155,8 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         let ids = (1...5).map { String(repeating: String($0), count: 32) }
         let profile = String(repeating: "a", count: 64)
         var removedID: String?
+        var pendingAlbumReply: (() -> Void)?
+        var listRequests = 0
         func signedIn(_ client: SessionClient) throws -> JellyfinLibrary {
             let root = try node(ids[0], kind: "CollectionFolder")
             let album = try node(ids[1], kind: "MusicAlbum")
@@ -151,7 +169,16 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                     reply(JellyfinReply(libraries: [root], viewing: !guest, playlistProfile: guest ? nil : profile))
                 case "children":
                     let available = songs.filter { $0.id != removedID }
-                    reply(JellyfinReply(entries: request["parent"] as? String == root.id ? [album] : available))
+                    if request["parent"] as? String == root.id {
+                        reply(JellyfinReply(entries: [album]))
+                    } else if delayAlbumReply && removedID != nil {
+                        pendingAlbumReply = { reply(JellyfinReply(entries: available)) }
+                    } else {
+                        reply(JellyfinReply(entries: available))
+                    }
+                case "resume", "search":
+                    listRequests += 1
+                    reply(JellyfinReply(items: []))
                 case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
                 default: reply(JellyfinReply(items: []))
                 }
@@ -203,6 +230,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 XCTAssertNil(library.pendingAlbum())
             }
             if let missing { removedID = missing == .current ? ids[4] : ids[3] }
+            let listRequestsBeforeReturn = listRequests
             if relaunch {
                 client.dispatch(.closeForQuit())
                 client.close()
@@ -213,12 +241,26 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 library.observePlayback(client.store.snapshot, privateSession: false)
             }
             if missing == .current {
+                XCTAssertGreaterThan(listRequests, listRequestsBeforeReturn)
+                if delayAlbumReply {
+                    XCTAssertNil(library.problem)
+                    try XCTUnwrap(pendingAlbumReply)()
+                    pendingAlbumReply = nil
+                }
                 XCTAssertTrue(decoder.grants.isEmpty)
                 XCTAssertTrue(decoder.returns.isEmpty)
                 XCTAssertTrue(library.musicQueue.isEmpty)
                 XCTAssertNil(library.musicTrack)
                 XCTAssertNil(library.pendingAlbum())
                 XCTAssertEqual(library.problem, "The saved song is no longer available in this album.")
+                if userSearch {
+                    let listRequestsBeforeSearch = listRequests
+                    library.query = "another album"
+                    library.search()
+                    XCTAssertGreaterThan(listRequests, listRequestsBeforeSearch)
+                    XCTAssertEqual(library.searchTerm, "another album")
+                    XCTAssertNil(library.problem)
+                }
                 return
             }
             if clear {

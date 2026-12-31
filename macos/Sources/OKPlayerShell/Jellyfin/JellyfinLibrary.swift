@@ -530,7 +530,13 @@ final class JellyfinLibrary {
         }
     }
     var code: String? { pairing?.code }
-    private(set) var problem: String?
+    private var requestProblem: String?
+    // A list refresh must leave the result of album recovery visible.
+    private var albumRecoveryProblem: String?
+    private(set) var problem: String? {
+        get { albumRecoveryProblem ?? requestProblem }
+        set { requestProblem = newValue }
+    }
     /// The message of the last refused folder. It leaves when another one is opened.
     @ObservationIgnored private var refusal: String?
     func clearLoginProblem() { if user == nil { problem = nil } }
@@ -1173,7 +1179,7 @@ final class JellyfinLibrary {
             for (request, reply) in waiting { send(request, reply: reply) }
             // The page asks for itself, or shows what it did before.
             followFolders()
-            if !waiting.contains(where: { $0.request["browse"] as? Bool == true }) { search() }
+            if !waiting.contains(where: { $0.request["browse"] as? Bool == true }) { refreshSearch() }
             refreshViewingHistory()
         }
     }
@@ -1292,7 +1298,7 @@ final class JellyfinLibrary {
                 signInSettled?()
             }
             followFolders()
-            search()
+            refreshSearch()
             refreshViewingHistory()
         }
     }
@@ -1569,7 +1575,7 @@ final class JellyfinLibrary {
                       let restored = try? JSONDecoder().decode(RestoredQueue.self, from: data) else { return }
                 guard let index = restored.index else {
                     forgetAlbum()
-                    problem = "The saved song is no longer available in this album."
+                    albumRecoveryProblem = "The saved song is no longer available in this album."
                     return
                 }
                 let queue = JellyfinDirectory(page.node)
@@ -1809,6 +1815,7 @@ final class JellyfinLibrary {
 
     /// The viewer has gone on to something that was not refused.
     func clearRefusal() {
+        albumRecoveryProblem = nil
         if refusal != nil, problem == refusal { problem = nil }
         refusal = nil
     }
@@ -1934,6 +1941,7 @@ final class JellyfinLibrary {
                        then: @escaping (JellyfinLibrary, JellyfinReply) -> Void) {
         revision += 1
         busy = true
+        albumRecoveryProblem = nil
         problem = nil
         let isPlay = request["action"] as? String == "play"
         let hasSelection = request["selection"] != nil
@@ -1979,6 +1987,11 @@ final class JellyfinLibrary {
 
     func search() {
         guard !applyingVisibility else { return }
+        albumRecoveryProblem = nil
+        refreshSearch()
+    }
+
+    private func refreshSearch() {
         savePath()
         selection = nil
         browsing += 1
@@ -2502,6 +2515,7 @@ final class JellyfinLibrary {
 
     /// `returns`: the same sign-in is still there, and is taken up again.
     private func reset(returns: Bool = false) {
+        albumRecoveryProblem = nil
         sessionGeneration += 1
         if user != nil, !returns { accountEnds += 1 }
         lateRows = []
