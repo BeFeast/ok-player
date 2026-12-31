@@ -55,7 +55,9 @@ final class SavedPlaylistController {
                 try await self?.refresh(store)
             }
         }
-        model.add = { [weak self] page, playlist in self?.add(page, to: playlist) }
+        model.addVideos = { [weak self] selection, picks, name, playlist in
+            self?.add(selection, picks: picks, suggestedName: name, to: playlist)
+        }
         app.upNext.panel.onSaveToLibrary = chrome.saveQueue
         syncScope()
     }
@@ -182,18 +184,27 @@ final class SavedPlaylistController {
         }
     }
 
-    private func add(_ page: JellyfinDirectory, to playlist: SavedPlaylist?) {
-        guard !page.picked.isEmpty, model?.busy == false else { return }
-        if let playlist { return add(page, name: playlist.label) { try await $0.append(id: playlist.id, entries: $1) } }
+    private func add(_ selection: PlaylistVideoSelection, picks: [PlaylistVideoPick],
+                     suggestedName: String, to playlist: SavedPlaylist?) {
+        guard !picks.isEmpty, let model, !model.busy, !model.isPrivate else { return }
+        let jellyfin = picks.contains(where: \.isJellyfin)
+        guard !jellyfin || profile != nil else { return }
+        let revision = selection.revision
+        if let playlist {
+            guard model.copies.contains(playlist) else { return }
+            return savePicks(selection, revision: revision, picks: picks, name: playlist.label) {
+                try await $0.append(id: playlist.id, entries: $1)
+            }
+        }
         guard let window = app?.window, window.attachedSheet == nil,
               app?.client?.store.privateSession == false else { return }
         let alert = NSAlert()
         alert.messageText = "New Playlist"
-        let summary = page.picked.count == 1 ? "Add 1 video. The file stays where it is."
-            : "Add \(page.picked.count) videos. The files stay where they are."
-        alert.informativeText = [summary, SavedPlaylist.jellyfinAdditionWarning(to: nil)]
-            .compactMap { $0 }.joined(separator: "\n\n")
-        let field = Self.nameField(page.node.title)
+        let count = picks.count
+        let summary = count == 1 ? "Add 1 video." : "Add \(count) videos."
+        let warning = jellyfin ? SavedPlaylist.jellyfinAdditionWarning(to: nil) : nil
+        alert.informativeText = [summary, warning].compactMap { $0 }.joined(separator: "\n\n")
+        let field = Self.nameField(suggestedName)
         alert.accessoryView = field
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
@@ -202,31 +213,38 @@ final class SavedPlaylistController {
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             saveSheet = nil
-            guard response == .alertFirstButtonReturn else { return }
+            guard response == .alertFirstButtonReturn, selection.revision == revision else { return }
             let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            add(page, name: label) { _ = try await $0.saveSnapshot(label: label, entries: $1) }
+            savePicks(selection, revision: revision, picks: picks, name: label) {
+                _ = try await $0.saveSnapshot(label: label, entries: $1)
+            }
         }
     }
 
-    private func add(_ page: JellyfinDirectory, name: String,
-                     save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
-        let videos = page.pickedVideos
-        let picked = Set(page.picked.keys)
+    private func savePicks(_ selection: PlaylistVideoSelection, revision: Int,
+                           picks: [PlaylistVideoPick], name: String,
+                           save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
         run { [weak self] store in
             guard let self, let app else { return }
-            guard !videos.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
-            let reply = try await app.jellyfinLibrary.playlistRequest([
-                "action": "captureplaylist", "streams": [String](), "videos": videos.map(\.id),
-            ])
-            try Task.checkCancellation()
-            guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
+            let videos = picks.filter { $0.isJellyfin && !$0.severalVersions }.map(\.id)
+            var entries = picks.compactMap { choice -> SavedPlaylistEntry? in
+                guard case .saved(let source) = choice.source else { return nil }
+                return SavedPlaylistEntry(label: choice.title, source: source)
+            }
+            if !videos.isEmpty {
+                let reply = try await app.jellyfinLibrary.playlistRequest([
+                    "action": "captureplaylist", "streams": [String](), "videos": videos,
+                ])
+                try Task.checkCancellation()
+                guard let captured = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
+                entries.append(contentsOf: captured)
+            }
             guard !entries.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
             try await save(store, entries)
-            // The account or Private Session may have changed during the write.
             try Task.checkCancellation()
             // A choice made meanwhile is the viewer's next one.
-            if Set(page.picked.keys) == picked { page.stopPicking() }
-            let left = picked.count - entries.count
+            if selection.revision == revision { selection.stop() }
+            let left = picks.count - entries.count
             app.statusLayer.show(toast: "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
                 + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
             try await refresh(store)

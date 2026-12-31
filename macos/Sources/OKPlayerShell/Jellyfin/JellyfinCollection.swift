@@ -43,6 +43,26 @@ extension JellyfinTitle {
 }
 
 extension JellyfinView {
+    var shelfPicker: PlaylistVideoSelection? {
+        guard let playlists, !playlists.isPrivate, library.playlistProfile != nil,
+              !library.applyingVisibility else { return nil }
+        return playlists.jellyfinSelection
+    }
+
+    var shelfPicks: [PlaylistVideoPick] {
+        let titles: [JellyfinTitle]
+        if library.searchTerm.isEmpty, library.shelf == .home, let hero = library.items.first {
+            titles = [hero] + Array(library.continuing.dropFirst()) + library.recent.filter { $0.id != hero.id }
+        } else {
+            titles = library.items
+        }
+        return titles.map { PlaylistVideoPick($0) }
+    }
+
+    private func picking(_ item: JellyfinTitle) -> PlaylistPickCard {
+        PlaylistPickCard(selection: shelfPicker, row: PlaylistVideoPick(item), rows: { shelfPicks })
+    }
+
     func start(_ item: JellyfinTitle, fromBeginning: Bool = false) {
         library.selection = item
         library.play(item, fromStart: fromBeginning, ready: play)
@@ -69,7 +89,8 @@ extension JellyfinView {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(items) { item in
                         if horizontal {
-                            Button { library.selection = item } label: {
+                            let pick = picking(item)
+                            pick.decorate(Button { pick.activate { library.selection = item } } label: {
                                 HStack(spacing: 13) {
                                     poster(item).frame(width: 60, height: 90)
                                     VStack(alignment: .leading, spacing: 6) {
@@ -83,7 +104,8 @@ extension JellyfinView {
                                 }.frame(width: min(318, max(220, width * 0.31)), alignment: .leading)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain).help(item.shelfHelp).contextMenu { options(item) }
+                            .buttonStyle(.plain).help(item.shelfHelp))
+                            .contextMenu { options(item) }
                         } else { tile(item).frame(width: min(168, max(124, width * 0.148))) }
                     }
                 }.padding(.vertical, 3)
@@ -121,18 +143,23 @@ extension JellyfinView {
     }
 
     private func tile(_ item: JellyfinTitle) -> some View {
-        JellyfinTile(item: item, cover: poster(item), select: { library.selection = item }, launch: { start(item) })
+        JellyfinTile(item: item, cover: poster(item), pick: picking(item),
+                    select: { library.selection = item }, launch: { start(item) })
             .contextMenu { options(item) }
     }
 
     @ViewBuilder private func options(_ item: JellyfinTitle) -> some View {
-        Button(item.playLabel) { start(item) }
-        if item.localStart > 0 { Button("Play from Beginning") { start(item, fromBeginning: true) } }
-        Button("Show Details") { library.selection = item }
-        Button("Play Next") { library.queueNext(item) }
-        if let target = library.removalTarget(item) {
-            Divider()
-            Button("Remove from Continue Watching") { library.removeFromContinue(item, target: target) }
+        let pick = picking(item)
+        pick.menu
+        if !pick.picking {
+            Button(item.playLabel) { start(item) }
+            if item.localStart > 0 { Button("Play from Beginning") { start(item, fromBeginning: true) } }
+            Button("Show Details") { library.selection = item }
+            Button("Play Next") { library.queueNext(item) }
+            if let target = library.removalTarget(item) {
+                Divider()
+                Button("Remove from Continue Watching") { library.removeFromContinue(item, target: target) }
+            }
         }
     }
 
@@ -141,10 +168,11 @@ extension JellyfinView {
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: count),
                          alignment: .leading, spacing: 22) {
             ForEach(library.items) { item in
+                let pick = picking(item)
                 VStack(alignment: .center, spacing: 7) {
-                    Button { library.selection = item } label: {
+                    pick.decorate(Button { pick.activate { library.selection = item } } label: {
                         poster(item).frame(maxWidth: min(188, max(138, width * 0.17)))
-                    }.buttonStyle(.plain).accessibilityLabel(item.shelfHelp)
+                    }.buttonStyle(.plain).accessibilityLabel(item.shelfHelp))
                     Text(item.shelfTitle).font(.title3.bold()).lineLimit(1)
                     TimelineView(.everyMinute) { clock in
                         let end = clock.date.addingTimeInterval(item.remaining)
@@ -165,7 +193,7 @@ extension JellyfinView {
                         }.buttonStyle(.plain)
                             .accessibilityLabel(held ? "Unpin" : "Keep this movie")
                             .help(held ? "Unpin" : "Keep this movie while shuffling the others")
-                    }.padding(.top, 3)
+                    }.padding(.top, 3).disabled(pick.picking)
                 }.frame(maxWidth: .infinity).contextMenu { options(item) }
             }
         }
@@ -251,6 +279,7 @@ extension JellyfinView {
         let height: CGFloat = compact ? 220 : min(355, max(244, width * 0.28))
         let dark = Color(nsColor: PaletteRole.canvas.overVideo)
         let wide = library.backdrops[item.id]
+        let pick = picking(item)
         let cover = detail ? (id: item.id, tag: item.artworkTag, artwork: item.artwork) : item.shelfCover
         return ZStack(alignment: .leading) {
             GeometryReader { area in
@@ -291,12 +320,17 @@ extension JellyfinView {
                     }
                 }
                 HStack(spacing: 12) {
-                    if library.busy {
+                    if !detail && pick.picking {
+                        Button { pick.activate {} } label: {
+                            Label(pick.label, systemImage: pick.picked ? "checkmark.circle.fill" : "circle")
+                        }
+                        .accessibilityAddTraits(pick.picked ? .isSelected : [])
+                    } else if library.busy {
                         ProgressView().controlSize(.small)
                     } else if detail && library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty {
                         Text("Choose a version below").font(.callout)
                     } else if !detail || library.versions.isEmpty {
-                        Button { start(item) } label: {
+                        Button { if detail { start(item) } else { pick.activate { start(item) } } } label: {
                             let retry = detail && library.failedPlay == item.id
                             let label = detail && library.details != nil && library.multipleSources ? "Play" : item.playLabel
                             Label(retry ? "Retry Connection" : label, systemImage: retry ? "arrow.clockwise" : "play.fill")
@@ -311,8 +345,8 @@ extension JellyfinView {
                             Image(systemName: "arrow.counterclockwise.circle").font(.title2)
                         }.buttonStyle(.plain).help("Play from Beginning").accessibilityLabel("Play from Beginning")
                             .disabled(library.busy)
-                    } else if !detail {
-                        Button { library.selection = item } label: {
+                    } else if !detail && !pick.picking {
+                        Button { pick.activate { library.selection = item } } label: {
                             Image(systemName: "info.circle").font(.title2)
                         }.buttonStyle(.plain).accessibilityLabel("Show details")
                         if let target = library.removalTarget(item) {
@@ -334,18 +368,20 @@ extension JellyfinView {
         }
         .frame(height: height).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onAppear { library.loadBackdrop(item) }
+        .contextMenu { if !detail { options(item) } }
     }
 }
 
 private struct JellyfinTile<Cover: View>: View {
     let item: JellyfinTitle
     let cover: Cover
+    let pick: PlaylistPickCard
     let select: () -> Void
     let launch: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        Button(action: select) {
+        pick.decorate(Button { pick.activate(or: select) } label: {
             VStack(alignment: .leading, spacing: 5) {
                 cover.overlay(alignment: .bottom) {
                     if item.localStart > 0 && item.duration > 0 {
@@ -370,10 +406,10 @@ private struct JellyfinTile<Cover: View>: View {
                 }.font(.caption).foregroundStyle(PaletteRole.textMuted.swiftUI)
             }.contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain))
         .overlay(alignment: .topTrailing) {
-            if hovering {
-                Button(action: launch) {
+            if hovering && !pick.picking {
+                Button { pick.activate(or: launch) } label: {
                     Image(systemName: "play.fill").foregroundStyle(.black)
                         .frame(width: 32, height: 32).background(.white, in: Circle()).shadow(radius: 5)
                 }.buttonStyle(.plain).padding(8).accessibilityLabel(item.playLabel)
@@ -381,6 +417,9 @@ private struct JellyfinTile<Cover: View>: View {
         }
         .onHover { hovering = $0 }
         .help(item.shelfHelp)
-        .accessibilityAction(named: Text(item.playLabel), launch)
+        .historyBounds("jellyfin.shelf.video:" + item.id, action: { pick.activate(or: select) })
+        .accessibilityAction(named: Text(pick.picking ? pick.label : item.playLabel)) {
+            if pick.picking { pick.toggle() } else { launch() }
+        }
     }
 }

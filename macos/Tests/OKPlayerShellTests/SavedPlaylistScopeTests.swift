@@ -274,7 +274,51 @@ final class SavedPlaylistScopeTests: XCTestCase {
         }
         model.add(page, try XCTUnwrap(model.copies.first))
         for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(page.pickedVideos.map(\.id), [ids[1].uuidString])
+        XCTAssertEqual(page.playlistPicks.filter { !$0.severalVersions }.map(\.id), [ids[1].uuidString])
+    }
+
+    @MainActor
+    func testSharedPickerAppendsLocalLinkedAndYouTubeVideosInSurfaceOrder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let model = fixture.app.browser.chrome.saved
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let first = SavedPlaylistEntry(label: "Original", source: .local(path: "/Videos/Original.mp4"))
+        let id = try await store.saveSnapshot(label: "Evening", entries: [first])
+        model.reload()
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+
+        let local = PlaylistVideoPick(LocalCatalogItem(path: "/Videos/First.mp4", filename: "First.mp4",
+                                                      title: "First", kind: .file, year: nil, lookupTitle: nil))
+        let linked = LinkCard(link: LocalLink(path: "/Videos/Link", name: "Linked clip", target: nil),
+                              state: .ready, target: "/Volumes/Media/Linked.mp4", isVideo: true)
+        let target = try XCTUnwrap(linked.playlistPick)
+        let localRows = [local, target]
+        let picker = model.localSelection
+        picker.pick(target, through: false, in: localRows)
+        picker.pick(local, through: true, in: localRows)
+        model.addVideos(picker, picker.ordered(in: localRows), "Videos", try XCTUnwrap(model.copies.first))
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(picker.picking)
+
+        let card = try JSONDecoder().decode(YouTubeCard.self, from: Data("""
+        {"id":"fixture0001","url":"https://youtu.be/fixture0001?si=sharing","title":"YouTube clip",
+         "live":false,"premiere":false,"short":false,"viewed":false,"later":false,"starred":false,"taste":0}
+        """.utf8))
+        let video = PlaylistVideoPick(card)
+        model.youTubeSelection.pick(video, through: false, in: [video])
+        model.addVideos(model.youTubeSelection, model.youTubeSelection.ordered(in: [video]),
+                        "YouTube", try XCTUnwrap(model.copies.first))
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let copies = try await store.load()
+        XCTAssertEqual(copies.first(where: { $0.id == id })?.content, .snapshot(entries: [
+            first, SavedPlaylistEntry(label: "First", source: .local(path: "/Videos/First.mp4")),
+            SavedPlaylistEntry(label: "Linked clip", source: .local(path: "/Volumes/Media/Linked.mp4")),
+            SavedPlaylistEntry(label: "YouTube clip", source: .youtube(url: "https://www.youtube.com/watch?v=fixture0001")),
+        ]))
+        XCTAssertFalse(model.youTubeSelection.picking)
+        XCTAssertTrue(fixture.asked.isEmpty, "Local and YouTube videos do not ask Jellyfin")
+        XCTAssertTrue(fixture.commands.isEmpty)
     }
 
     /// Two files of one film are one card, and only the viewer chooses between them.
@@ -293,7 +337,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         page.startPicking(rows[0])
         page.pick(rows[2], through: false, in: page.entries)
         XCTAssertEqual(page.picked.count, 2)
-        XCTAssertEqual(page.pickedVideos.map(\.id), ["other"])
+        XCTAssertEqual(page.playlistPicks.filter { !$0.severalVersions }.map(\.id), ["other"])
     }
 }
 
