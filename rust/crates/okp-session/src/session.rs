@@ -3364,6 +3364,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.finish_album_write();
         let karaoke = lock(&self.shared.state).quit(&*self.shared.engine);
         self.shared.running.store(false, Ordering::Release);
         self.shared.engine.set_listener(None);

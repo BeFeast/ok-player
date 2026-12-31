@@ -1088,6 +1088,9 @@ final class JellyfinLibrary {
         policyProblem = nil
         applyingVisibility = false
         busy = false
+        if let playlistProfile {
+            _ = albumRequest(["op": "signed_in", "profile": playlistProfile])
+        }
         addLateRows()
         restoreAlbum()
         guard let film = followed, !privateSession, viewingWritable else { return }
@@ -1126,7 +1129,7 @@ final class JellyfinLibrary {
 
     private func policyExpired(_ reply: JellyfinReply) {
         if restoring || usingSavedLogin { expireSignIn(); return }
-        signOut()
+        signOut(forgetMusic: false)
         problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
     }
 
@@ -1202,7 +1205,7 @@ final class JellyfinLibrary {
                 sessionNotice = "Couldn’t read the Jellyfin private library list. Check its configuration, then retry."
                 return
             }
-            signOut()
+            signOut(forgetMusic: false)
             problem = "Could not read the Jellyfin private library list. Check its configuration and sign in again."
             return
         }
@@ -1263,7 +1266,7 @@ final class JellyfinLibrary {
                     restoreFailed(reason + " Your sign-in is still saved.")
                     return
                 }
-                signOut()
+                signOut(forgetMusic: false)
                 problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
                 return
             }
@@ -1523,6 +1526,13 @@ final class JellyfinLibrary {
         guard !privateSession, let profile = playlistProfile,
               let data = albumRequest(["op": "read", "profile": profile]) else { return nil }
         return try? JSONDecoder().decode(AlbumReturn.self, from: data)
+    }
+
+    /// A film can open before sign-in, or while its parked album is still being authorized.
+    func leaveFrontAlbum() {
+        if !privateSession, let data = albumRequest(["op": "leave_front"]),
+           (try? JSONDecoder().decode(Bool.self, from: data)) == true, musicTrack == nil, !musicSession.loading { return }
+        if parkedMusicTrack == nil { musicSession.stop() }
     }
 
     func forgetAlbum() {
@@ -2474,11 +2484,15 @@ final class JellyfinLibrary {
     }
 
     func signOut() {
+        signOut(forgetMusic: true)
+    }
+
+    private func signOut(forgetMusic: Bool) {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
         if discard {
             hintCache()?.clear()
-            forgetAlbum()
+            if forgetMusic { forgetAlbum() }
         }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
@@ -2595,11 +2609,12 @@ final class JellyfinLibrary {
     }
 
     func dismiss(keepingSelection: Bool = false) {
-        musicSession.cancelStart()
+        // Leaving the browser for a waiting video must not cancel its album grant.
+        if musicSession.loading || pendingAlbum()?.parked != true { musicSession.cancelStart() }
         cancelComparison()
         if user == nil {
             // Navigation during auto-restore must never revoke the saved token.
-            if !restoring && (busy || pairing != nil) { signOut() }
+            if !restoring && (busy || pairing != nil) { signOut(forgetMusic: false) }
         } else if !applyingVisibility {
             // A pending Play must not replace the movie after returning to it.
             revision += 1

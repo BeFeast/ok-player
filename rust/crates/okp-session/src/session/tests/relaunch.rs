@@ -1866,3 +1866,89 @@ fn album_handoff_survives_private_quit_and_crash_without_guest_rows() {
         assert!(session.album_handoff(park(bad).as_bytes()).is_none());
     }
 }
+
+#[test]
+fn album_before_sign_in_only_a_parked_album_returns_with_video() {
+    use serde_json::json;
+    for parked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let profile = "a".repeat(64);
+        let album = json!({"profile":profile,"path":["1".repeat(32)],"songs":["2".repeat(32)],
+            "index":0,"position":5.0,"parked":parked,"canReturn":false});
+        let read = json!({"op":"read","profile":profile}).to_string();
+        let park = json!({"op":"park","album":album}).to_string();
+        let leave = br#"{"op":"leave_front"}"#;
+        let (session, _) = session_at(root);
+        session.album_handoff(park.as_bytes()).unwrap();
+        drop(session);
+        assert!(root.join("album-resume.json").exists());
+        let (session, engine) = session_at(root);
+        session.dispatch(&private(true));
+        assert!(session.album_handoff(leave).is_none());
+        session.dispatch(&private(false));
+        let files = fixture(root);
+        open_queue(&session, &engine, &files);
+        assert_eq!(session.album_handoff(leave).unwrap(), parked.to_string());
+        if !parked {
+            session.dispatch(&Command::Close {});
+            session.album_handoff(leave);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let (session, _) = session_at(root);
+        session.dispatch(&Command::RestoreQueue {});
+        if parked {
+            assert!(wait_for(
+                || playlist(&session).current_index == Some(files.index)
+            ));
+            assert_eq!(session.album_handoff(leave).as_deref(), Some("true"));
+        }
+        assert_eq!(session.album_handoff(read.as_bytes()).is_some(), parked);
+        assert_eq!(root.join("album-resume.json").exists(), parked);
+    }
+}
+
+#[test]
+fn album_only_a_successful_change_of_profile_removes_the_document() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let album = json!({"profile":a,"path":["1".repeat(32)],"songs":["2".repeat(32)],
+        "index":0,"position":5.0,"parked":false,"canReturn":false});
+    let request = |op: &str, profile: &str| json!({"op":op,"profile":profile}).to_string();
+    let (session, _) = session_at(root);
+    session
+        .album_handoff(json!({"op":"park","album":album}).to_string().as_bytes())
+        .unwrap();
+    drop(session);
+    let (session, _) = session_at(root);
+    assert!(
+        session
+            .album_handoff(request("read", &b).as_bytes())
+            .is_none()
+    );
+    session
+        .album_handoff(request("signed_in", &a).as_bytes())
+        .unwrap();
+    assert!(
+        session
+            .album_handoff(request("read", &a).as_bytes())
+            .is_some()
+    );
+    assert!(root.join("album-resume.json").exists());
+    session
+        .album_handoff(request("signed_in", &b).as_bytes())
+        .unwrap();
+    assert!(!root.join("album-resume.json").exists());
+    session.album_handoff(request("signed_in", &a).as_bytes());
+    assert!(
+        session
+            .album_handoff(request("read", &a).as_bytes())
+            .is_none()
+    );
+}

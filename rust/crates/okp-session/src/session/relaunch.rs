@@ -2126,7 +2126,19 @@ impl Session {
         std::mem::replace(&mut relaunch.quit_answer_timeout, timeout)
     }
 
+    pub(super) fn finish_album_write(&self) {
+        let (pending, timeout) = {
+            let mut state = lock(&self.shared.state);
+            let relaunch = &mut state.relaunch;
+            (relaunch.album.take_write(), relaunch.quit_save_timeout)
+        };
+        if let Some(write) = pending {
+            write.finish(timeout);
+        }
+    }
+
     pub(super) fn close_for_quit(&self, queue_incomplete: bool) -> DispatchResult {
+        self.finish_album_write();
         let answer = lock(&self.shared.state).relaunch.quit_answer_timeout;
         self.close_preparing(queue_incomplete, move |profile, queue, slot| {
             queue_resume::prepare_within(profile, slot, queue, answer)
