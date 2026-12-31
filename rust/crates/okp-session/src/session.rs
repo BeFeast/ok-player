@@ -7424,6 +7424,8 @@ impl State {
         }
     }
 
+    /// After a rollback the stream still waits for its files. What is sent here is newer than what comes back
+    /// with them.
     fn replay_switch_actions_and_seeks(
         &mut self,
         engine: &dyn Engine,
@@ -7472,6 +7474,7 @@ impl State {
                             self.tracks.forwarded(&cmd);
                             if kind == TrackKind::Subtitle {
                                 self.cue_sync = None;
+                                self.handoff_remembers_subtitle(SubtitlePlace::First, id);
                                 self.queue.push_once(Event::SubtitlesChanged {});
                             }
                         }
@@ -7489,6 +7492,7 @@ impl State {
                         Ok(()) => {
                             self.tracks.set_asked_secondary(id);
                             self.history.record_secondary_subtitle(id, Instant::now());
+                            self.handoff_remembers_subtitle(SubtitlePlace::Second, id);
                             self.queue.push_once(Event::SubtitlesChanged {});
                         }
                         Err(err) => Self::emit_switch_action_err(
@@ -7500,7 +7504,7 @@ impl State {
                     }
                 }
                 PendingSwitchAction::AddSubtitle { path, request_id } => {
-                    let cmd = Command::AddSubtitle { path };
+                    let cmd = Command::AddSubtitle { path: path.clone() };
                     self.before_subtitle(engine, &cmd);
                     if let Err(err) = engine.forward(&cmd, request_id) {
                         Self::emit_switch_action_err(
@@ -7512,6 +7516,7 @@ impl State {
                     } else {
                         self.cue_sync = None;
                         self.tracks.forwarded(&cmd);
+                        self.handoff_remembers_file(&path, request_id);
                         self.queue.push_once(Event::SubtitlesChanged {});
                     }
                 }
@@ -7529,6 +7534,7 @@ impl State {
                         );
                     } else {
                         self.tracks.forwarded(&cmd);
+                        self.handoff_remembers_delay(seconds);
                         self.queue.push_once(Event::SubtitlesChanged {});
                     }
                 }

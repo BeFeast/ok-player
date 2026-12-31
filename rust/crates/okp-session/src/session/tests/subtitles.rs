@@ -1215,6 +1215,112 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
     assert!(!waits(), "the file is of the handoff before");
 }
 
+/// The handoff has failed, and the stream waits for its files. What the viewer did during the change is sent
+/// again, and what comes back with the files does not undo it.
+#[test]
+fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_stream() {
+    use crate::local_handoff::{PendingHandoffSubtitles, PendingSwitchAction};
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    for case in ["off", "file", "second off", "delay"] {
+        let dir = unique_temp_dir("okp-session-failed-handoff");
+        let path = dir.path().join("extra.srt");
+        fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let (session, handle) = session_with_profile(dir.path());
+        let tracks = |with_files: bool| {
+            let first_on = !(with_files && matches!(case, "off" | "file"));
+            let mut tracks = vec![
+                mpv_sub(1, "en", "subrip", false, None, first_on),
+                mpv_sub(2, "he", "subrip", false, None, false),
+            ];
+            if with_files {
+                tracks.push(mpv_sub(3, "und", "subrip", true, path.to_str(), false));
+                let added = Some("/media/added.srt");
+                tracks.push(mpv_sub(4, "und", "subrip", true, added, case == "file"));
+            }
+            tracks
+        };
+        load_file(&session, &handle, "/media/test.mkv", tracks(false));
+        let of = |id, lang: &str| {
+            SelectedTrackIntent::Match(TrackDescriptor {
+                id,
+                external: false,
+                external_filename: None,
+                default: false,
+                title: None,
+                lang: Some(lang.to_owned()),
+                codec: None,
+            })
+        };
+        let request_id = 9_000;
+        let action = match case {
+            "off" => PendingSwitchAction::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id: None,
+                request_id,
+            },
+            "file" => PendingSwitchAction::AddSubtitle {
+                path: "/media/added.srt".to_owned(),
+                request_id,
+            },
+            "second off" => PendingSwitchAction::SelectSecondarySubtitle {
+                id: None,
+                request_id,
+            },
+            _ => PendingSwitchAction::SetSubtitleDelay {
+                seconds: 1.25,
+                request_id,
+            },
+        };
+        {
+            let mut state = lock(&session.shared.state);
+            state.handoff_waits_for(Some(PendingHandoffSubtitles {
+                expected_external_paths: vec![path.to_string_lossy().into_owned()],
+                subtitle_intent: of(1, "en"),
+                secondary_subtitle_intent: of(2, "he"),
+                subtitle_delay: 0.25,
+                strict: false,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }));
+            let engine = &*session.shared.engine;
+            state.replay_switch_actions_and_seeks(engine, 0.0, vec![action], Vec::new());
+        }
+        let asked = handle.forwarded().len();
+        let seconds = lock(&handle.secondary_subtitles).len();
+        let answer = MpvEvent::CommandReply {
+            request_id,
+            error: 0,
+        };
+        handle.publish(
+            |obs| {
+                obs.tracks = tracks(true);
+                obs.secondary_subtitle_id = None;
+                obs.subtitle_delay = if case == "delay" { 1.25 } else { 0.25 };
+            },
+            vec![answer],
+        );
+        assert!(
+            wait_for(|| lock(&session.shared.state)
+                .pending_handoff_subtitles
+                .is_none()),
+            "{case}"
+        );
+        let after = handle.forwarded().split_off(asked);
+        assert!(
+            !after.contains(&primary_command(Some(1))),
+            "{case}: {after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|it| matches!(it, Command::SetSubtitleDelay { .. })),
+            "{case}: {after:?}"
+        );
+        let second = lock(&handle.secondary_subtitles).split_off(seconds);
+        assert_eq!(second.contains(&Some(2)), case != "second off", "{case}");
+    }
+}
+
 /// The same with a choice: the subtitle from before the handoff does not come on again over it.
 #[test]
 fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
