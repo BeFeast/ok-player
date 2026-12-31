@@ -531,7 +531,7 @@ pub(crate) fn load_saved_copy(
     };
 
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, false);
     let path = cached.path.clone();
     let replay_title = {
         let state = state.borrow();
@@ -646,13 +646,14 @@ pub(crate) fn prepare_history_open(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
 ) -> Option<f64> {
-    prepare_history_open_at(state, source, None)
+    prepare_history_open_at(state, source, None, false)
 }
 
 fn prepare_history_open_at(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
     url_start: Option<f64>,
+    private: bool,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
     crate::file_choices::settle_server_film(&mut state);
@@ -663,11 +664,13 @@ fn prepare_history_open_at(
         .and_then(|directives| directives.resume_seconds)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(url_start);
+    // The caller already used queue_is_private for a queue step. A new
+    // public open can still have the previous private queue in front.
     let resume_enabled = state.settings.resume_enabled();
     state
         .history
         .prepare(source, start, resume_enabled)
-        .filter(|_| !state.private_session && !state.opening_from_private)
+        .filter(|_| !private && !state.private_session && !state.opening_from_private)
 }
 
 /// The engine refused `source`: the history follows nothing now.
@@ -1136,7 +1139,7 @@ fn load_media_path_source(
         return false;
     }
     let source = PlaylistItem::Local(path.clone());
-    let start = prepare_history_open(state, &source);
+    let start = prepare_history_open_at(state, &source, None, private);
     let lane_start = state.borrow_mut().lane_start.take();
 
     let result = {
@@ -1302,7 +1305,7 @@ fn load_media_url_source(
         return false;
     }
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, private);
     let lane_start = state.borrow_mut().lane_start.take();
     if okp_core::jellyfin::is_direct_play(url)
         && okp_core::jellyfin::direct_play_title(url).is_none()

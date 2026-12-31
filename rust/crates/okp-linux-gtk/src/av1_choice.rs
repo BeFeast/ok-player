@@ -114,13 +114,17 @@ pub(crate) fn is_chosen(state: &PlayerState, page: &str) -> bool {
 
 /// What the viewer has chosen for `page`, now or when it was open before.
 fn chosen(state: &PlayerState, page: &str) -> Option<bool> {
-    let now = (state.current_url.as_deref() == Some(page))
-        .then(|| state.choices.av1())
-        .flatten();
-    now.or_else(|| {
-        let source = PlaylistItem::Url(page.to_owned());
-        state.history.repeat_choices(&source)?.av1
-    })
+    // Replay Cache asks before the open. By the time yt-dlp replies, the
+    // temporary flag is gone and the source itself carries the private mark.
+    let current = state.current_url.as_deref() == Some(page);
+    if current && let Some(choice) = state.choices.av1() {
+        return Some(choice);
+    }
+    if state.opening_from_private || state.private_session || current && names_nothing(state) {
+        return None;
+    }
+    let source = PlaylistItem::Url(page.to_owned());
+    state.history.repeat_choices(&source)?.av1
 }
 
 /// The page has been resolved: take the track that the viewer wants. What to tell them, if AV1
@@ -271,4 +275,50 @@ pub(crate) fn leaves(player: &mut PlayerState, hwdec: Option<&str>) -> bool {
     refuse(player, &page);
     crate::playlist_ops::reopen_url_from(player, page, from);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_private_page_ignores_both_saved_codec_choices() {
+        let page = "https://www.youtube.com/watch?v=fixture0797";
+        for saved in [true, false] {
+            let state = Rc::new(RefCell::new(PlayerState {
+                av1_by_itself: Some(!saved),
+                ..PlayerState::default()
+            }));
+            state.borrow_mut().history.record_source_preferences(
+                &PlaylistItem::Url(page.to_owned()),
+                Preferences {
+                    av1: Some(saved),
+                    ..Preferences::default()
+                },
+                false,
+            );
+            assert_eq!(wanted(&state.borrow(), page), saved);
+            assert_eq!(is_chosen(&state.borrow(), page), saved);
+
+            open_from_private(&state, || {
+                assert!(!is_chosen(&state.borrow(), page), "before Replay Cache");
+                assert_eq!(wanted(&state.borrow(), page), !saved);
+                remember_loaded_url_source(&state, page.to_owned());
+            });
+            let mut player = state.borrow_mut();
+            assert!(!player.private_session && !player.opening_from_private);
+            assert!(player.remote.is_unnamed(player.source_generation));
+            assert!(!is_chosen(&player, page), "when yt-dlp replies");
+            assert_eq!(wanted(&player, page), !saved);
+            crate::file_choices::chose(
+                &mut player,
+                Preferences {
+                    av1: Some(saved),
+                    ..Preferences::default()
+                },
+            );
+            assert_eq!(is_chosen(&player, page), saved);
+            assert_eq!(wanted(&player, page), saved);
+        }
+    }
 }

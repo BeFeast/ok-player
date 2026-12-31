@@ -3397,6 +3397,38 @@ fn a_private_page_under_a_song_that_cannot_come_back_is_not_named() {
     }
 }
 
+#[test]
+fn only_a_public_queue_resumes_the_next_track_after_a_private_session() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let next = folder.item(2);
+        run.state.borrow_mut().history.record_source_with_title(
+            &next,
+            60.0,
+            120.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        run.session(true);
+        if !private {
+            run.session(false);
+        }
+        assert!(play_list(&run.state, vec![folder.item(1), next.clone()]));
+        run.until_loaded();
+        run.session(false);
+        assert_eq!(run.state.borrow().playlist.is_private(), private);
+        assert!(advance_playlist_on_eof(&run.state));
+        let state = run.state.borrow();
+        assert_eq!(current_history_source(&state), Some(next));
+        assert_eq!(
+            state.pending_resume.map(|p| p.target.seconds),
+            (!private).then_some(60.0)
+        );
+    }
+}
+
 /// Track 2 has a place in History, and a private session that is over played it from another one.
 fn track_two_seen_in_private(folder: &Folder) -> Run {
     let run = folder.start();
