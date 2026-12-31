@@ -229,6 +229,7 @@ struct LibraryScreen: View {
     @State private var arrived = false
     /// The row that gets the focus. A distant one exists only after the list has scrolled to it.
     @State private var target: String?
+    @State private var beforeMore: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
@@ -337,7 +338,8 @@ struct LibraryScreen: View {
         .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
-        .onChange(of: focus) { _, focus in
+        .onChange(of: focus) { old, focus in
+            if focus == .more, case let .row(id) = old { beforeMore = id }
             if focus == left { arrived = true }
         }
         .onChange(of: session.status) { _, status in
@@ -421,6 +423,11 @@ struct LibraryScreen: View {
                         Button("Load More") { open(session.path, offset: offset, from: .more) }
                             .systemLabel()
                             .focused($focus, equals: .more)
+                            .onMoveCommand { direction in
+                                guard direction == .up, let beforeMore,
+                                      session.entries.contains(where: { $0.id == beforeMore }) else { return }
+                                focus = .row(beforeMore)
+                            }
                         if loadsMore {
                             if let error = session.error {
                                 Text(error).font(.callout).foregroundStyle(Color(.warning))
@@ -430,6 +437,9 @@ struct LibraryScreen: View {
                             }
                         }
                     }
+                    // Each column needs a focus target directly below it.
+                    .frame(maxWidth: .infinity, minHeight: 88)
+                    .focusSection()
                 }
             }
             .padding(18)
@@ -464,6 +474,7 @@ struct LibraryScreen: View {
 
     private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
         lastPlayed = nil
+        if spot != .more { beforeMore = nil }
         left = spot
         arrived = focus == spot
         target = nil
