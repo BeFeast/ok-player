@@ -992,7 +992,10 @@ class Bridge:
         for candidate in matching:
             if candidate.get("status") == "completed":
                 continue
-            jobs = self._poll_jobs(candidate["id"], allow_brief_refusal=False)
+            jobs = self._patiently(
+                lambda rid=candidate["id"]: self.github.jobs(rid),
+                f"jobs of existing run {candidate['id']}", deadline=deadline,
+            )
             aggregate = aggregate_job(candidate, jobs or [])
             if aggregate and aggregate.get("conclusion") == "failure":
                 continue
@@ -1267,20 +1270,34 @@ class Bridge:
             stall_timeout_seconds = min(max_timeout_seconds, DEFAULT_STALL_TIMEOUT_MINUTES * 60)
 
         start_time = self.clock()
-        last_time = start_time
+        deadline = start_time + max_timeout_seconds
+        last_time = None
         active_elapsed = 0.0
         stall_elapsed = 0.0
-        jobs_readable = False
         last_fingerprint = None
         last_state = None
         last_summary = None
         settled_polls, told_to_end = 0, False
-        outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
-        refusal_since = None
+        initial, run_id = run, run["id"]
+
+        def poll():
+            nonlocal initial, last_time
+            # A readable run alone cannot end a jobs outage. Retry both as one
+            # observation so a completed run can still be discovered on recovery.
+            try:
+                current = initial if initial is not None else self.github.run(run_id)
+                initial = None
+                jobs = [] if current.get("status") == "completed" else self.github.jobs(run_id)
+                return current, jobs
+            except BridgeError:
+                last_time = None  # Neither active time nor stall time includes this gap.
+                raise
 
         while True:
+            run, jobs = self._patiently(poll, "the run and its jobs", deadline=deadline,
+                                        allow_brief_refusal=True)
             now = self.clock()
-            dt = max(0.0, now - last_time)
+            dt = 0.0 if last_time is None else max(0.0, now - last_time)
             last_time = now
             state = run.get("status")
             if state != last_state:
@@ -1289,8 +1306,7 @@ class Bridge:
             if state == "completed":
                 return run, None, []
 
-            jobs = None if outage_since is not None else self._poll_jobs(run["id"], allow_brief_refusal=True)
-            aggregate = aggregate_job(run, jobs or [])
+            aggregate = aggregate_job(run, jobs)
             if aggregate:
                 # The verdict is there. What is left is a helper that ends in a moment, or one
                 # that would wait up to 20 minutes for a Mac to find nothing to do.
@@ -1302,113 +1318,37 @@ class Bridge:
                     # Red already. GitHub reruns failed jobs only once the run has ended.
                     self._cancel(run["id"])
                     told_to_end = True
-            if jobs is not None:
-                if has_active_job(run, jobs):
-                    active_elapsed += dt
-                fingerprint = (state, jobs_progress_fingerprint(jobs))
-                if last_fingerprint is None or fingerprint != last_fingerprint:
-                    last_fingerprint = fingerprint
-                    stall_elapsed = 0.0
-                elif jobs_readable:
-                    # Only intervals with two readable endpoints demonstrate a stall.
-                    stall_elapsed += dt
-                summary = _jobs_status_summary(jobs)
-                if summary and summary != last_summary:
-                    self.out(f"GitHub run {run['id']} jobs: {summary}")
-                    last_summary = summary
-            elif outage_since is None:
-                # During a network outage job states are unknown, so active_elapsed does not advance.
-                if has_active_job(run, ()):
-                    active_elapsed += dt
+            if has_active_job(run, jobs):
+                active_elapsed += dt
+            fingerprint = (state, jobs_progress_fingerprint(jobs))
+            if fingerprint != last_fingerprint:
+                last_fingerprint = fingerprint
+                stall_elapsed = 0.0
+            else:
+                stall_elapsed += dt
+            summary = _jobs_status_summary(jobs)
+            if summary and summary != last_summary:
+                self.out(f"GitHub run {run['id']} jobs: {summary}")
+                last_summary = summary
 
             total_elapsed = now - start_time
-            jobs_readable = jobs is not None
-            if total_elapsed >= max_timeout_seconds:
-                if outage_since is not None:
-                    raise BridgeError(
-                        f"overall deadline reached ({int(total_elapsed // 60)}m / "
-                        f"{int(max_timeout_seconds // 60)}m) while GitHub was unreachable: "
-                        f"{last_outage_error}",
-                        transient=True,
-                    )
+            if now >= deadline:
                 reason = (f"total wall-clock limit reached "
                           f"({int(total_elapsed // 60)}m / {int(max_timeout_seconds // 60)}m)")
                 return run, reason, jobs
             if active_elapsed >= timeout_seconds:
-                if outage_since is not None:
-                    raise BridgeError(
-                        f"active execution limit reached ({int(active_elapsed // 60)}m / "
-                        f"{int(timeout_seconds // 60)}m) while GitHub was unreachable: "
-                        f"{last_outage_error}",
-                        transient=True,
-                    )
                 reason = (f"active execution limit reached "
                           f"({int(active_elapsed // 60)}m / {int(timeout_seconds // 60)}m)")
                 return run, reason, jobs
-            if jobs_readable and stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
+            if stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
                 reason = (f"no job or step progress for "
                           f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
                 return run, reason, jobs
 
-            remaining_wall = max(0.0, max_timeout_seconds - (self.clock() - start_time))
-            if outage_since is not None:
-                remaining_outage = max(0.0, self.outage_timeout_seconds - (self.clock() - outage_since))
-                if min_retry_after > remaining_wall:
-                    if remaining_wall > 0:
-                        self.sleep(remaining_wall)
-                    continue
-                if min_retry_after > remaining_outage:
-                    if remaining_outage > 0:
-                        self.sleep(remaining_outage)
-                    raise last_outage_error
-                delay = max(self._backoff_seconds(outage_failures), min_retry_after)
-                sleep_for = min(delay, remaining_wall, remaining_outage)
-            elif refusal_since is not None:
-                remaining_refusal = max(0.0, self.brief_refusal_seconds - (self.clock() - refusal_since))
-                caps = [self.poll_seconds, remaining_wall, remaining_refusal]
-                if has_active_job(run, jobs or ()):
-                    caps.append(max(0.0, timeout_seconds - active_elapsed))
-                sleep_for = min(caps)
-            else:
-                caps = [self.poll_seconds, remaining_wall]
-                if has_active_job(run, jobs or ()):
-                    caps.append(max(0.0, timeout_seconds - active_elapsed))
-                sleep_for = min(caps)
-
-            if sleep_for <= 0 and remaining_wall <= 0:
-                continue
-            if sleep_for > 0:
-                self.sleep(sleep_for)
-            poll_started = self.clock()
-            try:
-                run = self.github.run(run["id"])
-                if outage_since is not None:
-                    # Do not charge the final outage backoff interval to active_elapsed on recovery.
-                    last_time = self.clock()
-                outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
-                refusal_since = None
-            except BridgeError as error:
-                now_err = self.clock()
-                if is_transient_error(error):
-                    if outage_since is None:
-                        outage_since = poll_started
-                    outage_failures += 1
-                    last_outage_error = error
-                    min_retry_after = max(0.0, float(error.retry_after or 0.0))
-                    refusal_since = None
-                    if now_err - outage_since >= self.outage_timeout_seconds:
-                        raise
-                    next_delay = max(self._backoff_seconds(outage_failures), min_retry_after)
-                    self.out(f"warning: could not read the run: {error} (retrying in {int(next_delay)}s)")
-                elif is_briefly_tolerable_refusal(error):
-                    outage_since, outage_failures, last_outage_error, min_retry_after = None, 0, None, 0.0
-                    if refusal_since is None:
-                        refusal_since = poll_started
-                    if now_err - refusal_since >= self.brief_refusal_seconds:
-                        raise
-                    self.out(f"warning: could not read the run: {error}")
-                else:
-                    raise
+            caps = [self.poll_seconds, max(0.0, deadline - self.clock())]
+            if has_active_job(run, jobs):
+                caps.append(timeout_seconds - active_elapsed)
+            self.sleep(min(caps))
 
     def _patiently(self, read, what, *, deadline=None, allow_brief_refusal=False):
         """What `read` returns, retried with growing backoff on transient errors."""
@@ -1439,6 +1379,10 @@ class Bridge:
                     self.out(f"warning: could not read {what}: {error} (retrying in {int(sleep_for)}s)")
                     if sleep_for > 0:
                         self.sleep(sleep_for)
+                    # A truncated wait must not cause a request before Retry-After
+                    # or turn an unreachable run into a normal timeout cancellation.
+                    if sleep_for < min_wait or (deadline is not None and self.clock() >= deadline):
+                        raise
                 elif allow_brief_refusal and is_briefly_tolerable_refusal(error):
                     outage_started, failures = None, 0
                     if refusal_started is None:
@@ -1457,15 +1401,6 @@ class Bridge:
                         self.sleep(sleep_for)
                 else:
                     raise
-
-    def _poll_jobs(self, run_id, *, allow_brief_refusal=True):
-        try:
-            return self.github.jobs(run_id)
-        except BridgeError as error:
-            if is_transient_error(error) or (allow_brief_refusal and is_briefly_tolerable_refusal(error)):
-                self.out(f"warning: could not read the run's jobs: {error}")
-                return None
-            raise
 
     def _annotations(self, jobs):
         """Check-run annotations of the jobs that ran no step, keyed by job id."""

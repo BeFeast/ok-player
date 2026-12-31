@@ -1541,9 +1541,9 @@ class DeadlineAndProgressTests(unittest.TestCase):
         with mock.patch.object(github, "jobs", side_effect=bridge.BridgeError("offline", transient=True)):
             passed, report = subject.run(SHA, REF, 180, stall_timeout_seconds=60)
         self.assertFalse(passed, report)
-        self.assertTrue(any("wall-clock limit" in line for line in report), report)
+        self.assertIn("Bridge error: offline", report)
         self.assertEqual(clock.now, 180, "the initial search uses 30s of the budget")
-        self.assertEqual(github.cancelled, [100])
+        self.assertEqual(github.cancelled, [], "a later bridge can adopt the run")
 
     def test_search_for_a_new_run_is_bounded_by_the_wall_deadline(self):
         clock = Clock()
@@ -1840,6 +1840,37 @@ class NetworkOutageBackoffTests(unittest.TestCase):
                                      stall_timeout_seconds=55 * 60)
         self.assertTrue(passed, report)
         self.assertEqual(github.cancelled, [])
+
+    def test_jobs_rate_limit_pauses_active_time_and_never_cancels_during_outage(self):
+        for recovers in [True, False]:
+            with self.subTest(recovers=recovers):
+                clock = Clock()
+                reads = []
+
+                class LimitedJobs(FakeGitHub):
+                    def run(self, run_id):
+                        if recovers and clock.now >= 660:
+                            return self._run(run_id, "completed", "success")
+                        return super().run(run_id)
+
+                    def jobs(self, run_id):
+                        reads.append(clock.now)
+                        if clock.now == 30 or (not recovers and clock.now > 30):
+                            raise bridge.BridgeError("GitHub GET jobs answered 403", status_code=403,
+                                                     transient=True, retry_after=600)
+                        return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress"}]
+
+                github = LimitedJobs([("in_progress", None)], artifact_zip())
+                subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None,
+                                        sleep=clock.sleep, clock=clock, poll_seconds=30)
+                passed, report = subject.run(SHA, REF, 120, max_timeout_seconds=900,
+                                             stall_timeout_seconds=120)
+                self.assertEqual(reads, [0, 30, 630])
+                self.assertEqual(passed, recovers, report)
+                self.assertEqual(clock.now, 660 if recovers else 900)
+                self.assertEqual(github.cancelled, [])
+                if not recovers:
+                    self.assertTrue(any("answered 403" in line for line in report), report)
 
     def test_rate_limit_403_is_transient_and_waits_at_least_indicated_time(self):
         cases = [
