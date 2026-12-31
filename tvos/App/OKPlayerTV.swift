@@ -283,7 +283,10 @@ struct LibraryScreen: View {
                     .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
                 }
                 contents
-                if session.entries.contains(where: { $0.video != nil }) {
+                if session.hasMissingItems {
+                    Text("Some items could not be checked. Reopen this library to try again.")
+                        .font(.caption).foregroundStyle(Color(.warning))
+                } else if session.entries.contains(where: { $0.video != nil }) {
                     Label("Select for details   ·   Play/Pause to watch", systemImage: "play.circle")
                         .font(.caption).foregroundStyle(Color(.textMuted))
                 }
