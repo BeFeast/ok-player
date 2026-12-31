@@ -163,6 +163,7 @@ pub mod youtube_signing;
 pub mod youtube_storyboard;
 pub mod youtube_storyboard_timeline;
 pub mod youtube_stream;
+pub mod youtube_upcoming;
 mod youtube_watch_page;
 
 pub use app::{AppIdentity, Platform};
