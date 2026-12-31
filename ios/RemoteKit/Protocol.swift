@@ -252,8 +252,10 @@ public struct BrowsePage: Decodable, Equatable, Sendable {
     public var layout: Layout
     public var next: String?
     public var items: [BrowseItem]
+    /// What the player had to leave out of this page, in a sentence for the viewer.
+    public var missing: String?
 
-    enum CodingKeys: String, CodingKey { case title, layout, next, items }
+    enum CodingKeys: String, CodingKey { case title, layout, next, items, missing }
 
     /// Keeps the readable entries when a newer player adds an item type this app does not know.
     private struct Entry: Decodable {
@@ -261,11 +263,12 @@ public struct BrowsePage: Decodable, Equatable, Sendable {
         init(from decoder: Decoder) throws { item = try? BrowseItem(from: decoder) }
     }
 
-    public init(title: String, layout: Layout, next: String? = nil, items: [BrowseItem]) {
+    public init(title: String, layout: Layout, next: String? = nil, items: [BrowseItem], missing: String? = nil) {
         self.title = title
         self.layout = layout
         self.next = next
         self.items = items
+        self.missing = missing
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,6 +277,7 @@ public struct BrowsePage: Decodable, Equatable, Sendable {
         layout = Layout(rawValue: try box.decodeIfPresent(String.self, forKey: .layout) ?? "") ?? .list
         next = try box.decodeIfPresent(String.self, forKey: .next)
         items = try box.decode([Entry].self, forKey: .items).compactMap(\.item)
+        missing = try box.decodeIfPresent(String.self, forKey: .missing)
     }
 }
 
