@@ -380,7 +380,10 @@ fn a_twin_that_another_player_has_moved_since_is_not_reset() {
     let folder = tempfile::tempdir().unwrap();
     for (since, wanted) in [(0.4, 0.0), (0.9, 0.9)] {
         let delays = json!({"s:8:eng:0": since, "s:9:eng:0": 0.5});
-        write(folder.path(), &json!({"used":1.5,"delay":0.0,"delays":delays}));
+        write(
+            folder.path(),
+            &json!({"used":1.5,"delay":0.0,"delays":delays}),
+        );
         let mut choices = SubtitleChoices::at(folder.path().join("jellyfin-subtitles.json"));
         let moved = |before, now, is_own| Delta {
             before: Some(before),
