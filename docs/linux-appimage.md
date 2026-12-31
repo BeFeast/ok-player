@@ -60,20 +60,18 @@ Whatever hangs, a click starts a player after a minute and a half at the latest.
 | What is waited for | At most |
 |---|---|
 | the first start of another click; one that took longer than 5 s is not followed by a second try | 65 s |
-| the lock of `update-verdicts`, before the candidate starts and after it | 5 s each |
 | the window of the candidate | 60 s |
-| a process that does not end when it is told to | 2 s |
+| a process that does not end when it is told to | 2 s each |
 | `.appimage.lock`, in the launcher, after the updater | 10 s |
 | `.appimage.lock`, in the launcher, when no build waits for its first start | 90 s |
 
 The first line and the ones for the candidate do not add up: a click that has waited long for another one
-does not try the candidate itself. When an updater hangs for good with the lock of `update-verdicts`, each
-click waits 5 s, opens the build before and says why in the journal. The candidate stays.
+does not try the candidate itself. The time that the disk takes to read and check the build comes on top.
 
 The launcher is a file of its own. The ones that shipped before are brought up to date when the player
 starts. With one that you wrote yourself nothing goes in by itself.
 
-`update-verdicts` has what is known of each build here, by its SHA-256. When a new build has opened,
+`update-verdicts/` has a file for each build that is known here, with the name of its SHA-256. When a new build has opened,
 `builds/` keeps it, the one before and the last one between them that was left. Folders are removed only when
 they have the mark of an updater and nothing of somebody else in them, and never a build whose `release.json`
 says `"local": true`.

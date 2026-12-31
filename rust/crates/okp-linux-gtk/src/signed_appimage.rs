@@ -882,6 +882,19 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         flock.status().unwrap().success()
     }
 
+    /// The other tests start programs, and for a moment each of these has a copy of every open file, with the
+    /// locks. So what is to be true gets some time.
+    fn comes_true(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     #[test]
     fn a_player_has_a_lock_of_its_own_and_nothing_that_it_leaves_behind_has_it() {
         use std::os::fd::IntoRawFd;
@@ -918,7 +931,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                 unsafe { libc::close(file) };
             }
         }
-        let is_free = locks(&root, "--exclusive");
+        let is_free = comes_true(|| locks(&root, "--exclusive"));
         for mut left in [mounts, browser] {
             let _ = left.kill();
             let _ = left.wait();
@@ -931,7 +944,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         let root = tempfile::tempdir().unwrap();
         hold_lock_of(root.path());
         assert!(!locks(root.path(), "--exclusive"));
-        assert!(locks(root.path(), "--shared"));
+        assert!(comes_true(|| locks(root.path(), "--shared")));
     }
 
     #[test]
@@ -947,12 +960,9 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         std::thread::sleep(Duration::from_millis(300));
         assert!(!locks(root.path(), "--shared"), "a click still waits");
         drop(updater);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while locks(root.path(), "--exclusive") {
-            assert!(std::time::Instant::now() < deadline, "it has no lock");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(locks(root.path(), "--shared"));
+        // Another one gets a shared lock and no exclusive one: so the player has it, and the updater has not.
+        let has_its_own = || locks(root.path(), "--shared") && !locks(root.path(), "--exclusive");
+        assert!(comes_true(has_its_own), "it has no lock");
     }
 
     #[test]

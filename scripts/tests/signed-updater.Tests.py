@@ -393,9 +393,8 @@ int main(int count, char **arguments) {
         self.assertTrue(done(), f"{what} did not happen")
 
     def verdict(self, release):
-        path = self.work / "update-verdicts"
-        lines = path.read_text().splitlines() if path.exists() else []
-        return dict(line.split() for line in lines).get(release["sha256"])
+        path = self.work / "update-verdicts" / release["sha256"]
+        return path.read_text().strip() if path.exists() else None
 
     def assert_settled(self):
         """Whatever has happened: the link names a build that is there, and nothing is left over."""
@@ -1608,7 +1607,7 @@ class FirstStart:
         release = self.release()
         self.goes_in(release, "1500")
         # When the disk is full before, the candidate does not start at all.
-        blocks = self.work / "update-verdicts.new"
+        blocks = self.work / "update-verdicts" / (release["sha256"] + ".new")
         blocks.mkdir()
         self.assertEqual(self.launch("film.mkv"), 0)
         self.assertEqual(self.opened(), [f"{OLD_BUILD}|film.mkv"])
@@ -1736,23 +1735,37 @@ class FirstStart:
         self.assertEqual(sorted(self.opened()[1:]), [f"{OLD_BUILD}|first.mkv", f"{OLD_BUILD}|second.mkv"])
         self.assert_candidate(NEW_BUILD)
 
-    def test_updater_that_hangs_as_it_writes_a_verdict_keeps_nobody_from_the_player(self):
+    def test_what_has_come_of_a_start_is_kept_while_another_updater_hangs(self):
+        # As if that were in the middle of writing down what it knows of another build, and had every lock of before.
+        verdicts = self.work / "update-verdicts"
+        for at, verdict in enumerate(("refused", "opened")):
+            with self.subTest(verdict=verdict):
+                self.opened_list().unlink(missing_ok=True)
+                self.running, self.previous = int(self.target.readlink().parent.name), self.target.readlink()
+                build = NEW_BUILD + at
+                release = self.release(build=build, publish_startup=verdict == "opened")
+                self.goes_in(release)
+                (verdicts / ("0" * 64 + ".new")).write_text("ref")
+                with (self.work / ".verdicts.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    started = time.monotonic()
+                    self.assertEqual(self.launch("film.mkv"), 0)
+                    self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual(self.verdict(release), verdict)
+                self.assert_settled()
+
+    def test_verdicts_of_long_ago_go(self):
+        verdicts = self.work / "update-verdicts"
         self.goes_in(self.release())
-        with (self.work / ".verdicts.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            environment = {**os.environ, "OKP_TEST_OPENED": str(self.opened_list())}
-            command = [self.launcher(environment), "film.mkv"]
-            for _ in range(2):
-                started = time.monotonic()
-                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 0)
-                self.assertIn("update-verdicts is not free", result.stderr)
-                self.assertLess(time.monotonic() - started, 5 + 3)
-            self.assertEqual(self.opened(), [f"{OLD_BUILD}|film.mkv"] * 2)
-            self.assert_candidate(NEW_BUILD)
-        self.assertEqual(self.launch("next.mkv"), 0)
-        self.assertEqual(self.opened()[2:], [f"{NEW_BUILD}|next.mkv"])
-        self.assert_settled()
+        for at in range(70):
+            old = verdicts / f"{at:064x}"
+            old.write_text("opened\n")
+            os.utime(old, (at, at))
+        self.assertEqual(self.launch("film.mkv"), 0)
+        left = {path.name for path in verdicts.iterdir()}
+        self.assertEqual(len(left), 64)
+        self.assertNotIn(f"{6:064x}", left)
+        self.assertIn(f"{69:064x}", left)
 
     def test_owner_who_went_back_from_a_candidate_that_was_installed_by_hand(self):
         release = self.release()
@@ -1782,7 +1795,7 @@ class FirstStart:
         # An updater from before there were verdicts has left the folder only.
         self.image(NEW_BUILD, self.work / f"builds/{NEW_BUILD}/{name(NEW_BUILD)}")
         (self.work / f"builds/{NEW_BUILD}").chmod(0o700)
-        (self.work / "update-verdicts").unlink()
+        shutil.rmtree(self.work / "update-verdicts")
         self.assertIn("you went back", self.keep(release)[2])
         shutil.rmtree(self.work / f"builds/{NEW_BUILD}")
         # A click is a choice.

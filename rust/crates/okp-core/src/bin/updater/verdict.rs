@@ -1,12 +1,14 @@
-//! What this computer has found out about the builds that were offered to it, each by its digest. It is
-//! kept apart from the folders of the builds: those come and go.
+//! What this computer has found out about the builds that were offered to it: a file for each, with the name
+//! of its digest. It is kept apart from the folders of the builds: those come and go.
+//!
+//! There is no lock. A file is replaced as a whole, and no other build is in it. So nobody waits for an
+//! updater that hangs, and what has come of a start is never lost to one.
 
 use super::*;
 
-const FILE: &str = "update-verdicts";
+const FOLDER: &str = "update-verdicts";
 /// More than the channel can still offer.
 const KEPT: usize = 64;
-const LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Verdict {
@@ -27,10 +29,9 @@ impl Verdict {
     const MOST: u8 = 3;
 
     pub fn read(directory: &Path, sha256: &str) -> Self {
-        let known = fs::read_to_string(directory.join(FILE)).unwrap_or_default();
-        let mut lines = known.lines().filter_map(|line| line.split_once(' '));
-        let word = lines.find(|(digest, _)| *digest == sha256);
-        word.and_then(|(_, word)| Self::of(word))
+        fs::read_to_string(directory.join(FOLDER).join(sha256))
+            .ok()
+            .and_then(|word| Self::of(word.trim()))
             .unwrap_or(Self::InVain(0))
     }
 
@@ -60,6 +61,9 @@ impl Verdict {
     }
 
     pub fn write(self, directory: &Path, sha256: &str) -> Result<()> {
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("This is no SHA-256.".into());
+        }
         let word = match self {
             Self::InVain(count) => format!("in-vain-{count}"),
             Self::Passed => "passed".to_owned(),
@@ -67,22 +71,36 @@ impl Verdict {
             Self::Opened => "opened".to_owned(),
             Self::Refused => "refused".to_owned(),
         };
-        // It is held for a moment only. A click waits here, so one that hangs with it is not waited for.
-        let _lock = install_lock_within(&directory.join(".verdicts.lock"), LIMIT)
-            .map_err(|error| format!("update-verdicts is not free: {error}"))?;
-        let known = fs::read_to_string(directory.join(FILE)).unwrap_or_default();
-        let others = known.lines().filter(|line| !line.starts_with(sha256));
-        let mut lines: Vec<_> = others.map(str::to_owned).collect();
-        lines.push(format!("{sha256} {word}"));
-        lines.drain(..lines.len().saturating_sub(KEPT));
+        let folder = directory.join(FOLDER);
+        match fs::DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => File::open(directory)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
         // One that is cut off in the middle is written over by the next.
-        let new = directory.join(format!("{FILE}.new"));
+        let new = folder.join(format!("{sha256}.new"));
         let mut file = File::create(&new)?;
-        file.write_all((lines.join("\n") + "\n").as_bytes())?;
+        file.write_all((word + "\n").as_bytes())?;
         file.sync_all()?;
-        fs::rename(new, directory.join(FILE))?;
+        fs::rename(new, folder.join(sha256))?;
         // A candidate can take the whole computer with it, and its count has to be there after that.
-        File::open(directory)?.sync_all()?;
+        File::open(&folder)?.sync_all()?;
+        remove_oldest(&folder);
         Ok(())
+    }
+}
+
+fn remove_oldest(folder: &Path) {
+    let mut files: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
+        })
+        .collect();
+    files.sort();
+    for (_, old) in files.iter().take(files.len().saturating_sub(KEPT)) {
+        let _ = fs::remove_file(old);
     }
 }
