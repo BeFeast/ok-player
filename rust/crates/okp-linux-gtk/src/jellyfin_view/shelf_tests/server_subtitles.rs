@@ -1019,3 +1019,61 @@ fn a_film_that_opens_again_is_loaded_with_its_subtitle_and_the_rule_keeps_out_of
         }
     });
 }
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One"), film(OTHER, "Two")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let source = folder.path().join("local.eng.srt");
+        fs::write(&source, "1\n00:00:00,000 --> 00:00:50,000\nKept\n\n").unwrap();
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            source.clone()
+        ));
+
+        let toast = crate::StatusToast::new();
+        after_polls(&player, "the accepted import has a stored copy", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            let index = folder.path().join("jellyfin-subtitles.json");
+            fs::read(index)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|index| {
+                    Some(
+                        index
+                            .as_object()?
+                            .values()
+                            .any(|entry| entry["files"][0]["id"].is_string()),
+                    )
+                })
+                == Some(true)
+        });
+        fs::remove_file(source).unwrap();
+
+        open_on_page(&player, &[OTHER]);
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let stored = || {
+            crate::track_popovers::read_tracks(&player.state)
+                .into_iter()
+                .find(|track| track.kind == TrackKind::Subtitle && track.selected)
+                .and_then(|track| track.external_filename)
+                .map(PathBuf::from)
+                .filter(|path| path.starts_with(folder.path().join("jellyfin-subtitle-files")))
+        };
+        after_polls(&player, "the stored file is selected again", || {
+            stored().is_some()
+        });
+        let path = stored().unwrap();
+        assert!(path.is_file());
+        player.library.sign_out();
+        assert!(!path.exists());
+    });
+}
