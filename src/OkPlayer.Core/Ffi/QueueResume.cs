@@ -313,8 +313,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _guest |= switches != PrivateSwitches;
     }
 
-    /// <summary>Freeze a public video before closing it. Only an acknowledged copy allows the shell
-    /// to unload the original, including when an older core is installed.</summary>
+    /// <summary>Only a displaced public queue needs the guest source retired before leaving private mode.</summary>
+    public bool ReturnsLocal { get; private set; }
+
+    /// <summary>Checkpoint a public video while it continues playing.</summary>
     public bool HoldLocal(FrontQueue front, bool resume)
     {
         if (_private || _guest || _withheld || _across || PutAway is not null
@@ -447,6 +449,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         {
             string answer = _core?.Invoke(Encoding.UTF8.GetString(json, 0, json.Length - 1)) ?? Request(json);
             var reply = CoreJson.Decode(answer, QueueResumeJson.Default.QueueResumeReply);
+            ReturnsLocal = reply.ReturnsLocal;
             Reading = reply.Reading;
             return reply;
         }
@@ -559,7 +562,7 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
     IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
-    bool WaitsForPlay = false, bool HeldLocal = false);
+    bool WaitsForPlay = false, bool HeldLocal = false, bool ReturnsLocal = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

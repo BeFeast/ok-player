@@ -1202,7 +1202,11 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
 /// Switch the private session. Returns whether it is on now.
 pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
     let enabled = !state.borrow().private_session;
-    crate::queue_resume::close_for_private_switch(state, enabled);
+    if enabled {
+        crate::queue_resume::hold_for_private(&mut state.borrow_mut());
+    } else {
+        crate::queue_resume::prepare_private_return(state);
+    }
     set_private_session(&mut state.borrow_mut(), enabled);
     set_replay_cache_private_session(state, enabled);
     if enabled {

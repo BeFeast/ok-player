@@ -46,29 +46,24 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _queueTimer.Start();
     }
 
-    private bool _privateOverLocal;
-
-    private void CloseForPrivateSwitch(bool entering)
+    private void PreparePrivateSwitch(bool entering)
     {
         if (entering)
         {
-            _privateOverLocal = MediaActive && _currentPath is not null && !_history.IsFromPrivate(_currentPath)
-                && _queueResume.HoldLocal(new FrontQueue(_playlist, _currentPath,
+            if (MediaActive && _currentPath is not null && !_history.IsFromPrivate(_currentPath))
+                _queueResume.HoldLocal(new FrontQueue(_playlist, _currentPath,
                     _history.KeptPlace ?? ((IQueueReturnPlayer)this).Place ?? _resume.Remembered, _autoAdvance, _lanes.Active),
                     App.Settings.Current.ResumePlayback);
+            return;
         }
-        if (!_privateOverLocal)
+        if (!_queueResume.ReturnsLocal)
             return;
         // Stop pending choices as well, before changing who owns the next open.
         Choose();
         _queueReturn.Leave(parks: false);
         if (_currentPath is not null || MediaActive)
             Unload();
-        if (!entering)
-        {
-            _privateOverLocal = false;
-            _lanes.DropGuest();
-        }
+        _lanes.DropGuest();
     }
 
     private void ShowSavedQueue(ResumedQueue queue, bool fromPrivate = false)

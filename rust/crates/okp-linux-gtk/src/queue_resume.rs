@@ -764,49 +764,42 @@ pub(crate) fn has_opened(state: &PlayerState) -> bool {
         .is_some_and(okp_core::jellyfin::is_saved_playlist_stream)
 }
 
-/// Close both sides of a local queue handoff under their original history policy.
-/// Waiting titles and music keep their own existing switch behaviour.
-pub(crate) fn close_for_private_switch(shared: &Rc<RefCell<PlayerState>>, entering: bool) {
-    let close = {
-        let mut state = shared.borrow_mut();
-        let state = &mut *state;
-        if entering {
-            if state.put_away.is_some()
-                || state.playlist.is_private()
-                || state.remote.is_unnamed(state.source_generation)
-                || !matches!(
-                    state.media_load_state,
-                    network_media::MediaLoadState::Playing | network_media::MediaLoadState::Loading
-                )
-            {
-                return;
-            }
-            let source = current_history_source(state);
-            let position = state
-                .pending_resume
-                .map(|pending| pending.target.seconds)
-                .or_else(|| {
-                    state
-                        .mpv
-                        .as_ref()
-                        .filter(|_| {
-                            state.media_load_state == network_media::MediaLoadState::Playing
-                        })
-                        .and_then(place_to_keep)
-                });
-            state.queue_resume.hold_local(&FrontQueue {
-                playlist: state.playlist.for_next_start(),
-                lane: state.lanes.active(),
-                source: source.as_ref(),
-                position,
-                private_session: state.private_session,
-                resume_enabled: state.settings.resume_enabled(),
-            })
-        } else {
-            state.queue_resume.has_public_local()
-        }
-    };
-    if !close {
+/// Freeze the public queue without touching the engine.
+pub(crate) fn hold_for_private(state: &mut PlayerState) {
+    if state.put_away.is_some()
+        || state.playlist.is_private()
+        || state.remote.is_unnamed(state.source_generation)
+        || !matches!(
+            state.media_load_state,
+            network_media::MediaLoadState::Playing | network_media::MediaLoadState::Loading
+        )
+    {
+        return;
+    }
+    let source = current_history_source(state);
+    let position = state
+        .pending_resume
+        .map(|pending| pending.target.seconds)
+        .or_else(|| {
+            state
+                .mpv
+                .as_ref()
+                .filter(|_| state.media_load_state == network_media::MediaLoadState::Playing)
+                .and_then(place_to_keep)
+        });
+    state.queue_resume.hold_local(&FrontQueue {
+        playlist: state.playlist.for_next_start(),
+        lane: state.lanes.active(),
+        source: source.as_ref(),
+        position,
+        private_session: state.private_session,
+        resume_enabled: state.settings.resume_enabled(),
+    });
+}
+
+/// Retire a replacement under its original history policy.
+pub(crate) fn prepare_private_return(shared: &Rc<RefCell<PlayerState>>) {
+    if !shared.borrow().queue_resume.returns_local() {
         return;
     }
     crate::playlist_ops::choose(shared);
@@ -820,11 +813,10 @@ pub(crate) fn close_for_private_switch(shared: &Rc<RefCell<PlayerState>>, enteri
     state.playlist.forget_waiting();
     // A previously parked public album may have acquired private additions. It
     // remains a separate private queue. Only drop media parked by the guest.
-    if !entering
-        && state
-            .lanes
-            .parked()
-            .is_some_and(|lane| lane.private || state.remote.parks_unnamed())
+    if state
+        .lanes
+        .parked()
+        .is_some_and(|lane| lane.private || state.remote.parks_unnamed())
     {
         crate::music_lane::drop_parked_rows(&mut state, |_| true);
     }

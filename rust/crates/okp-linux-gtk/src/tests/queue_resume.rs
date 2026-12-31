@@ -180,6 +180,42 @@ impl Folder {
 }
 
 #[test]
+fn private_local_queue_toggle_without_opening_never_interrupts_playback() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let public = run.items();
+    let generation = run.state.borrow().source_generation;
+    for private in [true, false] {
+        let before = run.position();
+        run.private(private);
+        assert_eq!(run.state.borrow().source_generation, generation);
+        assert_eq!(run.items(), public);
+        assert_eq!(run.index(), Some(1));
+        assert_eq!(folder.document().exists(), private);
+        run.until("playback continues", |run| {
+            assert!(!run.playback().paused);
+            assert_eq!(run.state.borrow().source_generation, generation);
+            run.position() > before + 0.1
+        });
+    }
+}
+
+#[test]
+fn private_local_queue_returns_paused_after_close() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let public = run.items();
+    run.private(true);
+    clear_loaded_media_state(&run.state);
+    run.private(false);
+    run.until_loaded();
+    assert_eq!(run.items(), public);
+    assert_eq!(run.index(), Some(1));
+    run.until("paused", |run| run.playback().paused);
+    assert!(!folder.document().exists());
+}
+
+#[test]
 fn private_local_queue_cleared_in_history_does_not_return() {
     let folder = Folder::new();
     let run = folder.playing();
@@ -188,7 +224,7 @@ fn private_local_queue_cleared_in_history_does_not_return() {
     crate::playback::clear_history_state(&mut run.state.borrow_mut()).unwrap();
     assert!(!folder.document().exists());
     run.private(false);
-    run.stays_empty();
+    assert_eq!(run.index(), Some(1));
     run.stop();
     assert!(!folder.document().exists());
 }
@@ -201,7 +237,7 @@ fn private_local_queue_returns_paused_after_guest_replacement() {
     run.until("public position", |run| run.position() > 35.0);
     let public = run.items();
     run.private(true);
-    assert!(run.items().is_empty());
+    assert_eq!(run.items(), public);
     assert!(folder.document().exists());
     assert!(play_list(&run.state, vec![folder.item(3), folder.item(4)]));
     run.until_loaded();
@@ -2364,30 +2400,21 @@ fn what_follows_in_a_queue_that_a_private_session_played_is_told_to_nobody() {
         let rows = [0, 1, 2, 3].map(|index| folder.item(index)).to_vec();
         assert!(play_list(&run.state, rows));
         run.until_loaded();
-        // An active public queue closes before the switch and returns unchanged.
+        // A public queue that was in front when the session began is no longer one either.
         run.session(!chosen_in_private);
         run.session(false);
-        let check = |run: &Run| {
-            if chosen_in_private {
-                run.is_told_to_nobody();
-            } else {
-                run.is_public();
-            }
-        };
-        run.until_loaded();
-        if !chosen_in_private {
-            set_playback_paused(&run.state, false);
+        if chosen_in_private {
+            run.is_told_to_nobody();
         }
-        check(&run);
         assert!(navigate_playlist(&run.state, 1));
         run.until_loaded();
-        check(&run);
+        run.is_told_to_nobody();
         assert!(advance_playlist_on_eof(&run.state));
         run.until_loaded();
-        check(&run);
+        run.is_told_to_nobody();
         assert!(jump_playlist_index(&run.state, 3));
         run.until_loaded();
-        check(&run);
+        run.is_told_to_nobody();
 
         assert!(play_list(&run.state, vec![folder.item(1), folder.item(2)]));
         run.until_loaded();
@@ -2851,7 +2878,7 @@ fn a_folder_that_a_private_session_chose_and_the_viewer_gave_up_leaves_no_mark_b
         assert!(play_list(&run.state, vec![folder.item(0)]));
         run.until_loaded();
         run.private(true);
-        // Play Next requires media. The public video is now closed and out of sight.
+        // Replace the public video before the folder read starts.
         assert!(play_list(&run.state, vec![folder.item(1)]));
         run.until_loaded();
         choose(&run, &films);

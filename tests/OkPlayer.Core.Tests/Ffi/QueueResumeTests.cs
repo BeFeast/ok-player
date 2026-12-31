@@ -73,8 +73,8 @@ public sealed class QueueResumeTests : IDisposable
         var original = Queue();
         Assert.True(player.HoldLocal(Playing(original), resume));
         Assert.Equal(resume, Saved);
-        player.Cancel();
         player.PrivateChanged(true);
+        player.Cancel();
         player.QueueOpened(privateSession: true);
         var guest = new Playlist([_files[2]], _files[2], sort: false);
         Assert.False(player.HoldLocal(Playing(guest), resume));
@@ -86,6 +86,28 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, back.Position);
         Assert.False(player.Guest);
         Assert.False(player.Withheld);
+        Assert.False(Saved);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_toggle_only_requests_a_reload_if_the_video_closed(bool closed)
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        Assert.Null(player.PrivateChanged(true));
+        Assert.True(Saved);
+        Assert.False(player.ReturnsLocal);
+        if (closed)
+            player.Cancel();
+        Assert.Equal(closed, player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.False(player.ReturnsLocal);
+        Assert.Equal(closed, back is not null);
+        if (closed)
+            Assert.Equal(original.Items, back!.Playlist.Items);
         Assert.False(Saved);
     }
 

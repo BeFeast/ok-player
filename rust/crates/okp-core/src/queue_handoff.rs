@@ -39,9 +39,10 @@
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).
 //!
-//! **An active local video** closes at both switches. [`ShellQueueResume::hold_local`]
+//! **An active local video** keeps playing across both switches. [`ShellQueueResume::hold_local`]
 //! keeps a public snapshot and, when enabled, a checkpoint for the next launch.
-//! [`ShellQueueResume::take_public_local`] returns that snapshot once for a paused open.
+//! [`ShellQueueResume::take_public_local`] returns it for a paused open only if the video
+//! was closed or replaced in private, even by another occurrence of the same file.
 //!
 //! **A saved queue that nobody has seen yet** is a document in [`ShellQueueResume::unshown`], and
 //! nothing else says so. [`Unshown`] has the rule.
@@ -167,6 +168,7 @@ pub struct ShellQueueResume {
     held: bool,
     // Independent of the guest playlist, even when both point at the same file.
     public_local: Option<ResumeQueue>,
+    local_displaced: bool,
     checkpoint: Option<Unshown>,
     /// The YouTube page that came back and has not played yet.
     page: Option<PlaylistItem>,
@@ -292,7 +294,7 @@ impl ShellQueueResume {
         self.held |= std::mem::take(&mut self.kept) | std::mem::take(&mut self.aside);
     }
 
-    /// Before the shell closes an active public video, freeze its queue. The in-memory
+    /// Freeze the active public queue without stopping playback. The in-memory
     /// return works even with resume disabled or a disk that does not answer.
     pub fn hold_local(&mut self, front: &FrontQueue<'_>) -> bool {
         let Some(source @ PlaylistItem::Local(_)) = front.source else {
@@ -330,6 +332,7 @@ impl ShellQueueResume {
                 Err(error) => eprintln!("Could not checkpoint the queue: {}", error.kind()),
             }
         }
+        self.local_displaced = false;
         self.public_local = Some(queue);
         true
     }
@@ -359,10 +362,16 @@ impl ShellQueueResume {
         Ok(queue_resume::at_its_place(profile, slot))
     }
 
-    /// The shell must retire guest playback before reopening the public row paused.
+    /// A public snapshot exists, whether or not its source is still playing.
     #[must_use]
     pub fn has_public_local(&self) -> bool {
         self.public_local.is_some()
+    }
+
+    /// Retire guest playback before changing history policy only if a return is due.
+    #[must_use]
+    pub fn returns_local(&self) -> bool {
+        self.local_displaced && self.has_public_local()
     }
 
     /// Consume only this switch's checkpoint, never another player's replacement.
@@ -371,7 +380,7 @@ impl ShellQueueResume {
             return None;
         }
         self.drop_checkpoint();
-        self.public_local.take()
+        self.public_local.take().filter(|_| self.local_displaced)
     }
 
     fn drop_checkpoint(&mut self) {
@@ -431,6 +440,7 @@ impl ShellQueueResume {
     /// moves on after it.
     pub fn replaces(&mut self) {
         if self.private_session {
+            self.local_displaced |= self.has_public_local();
             return;
         }
         self.discard_unshown();
@@ -443,6 +453,7 @@ impl ShellQueueResume {
     /// stays on disk: only what [`Self::replaces`] it costs it, and that may have been in front only
     /// for a private session.
     pub fn leaves(&mut self) {
+        self.local_displaced |= self.private_session && self.has_public_local();
         self.leave_unread();
         if self.page_opens {
             return;
@@ -1460,6 +1471,33 @@ mod tests {
     const PUBLIC: Act = |side| side.set_private(false);
 
     #[test]
+    fn private_local_queue_only_returns_when_displaced() {
+        let actions: [Option<Act>; 3] = [
+            None,
+            Some(ShellQueueResume::leaves),
+            Some(ShellQueueResume::replaces),
+        ];
+        for action in actions {
+            let shelf = shelf();
+            let mut side = ShellQueueResume::default();
+            side.launch(Some(shelf.profile.path()), true, false, true);
+            let rows = shelf.films.clone().map(PlaylistItem::Local);
+            let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            assert!(side.hold_local(&front_at(&list, 42.0)));
+            side.set_private(true);
+            assert!(shelf.on_disk());
+            if let Some(change) = action {
+                change(&mut side);
+            }
+            side.set_private(false);
+            assert_eq!(side.returns_local(), action.is_some());
+            assert_eq!(side.take_public_local().is_some(), action.is_some());
+            assert!(!side.has_public_local());
+            assert!(!shelf.on_disk());
+        }
+    }
+
+    #[test]
     fn private_local_queue_keeps_a_newer_document_and_respects_resume_off() {
         for resume_enabled in [false, true] {
             let shelf = shelf();
@@ -1475,6 +1513,7 @@ mod tests {
             side.set_private(true);
             assert_eq!(shelf.on_disk(), resume_enabled);
             assert!(side.take_public_local().is_none());
+            side.leaves();
             shelf.save(); // another window closed
             side.set_private(false);
             let public = side.take_public_local().unwrap();

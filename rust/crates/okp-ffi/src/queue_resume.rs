@@ -153,6 +153,8 @@ enum Request {
 struct Reply {
     #[serde(rename = "heldLocal", skip_serializing_if = "std::ops::Not::not")]
     held_local: bool,
+    #[serde(rename = "returnsLocal", skip_serializing_if = "std::ops::Not::not")]
+    returns_local: bool,
     queue: Option<Queue>,
     position: f64,
     /// A saved queue may still come back.
@@ -324,6 +326,7 @@ impl State {
                 }
             }
         }
+        reply.returns_local = shell.returns_local();
         reply.reading = shell.is_reading();
         reply
     }
@@ -404,7 +407,8 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   back, and what waits stays on disk. On exit the reply may carry a local queue to reopen paused.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
 ///   or supplies an active local `queue`, `position` and `resume` for a bounded checkpoint.
-///   With `heldLocal` the shell closes the source on both switches. For a waiting queue,
+///   `heldLocal` acknowledges the snapshot. Playback continues. Only `returnsLocal` asks
+///   the shell to retire guest playback before exiting private mode. For a waiting queue,
 ///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
 ///   was: that item waits, `parked` under a song or in front.
@@ -555,6 +559,21 @@ mod tests {
         Shell::start(profile, json!({"explicit": true})).quit(&queue, json!({}));
         assert!(saved(profile));
         queue
+    }
+
+    #[test]
+    fn private_local_queue_toggle_without_opening_never_requests_a_reload() {
+        let profile = tempfile::tempdir().unwrap();
+        let shell = Shell::start(profile.path(), json!({}));
+        shell.ask(
+            json!({"op":"hold", "queue":queue(profile.path()), "position":42.5, "resume":true}),
+        );
+        for private in [true, false] {
+            let reply = shell.ask(json!({"op":"setPrivate", "private":private}));
+            assert!(reply["queue"].is_null());
+            assert!(reply["returnsLocal"].is_null());
+            assert_eq!(saved(profile.path()), private);
+        }
     }
 
     #[test]

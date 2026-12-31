@@ -1753,7 +1753,7 @@ public sealed partial class PlayerView : UserControl
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
-        CloseForPrivateSwitch(PrivateModeToggle.IsChecked);
+        PreparePrivateSwitch(PrivateModeToggle.IsChecked);
         _history.Private = _filmTracks.Private = PrivateModeToggle.IsChecked;
         MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
