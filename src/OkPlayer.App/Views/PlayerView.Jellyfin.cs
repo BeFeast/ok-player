@@ -61,15 +61,20 @@ public sealed partial class PlayerView
         };
         jellyfin.SignedOut += () =>
         {
-            if (_queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate, _queueReturn.KeepsOnSignOut)
-                && !_viewUnloaded)
-            {
-                RebuildUpNext();
-                ApplyPage();
-            }
+            if (!_viewUnloaded)
+                _queueReturn.SignedOut(_lanes, WaitingName, _history.IsFromPrivate, ShowQueueWaiting, CloseSignedOutMedia);
+            else
+                _queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate, _queueReturn.KeepsOnSignOut);
         };
         jellyfin.Refused += OnJellyfinRefused;
         return jellyfin;
+    }
+
+    private void CloseSignedOutMedia()
+    {
+        _stoppedAt = null;
+        Unload();
+        ApplyMediaPresence();
     }
 
     /// <summary>The server refuses a library, or a folder of one: its songs leave the queues, and nothing else does. When one of
