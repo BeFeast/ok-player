@@ -938,6 +938,9 @@ struct PlaylistState: Codable, Equatable {
     /// Nothing is open, and the current entry waits for Play, which starts it at this second: the YouTube
     /// video of the last launch, or whatever is in front of films that were added with Play Next.
     var waitingAt: Int?
+    /// Play was pressed for that entry, which has no address yet. It plays by itself as soon as it can,
+    /// for a minute from the press.
+    var playAsked: Bool? = nil
 }
 
 /// The video that waits, as Home and Up Next show it.
@@ -945,6 +948,8 @@ struct WaitingVideo: Equatable {
     let title: String
     let place: Int
     let heading: String
+    /// Play was pressed, and the server has not answered yet.
+    var asked = false
 
     var clock: String { LocalEditionText.clock(Double(place)) ?? "0:00" }
 }
@@ -967,7 +972,15 @@ extension PlaylistState {
             resume = "Resume playback"
         }
         return WaitingVideo(title: title == "OK Player" || title.isEmpty ? unnamed : title,
-                            place: waitingAt, heading: waitingAt > 0 ? resume : "Up next")
+                            place: waitingAt, heading: waitingAt > 0 ? resume : "Up next", asked: playAsked == true)
+    }
+
+    /// The title that opens by itself now, because Play was pressed for it when `before` was the queue.
+    func opensAsAsked(before: PlaylistState, playing source: MediaSource?) -> String? {
+        guard before.playAsked == true, playAsked != true, waitingAt == nil, let source,
+              let currentIndex, items.indices.contains(currentIndex), items[currentIndex].source == source
+        else { return nil }
+        return before.waiting?.title
     }
 
     /// The entry that plays next: the one that waits, or else the one after what plays.

@@ -970,6 +970,16 @@ final class JellyfinLibrary {
         waitForServer(0.5)
     }
 
+    /// Whether a title that waits for the account can still get its address without a new sign-in.
+    var mayAnswer: Bool { user != nil || restoring || unreached != nil }
+
+    /// The viewer pressed Play on a title that waits for the server: it is asked now, not at the next try.
+    func askNow() {
+        guard unreached != nil else { return }
+        comebackTries = 0
+        waitForServer(0)
+    }
+
     /// Follows the network for as long as the library is there.
     func followNetwork() {
         guard networkWatch == nil else { return }

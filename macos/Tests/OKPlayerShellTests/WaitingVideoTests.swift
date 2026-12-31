@@ -80,6 +80,29 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertFalse(PlayerApp.playNextStarts(store))
     }
 
+    /// #1913: Play was pressed before the server answered. The row says so, and the film that opens then
+    /// takes the place of Home as it would have at once.
+    func testAPressOfPlayIsShownUntilTheFilmOpens() {
+        func film(_ address: String, at place: Int?, asked: Bool?) -> PlaylistState {
+            let source = MediaSource(kind: .url, location: address)
+            return PlaylistState(items: [PlaylistEntry(source: source, title: "The Sea")], currentIndex: 0,
+                                 waitingAt: place, playAsked: asked)
+        }
+        let waits = film("okpjellyfin://row/A.mkv", at: 897, asked: true)
+        XCTAssertEqual(waits.waiting?.asked, true)
+        XCTAssertEqual(film("okpjellyfin://row/A.mkv", at: 897, asked: nil).waiting?.asked, false)
+
+        let opened = film("okpjellyfin://film/B.mkv", at: nil, asked: nil)
+        let source = opened.items[0].source
+        XCTAssertEqual(opened.opensAsAsked(before: waits, playing: source), "The Sea")
+        XCTAssertNil(opened.opensAsAsked(before: waits, playing: nil), "nothing has opened")
+        var unasked = waits
+        unasked.playAsked = nil
+        XCTAssertNil(opened.opensAsAsked(before: unasked, playing: source), "it comes back paused, and Home may stay")
+        let tooLate = film("okpjellyfin://row/A.mkv", at: 897, asked: nil)
+        XCTAssertNil(tooLate.opensAsAsked(before: waits, playing: nil))
+    }
+
     @MainActor
     func testHomeShowsTheWaitingVideoAndPlaysItAtEverySize() throws {
         for size in [CGSize(width: 1280, height: 720), CGSize(width: 540, height: 360)] {
@@ -99,6 +122,14 @@ final class WaitingVideoTests: XCTestCase {
             XCTAssertFalse(bar.intersects(open), "\(size)")
             button.activate?()
             XCTAssertEqual(plays, 1)
+
+            model.waiting?.asked = true
+            let asked = controls(of: WelcomeView(model: model, posters: HistoryPosters(canDecode: false)), size,
+                                 until: "waiting-play")
+            let cancel = try XCTUnwrap(asked["waiting-play"])
+            XCTAssertTrue(try XCTUnwrap(asked["waiting"]?.frame).contains(cancel.frame), "\(size)")
+            cancel.activate?()
+            XCTAssertEqual(plays, 2)
         }
     }
 

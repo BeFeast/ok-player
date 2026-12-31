@@ -251,6 +251,28 @@ final class JellyfinSessionTests: XCTestCase {
         XCTAssertEqual(away.pass(), 2)
     }
 
+    /// Play was pressed on a film that waits for this server.
+    func testAPressOfPlayAsksAtOnceAndOnlyAServerThatCanBeAsked() {
+        let away = Away(MemorySignIn(saved))
+        for _ in 0..<200 { away.pass() }
+        let tries = away.tries
+        XCTAssertTrue(away.library.mayAnswer)
+        away.answer = JellyfinReply(user: "Viewer")
+        away.library.askNow()
+        XCTAssertEqual(away.waits.last?.delay, 0)
+        away.pass()
+        XCTAssertEqual(away.tries, tries + 1)
+        XCTAssertEqual(away.library.user, "Viewer")
+        XCTAssertTrue(away.library.mayAnswer)
+
+        away.library.signOut()
+        let after = away.tries
+        XCTAssertFalse(away.library.mayAnswer)
+        away.library.askNow()
+        for _ in 0..<5 { away.pass() }
+        XCTAssertEqual(away.tries, after)
+    }
+
     func testASilentServerIsAskedOnceAndHoldsNobodyUp() {
         let away = Away(MemorySignIn(saved))
         away.answer = nil
