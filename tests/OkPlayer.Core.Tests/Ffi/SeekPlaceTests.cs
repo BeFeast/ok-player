@@ -68,6 +68,62 @@ public sealed class SeekPlaceTests
         Assert.Equal(480.3, _place.Played);
     }
 
+    [Theory]
+    [InlineData(RepeatMode.Off, "second.flac")]
+    [InlineData(RepeatMode.One, "first.flac")]
+    public void Seeking_a_local_song_to_the_end_advances_or_repeats(RepeatMode repeat, string expected)
+    {
+        var queue = new Playlist(["first.flac", "second.flac"], "first.flac", sort: false) { Repeat = repeat };
+        var song = new SeekPlace(queue.Current!, _clock);
+        song.Observe(42, false, false);
+        song.Asked(1, 60);
+        song.Rejected(1, true);
+        song.Diagnostic("http: transfer failed"); // an unrelated network read cannot stop a local file
+        song.Observe(60, false, true, restart: true, scrubbing: true);
+        Assert.Equal(expected, song.Ended(60) ? queue.AutoAdvanceOver(_ => false) : null);
+        Assert.Equal(60, song.Played);
+    }
+
+    [Fact]
+    public void A_cancelled_drag_needs_no_final_seek_to_resume_the_clock()
+    {
+        _place.Asked(1, 90);
+        _place.Rejected(1, true);
+        Assert.False(_place.Observe(88, false, false, restart: true, scrubbing: true));
+        Assert.Equal(88, _place.Settled);
+        _clock.Milliseconds = 5000;
+        Assert.True(_place.Observe(93, false, false));
+        Assert.Equal(93, _place.Played);
+        Assert.Equal(93, _place.Leaving);
+    }
+
+    [Fact]
+    public void A_reconnected_film_ends_even_if_the_clock_reports_eof_first()
+    {
+        _place.Diagnostic("http: transfer failed");
+        Assert.False(_place.Ended(60));
+        _place.Observe(59.6, false, false);
+        _place.Observe(59.7, false, false);
+        Assert.True(_place.Observe(59.8, false, false));
+        _place.Observe(60, false, true);
+        Assert.True(_place.Ended(60));
+    }
+
+    [Fact]
+    public void A_seek_to_the_end_of_a_healthy_stream_counts_but_a_lost_one_does_not()
+    {
+        _place.Asked(1, 60);
+        _place.Rejected(1, true);
+        _place.Observe(60, false, true);
+        Assert.True(_place.Ended(60));
+        Assert.Equal(60, _place.Played);
+        _place.Observe(42, false, false);
+        _place.Asked(2, 60);
+        _place.Diagnostic("http: transfer failed");
+        Assert.False(_place.Ended(60));
+        Assert.Equal(42, _place.Leaving);
+    }
+
     [Fact]
     public void Local_seek_and_repeat_keep_their_targets()
     {

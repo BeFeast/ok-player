@@ -128,9 +128,11 @@ pub unsafe extern "C" fn okp_seek_lost(location: *const c_char, message: *const 
             .then(|| unsafe { CStr::from_ptr(ptr) }.to_str().ok())
             .flatten()
     };
+    let source = text(location);
     u8::from(
-        text(message).is_some_and(okp_core::web_stream::is_lost_connection)
-            || text(location).is_some_and(okp_core::jellyfin::broke_off),
+        !source.is_some_and(okp_core::seek_place::is_on_disk)
+            && (text(message).is_some_and(okp_core::web_stream::is_lost_connection)
+                || source.is_some_and(okp_core::jellyfin::broke_off)),
     )
 }
 

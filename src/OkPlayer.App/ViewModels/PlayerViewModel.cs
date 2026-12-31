@@ -26,7 +26,17 @@ public partial class PlayerViewModel : ObservableObject
     public double LeavingPosition => _place.Leaving;
 
     /// <summary>True while the user is scrubbing — suppresses time-pos echo so the thumb doesn't fight the drag.</summary>
-    public bool IsScrubbing { get; set; }
+    public bool IsScrubbing
+    {
+        get => _scrubbing;
+        set
+        {
+            _scrubbing = value;
+            if (!value && _place.Settled is double at)
+                Position = at; // capture lost or cancelled, even when paused
+        }
+    }
+    private bool _scrubbing;
 
     /// <summary>Emitted for transient OSD toasts (volume, mute, speed, screenshot, seek readout, errors).</summary>
     public event System.Action<string>? ToastRequested;
@@ -346,7 +356,7 @@ public partial class PlayerViewModel : ObservableObject
         bool? eof = engine.GetPropertyBool("eof-reached");
         _dispatcher?.TryEnqueue(() =>
         {
-            if (open == Opens.Current && HasMedia && !IsScrubbing && _place.Observe(at, seeking, eof, restart))
+            if (open == Opens.Current && HasMedia && _place.Observe(at, seeking, eof, restart, IsScrubbing))
                 Position = at;
         });
     }
@@ -388,7 +398,7 @@ public partial class PlayerViewModel : ObservableObject
             {
                 case "duration": if (value is double du && open == Opens.Current) Duration = du; break; // else of the file before
                 case "pause": if (value is bool pa) IsPaused = pa; break;
-                case "eof-reached": if (open == Opens.Current && value is true && _place.Ended()) EndReached?.Invoke(); break; // natural EOF (keep-open)
+                case "eof-reached": if (open == Opens.Current && value is true && _place.Ended(Duration)) EndReached?.Invoke(); break; // natural EOF (keep-open)
                 case "volume": if (value is double vo) Volume = vo; break;
                 case "mute": if (value is bool mu) IsMuted = mu; break;
                 case "speed": if (value is double sp) Speed = sp; break;

@@ -10,13 +10,14 @@ public sealed class SeekPlace(string location, TimeProvider? clock = null)
     private readonly byte[] _source = System.Text.Encoding.UTF8.GetBytes(location + "\0");
     private bool _native = OkpCore.TryLoad(out _);
     private ulong? _pending;
-    private bool _accepted, _seeking, _lost, _failed, _repeat;
+    private bool _accepted, _seeking, _lost, _readerLost, _failed, _repeat;
     private double _target, _played, _last = -1;
     private long _asked, _sampled;
     private int _steps;
 
     public double Played => Place(false);
     public double Leaving => Place(true);
+    public double? Settled => _pending is null ? _played : null;
 
     private unsafe double Place(bool leaving)
     {
@@ -52,23 +53,47 @@ public sealed class SeekPlace(string location, TimeProvider? clock = null)
         return !success;
     }
 
-    public unsafe void Diagnostic(string message)
+    public void Diagnostic(string message) => CheckConnection(System.Text.Encoding.UTF8.GetBytes(message + "\0"));
+
+    private unsafe void CheckConnection(byte[]? diagnostic = null)
     {
-        if (!_native || _lost)
+        if (!_native)
             return;
-        fixed (byte* text = System.Text.Encoding.UTF8.GetBytes(message + "\0"))
-            try { _lost = NativeMethods.okp_seek_lost(null, text) != 0; }
+        fixed (byte* source = _source)
+        fixed (byte* text = diagnostic)
+            try
+            {
+                bool lost = NativeMethods.okp_seek_lost(source, text) != 0;
+                // A reader can still report the same break after playback has resumed.
+                if (lost && !_readerLost && !_lost)
+                {
+                    _lost = true;
+                    _last = -1;
+                    _steps = 0;
+                }
+                if (diagnostic is null)
+                    _readerLost = lost;
+            }
             catch (EntryPointNotFoundException) { _native = false; }
     }
 
     /// <summary>False ends must neither mark a film watched nor trigger auto-advance.</summary>
-    public bool Ended()
+    public bool Ended(double duration)
     {
+        CheckConnection();
+        // A seek to the end need never produce a settled sample. A short stop
+        // still goes to the view, which distinguishes it from a watched film.
+        if (!_lost && _pending is not null && duration > 0 && _target >= duration - 1)
+        {
+            _played = _target;
+            _pending = null;
+        }
         _failed = _pending is not null;
-        return !_failed && (!_lost || _steps >= 2);
+        return !_lost;
     }
 
-    public unsafe bool Observe(double at, bool seeking, bool? eof, bool restart = false)
+    /// <summary>Record playback even during a drag. Return whether to move the thumb now.</summary>
+    public bool Observe(double at, bool seeking, bool? eof, bool restart = false, bool scrubbing = false)
     {
         if (_pending is not null && !_accepted)
             return false;
@@ -76,20 +101,19 @@ public sealed class SeekPlace(string location, TimeProvider? clock = null)
         // its clock even when a lost connection requires more than one step.
         _seeking |= seeking || restart;
         if (eof == true)
-            Ended();
+            _failed = _pending is not null;
         if (_pending is not null && !_seeking && !_failed)
             return false; // a command reply alone does not mean the picture has arrived
         int steps = seeking || eof != false ? -1 : 2;
+        CheckConnection();
         if (_native)
         {
-            fixed (byte* source = _source)
-                try
-                {
-                    _lost |= NativeMethods.okp_seek_lost(source, null) != 0;
-                    steps = NativeMethods.okp_seek_sample((byte)(seeking ? 1 : 0), (byte)(eof == false ? 0 : 1),
-                        _last, at, (ulong)_clock.GetElapsedTime(_sampled).TotalMilliseconds, (uint)_steps);
-                }
-                catch (EntryPointNotFoundException) { _native = false; }
+            try
+            {
+                steps = NativeMethods.okp_seek_sample((byte)(seeking ? 1 : 0), (byte)(eof == false ? 0 : 1),
+                    _last, at, (ulong)_clock.GetElapsedTime(_sampled).TotalMilliseconds, (uint)_steps);
+            }
+            catch (EntryPointNotFoundException) { _native = false; }
         }
         if (_last != at || steps <= 0)
             _sampled = _clock.GetTimestamp();
@@ -99,7 +123,7 @@ public sealed class SeekPlace(string location, TimeProvider? clock = null)
             return false;
         _pending = null;
         _played = at;
-        _failed = false;
-        return true;
+        _failed = _lost = false;
+        return !scrubbing;
     }
 }
