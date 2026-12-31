@@ -450,6 +450,26 @@ impl Server {
         serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
+    /// What is above `item`. A 500 concerns that one title, as with a title
+    /// itself and with a set's members: the others can still be checked. A
+    /// 503, a timeout and no connection are a server that is away.
+    pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let body = Self::read(&path, response)?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
+    }
+
     /// An HTTP 5xx answers this probe, so the other items can still be checked.
     pub(super) fn probe_item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), true)

@@ -516,3 +516,50 @@ fn a_long_list_is_confirmed_in_parts() {
     drop(TcpStream::connect(address));
     host.join().unwrap();
 }
+
+/// #1864: a lasting 500 for one title's ancestry concerns that title only.
+/// The other titles of the same page are still checked.
+#[test]
+fn a_500_for_one_ancestry_does_not_hold_up_the_others() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (500, vec![]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    policy.prepare(server, &rows).unwrap();
+    assert!(!policy.permits(&film(1)), "the refused title is not shown");
+    assert!(policy.permits(&film(2)), "the other title is still checked");
+    calls.join().unwrap();
+}
+
+/// #1864: a 503 is a server that is away, and ends the round.
+#[test]
+fn a_503_for_an_ancestry_ends_the_round() {
+    let (address, calls) = serve(vec![body(LOGIN), page(vec![root(800)]), (503, vec![])]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    assert!(matches!(
+        policy.prepare(server, &rows),
+        Err(Failure::Unavailable)
+    ));
+    assert_eq!(
+        calls.join().unwrap().len(),
+        3,
+        "the second title is not asked"
+    );
+}

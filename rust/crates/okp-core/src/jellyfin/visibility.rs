@@ -501,8 +501,7 @@ impl Visibility {
                 if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
                     return Err(Failure::InvalidRequest);
                 }
-                let path = format!("/Items/{}/Ancestors", item.simple());
-                let open = match server.get(&path, &[]) {
+                let open = match server.ancestors(item) {
                     Ok(reply) => self.open_ancestry(item, &reply),
                     // Nobody knows where it is, so it is not shown. The next search asks again.
                     Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => {
@@ -732,8 +731,7 @@ impl Visibility {
         if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
             return Err(Failure::InvalidRequest);
         }
-        let path = format!("/Items/{}/Ancestors", item.simple());
-        match server.get(&path, &[]) {
+        match server.ancestors(item) {
             Ok(reply) => self.remember(item, self.public_ancestry(item, &reply)),
             Err(Failure::NotListed) => {
                 self.remember(item, None);
