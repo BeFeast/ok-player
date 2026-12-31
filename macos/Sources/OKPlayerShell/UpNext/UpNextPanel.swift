@@ -191,7 +191,8 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         // At minimum window height the card or the heading would push the
         // queue or the Add Files action behind the footer.
         let needsCompact = bounds.height < 270
-        if compact != needsCompact {
+        let rowsResize = compact != needsCompact
+        if rowsResize {
             compact = needsCompact
             tableView.rowHeight = compact ? 40 : 48
             NSLayoutConstraint.deactivate(compact ? fullLayout : compactLayout)
@@ -207,8 +208,10 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let previousHeight = scrollView.bounds.height
         super.layout()
         queue.layoutSubtreeIfNeeded()
-        if selectedTab == .upNext, scrollView.bounds.height < previousHeight,
+        if selectedTab == .upNext, rowsResize || scrollView.bounds.height < previousHeight,
            let row = list.currentIndex, row < tableView.numberOfRows {
+            // The table still has its rows at their former height, and would scroll to the wrong place.
+            if rowsResize { tableView.tile() }
             tableView.scrollRowToVisible(row)
         }
     }

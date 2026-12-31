@@ -146,6 +146,78 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.cardPanel.frame.midX, overlay.bounds.midX, accuracy: 1)
     }
 
+    /// The Music page takes the panel out of the video's view. `onVisibilityChange` and the order of
+    /// `hide` and `useMusicLayout` are those of `PlayerApp`.
+    func testTheCardIsInTheMiddleAgainAfterTheMusicPageTookThePanel() {
+        let bar = NSView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(bar, positioned: .below, relativeTo: video)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bar.topAnchor.constraint(equalTo: root.bottomAnchor, constant: -118),
+            bar.heightAnchor.constraint(equalToConstant: 104),
+        ])
+        let controller = UpNextController()
+        controller.install(in: root, above: bar)
+        let panel = controller.panel
+        let overlay = layer.overlay
+        var musicActive = false
+        controller.onVisibilityChange = { overlay.queuePanel = $0 && !musicActive ? panel : nil }
+        panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0)))
+        panel.select(.upNext)
+        window.setContentSize(NSSize(width: 560, height: 420))
+        func constraintsBetweenCardAndPanel() -> Int {
+            func all(_ view: NSView) -> [NSLayoutConstraint] { view.constraints + view.subviews.flatMap(all) }
+            return all(root).filter { item in
+                let ends = [item.firstItem, item.secondItem]
+                return ends.contains { $0 === panel } && ends.contains { $0 === overlay.cardPanel }
+            }.count
+        }
+        func checkCentered(_ step: String) {
+            root.layoutSubtreeIfNeeded()
+            XCTAssertNil(overlay.queuePanel, step)
+            XCTAssertEqual(overlay.cardPanel.frame.midX, overlay.bounds.midX, accuracy: 1, step)
+            XCTAssertEqual(overlay.cardPanel.frame.midY, centeredY, accuracy: 1, step)
+            XCTAssertEqual(constraintsBetweenCardAndPanel(), 0, step)
+            XCTAssertFalse(panel.constraints.contains { $0.firstAttribute == .height && $0.constant == 140 }, step)
+        }
+        show(.failed(card: StatusTests.card))
+        root.layoutSubtreeIfNeeded()
+        let centeredY = overlay.cardPanel.frame.midY
+        checkCentered("before the panel")
+
+        controller.registryCommandRan()
+        XCTAssertTrue(controller.isShown)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(constraintsBetweenCardAndPanel(), 1)
+        XCTAssertFalse(overlay.cardPanel.frame.intersects(overlay.convert(panel.bounds, from: panel)))
+
+        let music = MusicView()
+        music.isHidden = false
+        music.frame = root.bounds
+        root.addSubview(music)
+        musicActive = true
+        controller.hide()
+        controller.useMusicLayout(music.queueHost)
+        checkCentered("music open")
+        controller.registryCommandRan()
+        XCTAssertTrue(controller.isShown)
+        checkCentered("the panel of the music page")
+
+        musicActive = false
+        controller.hide()
+        controller.useMusicLayout(nil)
+        music.removeFromSuperview()
+        checkCentered("music closed")
+
+        controller.registryCommandRan()
+        XCTAssertTrue(controller.isShown)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(constraintsBetweenCardAndPanel(), 1, "the panel over the video again")
+        XCTAssertFalse(overlay.cardPanel.frame.intersects(overlay.convert(panel.bounds, from: panel)))
+    }
+
     func testLongLocalPathUsesAvailableWidthAndWrapsInsteadOfElidingTheMiddle() {
         var failure = StatusTests.card
         let path = "/Movies/" + String(repeating: "sample-folder/", count: 9) + "episode.ts"
