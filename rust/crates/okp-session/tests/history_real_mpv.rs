@@ -44,6 +44,7 @@ impl Store {
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
                 | Event::ChapterFramesChanged {}
+                | Event::CaptionsChanged {}
                 | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }

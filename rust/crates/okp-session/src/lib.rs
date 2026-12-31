@@ -121,6 +121,7 @@ pub mod window;
 pub mod wire_path;
 #[cfg(feature = "engine")]
 pub mod youtube_access;
+pub mod youtube_captions;
 
 #[cfg(feature = "engine")]
 pub use coalesce::TIMELINE_INTERVAL;

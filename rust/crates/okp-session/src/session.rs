@@ -214,6 +214,9 @@ struct State {
     /// come before that and still leave the previous video's frame to capture.
     presented_generation: Option<u64>,
     chapter_frames: crate::chapter_frames::ChapterFrames,
+    /// The subtitles that YouTube has for the open video, and what a shell was last told of them.
+    captions: crate::youtube_captions::YoutubeCaptions,
+    told_captions: Vec<crate::youtube_captions::CaptionOffer>,
     /// A replay that was already public before the user entered Private.
     /// Never retained across a source change or used to open a guest item.
     public_chapter_replay: Option<PathBuf>,
@@ -846,6 +849,7 @@ impl Session {
         let replay_signal = Arc::clone(&signal);
         let notify_signal = Arc::clone(&signal);
         let frames_signal = Arc::clone(&signal);
+        let captions_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
         let clip_export_signal = Arc::clone(&signal);
@@ -983,6 +987,10 @@ impl Session {
                 chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
                     frames_signal.notify()
                 })),
+                captions: crate::youtube_captions::YoutubeCaptions::with_waker(Arc::new(
+                    move || captions_signal.notify(),
+                )),
+                told_captions: Vec::new(),
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_youtube: None,
@@ -1638,6 +1646,18 @@ impl Session {
                 _ => rejected(RejectReason::Malformed),
             },
             Route::Chapters(action) => state.dispatch_chapters(engine, action),
+            Route::Caption {
+                language,
+                automatic,
+            } => {
+                state.refresh(engine, Instant::now());
+                let private = state.history.is_private() || state.playlist.is_guest();
+                if !state.captions.choose(language, automatic, private) {
+                    return rejected(RejectReason::InvalidArgument);
+                }
+                state.poll_captions(engine);
+                DispatchResult::Applied {}
+            }
             Route::SeekDetails(action) => state.dispatch_seek_details(engine, action),
             Route::Screenshot(action) => {
                 drop(state);
@@ -1992,6 +2012,9 @@ impl Session {
                         detection,
                     ),
                 }
+            }),
+            Query::Captions {} => self.with_refreshed_state(|state, _| QueryResult::Captions {
+                captions: state.caption_offers(),
             }),
             Query::SeekDetails {} => {
                 self.with_refreshed_state(|state, snapshot| QueryResult::SeekDetails {
@@ -3335,6 +3358,12 @@ impl State {
         quitting: bool,
     ) -> DispatchResult {
         let private = self.history.is_private();
+        let subtitle = TrackKind::Subtitle;
+        if matches!(command, Command::SelectTrack { kind, .. } if *kind == subtitle)
+            || matches!(command, Command::AddSubtitle { .. })
+        {
+            self.captions.forget(); // the later choice counts
+        }
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
             if matches!(command, Command::Open { .. }) {
@@ -3419,6 +3448,7 @@ impl State {
         if self.chapter_frames.changed() {
             self.queue.push_once(Event::ChapterFramesChanged {});
         }
+        self.poll_captions(engine);
         self.poll_screenshots(engine);
         self.poll_url_poster(engine, &observation);
         self.poll_clip_export();
@@ -9636,6 +9666,53 @@ impl State {
         }
     }
 
+    /// Follow the open page, add the text that the viewer chose once it is there, and tell the shell
+    /// what has changed.
+    fn poll_captions(&mut self, engine: &dyn Engine) {
+        let loaded = is_loaded(self.machine.machine().status());
+        let source = self.machine.machine().snapshot().source.as_ref();
+        let page = source.and_then(|source| match source {
+            PlaylistItem::Url(url) if okp_core::youtube_open::is_youtube_url(url) => Some(url),
+            _ => None,
+        });
+        self.captions.follow(page.map(String::as_str));
+        if loaded {
+            // A copy opens without a word from YouTube.
+            if self.replay_engine_path.is_some() && !self.history.is_private() {
+                self.captions.look_up();
+            }
+            if let Some(Ok(path)) = self.captions.poll() {
+                let path = path.to_string_lossy().into_owned();
+                if let DispatchResult::Rejected { message, .. } =
+                    self.forward(engine, &Command::AddSubtitle { path })
+                {
+                    self.queue.push(Event::Error {
+                        kind: ErrorKind::CommandFailed,
+                        message,
+                        request_id: None,
+                    });
+                }
+            }
+        }
+        let offers = self.caption_offers();
+        if offers != self.told_captions {
+            self.told_captions = offers;
+            self.queue.push_once(Event::CaptionsChanged {});
+        }
+    }
+
+    fn caption_offers(&self) -> Vec<crate::youtube_captions::CaptionOffer> {
+        let tracks = &self.queue.published().tracks;
+        self.captions.offers(|title, language| {
+            tracks.iter().any(|track| {
+                track.kind == TrackKind::Subtitle
+                    && track.external
+                    && track.title.as_deref() == Some(title)
+                    && track.lang.as_deref() == Some(language)
+            })
+        })
+    }
+
     /// Attach a selection's external subtitles only to the load that accepted
     /// them. Replacement/close clears this list, and failed loads discard it.
     fn add_pending_subtitles(&mut self, engine: &dyn Engine) {
@@ -13681,6 +13758,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
         mod media_information;
         mod playlist;
         mod seek_preview_storyboard;
+        mod youtube_captions;
         mod youtube_interruptions;
 
         #[test]
