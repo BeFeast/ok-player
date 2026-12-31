@@ -59,6 +59,7 @@ pub enum ShortcutAction {
     Fullscreen,
     EscapeFullscreen,
     OpenSettings,
+    SendFeedback,
     ChaptersUpNext,
     ShowCommands,
     SpeedUp,
@@ -97,6 +98,7 @@ impl ShortcutAction {
             Self::Fullscreen => "fullscreen",
             Self::EscapeFullscreen => "escape-fullscreen",
             Self::OpenSettings => "open-settings",
+            Self::SendFeedback => "send-feedback",
             Self::ChaptersUpNext => "chapters-up-next",
             Self::ShowCommands => "show-commands",
             Self::SpeedUp => "speed-up",
@@ -135,6 +137,7 @@ impl ShortcutAction {
             Self::Fullscreen => "Fullscreen",
             Self::EscapeFullscreen => "Exit Fullscreen",
             Self::OpenSettings => "Settings",
+            Self::SendFeedback => "Send Feedback",
             Self::ChaptersUpNext => "Chapters & Up Next",
             Self::ShowCommands => "Show Commands",
             Self::SpeedUp => "Increase Playback Speed",
@@ -173,6 +176,7 @@ impl ShortcutAction {
             Self::Fullscreen => "F",
             Self::EscapeFullscreen => "Escape",
             Self::OpenSettings => "Ctrl+,",
+            Self::SendFeedback => "Ctrl+Shift+F",
             Self::SpeedUp => "Shift+.",
             Self::SpeedDown => "Shift+,",
             Self::ChaptersUpNext | Self::ShowCommands => {
@@ -201,6 +205,7 @@ impl ShortcutAction {
                 Self::SubtitlePreviousCue => "Cmd+Left",
                 Self::SubtitleNextCue => "Cmd+Right",
                 Self::OpenSettings => "Cmd+,",
+                Self::SendFeedback => "Shift+Cmd+F",
                 Self::ChaptersUpNext => "Shift+Cmd+K",
                 Self::ShowCommands => "Shift+Cmd+P",
                 Self::SpeedUp => "Shift+.",
@@ -285,6 +290,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutAction] = &[
     ShortcutAction::Fullscreen,
     ShortcutAction::EscapeFullscreen,
     ShortcutAction::OpenSettings,
+    ShortcutAction::SendFeedback,
     ShortcutAction::SpeedUp,
     ShortcutAction::SpeedDown,
 ];
@@ -1729,7 +1735,7 @@ play-pause=Ctrl+P
     }
 
     #[test]
-    fn linux_default_table_is_unchanged() {
+    fn linux_default_table_matches_the_expected_bindings() {
         let golden = owned(&[
             ("play-pause", "Space"),
             ("seek-back", "Left"),
@@ -1759,6 +1765,7 @@ play-pause=Ctrl+P
             ("fullscreen", "F"),
             ("escape-fullscreen", "Escape"),
             ("open-settings", "Ctrl+,"),
+            ("send-feedback", "Ctrl+Shift+F"),
             ("speed-up", "Shift+."),
             ("speed-down", "Shift+,"),
         ]);
@@ -1807,6 +1814,7 @@ play-pause=Ctrl+P
             ("fullscreen", "F"),
             ("escape-fullscreen", "Escape"),
             ("open-settings", "Cmd+,"),
+            ("send-feedback", "Shift+Cmd+F"),
             ("chapters-up-next", "Shift+Cmd+K"),
             ("show-commands", "Shift+Cmd+P"),
             ("speed-up", "Shift+."),
@@ -2017,6 +2025,21 @@ play-pause=Ctrl+P
     }
 
     #[test]
+    fn feedback_opens_with_the_platforms_default_shortcut() {
+        for (platform, shortcut) in [
+            (Platform::Linux, "Ctrl+Shift+F"),
+            (Platform::MacOs, "Shift+Cmd+F"),
+        ] {
+            let chord = portable_chord(shortcut);
+            let bindings = default_bindings_on(platform);
+            assert_eq!(
+                action_for_key(&bindings, chord.key(), chord.modifiers()),
+                Some(ShortcutAction::SendFeedback)
+            );
+        }
+    }
+
+    #[test]
     fn macos_history_keeps_its_native_menu_shortcut() {
         let saved = "play-pause=Cmd+R\nplay-pause=U";
         let chord = portable_chord("Cmd+Y");
@@ -2165,7 +2188,7 @@ play-pause=Ctrl+P
         assert_eq!(
             config_text_from_bindings_on(Platform::MacOs, &default_bindings()),
             "play-pause=Space\nopen-file=O\nopen-url=U\nclose-media=X\ncopy-frame=Shift+C\nmedia-info=I\nsubtitle-previous-cue=Ctrl+Left\n\
-             subtitle-next-cue=Ctrl+Right\nopen-settings=Ctrl+,"
+             subtitle-next-cue=Ctrl+Right\nopen-settings=Ctrl+,\nsend-feedback=Ctrl+Shift+F"
         );
     }
 }

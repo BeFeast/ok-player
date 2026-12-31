@@ -500,6 +500,10 @@ pub(crate) fn connect_keyboard(
                 surface.show_music();
                 glib::Propagation::Stop
             }
+            Some(ShortcutAction::SendFeedback) => {
+                crate::feedback::open(&shortcut_window, &state);
+                glib::Propagation::Stop
+            }
             Some(ShortcutAction::OpenSettings) => {
                 open_settings_window(
                     &shortcut_window,

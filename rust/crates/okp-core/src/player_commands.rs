@@ -744,7 +744,7 @@ const COMMANDS: &[PlayerCommandSpec] = &[
         PlayerCommandGroup::Settings,
         "Send Feedback…",
         &["report bug", "feature request", "support"],
-        None,
+        Some(ShortcutAction::SendFeedback),
     ),
 ];
 

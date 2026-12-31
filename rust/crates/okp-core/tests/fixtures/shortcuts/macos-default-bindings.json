@@ -403,6 +403,19 @@
     }
   },
   {
+    "action": "send-feedback",
+    "chord": {
+      "key": "f",
+      "modifiers": {
+        "ctrl": false,
+        "alt": false,
+        "shift": true,
+        "cmd": true
+      },
+      "label": "Shift+Cmd+F"
+    }
+  },
+  {
     "action": "chapters-up-next",
     "chord": {
       "key": "k",

@@ -17,6 +17,10 @@ struct FeedbackReport: Codable {
         var arch: String
         var channel: String
         var testBuild: String?
+        var installKind: String?
+        var updateChannel: String?
+        var mpvVersion: String?
+        var ffmpegVersion: String?
     }
 
     struct Diagnostics: Codable {
@@ -43,11 +47,17 @@ struct FeedbackReport: Codable {
         var server: Server?
     }
 
+    struct MediaDetails: Codable {
+        var title: String?
+        var localPath: String?
+    }
+
     var text: String
     var kind: Kind
     var reporterName: String
     var meta: Metadata
     var diagnostics: Diagnostics?
+    var media: MediaDetails?
     var screenshot: Data?
 }
 

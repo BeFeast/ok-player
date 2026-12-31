@@ -71,7 +71,7 @@ extension PlayerApp {
 
 @MainActor
 final class FeedbackPanel: NSObject, NSWindowDelegate {
-    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 492),
                          styleMask: [.titled], backing: .buffered, defer: false)
     let descriptionView = FeedbackDescriptionView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
@@ -82,6 +82,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private let reportKind = NSPopUpButton(frame: .zero, pullsDown: false)
     private let name = NSTextField()
     private let includeDiagnostics = NSButton(checkboxWithTitle: "Include private diagnostics", target: nil, action: nil)
+    private let includeMedia = NSButton(checkboxWithTitle: "Include current local media title and path privately", target: nil, action: nil)
     private let remove = NSButton(title: "Remove Screenshot", target: nil, action: nil)
     private let thumbnail = NSImageView()
     private let attachmentSize = NSTextField(labelWithString: "")
@@ -94,6 +95,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private unowned let app: PlayerApp
     let metadata: FeedbackReport.Metadata
     private let diagnostics: FeedbackReport.Diagnostics
+    private let media: FeedbackReport.MediaDetails?
 
     init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm, bundle: Bundle = .main) {
         self.app = app
@@ -105,14 +107,31 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         let architecture = "x86_64"
         #endif
         let revision = bundle.object(forInfoDictionaryKey: "OKPSourceRevision") as? String ?? ""
+        let versions: EngineDiagnostics?
+        if case .engineDiagnostics(let value)? = app.client?.query(.engineDiagnostics) {
+            versions = value
+        } else {
+            versions = nil
+        }
+        let update = app.settings.updates.view
+        let snapshot = app.client?.store.snapshot
+        if let draft = form.draft {
+            media = draft.report.media
+        } else if let source = snapshot?.source, source.kind == .local {
+            media = .init(title: snapshot?.title, localPath: source.location)
+        } else {
+            media = nil
+        }
         metadata = form.draft?.report.meta ?? .init(
             version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
             build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             source: bundle.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "unknown",
             os: "macOS", osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             arch: architecture, channel: revision.contains("-beta") ? "beta" : "preview",
-            testBuild: TestBuild(bundle: bundle)?.summary)
-        let playback = app.client?.store.snapshot.status ?? .idle
+            testBuild: TestBuild(bundle: bundle)?.summary,
+            installKind: update.installKind, updateChannel: update.preferences.channel.title,
+            mpvVersion: versions?.mpvVersion, ffmpegVersion: versions?.ffmpegVersion)
+        let playback = snapshot?.status ?? .idle
         let size = app.window.contentView?.bounds.size ?? .zero
         diagnostics = form.draft?.report.diagnostics ?? .init(
             playback: playback == .opening ? "loading" : playback.rawValue,
@@ -161,6 +180,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         name.placeholderString = "Name or GitHub (optional)"
         name.setAccessibilityLabel("Name or GitHub (optional)")
         includeDiagnostics.state = form.draft.map { $0.report.diagnostics == nil ? .off : .on } ?? .on
+        includeMedia.isEnabled = media != nil
+        includeMedia.state = form.draft?.report.media == nil ? .off : .on
         descriptionView.string = form.draft?.report.text ?? ""
         name.stringValue = form.draft?.report.reporterName ?? form.reporterName
         reportKind.selectItem(at: form.draft?.report.kind == .feature ? 1 : 0)
@@ -200,11 +221,12 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         sendButton.keyEquivalent = "\r"
         let header = horizontal([heading, NSView(), reportKind])
         let buttons = horizontal([discard, NSView(), cancel, sendButton])
-        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status])
+        let body = NSStackView(views: [header, editor, name, includeDiagnostics, includeMedia, privacy, status])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = 12
         body.setCustomSpacing(5, after: includeDiagnostics)
+        body.setCustomSpacing(5, after: includeMedia)
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
         buttons.translatesAutoresizingMaskIntoConstraints = false
@@ -306,6 +328,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                                     kind: reportKind.indexOfSelectedItem == 1 ? .feature : .bug,
                                     reporterName: name.stringValue, meta: metadata,
                                     diagnostics: includeDiagnostics.state == .on ? diagnostics : nil,
+                                    media: includeMedia.state == .on ? media : nil,
                                     screenshot: screenshot)
         let client = self.client
         let previous = token
@@ -345,5 +368,6 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         descriptionView.isEditable = enabled
         let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, remove, discard, cancel, sendButton]
         for control in controls { control.isEnabled = enabled }
+        includeMedia.isEnabled = enabled && media != nil
     }
 }
