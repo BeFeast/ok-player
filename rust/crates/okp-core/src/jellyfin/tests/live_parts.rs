@@ -477,6 +477,41 @@ fn many_steps_back_are_measured() {
     stop(&mut client);
 }
 
+/// A jump of four minutes, and the player asks for three parts at once. Whoever runs it counts how
+/// often the server began.
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn three_parts_after_a_far_jump_are_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":0.0}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let (parts, starts) = listed(&main);
+    let part = |index: usize| format!("{origin}{}", parts[index]);
+    load(&part(0));
+    let to = starts.iter().rposition(|at| *at <= 240.0).unwrap();
+    let asked = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let asked = [to, to + 1, to + 2].map(|index| {
+            let uri = part(index);
+            let one = scope.spawn(move || (load(&uri).len(), asked.elapsed().as_millis()));
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            one
+        });
+        let came = asked.map(|one| one.join().unwrap());
+        println!("THREE after a far jump, {to} parts on: bytes and ms {came:?}");
+    });
+    stop(&mut client);
+}
+
 /// A jump two minutes ahead, and at once back to where the film was.
 #[test]
 #[ignore = "needs a Jellyfin server"]

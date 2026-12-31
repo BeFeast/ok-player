@@ -519,7 +519,13 @@ impl Asking {
     fn ask(&mut self, part: usize, begins: usize, far: usize) {
         self.last = part;
         // The server begins there by itself, for the first part and for one that is far ahead.
-        if self.copy.is_none_or(|copy| part > copy + far) {
+        // The parts right after that one, asked for before it has come, are of the same copy.
+        let is_ahead = |copy| part > copy + far;
+        let goes_on = |copy| self.from > copy && part >= self.from && part <= self.from + far;
+        if self
+            .copy
+            .is_none_or(|copy| is_ahead(copy) && !goes_on(copy))
+        {
             self.from = begins;
         }
         self.copy.get_or_insert(part);
@@ -546,6 +552,12 @@ impl Asking {
     /// and the server would go there for it.
     fn wants(&self, part: usize) -> bool {
         (part..=part + NEAR).contains(&self.last)
+    }
+
+    /// Whether to ask for `part` again when its copy was ended. The player may have asked for it just
+    /// before the one that it plays first.
+    fn wants_again(&self, part: usize) -> bool {
+        self.wants(part) || part == self.last + 1
     }
 
     /// How long to wait for `part`. None if the copy that runs is about to get there.
@@ -721,7 +733,7 @@ impl Session {
             if has_come && earlier.is_none() {
                 return answer.unwrap_or(Err(Failure::Unavailable));
             }
-            if !asking.wants(part) {
+            if !asking.wants_again(part) {
                 break;
             }
         }
@@ -2232,6 +2244,30 @@ mod tests {
         assert!(!asking.is_behind(2, 2));
         asking.begin(25, 25);
         assert!(!asking.is_behind(25, 25) && asking.is_behind(2, 2));
+    }
+
+    /// The player asks for two more before the first one has come.
+    #[test]
+    fn the_parts_right_after_a_far_jump_are_of_its_copy() {
+        let mut asking = Asking::default();
+        asking.ask(0, 0, 24);
+        for part in [100, 101, 102] {
+            asking.ask(part, part, 24);
+        }
+        assert!((100..=102).all(|part| !asking.is_behind(part, part)));
+        assert!(asking.is_behind(99, 99));
+        asking.ask(140, 139, 24);
+        assert!(asking.is_behind(102, 102) && !asking.is_behind(140, 139));
+    }
+
+    #[test]
+    fn the_part_after_the_last_one_is_asked_for_again() {
+        let mut asking = Asking::default();
+        asking.ask(20, 20, 24);
+        asking.ask(19, 19, 24);
+        assert!(asking.wants_again(19) && asking.wants_again(20) && asking.wants_again(18));
+        assert!(!asking.wants(20), "but it begins no copy of its own");
+        assert!(!asking.wants_again(21) && !asking.wants_again(5));
     }
 
     /// No copy runs yet that the first part would have to wait for.
