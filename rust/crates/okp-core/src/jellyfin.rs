@@ -798,6 +798,11 @@ impl Jellyfin {
                             self.queue = queue::Queue::default();
                             self.saved = direct::saved::Playlists::default();
                         }
+                        if let Some(held) = &self.held_queue
+                            && let Some(error) = held.retry_wait()
+                        {
+                            return Err(error);
+                        }
                         self.viewing.hold(private_session);
                         let prior = std::mem::take(&mut self.queue);
                         self.saved.hold_added();
