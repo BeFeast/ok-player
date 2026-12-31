@@ -223,6 +223,16 @@ impl TrackState {
         })
     }
 
+    /// The first subtitle is now the one that the second place was to have, so that one stays empty.
+    pub(crate) fn takes_from_second(&self, first: Option<i64>, second: &mut SelectedTrackIntent) {
+        let kind = okp_mpv::TrackKind::Subtitle;
+        let tracks = crate::local_handoff::track_descriptors(&self.details, kind);
+        let match_of = okp_core::replay_handoff::match_preserved_track_excluding;
+        if first.is_some() && match_of(second, &tracks, &[]) == Some(first) {
+            *second = SelectedTrackIntent::Off;
+        }
+    }
+
     /// The subtitle that the player has from this file.
     pub(crate) fn subtitle_from(&self, path: &str) -> Option<i64> {
         self.details

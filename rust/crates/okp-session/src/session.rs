@@ -2730,9 +2730,9 @@ impl Session {
                         };
                     }
                 }
-                // Also when the engine has it so for this moment, before a handoff gives its own back.
-                state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                 if current_secondary == *id {
+                    // The engine has it so for this moment, and a handoff would still give its own back.
+                    state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                     if remembered {
                         let private = state.history.is_private() || state.playlist.is_guest();
                         state.hand_picked.remembered_second(*id, private);
@@ -2767,6 +2767,7 @@ impl Session {
                         };
                     }
                 }
+                state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
                 let private = state.history.is_private() || state.playlist.is_guest();
@@ -4808,14 +4809,23 @@ impl State {
         }
         if let Some(files) = &mut self.pending_handoff_subtitles {
             match place {
-                SubtitlePlace::First => files.subtitle_intent = intent.clone(),
+                SubtitlePlace::First => {
+                    self.tracks
+                        .takes_from_second(id, &mut files.secondary_subtitle_intent);
+                    files.subtitle_intent = intent.clone();
+                }
                 SubtitlePlace::Second => files.secondary_subtitle_intent = intent.clone(),
             }
         }
         if let Some(commit) = &mut self.pending_commit_handoff {
+            let kept = &mut commit.preserved;
             match place {
-                SubtitlePlace::First => commit.preserved.subtitle_intent = intent,
-                SubtitlePlace::Second => commit.preserved.secondary_subtitle_intent = intent,
+                SubtitlePlace::First => {
+                    self.tracks
+                        .takes_from_second(id, &mut kept.secondary_subtitle_intent);
+                    kept.subtitle_intent = intent;
+                }
+                SubtitlePlace::Second => kept.secondary_subtitle_intent = intent,
             }
         }
     }
@@ -7469,9 +7479,27 @@ impl State {
                     }
                     let cmd = Command::SelectTrack { kind, id };
                     self.before_subtitle(engine, &cmd);
-                    match engine.forward(&cmd, request_id) {
+                    // The second subtitle becomes the first one.
+                    let second = self.tracks.wanted_secondary();
+                    let second = second.filter(|_| kind == TrackKind::Subtitle && second == id);
+                    let cleared = match second {
+                        Some(_) => engine.select_secondary_subtitle(None),
+                        None => Ok(()),
+                    };
+                    let sent = cleared.and_then(|()| {
+                        let sent = engine.forward(&cmd, request_id);
+                        if sent.is_err() && second.is_some() {
+                            let _ = engine.select_secondary_subtitle(second);
+                        }
+                        sent
+                    });
+                    match sent {
                         Ok(_) => {
                             self.tracks.forwarded(&cmd);
+                            if second.is_some() {
+                                self.tracks.set_asked_secondary(None);
+                                self.history.record_secondary_subtitle(None, Instant::now());
+                            }
                             if kind == TrackKind::Subtitle {
                                 self.cue_sync = None;
                                 self.handoff_remembers_subtitle(SubtitlePlace::First, id);

@@ -1222,7 +1222,14 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
     use crate::local_handoff::{PendingHandoffSubtitles, PendingSwitchAction};
     use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
 
-    for case in ["off", "file", "second off", "delay"] {
+    for case in [
+        "off",
+        "file",
+        "second off",
+        "delay",
+        "second first",
+        "second refused",
+    ] {
         let dir = unique_temp_dir("okp-session-failed-handoff");
         let path = dir.path().join("extra.srt");
         fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
@@ -1253,24 +1260,28 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
             })
         };
         let request_id = 9_000;
-        let action = match case {
-            "off" => PendingSwitchAction::SelectTrack {
-                kind: TrackKind::Subtitle,
-                id: None,
-                request_id,
-            },
-            "file" => PendingSwitchAction::AddSubtitle {
+        let first = |id| PendingSwitchAction::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id,
+            request_id,
+        };
+        let actions = match case {
+            "off" => vec![first(None)],
+            // The second one was the first for a moment, and the second place is empty since.
+            "second first" => vec![first(Some(2)), first(Some(1))],
+            "second refused" => vec![],
+            "file" => vec![PendingSwitchAction::AddSubtitle {
                 path: "/media/added.srt".to_owned(),
                 request_id,
-            },
-            "second off" => PendingSwitchAction::SelectSecondarySubtitle {
+            }],
+            "second off" => vec![PendingSwitchAction::SelectSecondarySubtitle {
                 id: None,
                 request_id,
-            },
-            _ => PendingSwitchAction::SetSubtitleDelay {
+            }],
+            _ => vec![PendingSwitchAction::SetSubtitleDelay {
                 seconds: 1.25,
                 request_id,
-            },
+            }],
         };
         {
             let mut state = lock(&session.shared.state);
@@ -1283,7 +1294,19 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
                 deadline: Instant::now() + Duration::from_secs(30),
             }));
             let engine = &*session.shared.engine;
-            state.replay_switch_actions_and_seeks(engine, 0.0, vec![action], Vec::new());
+            state.replay_switch_actions_and_seeks(engine, 0.0, actions, Vec::new());
+        }
+        if case == "second refused" {
+            // The engine keeps it, so it is to come back with the files too.
+            handle.publish(|obs| obs.secondary_subtitle_id = Some(2), vec![]);
+            handle.refuse_second.store(true, Ordering::Release);
+            let off = SubtitleAction::SelectSecondary { id: None };
+            let answer = subtitle_action(&session, off);
+            assert!(
+                matches!(answer, SubtitleActionResult::Failed { .. }),
+                "{answer:?}"
+            );
+            handle.refuse_second.store(false, Ordering::Release);
         }
         let asked = handle.forwarded().len();
         let seconds = lock(&handle.secondary_subtitles).len();
@@ -1317,8 +1340,38 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
             "{case}: {after:?}"
         );
         let second = lock(&handle.secondary_subtitles).split_off(seconds);
-        assert_eq!(second.contains(&Some(2)), case != "second off", "{case}");
+        let stays = !matches!(case, "second off" | "second first");
+        assert_eq!(second.contains(&Some(2)), stays, "{case}: {second:?}");
     }
+}
+
+/// Without files to wait for: the engine has the second subtitle, which the viewer made the first one meanwhile.
+#[test]
+fn a_second_subtitle_that_became_the_first_during_a_handoff_is_not_both() {
+    use crate::local_handoff::PendingSwitchAction;
+
+    let dir = unique_temp_dir("okp-session-second-first");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = vec![
+        mpv_sub(1, "en", "subrip", false, None, true),
+        mpv_sub(2, "he", "subrip", false, None, false),
+    ];
+    load_file(&session, &handle, "/media/test.mkv", tracks);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    let action = PendingSwitchAction::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: Some(2),
+        request_id: 9_000,
+    };
+    let engine = &*session.shared.engine;
+    lock(&session.shared.state).replay_switch_actions_and_seeks(
+        engine,
+        0.0,
+        vec![action],
+        Vec::new(),
+    );
+    assert_eq!(lock(&handle.secondary_subtitles).last(), Some(&None));
+    assert_eq!(handle.forwarded().last(), Some(&primary_command(Some(2))));
 }
 
 /// The same with a choice: the subtitle from before the handoff does not come on again over it.
