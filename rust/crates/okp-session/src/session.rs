@@ -10816,7 +10816,7 @@ impl State {
             && let Some(title) = observation
                 .title
                 .as_deref()
-                .and_then(okp_core::web_stream::named_title)
+                .and_then(|title| okp_core::web_stream::named_title(url, title))
         {
             self.direct_web_title = Some(title.to_owned());
         }
@@ -11174,7 +11174,7 @@ fn media_info_sheet(
             playlist_title = state.playlist.entry_title(&source.to_item());
             playlist_title
                 .as_deref()
-                .and_then(okp_core::web_stream::named_title)
+                .and_then(|title| okp_core::web_stream::named_title(&source.location, title))
                 .or(state.direct_web_title.as_deref())
         } else {
             state

@@ -97,7 +97,8 @@ fn remember_direct_web_title(state: &mut PlayerState, entry: i64, title: &str) {
     if state
         .current_engine_entry
         .is_none_or(|current| current == entry)
-        && let Some(title) = okp_core::web_stream::named_title(title)
+        && let Some(url) = state.current_url.as_deref()
+        && let Some(title) = okp_core::web_stream::named_title(url, title)
     {
         state.direct_web_title = Some(title.to_owned());
     }
@@ -218,6 +219,29 @@ pub(crate) fn nfo_result_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_http_title_hides_the_query_in_the_window_and_up_next() {
+        let url = "https://example.test/film.mp4?abcdef";
+        let item = PlaylistItem::Url(url.to_owned());
+        let mut state = PlayerState {
+            current_url: Some(url.to_owned()),
+            current_engine_entry: Some(2),
+            playlist: test_playlist(vec![item.clone()], Some(&item), false),
+            ..PlayerState::default()
+        };
+
+        for (observed, expected) in [
+            ("film.mp4?abcdef", "film.mp4"),
+            ("What happened?", "What happened?"),
+            ("film.mp4?abcdef", "What happened?"),
+        ] {
+            remember_direct_web_title(&mut state, 2, observed);
+            assert_eq!(current_media_title(&state), expected);
+            let queue = crate::panels::titled_queue(&state).unwrap();
+            assert_eq!(queue.rows[0].title, expected);
+        }
+    }
 
     #[test]
     fn failed_http_media_keeps_the_title_in_the_window_and_up_next() {

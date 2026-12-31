@@ -465,7 +465,7 @@ fn an_address_that_breaks_off_says_so_and_goes_on_there() {
 #[test]
 fn named_http_media_keeps_its_title_when_the_connection_breaks() {
     let _lock = engine_lock();
-    let title = "A named film";
+    let title = "What happened?";
     let body = made(
         "film.wav",
         &[
@@ -476,7 +476,7 @@ fn named_http_media_keeps_its_title_when_the_connection_breaks() {
             "-t",
             "90",
             "-metadata",
-            "title=A named film",
+            "title=What happened?",
             "-c:a",
             "pcm_s16le",
         ],

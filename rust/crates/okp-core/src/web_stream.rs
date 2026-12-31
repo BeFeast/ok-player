@@ -34,22 +34,38 @@ pub fn uses_direct_title(url: &str) -> bool {
         && !crate::jellyfin::is_direct_play(url)
 }
 
-/// Ignore libmpv placeholders and titles that repeat a network address or its query.
-pub fn named_title(title: &str) -> Option<&str> {
+fn displayable_title(title: &str) -> Option<&str> {
     let title = title.trim();
     (!title.is_empty()
         && title != "Untitled media"
         && !title.contains("://")
-        && !title.starts_with('/')
-        && !title
-            .split_once('?')
-            .is_some_and(|(_, query)| query.contains('=')))
+        && !title.starts_with('/'))
     .then_some(title)
+}
+
+/// Ignore libmpv placeholders and titles that echo the end of the URL.
+pub fn named_title<'a>(url: &str, title: &'a str) -> Option<&'a str> {
+    let title = displayable_title(title)?;
+    if let Some(segment) = crate::media_formats::url_last_segment(url) {
+        let path_end = url.find(['?', '#']).unwrap_or(url.len());
+        let tail = &url[path_end - segment.len()..];
+        if title == tail.trim()
+            || title
+                == String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(tail))
+                    .trim()
+        {
+            return None;
+        }
+    }
+    Some(title)
 }
 
 /// Choose a display title without exposing the URL, including credentials and query parameters.
 pub fn direct_title(url: &str, playlist_title: Option<&str>, media_title: Option<&str>) -> String {
-    if let Some(title) = playlist_title.and_then(named_title).or(media_title) {
+    if let Some(title) = playlist_title
+        .and_then(|title| named_title(url, title))
+        .or_else(|| media_title.and_then(|title| named_title(url, title)))
+    {
         return title.to_owned();
     }
     let Some(segment) = crate::media_formats::url_last_segment(url) else {
@@ -60,8 +76,8 @@ pub fn direct_title(url: &str, playlist_title: Option<&str>, media_title: Option
         .ok()
         .filter(|name| !name.chars().any(char::is_control))
         .as_deref()
-        .and_then(named_title)
-        .or_else(|| named_title(segment))
+        .and_then(displayable_title)
+        .or_else(|| displayable_title(segment))
         .unwrap_or("Network media")
         .to_owned()
 }
@@ -296,6 +312,42 @@ impl LastSeen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_http_title_falls_back_when_mpv_echoes_the_url_tail() {
+        for (url, title, expected) in [
+            (
+                "https://example.test/film.mp4?abcdef",
+                "film.mp4?abcdef",
+                "film.mp4",
+            ),
+            (
+                "https://example.test/Film%20One.mp4?abc%2Fdef",
+                "Film%20One.mp4?abc%2Fdef",
+                "Film One.mp4",
+            ),
+            (
+                "https://example.test/Film%20One.mp4?abc%2Fdef",
+                "Film One.mp4?abc/def",
+                "Film One.mp4",
+            ),
+        ] {
+            assert_eq!(
+                direct_title(url, None, Some(title)),
+                expected,
+                "{url}, {title}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_http_title_preserves_real_question_marks() {
+        let url = "https://example.test/film.mp4?abcdef";
+        assert_eq!(
+            direct_title(url, None, Some("What happened?")),
+            "What happened?"
+        );
+    }
 
     const MIB: i64 = 1024 * 1024;
 
