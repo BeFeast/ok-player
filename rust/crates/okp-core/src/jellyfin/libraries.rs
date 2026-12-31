@@ -424,6 +424,7 @@ fn visible_set(
     // A member that could not be checked at all leaves the set itself
     // unchecked, not empty, unless another member proves it visible.
     let mut unchecked = false;
+    let mut playlist = false;
     loop {
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
@@ -449,11 +450,15 @@ fn visible_set(
                 return Err(Failure::InvalidReply);
             }
             if child == set
-                || member["Type"] == "Playlist"
                 || !visibility.permits_child(member)
                 || field(member, "Name").is_err()
                 || (visibility.folders().hides_some() && visibility.folders().hides_row(member))
             {
+                continue;
+            }
+            if member["Type"] == "Playlist" {
+                // A playlist has no physical ancestry. Keep looking for a movie cover.
+                playlist = true;
                 continue;
             }
             if member["Type"] == "BoxSet" {
@@ -492,7 +497,9 @@ fn visible_set(
             }
         }
         let Some(start) = next else {
-            return if unchecked {
+            return if playlist {
+                Ok(SetCheck::Visible(None))
+            } else if unchecked {
                 Err(Failure::AncestryRefused)
             } else {
                 Ok(SetCheck::Empty)

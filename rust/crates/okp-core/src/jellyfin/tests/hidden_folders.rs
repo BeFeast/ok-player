@@ -1909,23 +1909,28 @@ fn review_retry_checks_untried_siblings_first() {
 
 #[test]
 fn review_playlist_inside_a_set_does_not_acquire_a_denial() {
-    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
-    fake.lists(List::Unavailable);
-    let set = 0x500;
-    *fake.world.films.lock().unwrap() = vec![
-        json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}),
-        json!({"Id":hex(0x501),"ParentId":hex(FILMS_DISK),"Type":"Playlist","Name":"Mix",
+    for restricted in [false, true] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(List::Unavailable);
+        let set = 0x500;
+        *fake.world.films.lock().unwrap() = vec![
+            json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}),
+            json!({"Id":hex(0x501),"ParentId":hex(FILMS_DISK),"Type":"Playlist","Name":"Mix",
             "InSet":hex(set),"AncestorFailure":404}),
-    ];
-    let mut client = fake.client(&dir);
-    let policy = request(
-        &mut client,
-        json!({"action":"visibility","libraries":true,"show_adult":false,
+        ];
+        let mut client = fake.client(&dir);
+        if restricted {
+            let policy = request(
+                &mut client,
+                json!({"action":"visibility","libraries":true,"show_adult":false,
         "private_libraries":[],"allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
-    );
-    assert!(policy["error"].is_null(), "{policy}");
-    settled(&mut client);
-    let page = request(&mut client, first_page());
-    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x501))), 0);
-    assert!(ids(&page["entries"]).contains(&0x501), "{page}");
+            );
+            assert!(policy["error"].is_null(), "{policy}");
+        }
+        settled(&mut client);
+        let page = request(&mut client, first_page());
+        assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x501))), 0);
+        assert!(ids(&page["entries"]).contains(&set), "{page}");
+        assert!(ids(&page["entries"]).contains(&0x501), "{page}");
+    }
 }
