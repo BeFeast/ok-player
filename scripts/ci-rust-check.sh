@@ -14,8 +14,8 @@ case "${1:-}" in
   tests)
     # Everything except real_mpv_local_handoff and real_mpv_web: these play real files for
     # minutes, and a slow machine of the queue does not get through them in its time. They
-    # run in "Linux smokes". The list comes from Cargo, so a new test target is included
-    # without an edit here.
+    # run in "Linux packaging and playback". The list comes from Cargo, so a new test target
+    # is included without an edit here.
     targets="$(cargo metadata --locked --no-deps --format-version 1 |
       jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name')"
     grep -qx real_mpv_local_handoff <<<"$targets"

@@ -206,7 +206,7 @@ final class SubtitleServicesModel {
         guard active, !privateSession else { return ([], []) }
         var loaded: [String: Int] = [:]
         if let snapshot = playbackStore?.snapshot, snapshot.source == source {
-            for track in snapshot.tracks where track.kind == .subtitle && track.external && track.title == "Jellyfin" {
+            for track in snapshot.tracks where track.kind == .subtitle && track.isFromServer {
                 loaded[track.lang?.lowercased() ?? "und", default: 0] += 1
             }
         }

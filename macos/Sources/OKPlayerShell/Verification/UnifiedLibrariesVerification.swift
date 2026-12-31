@@ -172,11 +172,22 @@ extension VerifyRun {
             throw VerifyError("A stale library control survived refresh")
         }
         try await capture("libraries-renamed")
+        _ = try await open("Cinema", first: "Midnight")
+        let entered = swaps
+        guard let position = snapshot.timePos else { throw VerifyError("No clock before Private Session") }
         app.history.page.setPrivate(true)
-        try await wait("private mode closes the movie and hides the previous screen") {
-            client.store.privateSession && library.privateSession && self.snapshot.source == nil &&
+        try await wait("private mode keeps the movie and hides the previous screen") {
+            client.store.privateSession && library.privateSession && self.swaps > entered + 4 &&
+                (self.snapshot.timePos ?? 0) > position && library.directory == nil && library.selection == nil &&
                 self.app.navigation.section == .home && self.app.history.welcome.entries.isEmpty
         }
+        func playsOn() -> Bool {
+            snapshot.source == source && snapshot.status == .playing &&
+                app.osc.seekDetails?.sourceGeneration == generation &&
+                snapshot.tracks.first(where: { $0.kind == .audio && $0.selected })?.id == audio
+        }
+        guard playsOn() else { throw VerifyError("Private Session interrupted the playing movie") }
+        guard library.historyCandidates.isEmpty && !library.syncEnabled else { throw VerifyError("Private history leak") }
         app.browse(.library)
         try await roots(["Vinyl", "Concerts", "Studio Releases", "Cinema"])
         _ = try await open("Vinyl", first: "Studio")
@@ -186,6 +197,7 @@ extension VerifyRun {
         try await wait("privacy change drops the private folder") {
             !client.store.privateSession && !library.privateSession && library.directory == nil
         }
+        guard playsOn() else { throw VerifyError("Leaving Private Session interrupted the playing movie") }
         app.browse(.library)
         try await roots(["Vinyl", "Concerts", "Studio Releases", "Cinema"])
         library.signOut()

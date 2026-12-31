@@ -19,6 +19,7 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
             action: SubtitleAction::PreloadJellyfin {
                 path: path.to_owned(),
                 language: language.to_owned(),
+                name: Some("English · SDH".to_owned()),
                 source_generation: generation,
                 kept,
                 location: location.map(str::to_owned),
@@ -97,7 +98,10 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
     assert_eq!(give(next, "rus", true), DispatchResult::NoOp {});
     assert_eq!(
         *lock(&fake.preloaded_subtitles),
-        ["heb", "rus"].map(|language| (path.to_owned(), language.to_owned()))
+        ["heb", "rus"].map(|language| {
+            let title = "Jellyfin · English · SDH".to_owned();
+            (path.to_owned(), title, language.to_owned())
+        })
     );
 }
 

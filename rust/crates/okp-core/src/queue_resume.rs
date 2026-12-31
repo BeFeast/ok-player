@@ -890,18 +890,27 @@ impl ResumeQueue {
 
     /// The queue without the rows of the local file `gone`, or none when it stops in that file.
     #[must_use]
-    pub fn without_file(mut self, gone: &Path) -> Option<Self> {
+    pub fn without_file(self, gone: &Path) -> Option<Self> {
+        self.without_file_with(gone, false)
+    }
+
+    fn without_file_with(mut self, gone: &Path, keep_tail: bool) -> Option<Self> {
         let stays: Vec<bool> = self
             .entries
             .iter()
             .map(|entry| !entry.local_path().is_some_and(|path| same_name(path, gone)))
             .collect();
-        if !*stays.get(self.index)? {
+        let current_stays = *stays.get(self.index)?;
+        let remaining = stays.iter().filter(|&&keep| keep).count();
+        if remaining == 0 || (!current_stays && !keep_tail) {
             return None;
+        }
+        if !current_stays {
+            self.position = 0.0;
         }
         // Where a row that stays is afterwards.
         let after = |index: usize| stays[..index].iter().filter(|stays| **stays).count();
-        self.index = after(self.index);
+        self.index = after(self.index).min(remaining - 1);
         if let Some(playback) = &mut self.playback {
             playback.order.retain(|index| stays[*index]);
             for index in &mut playback.order {
@@ -1246,7 +1255,7 @@ impl Fingerprint {
 }
 
 /// Whether both name one file, as the system reads names.
-fn same_name(one: &Path, other: &Path) -> bool {
+pub(crate) fn same_name(one: &Path, other: &Path) -> bool {
     one == other
         || cfg!(windows)
             && one.to_string_lossy().to_lowercase() == other.to_string_lossy().to_lowercase()
@@ -1327,6 +1336,16 @@ impl PreparedSave {
                 Err(refusal) => return Err(refusal.error),
             }
         }
+    }
+
+    /// Identify our file before publication, so a concurrent replacement can
+    /// neither be overwritten nor mistaken for our checkpoint during cleanup.
+    pub(crate) fn checkpoint_identity(&self, slot: Slot) -> io::Result<Unshown> {
+        Ok(Unshown {
+            path: self.path.clone(),
+            slot,
+            generation: Generation::of(&self.staged.as_file().metadata()?),
+        })
     }
 
     /// Publish only when no newer document was saved in the meantime.
@@ -1441,14 +1460,14 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
 /// - a file that went to the Trash is taken out of it, and the rest stays.
 ///
 /// Whoever takes it first has the queue, and nobody takes a document that was saved since.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Unshown {
     path: PathBuf,
     slot: Slot,
     generation: Generation,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Generation {
     modified: Option<SystemTime>,
     len: u64,
@@ -1653,6 +1672,23 @@ impl Unshown {
 
     /// [`Self::without_file`] for several files at once. For `tries` see [`refused_for_now`].
     pub(crate) fn without_files(&self, gone: &[PathBuf], tries: u32) -> io::Result<Option<Self>> {
+        self.without_files_with(gone, tries, false)
+    }
+
+    pub(crate) fn without_checkpoint_files(
+        &self,
+        gone: &[PathBuf],
+        tries: u32,
+    ) -> io::Result<Option<Self>> {
+        self.without_files_with(gone, tries, true)
+    }
+
+    fn without_files_with(
+        &self,
+        gone: &[PathBuf],
+        tries: u32,
+        keep_tail: bool,
+    ) -> io::Result<Option<Self>> {
         let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
         let same = |generation| Self {
             path: self.path.clone(),
@@ -1670,9 +1706,12 @@ impl Unshown {
             return Ok(Some(same(generation)));
         };
         let rows = queue.entries.len();
-        let left = gone
-            .iter()
-            .try_fold(queue, |queue, gone| queue.without_file(gone));
+        let replaces_current = queue
+            .current_path()
+            .is_some_and(|path| gone.iter().any(|gone| same_name(path, gone)));
+        let left = gone.iter().try_fold(queue, |queue, gone| {
+            queue.without_file_with(gone, keep_tail)
+        });
         let Some(queue) = left else {
             self.take_away_with(tries)?;
             return Ok(None);
@@ -1680,6 +1719,14 @@ impl Unshown {
         if queue.entries.len() == rows {
             return Ok(Some(same(generation)));
         }
+        let current = if replaces_current {
+            // A checkpoint can select another row after deletion. It has never probed that file.
+            queue
+                .current_path()
+                .map(|_| Current::Unknown(Unknown::NoAnswer))
+        } else {
+            current
+        };
         let staged = stage(folder, self.slot, &queue, current, File::sync_all)?;
         if let Some(saved) = self.generation.modified {
             staged.staged.as_file().set_modified(saved)?;

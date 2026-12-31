@@ -511,7 +511,7 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>The private session was switched. In it nothing comes back and nothing is kept; what waits still waits
     /// after it.</summary>
-    public void PrivateChanged(bool privateSession)
+    public ResumedQueue? PrivateChanged(bool privateSession)
     {
         if (privateSession)
             KeepLook(); // while it is still the location that plays
@@ -522,7 +522,8 @@ public sealed class JellyfinQueueReturn(
         if (privateSession)
             BringOver(); // what this session does is not brought over
         Follow(null);
-        resume.PrivateChanged(privateSession, privateSession ? WhatWaits() : null);
+        if (resume.PrivateChanged(privateSession, privateSession ? WhatWaits() : null) is { } local)
+            return local;
         SettlePutAway();
         if (!privateSession && resume.PutAway is not null)
         {
@@ -530,7 +531,7 @@ public sealed class JellyfinQueueReturn(
             FollowFront();
         }
         if (!AnyWaits())
-            return; // when a title that is open loses its location, the account says so
+            return null; // when a title that is open loses its location, the account says so
         if (privateSession)
         {
             _turn++;
@@ -540,6 +541,7 @@ public sealed class JellyfinQueueReturn(
         {
             Ask();
         }
+        return null;
     }
 
     /// <summary>A copy of the queue whose title has not opened, in front or under a song.</summary>

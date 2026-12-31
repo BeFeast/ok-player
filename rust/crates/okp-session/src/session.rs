@@ -745,6 +745,7 @@ impl Session {
                 // a local file. Guest playback remains available on demand.
                 state.url_resolver.configure_guest_start(prewarm);
                 state.defer_server_secondary_subtitle = true;
+                state.relaunch.closes_on_private_switch = true;
             }
         }
         session.commands = Mutex::new(commands);
@@ -1453,6 +1454,7 @@ impl Session {
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
+        let mut checkpoint = None;
         let page = state.page_to_play(command);
         let result = match command.route() {
             _ if page.is_some() => {
@@ -1523,6 +1525,12 @@ impl Session {
                 {
                     state.public_chapter_replay = state.current_public_replay();
                 }
+                if matches!(action, HistoryAction::SetPrivate { enabled } if *enabled != was_private)
+                    && state.relaunch.closes_on_private_switch
+                {
+                    // Account for an EOF or playhead sample already waiting in the engine.
+                    state.refresh(engine, Instant::now());
+                }
                 let place = state.page_place();
                 state.history_relaunch_boundary(action);
                 let result = match action {
@@ -1534,7 +1542,12 @@ impl Session {
                 state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
-                    state.page_waits_again();
+                    state.restore_after_private(engine);
+                    if let Some(playlist) = state.changed_playlist() {
+                        state.queue.set_playlist(playlist);
+                    }
+                } else if !was_private && private {
+                    checkpoint = state.private_checkpoint();
                 }
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
@@ -1779,6 +1792,9 @@ impl Session {
         };
         let last = state.hand_picked.take_unsaved();
         drop(state);
+        if let Some(checkpoint) = checkpoint {
+            self.save_private_checkpoint(checkpoint);
+        }
         save_last_choice(&self.settings, last);
         self.shared.signal.notify();
         result
@@ -2566,6 +2582,7 @@ impl Session {
             SubtitleAction::PreloadJellyfin {
                 path,
                 language,
+                name,
                 source_generation,
                 kept,
                 location,
@@ -2602,7 +2619,11 @@ impl Session {
                 {
                     return rejected(RejectReason::InvalidArgument);
                 }
-                match engine.preload_jellyfin_subtitle(path, language) {
+                let name = name
+                    .as_deref()
+                    .filter(|name| name.len() <= 400 && !name.chars().any(char::is_control));
+                let title = okp_core::jellyfin::server_subtitle_title(name);
+                match engine.preload_jellyfin_subtitle(path, &title, language) {
                     Ok(()) => DispatchResult::Applied {},
                     Err(message) => DispatchResult::Subtitles {
                         result: SubtitleActionResult::Failed { message },
@@ -3357,6 +3378,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.finish_album_write();
         let karaoke = lock(&self.shared.state).quit(&*self.shared.engine);
         self.shared.running.store(false, Ordering::Release);
         self.shared.engine.set_listener(None);
@@ -3589,11 +3611,13 @@ impl State {
         let mut shown = self.tracks.shown_subtitles().into_iter();
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
+        let hold_playhead = self.place_before_private().is_some();
         let direction = &mut self.text_direction;
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                hold_playhead,
                 arriving: observation.arriving,
                 title: history_title,
             },
@@ -9518,6 +9542,9 @@ impl State {
         open: PlannedOpen,
         new_queue: bool,
     ) -> DispatchResult {
+        if !new_queue && !open.is_automatic() && self.keeps_waiting(open.item()) {
+            return self.goes_on_waiting();
+        }
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
             // As it is loaded: a row can name a start time, which History does not know it by.
@@ -11267,7 +11294,7 @@ mod tests {
         screenshots: Mutex<Vec<(bool, u64)>>,
         screenshot_refuse: Mutex<Option<String>>,
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
-        preloaded_subtitles: Mutex<Vec<(String, String)>>,
+        preloaded_subtitles: Mutex<Vec<(String, String, String)>>,
         /// What the engine answers when it is asked itself, and what happens before it does.
         subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -11570,8 +11597,14 @@ mod tests {
             Ok(())
         }
 
-        fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
-            lock(&self.0.preloaded_subtitles).push((path.to_owned(), language.to_owned()));
+        fn preload_jellyfin_subtitle(
+            &self,
+            path: &str,
+            title: &str,
+            language: &str,
+        ) -> Result<(), String> {
+            let file = (path.to_owned(), title.to_owned(), language.to_owned());
+            lock(&self.0.preloaded_subtitles).push(file);
             Ok(())
         }
 

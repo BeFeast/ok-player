@@ -262,13 +262,13 @@ pub(crate) fn start_lane(
         let mut state = state.borrow_mut();
         let list = okp_core::playlist::Playlist::from_items(items, Some(&current), false);
         let mut queue = SessionPlaylist::from(list);
-        queue.new_queue_opened(state.private_session);
+        queue.new_queue_opened(state.private_session || state.opening_from_private);
         if let Some(library) = state.library.upgrade() {
             library.fill_queue(&state, lane, &mut queue);
         }
         std::mem::replace(&mut state.playlist, queue)
     };
-    let private = state.borrow().private_session;
+    let private = state.borrow().private_session || state.borrow().opening_from_private;
     // Those of the queue it takes the place of: the engine may refuse it.
     let before = std::mem::take(&mut state.borrow_mut().choices);
     let loaded = open_current(state, start, private);
@@ -276,6 +276,9 @@ pub(crate) fn start_lane(
     if loaded {
         if lane == MediaLane::Video {
             state_mut.server_film.memory.breaks_off(); // a queue of its own
+        } else if state_mut.playlist.opened_private() {
+            let source = state_mut.source_generation;
+            state_mut.remote.keep_unnamed(source);
         }
         if outgoing.is_none() {
             state_mut.parked_choices = parked_choices; // still the same one

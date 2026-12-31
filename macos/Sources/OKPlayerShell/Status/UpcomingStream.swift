@@ -51,7 +51,7 @@ struct UpcomingStream: Equatable {
             let left = Self.left(until: start, now: now)
             lines.append(left.map { "In \($0). It will play here by itself." } ?? "Starting any moment. It will play here by itself.")
         } else {
-            lines.append("It will be here when it is published.")
+            lines.append("It will play here by itself when it starts.")
         }
         return lines.joined(separator: "\n")
     }
@@ -65,10 +65,14 @@ struct UpcomingStream: Equatable {
         return String(format: "%d:%02d", minutes, seconds % 60)
     }
 
-    /// The scheduled time in the page of the video.
-    static func start(inPage page: String) -> Date? {
-        guard let found = page.range(of: #""scheduledStartTime":"\d{9,11}""#, options: .regularExpression),
-              let seconds = TimeInterval(page[found].filter(\.isNumber)) else { return nil }
+    /// The scheduled time of `video` in its page. The page has other videos too, and some of them wait
+    /// for a start of their own.
+    static func start(_ video: String, inPage page: String) -> Date? {
+        guard let own = page.range(of: "\"liveStreamabilityRenderer\":{\"videoId\":\"\(video)\"") else { return nil }
+        var about = page[own.upperBound...].prefix(8_000)
+        if let next = about.range(of: "\"videoId\":\"") { about = about[..<next.lowerBound] }
+        guard let found = about.range(of: #""scheduledStartTime":"\d{9,11}""#, options: .regularExpression),
+              let seconds = TimeInterval(about[found].filter(\.isNumber)) else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 
@@ -88,7 +92,7 @@ struct UpcomingStream: Equatable {
     func details(_ session: URLSession) async -> Details {
         guard let page = await text(at: self.page, session) else { return Details() }
         let about = Self.about(video, inPage: page)
-        return Details(title: about.title, channel: about.channel, start: Self.start(inPage: page))
+        return Details(title: about.title, channel: about.channel, start: Self.start(video, inPage: page))
     }
 
     private func text(at url: URL, _ session: URLSession) async -> String? {

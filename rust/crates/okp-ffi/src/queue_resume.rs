@@ -95,6 +95,13 @@ enum Request {
     FileLeft {
         path: PathBuf,
     },
+    ForgetLocalFile {
+        path: PathBuf,
+    },
+    LocalPlayed {
+        row: String,
+        position: f64,
+    },
     OpenedFilm {
         stream: String,
     },
@@ -104,7 +111,12 @@ enum Request {
     PagePlays,
     SetAside,
     DiscardKept,
-    Hold,
+    Hold {
+        queue: Option<Queue>,
+        position: Option<f64>,
+        #[serde(default)]
+        resume: bool,
+    },
     GiveBack {
         row: String,
         position: f64,
@@ -112,6 +124,7 @@ enum Request {
     },
     LetGo,
     DiscardHeld,
+    DiscardHeldWaiting,
     SetPrivate {
         private: bool,
     },
@@ -146,6 +159,12 @@ enum Request {
 
 #[derive(Default, Serialize)]
 struct Reply {
+    #[serde(rename = "heldLocal", skip_serializing_if = "std::ops::Not::not")]
+    held_local: bool,
+    #[serde(rename = "returnsLocal", skip_serializing_if = "std::ops::Not::not")]
+    returns_local: bool,
+    #[serde(rename = "continuesLocal", skip_serializing_if = "std::ops::Not::not")]
+    continues_local: bool,
     queue: Option<Queue>,
     position: f64,
     /// A saved queue may still come back.
@@ -174,7 +193,8 @@ struct Row {
 struct State {
     shell: ShellQueueResume,
     asked: JellyfinRows,
-    writer: Option<(JoinHandle<()>, Instant)>,
+    writers: Vec<JoinHandle<()>>,
+    quit_deadline: Option<Instant>,
 }
 
 impl State {
@@ -182,7 +202,8 @@ impl State {
         let Self {
             shell,
             asked,
-            writer,
+            writers,
+            quit_deadline,
         } = self;
         let mut reply = Reply::default();
         match request {
@@ -213,13 +234,45 @@ impl State {
             Request::Replaces => shell.replaces(),
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
-            Request::FileLeft { path } => shell.file_left(&path),
+            Request::FileLeft { path } => {
+                if let Some(edit) = shell.saved_without(&path) {
+                    if let Ok(worker) = std::thread::Builder::new()
+                        .name("queue-without".into())
+                        .spawn(edit)
+                    {
+                        writers.push(worker);
+                    }
+                } else {
+                    shell.file_left(&path);
+                }
+            }
+            Request::ForgetLocalFile { path } => shell.forget_public_local_file(&path),
+            Request::LocalPlayed { row, position } => shell.local_played(&item(row), position),
             Request::OpenedFilm { stream } => shell.opened_film(&stream),
             Request::PageOpens { opens } => shell.page_opens(opens),
             Request::PagePlays => shell.page_plays(),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
-            Request::Hold => shell.hold(),
+            Request::Hold {
+                queue,
+                position,
+                resume,
+            } => {
+                if let Some(queue) = queue {
+                    let lane = queue.lane;
+                    let list = queue.into_list();
+                    reply.held_local = shell.hold_local(&FrontQueue {
+                        playlist: Some(&list),
+                        lane,
+                        source: list.current(),
+                        position,
+                        private_session: false,
+                        resume_enabled: resume,
+                    });
+                } else {
+                    shell.hold();
+                }
+            }
             Request::GiveBack {
                 row,
                 position,
@@ -227,7 +280,15 @@ impl State {
             } => shell.give_back(item(row), position, parked),
             Request::LetGo => shell.let_go(),
             Request::DiscardHeld => shell.discard_held(),
-            Request::SetPrivate { private } => shell.set_private(private),
+            Request::DiscardHeldWaiting => shell.discard_held_waiting(),
+            Request::SetPrivate { private } => {
+                shell.set_private(private);
+                if let Some(queue) = shell.take_public_local() {
+                    reply.position = queue.position;
+                    reply.queue = Queue::of(&queue.playlist, MediaLane::Video);
+                    reply.continues_local = !queue.reopen;
+                }
+            }
             Request::Restoring { row, position } => shell.restoring(item(row), position),
             Request::Rows {
                 queue,
@@ -280,18 +341,22 @@ impl State {
                     private_session: private,
                     resume_enabled: resume,
                 };
-                *writer = shell.quit(&front, grace).map(|thread| (thread, deadline));
+                *quit_deadline = Some(deadline);
+                writers.extend(shell.quit(&front, grace));
             }
             Request::Finish => {
-                if let Some((thread, deadline)) = writer.take() {
-                    // Not joined: a sleeping volume may hold the writer for long, and it
-                    // publishes nothing after the deadline.
-                    while !thread.is_finished() && Instant::now() < deadline {
+                if let Some(deadline) = quit_deadline.take() {
+                    // A sleeping volume may hold a writer past this deadline.
+                    while writers.iter().any(|writer| !writer.is_finished())
+                        && Instant::now() < deadline
+                    {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
+                writers.clear();
             }
         }
+        reply.returns_local = shell.returns_local();
         reply.reading = shell.is_reading();
         reply
     }
@@ -369,22 +434,30 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `discardUnread`: History was cleared or something was removed from it.
 /// - `discardKept`: the same, and the queue that waits for its account holds it.
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
-///   back, and what waits stays on disk.
+///   back, and what waits stays on disk. On exit, `continuesLocal` asks the shell to replace
+///   the list in place. A displaced source is reopened paused at the public position.
+/// - `localPlayed` (`row`, `position`): the public playhead advanced after an in-place return.
+/// - `forgetLocalFile` (`path`): remove this file from the public snapshot and its checkpoint.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   and until `giveBack` neither `leaves` nor `pagePlays` drops the document.
+///   or supplies an active local `queue`, `position` and `resume`. `heldLocal` acknowledges
+///   the in-memory snapshot. With resume enabled a worker can write the checkpoint
+///   while playback continues. Only `returnsLocal` asks
+///   the shell to retire guest playback before exiting private mode. For a waiting queue,
+///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
 ///   was: that item waits, `parked` under a song or in front.
 /// - `letGo`: instead, something else was opened outside of a private session.
-/// - `discardHeld`: History was cleared, or something in the queue that is put away left it.
+/// - `discardHeld`: History was cleared.
+/// - `discardHeldWaiting`: a queue that only waited may have held the removed History entry.
 /// - `quit` (`queue`, `playing`, `position`, `private`, `resume`, `graceMs`): the
 ///   shell closes. Another thread writes the queue, but not after the grace period.
 ///   A queue that is not `playing` is kept only while its current item waits or has
 ///   not loaded yet.
-/// - `finish`: wait for that thread, at most until the grace period is over.
+/// - `finish`: wait for the save and any late Trash edit, up to the grace deadline.
 ///
-/// Only `finish` waits, so the other steps may run on the UI thread. The reply is
+/// Only `finish` waits for the writer. The other steps may run on the UI thread. The reply is
 /// `{"queue", "position", "reading", "waits"}`: `queue` is null except after a
-/// successful `take`, and `reading` says that asking again is worth it. A queue is
+/// successful `take` or return from private playback, and `reading` says that asking again is worth it. A queue is
 /// `items` (paths or addresses), `index`, `repeat` (`off`, `one`, `all`),
 /// `autoAdvance`, `order` (the play order when shuffled, otherwise empty) and, only
 /// when it is `music`, `lane`. A row that waits for its account is an
@@ -516,11 +589,97 @@ mod tests {
         profile.join("queue-resume.json").exists()
     }
 
+    fn wait_for_checkpoint(profile: &Path) {
+        let deadline = Instant::now() + LIMIT;
+        while !saved(profile) {
+            assert!(Instant::now() < deadline, "checkpoint was never published");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn leave(profile: &Path) -> Value {
         let queue = queue(profile);
         Shell::start(profile, json!({"explicit": true})).quit(&queue, json!({}));
         assert!(saved(profile));
         queue
+    }
+
+    #[test]
+    fn private_local_queue_toggle_without_opening_never_requests_a_reload() {
+        let profile = tempfile::tempdir().unwrap();
+        let shell = Shell::start(profile.path(), json!({}));
+        shell.ask(
+            json!({"op":"hold", "queue":queue(profile.path()), "position":42.5, "resume":true}),
+        );
+        for private in [true, false] {
+            let reply = shell.ask(json!({"op":"setPrivate", "private":private}));
+            assert!(reply["returnsLocal"].is_null());
+            if private {
+                assert!(reply["queue"].is_null());
+                wait_for_checkpoint(profile.path());
+            } else {
+                assert_eq!(reply["queue"], queue(profile.path()));
+                assert_eq!(reply["continuesLocal"], true);
+            }
+            assert_eq!(saved(profile.path()), private);
+        }
+    }
+
+    #[test]
+    fn private_local_queue_puts_public_edits_back_without_a_reload() {
+        let profile = tempfile::tempdir().unwrap();
+        let public = queue(profile.path());
+        let shell = Shell::start(profile.path(), json!({"explicit":true}));
+        shell.ask(json!({"op":"hold", "queue":public, "position":42.5, "resume":true}));
+        shell.ask(json!({"op":"setPrivate", "private":true}));
+        let mut guest = public.clone();
+        guest["repeat"] = json!("off");
+        guest["order"] = json!([]);
+        let reply = shell.ask(json!({"op":"setPrivate", "private":false, "front":guest}));
+        assert_eq!(reply["queue"], public);
+        assert_eq!(reply["continuesLocal"], true);
+        assert_eq!(reply["position"], 42.5);
+    }
+
+    #[test]
+    fn private_local_queue_returns_or_recovers_only_the_public_occurrence() {
+        for crash in [false, true] {
+            let profile = tempfile::tempdir().unwrap();
+            let public = queue(profile.path());
+            let shell = Shell::start(profile.path(), json!({}));
+            shell.ask(json!({"op":"hold", "queue": public, "position":42.5, "resume":true}));
+            shell.ask(json!({"op":"setPrivate", "private":true}));
+            shell.ask(json!({"op":"leaves"}));
+            shell.ask(json!({"op":"replaces"}));
+            let mut guest = public.clone();
+            guest["index"] = json!(1);
+            shell.ask(json!({"op":"hold", "queue":guest, "position":99.0, "resume":true}));
+            let reply = if crash {
+                wait_for_checkpoint(profile.path());
+                drop(shell);
+                Shell::start(profile.path(), json!({})).taken()
+            } else {
+                shell.ask(json!({"op":"setPrivate", "private":false}))
+            };
+            assert_eq!(reply["queue"], public);
+            assert_eq!(reply["position"], 42.5);
+            assert_eq!(reply["waits"], false);
+            assert!(!saved(profile.path()));
+        }
+    }
+
+    #[test]
+    fn private_local_queue_checkpoint_is_removed_with_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let shell = Shell::start(profile.path(), json!({}));
+        shell.ask(
+            json!({"op":"hold", "queue":queue(profile.path()), "position":42.5, "resume":true}),
+        );
+        shell.ask(json!({"op":"setPrivate", "private":true}));
+        wait_for_checkpoint(profile.path());
+        shell.ask(json!({"op":"discardHeld"}));
+        assert!(!saved(profile.path()));
+        assert!(shell.ask(json!({"op":"setPrivate", "private":false}))["queue"].is_null());
     }
 
     #[test]

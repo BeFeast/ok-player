@@ -46,7 +46,6 @@ public sealed partial class PlayerView : UserControl
     private OkPlayer.Core.RepeatMode _repeat = OkPlayer.Core.RepeatMode.Off;
     private bool _shuffle;
     private readonly OkPlayer.Core.ResumePlace _resume = new(); // where the file being opened is to start
-    private bool _reachedEnd; // latched when the current file plays through to a natural EOF; resets on open
 
     /// <summary>The full resumable continue-watching pool (most-recent first).</summary>
     public ObservableCollection<RecentEntry> Recents { get; } = new();
@@ -1368,7 +1367,9 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: BookmarkEntry b } && _currentPath is { } path)
         {
-            if (!_history.RemoveBookmark(path, b.Time))
+            if (_history.Private)
+                ShowToast("Private session — bookmark not removed");
+            else if (!_history.RemoveBookmark(path, b.Time))
                 ShowToast("Bookmark not removed: the history could not be saved");
             LoadBookmarks();
         }
@@ -1443,16 +1444,16 @@ public sealed partial class PlayerView : UserControl
             return; // brought back from the last start and not played since: History stays as it was
         if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0 && KeepsPlace(path, out string? title))
         {
-            // "Finished" latches only when the file played through to a natural EOF (_reachedEnd), never from a
+            // "Finished" latches only when the file played through to a natural EOF (_queueResume.ReachedEnd), never from a
             // sampled position — so seeking into the final stretch, or seeking back after the credits, can't flip
             // the watched flag, and a sub-30s clip isn't marked finished the instant it opens at position 0.
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            bool atEnd = _reachedEnd || Vm.Position >= completeAt;
+            bool atEnd = _queueResume.ReachedEnd || Vm.Position >= completeAt;
             double position = atEnd ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
+            _history.Record(path, position, Vm.Duration, _queueResume.ReachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
         }
     }
 
@@ -1490,7 +1491,7 @@ public sealed partial class PlayerView : UserControl
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
         _currentPath = null;
         _history.Closed();
-        _reachedEnd = false;
+        _queueResume.ReachedEnd = false;
         _resume.Clear();
         _filmTracks.Opened();
         _openedLook = null;
@@ -1753,10 +1754,13 @@ public sealed partial class PlayerView : UserControl
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
+        PreparePrivateSwitch(PrivateModeToggle.IsChecked);
         _history.Private = _filmTracks.Private = PrivateModeToggle.IsChecked;
+        if (!_history.Private)
+            _history.ResumePublicLocal(Vm.CurrentSubtitleId, Vm.CurrentAudioId, Vm.Position);
         MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
-        _queueReturn.PrivateChanged(_history.Private);
+        var returning = _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
         if (_history.Private) // what only waited is put away as it was, and comes back so
@@ -1770,8 +1774,12 @@ public sealed partial class PlayerView : UserControl
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
         YouTubeSignInPrivateChanged();
+        if (returning is { ContinuesLocal: true })
+            RestorePublicLocalQueue(returning);
         PlaylistsPrivateChanged();
         _library?.SetPrivate(_history.Private);
+        if (returning is { ContinuesLocal: false })
+            ShowSavedQueue(returning, fromPrivate: true);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2835,7 +2843,7 @@ public sealed partial class PlayerView : UserControl
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
             ApplyMediaPresence();
-            _reachedEnd = false;   // fresh file: not finished until it plays through to its own EOF
+            _queueResume.ReachedEnd = false;   // fresh file: not finished until it plays through to its own EOF
             // The second a launch or a YouTube link names comes before the place in History. Nothing named: drop what an
             // open that never loaded has left.
             _resume.Exact = startAt ?? linkStart;
@@ -3414,11 +3422,11 @@ public sealed partial class PlayerView : UserControl
         _jellyfin?.ReachedEnd(); // it asks the same about its own film
         if (atRealEof)
         {
-            _reachedEnd = true;
-            SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
-        }
-        if (atRealEof)
+            _queueResume.NaturalEnd(_currentPath, _lanes.Active);
+            if (!_history.Private)
+                SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
             MoveOn();
+        }
         else
             OnStoppedShort();
     }

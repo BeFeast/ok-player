@@ -943,11 +943,7 @@ fn the_subtitles_beside_a_film_are_in_the_menu_and_the_chosen_one_stays() {
 
         player.open(FILM);
         has_loaded();
-        let (hebrew, russian, english) = (
-            "עברית · Jellyfin",
-            "Русский · Jellyfin",
-            "English · Jellyfin",
-        );
+        let (hebrew, russian, english) = ("עברית", "Русский", "English");
         shows(&[(hebrew, false), (russian, false), (english, false)]);
         assert_eq!(asked(), 4);
         let id = {
