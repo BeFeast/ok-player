@@ -6,12 +6,67 @@ use crate::jellyfin_view::{overview_request, visibility_request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const LENGTH: u64 = 2_097_155;
 const RUNTIME_TICKS: u64 = 72_000_000_000; // two hours
 const WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct FolderGate {
+    state: Mutex<FolderGateState>,
+    signal: Condvar,
+}
+
+#[derive(Default)]
+struct FolderGateState {
+    hold: bool,
+    arrived: usize,
+}
+
+impl FolderGate {
+    fn hold(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.hold = true;
+        state.arrived = 0;
+    }
+
+    fn wait_until_held(&self) {
+        let deadline = Instant::now() + WAIT;
+        let mut state = self.state.lock().unwrap();
+        while state.arrived == 0 {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .expect("the folder list never reached the server");
+            let (next, _) = self.signal.wait_timeout(state, left).unwrap();
+            state = next;
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.hold = false;
+        self.signal.notify_all();
+    }
+
+    fn enter(&self, stop: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        if !state.hold {
+            return;
+        }
+        state.arrived += 1;
+        self.signal.notify_all();
+        while state.hold && !stop.load(Ordering::SeqCst) {
+            let (next, _) = self
+                .signal
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap();
+            state = next;
+        }
+    }
+}
 
 /// A Jellyfin server on the loopback that answers by route and writes down every request.
 struct Server {
@@ -21,6 +76,8 @@ struct Server {
     away: Arc<AtomicBool>,
     /// One `/Ancestors` check fails before the server answers again.
     ancestors_away_once: Arc<AtomicBool>,
+    /// Holds the hidden-folders listing in flight until the test releases it.
+    folder_gate: Arc<FolderGate>,
     /// The account does not see the film any more.
     gone: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -36,28 +93,48 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let away = Arc::new(AtomicBool::new(false));
         let ancestors_away_once = Arc::new(AtomicBool::new(false));
+        let folder_gate = Arc::new(FolderGate::default());
         let gone = Arc::new(AtomicBool::new(false));
         let thread = {
             let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
-            let (away, ancestors_away_once, gone) = (
+            let (away, ancestors_away_once, folder_gate, gone) = (
                 Arc::clone(&away),
                 Arc::clone(&ancestors_away_once),
+                Arc::clone(&folder_gate),
                 Arc::clone(&gone),
             );
             std::thread::spawn(move || {
+                let mut workers = Vec::new();
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
                             let (away, gone) =
                                 (away.load(Ordering::SeqCst), gone.load(Ordering::SeqCst));
-                            answer(&stream, &lines, away, &ancestors_away_once, gone);
+                            let lines = Arc::clone(&lines);
+                            let ancestors_away_once = Arc::clone(&ancestors_away_once);
+                            let folder_gate = Arc::clone(&folder_gate);
+                            let stop = Arc::clone(&stop);
+                            workers.push(std::thread::spawn(move || {
+                                answer(
+                                    &stream,
+                                    &lines,
+                                    away,
+                                    &ancestors_away_once,
+                                    &folder_gate,
+                                    &stop,
+                                    gone,
+                                );
+                            }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(e) => panic!("the test server failed: {e}"),
                     }
+                }
+                for worker in workers {
+                    let _ = worker.join();
                 }
             })
         };
@@ -66,6 +143,7 @@ impl Server {
             lines,
             away,
             ancestors_away_once,
+            folder_gate,
             gone,
             stop,
             thread: Some(thread),
@@ -80,6 +158,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.folder_gate.release();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -91,6 +170,8 @@ fn answer(
     lines: &Mutex<Vec<String>>,
     away: bool,
     ancestors_away_once: &AtomicBool,
+    folder_gate: &FolderGate,
+    stop: &AtomicBool,
     gone: bool,
 ) {
     stream.set_read_timeout(Some(WAIT)).unwrap();
@@ -117,6 +198,10 @@ fn answer(
     lines.lock().unwrap().push(line.clone());
     let path = line.split(' ').nth(1).unwrap_or("");
     let route = path.split('?').next().unwrap_or("");
+    let folder_list = route.ends_with("/Items") && path.contains("includeItemTypes=Folder");
+    if folder_list {
+        folder_gate.enter(stop);
+    }
     let (status, headers, body): (u16, String, Vec<u8>) = if route.ends_with("/Videos/")
         || route.contains("/Videos/")
     {
@@ -144,7 +229,7 @@ fn answer(
         } else if route.ends_with("/Ancestors") {
             json!([{"Id":"0000000000000000000000000000f00d","Name":"Library",
                 "Type":"CollectionFolder"}])
-        } else if gone && route.ends_with("/Items") {
+        } else if folder_list || (gone && route.ends_with("/Items")) {
             json!({"Items":[],"TotalRecordCount":0})
         } else if route.ends_with("/UserItems/Resume") || route.ends_with("/Items") {
             // Nothing on the server knows the place: it is kept on this computer only.
@@ -626,7 +711,9 @@ fn a_film_stays_followed_when_ancestors_fails_once_after_a_new_content_policy() 
     let player = Player::start(&server, folder.path(), false);
     let (stream, _) = player.play(false);
     player.poll(Some(&stream), 1200.0, true, false);
+    server.folder_gate.hold();
     player.new_policy(Some(&stream));
+    server.folder_gate.wait_until_held();
     server.ancestors_away_once.store(true, Ordering::SeqCst);
     player.poll(Some(&stream), 2400.0, true, false);
     assert!(!server.ancestors_away_once.load(Ordering::SeqCst));
@@ -638,6 +725,7 @@ fn a_film_stays_followed_when_ancestors_fails_once_after_a_new_content_policy() 
     assert!(player.viewing.follows(&stream));
     player.poll(Some(&stream), 3600.0, false, false);
     assert!(player.viewing.follows(&stream));
+    server.folder_gate.release();
     player.poll(Some(&stream), 4800.0, true, false);
     player.poll(None, 0.0, false, false);
     assert!(
