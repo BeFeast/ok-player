@@ -18,6 +18,16 @@ struct TVCard: Identifiable, Equatable {
 
     var resume: Bool { position > 0 && (duration.map { $0 > position } ?? true) }
 
+    /// Continue rows omit the synopsis. Keep it when the player dismisses over details.
+    func refreshed(with entry: TVCard?, finished: Bool) -> TVCard {
+        var updated = entry ?? self
+        updated.overview = updated.overview ?? overview
+        updated.subtitle = updated.subtitle ?? subtitle
+        updated.duration = updated.duration ?? duration
+        if finished { updated.position = 0 }
+        return updated
+    }
+
     struct ContinuePage: Decodable {
         struct Entry: Decodable {
             let id, title: String

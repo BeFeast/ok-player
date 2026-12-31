@@ -7,6 +7,7 @@ DEVICE is the id of a Simulator from `xcrun simctl list devices tvOS`. Run
 `tvos/build.sh simulator` once before, for the static library and the Xcode project. Other
 arguments go to xcodebuild, like `-derivedDataPath .build-xcode`. No window opens.
 
+Set OKP_FOCUS_FOLDERS=unavailable to exercise individual ancestor checks after a failed scan.
 The Shows library has 120 shows in pages of 36, each with three seasons, except:
 2 is empty, 3 opens after three seconds, 4 has 72 seasons whose second page takes three
 seconds, and 5 has 72 whose second page fails the first time.
@@ -51,15 +52,22 @@ class Jellyfin(remote.Jellyfin):
         params = {key: values[0] for key, values in parse_qs(uri.query).items()}
         parent = params.get("parentId", "").replace("-", "")
         hover = remote.fake.hover
+        hidden = dict(hover.folder_row(self.hidden, "A folder", hover.STORAGE), Tags=["adult"])
         if hover.asks_for_folders(uri):
             time.sleep(0.6)
-            self.reply_folders(uri, hover.folder_row(hover.STORAGE, "movies", hover.DISKS),
-                               dict(hover.folder_row(self.hidden, "A folder", hover.STORAGE), Tags=["adult"]))
+            if os.getenv("OKP_FOCUS_FOLDERS") == "unavailable":
+                return self.send_error(503)
+            self.reply_folders(uri, hover.folder_row(hover.STORAGE, "movies", hover.DISKS), hidden)
             return
-        if self.child in uri.path and "/Images/" in uri.path:
+        path = uri.path.replace("-", "").lower()
+        if self.child in path and "/ancestors" in path:
+            return self.reply([hidden, {"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder",
+                                        "CollectionType": "movies"}])
+        if self.child in path and "/images/" in path:
             Jellyfin.leaked = True
             return self.send_error(404)
-        child = dict(self.server.fixture[0], Id=self.child, Name="Hidden child", ParentId=self.hidden,
+        child = dict(remote.fake.movie(120), Id=self.child, Name="Hidden child", ParentId=self.hidden,
+                     UserData=dict(remote.fake.movie(120)["UserData"], ItemId=self.child),
                      ImageTags={"Primary": "cover"}, BackdropImageTags=["wide"])
         if uri.path == "/UserItems/Resume":
             return self.rows(child)
@@ -83,6 +91,8 @@ def main():
         sys.exit(__doc__)
     with ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.film, server.fixture = None, (remote.fake.movie(120), {}, b"", b"")
+        server.fixture[0].update(ParentId=remote.fake.hover.STORAGE,
+                                 UserData={"ItemId": remote.MOVIE, "PlaybackPositionTicks": 0, "Played": False})
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
         Thread(target=server.serve_forever, daemon=True).start()
         # xcodebuild hands variables with this prefix to the tests, without it.

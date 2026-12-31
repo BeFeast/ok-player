@@ -186,7 +186,7 @@ struct TVHome: View {
         guard let id = await artwork.choose(card.id), !Task.isCancelled,
               let row = await connection.requestData(["action": "row", "id": id], as: FilmRows.self)?.items.first,
               !Task.isCancelled, var shown = details, shown.id == card.id else { return }
-        shown.overview = row.overview
+        shown.overview = row.overview ?? shown.overview
         shown.duration = row.duration ?? shown.duration
         if !continuing.contains(where: { $0.id == card.id }) { shown.position = row.position ?? shown.position }
         details = shown
@@ -252,6 +252,7 @@ struct TVHome: View {
         loading = true
         problem = nil
         let first = continuing.isEmpty && recent.isEmpty
+        let previous = Set(continuing.map(\.id))
         let data = await connection.ask(library: ["browse": ["node": "jellyfin.continue"]])
         guard !Task.isCancelled else { return }
         if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
@@ -267,7 +268,10 @@ struct TVHome: View {
         if problem != nil { await session.checkSignIn() }
         guard !Task.isCancelled else { return }
         let all = continuing + recent
-        if let card = details, let fresh = all.first(where: { $0.id == card.id }) { details = fresh }
+        if let card = details {
+            let leftShelf = previous.contains(card.id) && !continuing.contains { $0.id == card.id }
+            details = card.refreshed(with: all.first { $0.id == card.id }, finished: leftShelf)
+        }
         selected = all.first { $0.id == selected?.id } ?? all.first
         if let selected, !libraries {
             let key = (continuing.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id

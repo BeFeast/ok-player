@@ -27,6 +27,18 @@ final class ShelfTests: XCTestCase {
         XCTAssertFalse(card.hasImage)
     }
 
+    func testReturningToDetailsKeepsTheSynopsisAndClearsFinishedPlayback() {
+        let shown = TVCard(id: "a", title: "Arrival", overview: "At sea.", duration: 1200, position: 60)
+        let row = TVCard(id: "a", title: "Arrival", position: 120)
+        let paused = shown.refreshed(with: row, finished: false)
+        XCTAssertEqual(paused.overview, "At sea.")
+        XCTAssertEqual(paused.duration, 1200)
+        XCTAssertEqual(paused.position, 120)
+        XCTAssertFalse(paused.refreshed(with: nil, finished: true).resume)
+        XCTAssertFalse(paused.refreshed(with: row, finished: true).resume)
+        XCTAssertTrue(paused.refreshed(with: nil, finished: false).resume)
+    }
+
     func testPlaybackDecoderDoesNotDependOnHomeFormat() throws {
         let answer = try JSONDecoder().decode(TVReply.self, from: Data(#"{"home":7,"images":false,"user":"Ada"}"#.utf8))
         XCTAssertEqual(answer.user, "Ada")
