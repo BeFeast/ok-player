@@ -43,11 +43,13 @@ final class JellyfinStoredSubtitlesTests: XCTestCase {
                       changed: { [unowned self] in changes += 1 }, chosen: { [unowned self] in chosen.append($0) })
     }
 
-    /// The answers of the store come in tasks of their own. When nothing comes, this waits for all of its time.
+    /// The answers of the store come in tasks of their own. It is over when nothing has come for 200 ms.
     private func settle() async {
-        var before = -1
-        for _ in 0..<50 where before != asked.count + changes + chosen.count + closed.count {
-            before = asked.count + changes + chosen.count + closed.count
+        var (before, quiet) = (-1, 0)
+        for _ in 0..<100 where quiet < 10 {
+            let now = asked.count + changes + chosen.count + closed.count
+            quiet = now == before ? quiet + 1 : 0
+            before = now
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
