@@ -168,6 +168,11 @@ struct State {
     /// The engine's id for the current load, when it reports one. Events of an
     /// older load are about media the shell has already replaced.
     load: Option<i64>,
+    /// The highest id of a load that was given or reported, and what it was when this source was
+    /// opened. An open that first has to find its stream or check its copy has no load for a while, and
+    /// what comes with one of those ids then is still about the source before.
+    seen_load: Option<i64>,
+    replaced_load: Option<i64>,
     /// Tracks the current open asked for, selected once its file has loaded.
     /// `None` means explicitly turning that track kind off (companion `--sub no` / `--audio off`).
     pending_tracks: Vec<(TrackKind, Option<i64>)>,
@@ -960,6 +965,8 @@ impl Session {
                 audio_metadata: None,
                 audio,
                 load: None,
+                seen_load: None,
+                replaced_load: None,
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
                 playlist,
@@ -9615,6 +9622,9 @@ impl State {
         if !matches!(outcome, CommandOutcome::Accepted { .. }) {
             return;
         }
+        if matches!(command, Command::Open { .. } | Command::Close {}) {
+            self.replaced_load = self.seen_load.max(self.load);
+        }
         match command {
             Command::Open {
                 source,
@@ -9649,6 +9659,11 @@ impl State {
             (Some(entry), Some(load)) => entry >= load,
             _ => true,
         }
+    }
+
+    /// Whether `entry` was there before this source was opened.
+    fn is_replaced_load(&self, entry: Option<i64>) -> bool {
+        entry.is_some() && entry <= self.replaced_load
     }
 
     /// Select the tracks the open asked for, now that the file has loaded. A
@@ -10165,6 +10180,7 @@ impl State {
             event,
             playlist_entry_id: entry,
         } = event;
+        self.seen_load = self.seen_load.max(entry);
         match event {
             MpvEvent::FileLoaded { video_dimensions } => {
                 okp_core::open_trace::mark("mpv file-loaded");
@@ -10289,7 +10305,10 @@ impl State {
                     }
                     return false;
                 }
-                if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
+                if self.url_resolver.is_resolving()
+                    || !self.is_current_load(entry)
+                    || self.is_replaced_load(entry)
+                {
                     return false;
                 }
                 if let Some(guest) = &mut self.guest_start {
@@ -10582,7 +10601,7 @@ impl State {
             }
             MpvEvent::PlaybackRestart { .. } => {
                 okp_core::open_trace::mark("mpv playback-restart");
-                if self.is_current_load(entry) {
+                if self.is_current_load(entry) && !self.is_replaced_load(entry) {
                     self.presented_generation = Some(self.source_generation);
                     self.last_picture = self.machine.machine().snapshot().source.clone();
                 }
@@ -14710,6 +14729,35 @@ exit 1"#,
                 |_| {},
                 vec![MpvEvent::ScreenshotRawReply { request_id, frame }],
             );
+        }
+
+        /// #1922: the next film has to find its stream or to check its copy first and has no load yet.
+        /// What the engine still says of the film before is no picture of the next one, and does not load it.
+        #[test]
+        fn late_events_of_the_film_before_do_not_count_for_an_open_that_has_no_load_yet() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(tmp.path(), "sleep 5");
+            let (session, engine) = session_with_cache(&tmp.path().join("cache"));
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let _ = session.dispatch(&open("/media/red.mkv"));
+            engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(1))]);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let _ = session.dispatch(&open_url_cmd("https://vimeo.com/123457"));
+            assert_eq!(lock(&session.shared.state).load, None);
+            let restart = MpvEvent::PlaybackRestart { path: None };
+            engine.publish_for_loads(|_| {}, vec![(restart, Some(1))]);
+            publish_and_settle(&engine, |_| {});
+            {
+                let mut state = lock(&session.shared.state);
+                assert_ne!(state.presented_generation, Some(state.source_generation));
+                assert!(state.last_picture.is_none());
+                // As while a copy on the disk is checked: nothing is resolved, and there is no load.
+                state.url_resolver.cancel();
+            }
+            engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(1))]);
+            publish_and_settle(&engine, |_| {});
+            assert_eq!(session.snapshot().status, Status::Opening);
         }
 
         #[test]

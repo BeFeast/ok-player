@@ -10,6 +10,8 @@ final class VideoColorSpaceTests: XCTestCase {
         _ = NSApplication.shared
         let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
         defer { video.shutdown() }
+        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        video.videoLayer.attach { _, _ in true }
         video.hasVideo = true
         video.hasVideo = false
         video.videoLayer.isHidden = false
@@ -29,6 +31,7 @@ final class VideoColorSpaceTests: XCTestCase {
         video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
         video.hasVideo = true
         drain(video)
+        XCTAssertTrue(video.videoLayer.isHidden)
         let before = video.videoLayer.surface.contextUse.drawnInto.count
         XCTAssertEqual(before, 0, "without a session there is nothing to draw")
         video.hasVideo = false
@@ -42,6 +45,8 @@ final class VideoColorSpaceTests: XCTestCase {
         _ = NSApplication.shared
         let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
         defer { video.shutdown() }
+        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        video.videoLayer.attach { _, _ in true }
         video.hasVideo = true
         video.hasVideo = false
         drain(video)
@@ -52,6 +57,24 @@ final class VideoColorSpaceTests: XCTestCase {
         video.redraw()
         video.hasVideo = true
         XCTAssertFalse(video.videoLayer.isHidden, "a redraw, a seek or full screen hides nothing")
+    }
+
+    /// A draw that fails puts nothing into the layer. The next one that does not shows it.
+    func testTheLayerIsShownByTheFirstDrawThatSucceeds() throws {
+        _ = NSApplication.shared
+        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        defer { video.shutdown() }
+        video.frame = NSRect(x: 0, y: 0, width: 64, height: 36)
+        let draws = NSLock()
+        var works = false
+        video.videoLayer.attach { _, _ in draws.withLock { works } }
+        video.hasVideo = true
+        drain(video)
+        XCTAssertTrue(video.videoLayer.isHidden)
+        draws.withLock { works = true }
+        video.videoLayer.scheduleDraw() // as a tick of the display link does
+        drain(video)
+        XCTAssertFalse(video.videoLayer.isHidden)
     }
 
     /// Wait for what the render queue has to do and for what it hands to the main queue.

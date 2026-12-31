@@ -121,11 +121,17 @@ final class VideoLayer: CAOpenGLLayer {
 
     // Render-queue state.
     private var session: OpaquePointer?
+    /// Draws the frame that is due, or the current one again, at this size in pixels.
+    private var render: ((GLint, GLint) -> Bool)?
     /// No frame stays in the layer: libmpv draws as ever, and what it drew is wiped at once. So a hidden
     /// layer never holds the last frame of a film that was closed.
     private var concealed = true
     /// This draw only wipes, and takes no frame from libmpv.
     private var wiping = false
+    /// Waits for the first frame that stays in the layer, whichever draw brings it.
+    private var revealed: (() -> Void)?
+    /// How often a `reveal` asks for another draw by itself, when nothing was drawn.
+    private var revealTries = 0
     private var drawing = false
     private var drewFrame = false
     private var renderFailed = false
@@ -160,7 +166,7 @@ final class VideoLayer: CAOpenGLLayer {
 
     required init?(coder: NSCoder) { fatalError("Use init(surface:)") }
 
-    /// Frames drawn and presented, counted here, and the swaps the session says
+    /// Frames drawn and presented, also those that a hidden layer does not keep, counted here, and the swaps the session says
     /// reached libmpv, as `okp_session_render_report_swap` returned last; read
     /// from any thread. Each presented frame reports one swap, so the two match.
     var counts: (renders: Int, swaps: Int) {
@@ -187,6 +193,7 @@ final class VideoLayer: CAOpenGLLayer {
             }
             if created {
                 self.session = session
+                render = { okp_session_render(session, $0, $1) }
             } else {
                 reportError("Could not create the video renderer: \(String(cString: error))", transient: false)
             }
@@ -200,7 +207,13 @@ final class VideoLayer: CAOpenGLLayer {
             guard let session else { return }
             surface.withCurrentContext { okp_session_render_destroy(session) }
             self.session = nil
+            render = nil
         }
+    }
+
+    /// Draw with `render` in the place of a session, for a check without one.
+    func attach(render: @escaping (GLint, GLint) -> Bool) {
+        renderQueue.sync { self.render = render }
     }
 
     /// From libmpv's update callback, on one of its threads.
@@ -232,6 +245,7 @@ final class VideoLayer: CAOpenGLLayer {
     func conceal() {
         renderQueue.async { [self] in
             concealed = true
+            revealed = nil
             (drawing, wiping) = (true, true)
             display()
             CATransaction.flush()
@@ -239,13 +253,14 @@ final class VideoLayer: CAOpenGLLayer {
         }
     }
 
-    /// Draw the frame that libmpv shows now. `drawn` runs on the main queue after that, also when there
-    /// was nothing to draw: the layer is empty then.
+    /// Draw the frame that libmpv shows now. `drawn` runs on the main queue once a frame is in the
+    /// layer: after this draw, or after a later one when the layer has no size yet or a draw fails.
     func reveal(_ drawn: @escaping () -> Void) {
         renderQueue.async { [self] in
             concealed = false
+            revealed = drawn
+            revealTries = 3
             present()
-            DispatchQueue.main.async(execute: drawn)
         }
     }
 
@@ -255,7 +270,7 @@ final class VideoLayer: CAOpenGLLayer {
     }
 
     private func present() {
-        guard let session else { return }
+        guard render != nil else { return }
         drawing = true
         drewFrame = false
         renderFailed = false
@@ -263,11 +278,22 @@ final class VideoLayer: CAOpenGLLayer {
         CATransaction.flush()
         drawing = false
         if renderFailed { reportError("Video rendering failed", transient: true) }
-        guard drewFrame else { return }
-        let reported = surface.withCurrentContext { okp_session_render_report_swap(session) }
+        guard drewFrame else {
+            if revealed != nil, revealTries > 0 {
+                revealTries -= 1
+                if pacer.with({ $0.redrawRequested() }) { startLink?() }
+            }
+            return
+        }
+        if let revealed {
+            self.revealed = nil
+            DispatchQueue.main.async(execute: revealed)
+        }
+        // libmpv times the next frame by this, so it hears of a frame that was wiped as well.
+        let reported = session.map { session in surface.withCurrentContext { okp_session_render_report_swap(session) } }
         countersLock.lock()
         renders += 1
-        swaps = Int(reported)
+        if let reported { swaps = Int(reported) }
         countersLock.unlock()
     }
 
@@ -307,8 +333,8 @@ final class VideoLayer: CAOpenGLLayer {
         // Core Animation sets the viewport to the layer's size in pixels.
         var viewport = [GLint](repeating: 0, count: 4)
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
-        if !wiping, let session, viewport[2] > 0, viewport[3] > 0 {
-            if okp_session_render(session, viewport[2], viewport[3]) {
+        if !wiping, let render, viewport[2] > 0, viewport[3] > 0 {
+            if render(viewport[2], viewport[3]) {
                 drewFrame = true
             } else {
                 renderFailed = true
@@ -538,6 +564,7 @@ final class VideoView: NSView {
         linkAttached = true
         linkThread.attach(displayLink(target: FrameLinkTarget(layer: videoLayer),
                                       selector: #selector(FrameLinkTarget.fire(_:))))
+        redraw() // what could not be drawn before
     }
 
     override func viewDidChangeBackingProperties() {
