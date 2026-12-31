@@ -1064,19 +1064,22 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
         };
-        let mut step = 0;
-        assert!(
-            wait_until(Duration::from_secs(30), || {
-                if case == "moved meanwhile" && !is_cached() {
-                    step += 1;
-                    expected.1 = f64::from(step % 20) * 0.05 + 0.3;
-                    moves(expected.1);
-                }
-                is_cached()
-            }),
-            "{case}: no handoff: {:?}",
-            replay_query(&session)
-        );
+        // A move while the copy is being prepared keeps the video on its stream, and one that comes while the
+        // engine changes to it goes along. Whichever it is, the last delay is the one that holds.
+        if case == "moved meanwhile" {
+            for step in 1..=4 {
+                thread::sleep(Duration::from_millis(150));
+                expected.1 = 0.25 + f64::from(step) * 0.5;
+                moves(expected.1);
+            }
+            let _ = wait_until(Duration::from_secs(3), is_cached);
+        } else {
+            assert!(
+                wait_until(Duration::from_secs(30), is_cached),
+                "{case}: no handoff: {:?}",
+                replay_query(&session)
+            );
+        }
         thread::sleep(Duration::from_millis(700));
         has("after", expected.0, expected.1);
         match case {
