@@ -288,6 +288,13 @@ impl World {
             .strip_suffix("/Ancestors")
             .and_then(|path| path.rsplit_once('/'))
         {
+            if let Some(delay) = films()
+                .iter()
+                .find(|r| r["Id"] == item)
+                .and_then(|r| r["DelayMs"].as_u64())
+            {
+                thread::sleep(Duration::from_millis(delay));
+            }
             // The library is told in the place of its directory.
             let folders = self.folders.lock().unwrap();
             let mut all = films();
@@ -1780,4 +1787,100 @@ fn retry_inserts_a_track_in_disc_order_even_when_the_server_does_not_sort() {
     let retry = request(&mut client, list);
     assert_eq!(ids(&retry["entries"]), [0x701], "{retry}");
     assert_eq!(retry["entries"][0]["folderIndex"], 1);
+}
+
+fn unavailable_library(fake: &Fake, count: u128, same_parent: bool) {
+    fake.lists(List::Unavailable);
+    fake.world.folders.lock().unwrap().clear();
+    *fake.world.films.lock().unwrap() = (0..count)
+        .map(|n| {
+            let mut row = film(0x700 + n, if same_parent { FILMS_DISK } else { 0x900 + n });
+            row["AtRoot"] = true.into();
+            row
+        })
+        .collect();
+}
+
+fn first_page() -> Value {
+    json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0})
+}
+
+#[test]
+fn unavailable_library_tries_another_sibling_after_a_refusal() {
+    for code in [500, 404] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        unavailable_library(&fake, 36, true);
+        fake.world.films.lock().unwrap()[0]["AncestorFailure"] = code.into();
+        let mut client = fake.client(&dir);
+        settled(&mut client);
+        let page = request(&mut client, first_page());
+        assert_eq!(ids(&page["entries"]), (0x701..0x724).collect::<Vec<_>>());
+        assert!(page["missing"].is_string());
+        assert!(!has_cover(&mut client, 0x700));
+        assert_eq!(fake.asked("/Ancestors"), 2);
+        fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
+        assert_eq!(
+            ids(&request(&mut client, first_page())["entries"]).len(),
+            36
+        );
+    }
+}
+
+#[test]
+fn unavailable_library_restricted_missing_ancestry_can_recover() {
+    for code in [404, 200] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        unavailable_library(&fake, 2, true);
+        fake.world.films.lock().unwrap()[0]["AncestorFailure"] = code.into();
+        let mut client = fake.client(&dir);
+        let answer = request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],"allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
+        );
+        assert!(answer["error"].is_null(), "{answer}");
+        settled(&mut client);
+        let page = request(&mut client, first_page());
+        assert!(page["missing"].is_string(), "{page}");
+        assert_eq!(ids(&page["entries"]), [0x701]);
+        fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
+        fake.lists(List::Answers);
+        time_passes(&client);
+        assert_eq!(settled(&mut client)["hiddenSet"], 1);
+        assert_eq!(
+            ids(&request(&mut client, first_page())["entries"]),
+            [0x700, 0x701]
+        );
+    }
+}
+
+#[test]
+fn unavailable_library_has_one_deadline_for_all_ancestor_requests() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    unavailable_library(&fake, 36, false);
+    for row in fake.world.films.lock().unwrap().iter_mut() {
+        row["DelayMs"] = 900.into();
+    }
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let start = Instant::now();
+    let page = request(&mut client, first_page());
+    assert!(
+        start.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        page["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("folders")),
+        "{page}"
+    );
+    for row in fake.world.films.lock().unwrap().iter_mut() {
+        row["DelayMs"] = Value::Null;
+    }
+    assert_eq!(
+        ids(&request(&mut client, first_page())["entries"]).len(),
+        36
+    );
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x700))), 1);
 }
