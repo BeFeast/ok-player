@@ -801,6 +801,13 @@ pub struct Preferences {
     pub secondary_subtitle_track_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_delay: Option<f64>,
+    /// The name of the subtitle that `subtitle_delay` is of. It goes along with that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_delay_of: Option<String>,
+    /// The delay of each subtitle by its name: see [`crate::subtitle_delays`]. None in an entry of a
+    /// player that knows only the one `subtitle_delay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_delays: Option<std::collections::BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_scale: Option<f64>,
     /// Per-file audio delay in seconds, remembered like [`Self::subtitle_delay`]
@@ -833,6 +840,7 @@ impl Preferences {
             && self.secondary_subtitle_enabled.is_none()
             && self.secondary_subtitle_track_id.is_none()
             && self.subtitle_delay.is_none()
+            && self.subtitle_delays.is_none()
             && self.subtitle_scale.is_none()
             && self.audio_delay.is_none()
             && self.speed.is_none()
@@ -859,6 +867,10 @@ impl Preferences {
         }
         if updated.subtitle_delay.is_some() {
             self.subtitle_delay = updated.subtitle_delay;
+            self.subtitle_delay_of = updated.subtitle_delay_of;
+        }
+        if updated.subtitle_delays.is_some() {
+            self.subtitle_delays = updated.subtitle_delays;
         }
         if updated.subtitle_scale.is_some() {
             self.subtitle_scale = updated.subtitle_scale;
@@ -1321,6 +1333,8 @@ mod tests {
                 secondary_subtitle_enabled: Some(true),
                 secondary_subtitle_track_id: Some(4),
                 subtitle_delay: Some(0.25),
+                subtitle_delay_of: Some("e:0:eng:0".to_owned()),
+                subtitle_delays: Some([("e:0:eng:0".to_owned(), 0.25)].into()),
                 subtitle_scale: Some(1.2),
                 audio_delay: Some(-0.12),
                 speed: Some(1.5),
@@ -1358,7 +1372,8 @@ mod tests {
                     "audio_enabled": true, "audio_track_id": 2,
                     "subtitle_enabled": true, "subtitle_track_id": 3,
                     "secondary_subtitle_enabled": true, "secondary_subtitle_track_id": 4,
-                    "subtitle_delay": 0.25, "subtitle_scale": 1.2, "audio_delay": -0.12,
+                    "subtitle_delay": 0.25, "subtitle_delay_of": "e:0:eng:0",
+                    "subtitle_delays": {"e:0:eng:0": 0.25}, "subtitle_scale": 1.2, "audio_delay": -0.12,
                     "speed": 1.5, "volume": 80.0,
                     "video_geometry": {
                         "aspect": "auto", "zoom": 1.5, "pan_x": 0.0, "pan_y": 0.0,

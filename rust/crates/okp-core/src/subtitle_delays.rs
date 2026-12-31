@@ -10,6 +10,7 @@
 //! a player has written it since.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 
 /// So many of one film are kept.
 pub(crate) const LIMIT: usize = 32;
@@ -35,7 +36,22 @@ pub enum Subtitle {
     Kept(String),
 }
 
+/// An added file that is larger is known by its address.
+const LARGEST_ADDED: u64 = 5 << 20;
+
 impl Subtitle {
+    /// A file that was added is known by its text, wherever it is.
+    #[must_use]
+    pub fn added(file: &str) -> Self {
+        let mut text = Vec::new();
+        let read = std::fs::File::open(file)
+            .and_then(|it| it.take(LARGEST_ADDED + 1).read_to_end(&mut text));
+        if read.is_err() || text.len() as u64 > LARGEST_ADDED {
+            text = file.as_bytes().to_vec();
+        }
+        Self::Kept(crate::sha256sums::sha256_hex(&text))
+    }
+
     #[must_use]
     pub fn is_added(&self) -> bool {
         matches!(self, Self::Kept(_))

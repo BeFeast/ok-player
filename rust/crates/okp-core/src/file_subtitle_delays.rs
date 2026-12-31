@@ -1,0 +1,456 @@
+//! The delays of the subtitles of a file, a disc or a link, which History keeps (#1880).
+//!
+//! The film of a server has rules of its own for its subtitles, in
+//! [`crate::jellyfin::SubtitleMemory`]. Here a shell tells with each look what is on, and gives the
+//! engine what it gets back.
+
+use crate::history::Preferences;
+use crate::jellyfin::OpenTrack;
+use crate::subtitle_delays::{Stored, Subtitle, SubtitleDelays, WasOn};
+use std::path::Path;
+
+/// Two delays that are closer are one.
+const SAME: f64 = 0.0005;
+
+/// What the engine has.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown<'a> {
+    /// The file that plays, when it is one of this computer.
+    pub film: Option<&'a Path>,
+    pub tracks: &'a [OpenTrack],
+    pub first: Option<i64>,
+    pub second: Option<i64>,
+    /// The delay that the engine was asked for last.
+    pub delay: f64,
+    /// Nothing is told to History.
+    pub private: bool,
+}
+
+impl Shown<'_> {
+    /// The first subtitle decides, and without it the second.
+    fn leading(&self) -> Option<i64> {
+        self.first.or(self.second)
+    }
+
+    fn subtitle(&self, id: i64) -> Option<Subtitle> {
+        let track = self.tracks.iter().find(|it| it.id == id)?;
+        let known = self.of_film(track);
+        known.or_else(|| Some(Subtitle::added(track.file.as_deref()?)))
+    }
+
+    /// None for an added file.
+    fn of_film(&self, track: &OpenTrack) -> Option<Subtitle> {
+        let Some(file) = track.file.as_deref() else {
+            let mut inside = self.tracks.iter().filter(|it| it.file.is_none());
+            return Some(Subtitle::Inside {
+                at: inside.position(|it| it.id == track.id)?,
+                language: track.language.clone(),
+                rank: track.rank,
+            });
+        };
+        let (film, file) = (self.film?, Path::new(file));
+        let is_beside = film.parent() == file.parent();
+        let (film, file) = (film.file_stem()?.to_str()?, file.file_name()?.to_str()?);
+        let rest = file.strip_prefix(film)?;
+        (is_beside && rest.starts_with('.')).then(|| Subtitle::Beside(rest[1..].to_owned()))
+    }
+
+    fn subtitles(&self) -> Vec<Subtitle> {
+        let tracks = self.tracks.iter();
+        tracks.filter_map(|it| self.of_film(it)).collect()
+    }
+}
+
+/// For one opening of a file. When it loads again it goes on with this.
+#[derive(Clone, Debug, Default)]
+pub struct FileSubtitleDelays {
+    /// With those of a private session.
+    now: SubtitleDelays,
+    /// Without them.
+    kept: SubtitleDelays,
+    /// What was on at the last look, and None before the first one.
+    on: Option<(Option<i64>, Option<Subtitle>)>,
+    /// What the engine was last asked for.
+    given: f64,
+}
+
+/// What a shell does after a look.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answer {
+    /// The engine is to get this delay.
+    pub delay: Option<f64>,
+    /// History is to keep this.
+    pub keep: Option<Preferences>,
+}
+
+impl FileSubtitleDelays {
+    /// The file has loaded, and `choices` is what History has for it.
+    #[must_use]
+    pub fn loaded(choices: &Preferences, shown: &Shown) -> Self {
+        let was_on = match (choices.subtitle_enabled, choices.subtitle_track_id) {
+            (Some(true), Some(id)) => shown.subtitle(id).map_or(WasOn::Gone, WasOn::Track),
+            _ => WasOn::Unknown,
+        };
+        let stored = Stored {
+            delays: choices.subtitle_delays.clone(),
+            delay: choices.subtitle_delay.unwrap_or_default(),
+            delay_of: choices.subtitle_delay_of.clone(),
+        };
+        let kept = SubtitleDelays::from_stored(stored, &was_on, &shown.subtitles());
+        Self {
+            now: kept.clone(),
+            kept,
+            ..Self::default()
+        }
+    }
+
+    /// The engine has the file anew, with a delay of its own.
+    pub fn loads_again(&mut self) {
+        (self.on, self.given) = (None, 0.0);
+    }
+
+    /// Another subtitle is on, or none: the engine gets the delay of that one. `chosen`: the viewer
+    /// did it, and not the file.
+    pub fn look(&mut self, shown: &Shown, chosen: bool) -> Answer {
+        let on = shown.leading();
+        let before = self.on.as_ref().map(|(id, _)| *id);
+        if before == Some(on)
+            || on.is_some_and(|id| shown.tracks.iter().all(|it| it.id != id))
+            // The tracks go when the file ends or loads again, and nobody has turned them off.
+            || shown.tracks.is_empty() && before.flatten().is_some()
+        {
+            return Answer::default();
+        }
+        let track = on.and_then(|id| shown.subtitle(id));
+        let subtitles = shown.subtitles();
+        let mut keep = None;
+        if chosen {
+            // A delay that nobody owns belongs to the one before, or else to this one.
+            let owner = self.on.as_ref().and_then(|(_, track)| track.as_ref());
+            if let Some(owner) = owner.or(track.as_ref()) {
+                self.now.turned_on(owner, &subtitles);
+                if !shown.private {
+                    self.kept.turned_on(owner, &subtitles);
+                }
+            }
+            keep = self.to_keep(track.as_ref(), shown, &subtitles);
+        }
+        self.on = Some((on, track.clone()));
+        let wanted = self.now.wanted(track.as_ref(), &subtitles);
+        let has = |delay: f64| (delay - wanted).abs() < SAME;
+        let is_there = has(self.given) && has(shown.delay);
+        self.given = wanted;
+        Answer {
+            delay: (!is_there).then_some(wanted),
+            keep,
+        }
+    }
+
+    /// The viewer has moved the subtitle that is on, and the engine was asked for `delay`.
+    pub fn moved(&mut self, delay: f64, shown: &Shown) -> Option<Preferences> {
+        let track = match &self.on {
+            Some((id, track)) if *id == shown.leading() => track.clone(),
+            _ => shown.leading().and_then(|id| shown.subtitle(id)),
+        };
+        let subtitles = shown.subtitles();
+        self.given = delay;
+        self.now.moved(track.as_ref(), delay, &subtitles);
+        if !shown.private {
+            self.kept.moved(track.as_ref(), delay, &subtitles);
+        }
+        self.to_keep(track.as_ref(), shown, &subtitles)
+    }
+
+    fn to_keep(
+        &self,
+        on: Option<&Subtitle>,
+        shown: &Shown,
+        subtitles: &[Subtitle],
+    ) -> Option<Preferences> {
+        if shown.private {
+            return None;
+        }
+        let stored = self.kept.to_stored(on, subtitles);
+        // An added file is not there the next time, so older players keep what they have.
+        let is_added = on.is_some_and(Subtitle::is_added);
+        Some(Preferences {
+            subtitle_delay: (!is_added).then_some(stored.delay),
+            subtitle_delay_of: stored.delay_of.filter(|_| !is_added),
+            subtitle_delays: stored.delays,
+            ..Preferences::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Player {
+        tracks: Vec<OpenTrack>,
+        first: Option<i64>,
+        second: Option<i64>,
+        delay: f64,
+        private: bool,
+        delays: FileSubtitleDelays,
+        history: Preferences,
+    }
+
+    fn track(id: i64, language: &str, file: Option<&str>) -> OpenTrack {
+        OpenTrack {
+            id,
+            language: Some(language.to_owned()),
+            rank: 0,
+            file: file.map(str::to_owned),
+        }
+    }
+
+    impl Player {
+        /// Two tracks inside, and one file beside the film.
+        fn open(history: Preferences) -> Self {
+            Self::with(
+                history,
+                vec![
+                    track(1, "eng", None),
+                    track(2, "rus", None),
+                    track(3, "heb", Some("/films/One.he.srt")),
+                ],
+            )
+        }
+
+        fn with(history: Preferences, tracks: Vec<OpenTrack>) -> Self {
+            let mut player = Self {
+                tracks,
+                first: history.subtitle_track_id,
+                second: None,
+                delay: 0.0,
+                private: false,
+                delays: FileSubtitleDelays::default(),
+                history,
+            };
+            player.delays =
+                player.shown(|shown, it| FileSubtitleDelays::loaded(&it.history, shown));
+            player.look(false);
+            player
+        }
+
+        fn shown<T>(&self, then: impl FnOnce(&Shown, &Self) -> T) -> T {
+            let shown = Shown {
+                film: Some(Path::new("/films/One.mkv")),
+                tracks: &self.tracks,
+                first: self.first,
+                second: self.second,
+                delay: self.delay,
+                private: self.private,
+            };
+            then(&shown, self)
+        }
+
+        fn look(&mut self, chosen: bool) {
+            let mut delays = self.delays.clone();
+            let answer = self.shown(|shown, _| delays.look(shown, chosen));
+            self.delays = delays;
+            self.delay = answer.delay.unwrap_or(self.delay);
+            self.history.merge(answer.keep.unwrap_or_default());
+        }
+
+        fn choose(&mut self, id: Option<i64>) {
+            self.first = id;
+            if !self.private {
+                self.history.merge(Preferences {
+                    subtitle_enabled: Some(id.is_some()),
+                    subtitle_track_id: id,
+                    ..Preferences::default()
+                });
+            }
+            self.look(true);
+        }
+
+        fn moves(&mut self, delay: f64) {
+            self.delay = delay;
+            let mut delays = self.delays.clone();
+            let keep = self.shown(|shown, _| delays.moved(delay, shown));
+            self.delays = delays;
+            self.history.merge(keep.unwrap_or_default());
+        }
+
+        fn again(&self) -> Self {
+            let text = serde_json::to_string(&self.history).unwrap();
+            Self::open(serde_json::from_str(&text).unwrap())
+        }
+    }
+
+    fn before(track: Option<i64>, delay: f64) -> Preferences {
+        Preferences {
+            subtitle_enabled: track.map(|_| true),
+            subtitle_track_id: track,
+            subtitle_delay: Some(delay),
+            ..Preferences::default()
+        }
+    }
+
+    #[test]
+    fn each_subtitle_of_a_file_has_its_own_delay_also_after_a_restart() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        player.choose(Some(3));
+        assert_eq!(player.delay, 0.0);
+        player.moves(0.5);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+        let mut player = player.again();
+        assert_eq!(player.delay, -2.0);
+        player.choose(Some(2));
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(3));
+        assert_eq!(player.delay, 0.5);
+        player.moves(0.0);
+        let mut player = player.again();
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+    }
+
+    #[test]
+    fn a_file_that_was_put_beside_the_film_moves_no_delay() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(3));
+        player.moves(0.5);
+        let tracks = vec![
+            track(1, "eng", None),
+            track(2, "rus", None),
+            track(3, "ara", Some("/films/One.ar.srt")),
+            track(4, "heb", Some("/films/One.he.srt")),
+        ];
+        let mut history = player.history.clone();
+        history.subtitle_track_id = Some(1);
+        let mut player = Player::with(history, tracks);
+        player.choose(Some(3));
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(4));
+        assert_eq!(player.delay, 0.5);
+    }
+
+    #[test]
+    fn a_delay_of_before_goes_to_what_was_on_and_to_no_other() {
+        let mut player = Player::open(before(Some(2), -2.0));
+        assert_eq!(player.delay, -2.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, 0.0);
+        let mut player = player.again();
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(2));
+        assert_eq!(player.delay, -2.0);
+        // It is not there any more.
+        let mut player = Player::open(before(Some(9), -2.0));
+        for id in 1..4 {
+            player.choose(Some(id));
+            assert_eq!(player.delay, 0.0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_delay_of_before_that_names_nobody_stays_with_the_one_that_the_file_turned_on() {
+        let mut player = Player::open(before(None, -2.0));
+        assert_eq!(player.delay, -2.0);
+        player.first = Some(1);
+        player.look(false);
+        assert_eq!(player.delay, -2.0);
+        player.choose(Some(2));
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+    }
+
+    #[test]
+    fn an_older_player_that_moved_it_is_believed() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        player.choose(Some(2));
+        player.moves(1.0);
+        player.history.subtitle_delay = Some(3.0);
+        let mut player = player.again();
+        assert_eq!(player.delay, 3.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+    }
+
+    #[test]
+    fn nothing_of_a_private_session_is_kept() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        let history = player.history.clone();
+        player.private = true;
+        player.moves(4.0);
+        player.choose(Some(2));
+        player.moves(5.0);
+        assert_eq!(player.history, history);
+        player.choose(Some(1));
+        assert_eq!(player.delay, 4.0, "it holds while the film is open");
+        player.private = false;
+        player.choose(Some(2));
+        assert_eq!(player.delay, 5.0);
+        let mut player = player.again();
+        assert_eq!(player.delay, 0.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+    }
+
+    #[test]
+    fn the_second_subtitle_decides_only_without_a_first() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        player.second = Some(3);
+        player.look(true);
+        assert_eq!(player.delay, -2.0);
+        player.choose(None);
+        assert_eq!(player.delay, 0.0);
+        player.moves(1.0);
+        player.choose(Some(1));
+        assert_eq!(player.delay, -2.0);
+        player.choose(Some(3));
+        assert_eq!(player.delay, 1.0);
+    }
+
+    #[test]
+    fn an_added_file_is_told_by_its_text_and_leaves_the_delay_of_older_players() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("mine.srt");
+        std::fs::write(&file, "one").unwrap();
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        player.tracks.push(track(4, "eng", file.to_str()));
+        player.first = Some(4);
+        player.look(true);
+        assert_eq!(player.delay, 0.0);
+        player.moves(1.5);
+        assert_eq!(player.history.subtitle_delay, Some(-2.0));
+        let mut player = player.again();
+        assert_eq!(player.delay, -2.0);
+        let copy = folder.path().join("copy.srt");
+        std::fs::write(&copy, "one").unwrap();
+        player.tracks.push(track(4, "eng", copy.to_str()));
+        player.first = Some(4);
+        player.look(true);
+        assert_eq!(player.delay, 1.5);
+    }
+
+    #[test]
+    fn the_end_of_the_file_turns_nothing_off() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        let tracks = std::mem::take(&mut player.tracks);
+        player.first = None;
+        player.look(false);
+        assert_eq!(player.delay, -2.0);
+        (player.tracks, player.first) = (tracks, Some(1));
+        player.look(false);
+        assert_eq!(player.delay, -2.0);
+    }
+}

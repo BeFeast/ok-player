@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
+use okp_core::file_subtitle_delays::{FileSubtitleDelays, Shown};
 use okp_core::hand_picked_tracks::{
     HandPickedTracks, Opens, PickedTracks, SubtitleWish, TrackSlot,
 };
@@ -200,6 +201,7 @@ struct State {
     subtitle_second_carried: Option<(u64, Option<i64>)>,
     defer_server_secondary_subtitle: bool,
     subtitle_again: bool,
+    file_delays: FileDelays,
     /// See `QueryResult::SceneSelection`.
     subtitle_run: u64,
     /// Selected external track, latest search hits and one-step sync undo.
@@ -975,6 +977,7 @@ impl Session {
                 subtitle_second_carried: None,
                 defer_server_secondary_subtitle: false,
                 subtitle_again: false,
+                file_delays: FileDelays::default(),
                 subtitle_run: 0,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
@@ -2739,6 +2742,7 @@ impl Session {
                         .hand_picked
                         .picked(TrackSlot::SecondarySubtitle, *id, private);
                     state.history.record_secondary_subtitle(*id, Instant::now());
+                    state.file_delays.chosen = true;
                 }
                 if let Some(cached) = &mut state.cached_playback_state {
                     let sub_track = (*id).and_then(|sec_id| {
@@ -3631,6 +3635,7 @@ impl State {
             self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);
             self.add_pending_subtitles(engine);
+            self.follow_file_delays(engine, now);
         }
         // After what the viewer had chosen: a track that the film turned on by itself may go again
         // at once, and must not change the layout on its way (#1809).
@@ -4637,6 +4642,9 @@ impl State {
             engine,
             &mut self.queue,
         );
+        if forwarded {
+            self.file_delays_dispatched(command, engine);
+        }
     }
 
     /// Turning off Private does not make a playing or still resolving queue
@@ -9716,16 +9724,7 @@ impl State {
         if !okp_core::jellyfin::is_direct_play(&source.location) {
             return None;
         }
-        let other = self.tracks.observed_secondary();
-        let subtitles = || {
-            snapshot
-                .tracks
-                .iter()
-                .filter(|track| track.kind == TrackKind::Subtitle)
-        };
-        let selected = subtitles()
-            .find(|track| track.selected && Some(track.id) != other)
-            .map(|track| track.id);
+        let (tracks, [selected, other]) = self.open_subtitles();
         let actual = actual.filter(|(opening, _, _)| *opening == self.source_generation);
         let carried_second = self
             .subtitle_second_carried
@@ -9737,23 +9736,7 @@ impl State {
             active: matches!(snapshot.status, Status::Playing | Status::Paused),
             run: self.subtitle_run,
             private_session: self.history.is_private() || self.playlist.is_guest(),
-            tracks: subtitles()
-                .map(|track| okp_core::jellyfin::OpenTrack {
-                    id: track.id,
-                    language: track.lang.clone(),
-                    rank: okp_core::subtitle_kind::SubtitleKind {
-                        forced: track.forced,
-                        hearing_impaired: track.hearing_impaired,
-                    }
-                    .rank(),
-                    file: track.external.then(|| {
-                        self.tracks
-                            .external_filename(track.id)
-                            .unwrap_or_default()
-                            .to_owned()
-                    }),
-                })
-                .collect(),
+            tracks,
             selected: actual.map_or(selected, |(_, [first, _], _)| *first),
             other: actual.map_or(other, |(_, [_, second], _)| *second),
             carried: self.subtitle_carried == Some(self.source_generation),
@@ -9763,6 +9746,143 @@ impl State {
             asked_delay: self.tracks.delay(snapshot.subtitle_delay),
             preferred: self.hand_picked.languages(),
         })
+    }
+
+    /// The subtitles that the engine has, and which of them is the first one and the second.
+    fn open_subtitles(&self) -> (Vec<okp_core::jellyfin::OpenTrack>, [Option<i64>; 2]) {
+        let second = self.tracks.observed_secondary();
+        let tracks = self.machine.machine().snapshot().tracks.iter();
+        let tracks = tracks.filter(|track| track.kind == CoreTrackKind::Subtitle);
+        let mut on = tracks.clone().filter(|track| track.selected);
+        let first = on.find(|track| Some(track.id) != second);
+        let first = first.map(|track| track.id);
+        let tracks = tracks.map(|track| okp_core::jellyfin::OpenTrack {
+            id: track.id,
+            language: track.lang.clone(),
+            rank: okp_core::subtitle_kind::SubtitleKind {
+                forced: track.forced,
+                hearing_impaired: track.hearing_impaired,
+            }
+            .rank(),
+            file: track.external.then(|| {
+                let file = self.tracks.external_filename(track.id);
+                file.unwrap_or_default().to_owned()
+            }),
+        });
+        (tracks.collect(), [first, second])
+    }
+
+    /// Whether the delays of the subtitles that are open are those of a file or a link. The film of
+    /// a server has rules of its own.
+    fn has_file_delays(&self) -> bool {
+        let snapshot = self.machine.machine().snapshot();
+        let source = snapshot.source.as_ref();
+        self.file_delays.opening == Some(self.source_generation)
+            && is_loaded(snapshot.status)
+            && source.is_some_and(|source| !is_server_film(source))
+    }
+
+    /// Ask the rules of the file about what is on now. `then` gets them and what is on.
+    fn with_file_delays<T>(
+        &mut self,
+        then: impl FnOnce(&mut FileSubtitleDelays, &Shown) -> T,
+    ) -> T {
+        let (tracks, [mut first, mut second]) = self.open_subtitles();
+        // The engine tells of what it was asked for a moment later.
+        if let Some((asked, at)) = self.file_delays.asked {
+            if asked == first || at.elapsed() > FileDelays::ANSWERS {
+                self.file_delays.asked = None;
+            } else {
+                first = asked;
+            }
+        }
+        if second == first {
+            second = None;
+        }
+        let snapshot = self.machine.machine().snapshot();
+        let film = match &snapshot.source {
+            Some(PlaylistItem::Local(film)) => Some(film.as_path()),
+            _ => None,
+        };
+        let shown = Shown {
+            film,
+            tracks: &tracks,
+            first,
+            second,
+            delay: self.tracks.delay(snapshot.subtitle_delay),
+            private: self.history.is_private() || self.playlist.is_guest(),
+        };
+        then(&mut self.file_delays.rules, &shown)
+    }
+
+    /// Give the subtitle that is on its own delay (#1880).
+    fn follow_file_delays(&mut self, engine: &dyn Engine, now: Instant) {
+        if self.is_handoff_switching() || self.is_handoff_staging() {
+            return;
+        }
+        let kept = self.history.take_loaded_choices();
+        // The state machine can have the tracks of the file before until the new one has loaded.
+        if self.file_delays.opening != Some(self.source_generation)
+            && is_loaded(self.machine.machine().status())
+        {
+            self.file_delays = FileDelays {
+                opening: Some(self.source_generation),
+                ..FileDelays::default()
+            };
+            let kept = kept.unwrap_or_default();
+            if self.has_file_delays() {
+                self.with_file_delays(|rules, shown| {
+                    *rules = FileSubtitleDelays::loaded(&kept, shown);
+                });
+            }
+        }
+        if !self.has_file_delays() {
+            return;
+        }
+        let chosen = self.file_delays.chosen;
+        let answer = self.with_file_delays(|rules, shown| rules.look(shown, chosen));
+        if answer.keep.is_some() {
+            self.file_delays.chosen = false;
+        }
+        if let Some(keep) = answer.keep {
+            self.history.record_choice(keep, now);
+        }
+        if let Some(seconds) = answer.delay {
+            let command = Command::SetSubtitleDelay { seconds };
+            match engine.forward(&command, 0) {
+                Ok(_) => self.tracks.forwarded(&command),
+                Err(message) => self.queue.push(Event::Error {
+                    kind: ErrorKind::CommandFailed,
+                    message,
+                    request_id: None,
+                }),
+            }
+        }
+    }
+
+    /// The viewer turned another subtitle on, or moved the one that is on.
+    fn file_delays_dispatched(&mut self, command: &Command, engine: &dyn Engine) {
+        if !self.has_file_delays() {
+            return;
+        }
+        match command {
+            Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } => {
+                self.file_delays.asked = Some((*id, Instant::now()));
+                self.file_delays.chosen = true;
+                self.follow_file_delays(engine, Instant::now());
+            }
+            Command::AddSubtitle { .. } => self.file_delays.chosen = true,
+            Command::SetSubtitleDelay { seconds } => {
+                let keep = self.with_file_delays(|rules, shown| rules.moved(*seconds, shown));
+                if let Some(keep) = keep {
+                    self.history.record_choice(keep, Instant::now());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The next entry of the queue has loaded: it gets the tracks the viewer picked by hand in an
@@ -11014,6 +11134,28 @@ fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
     source
         .url()
         .map_or((false, false), okp_core::jellyfin::names_tracks)
+}
+
+/// The delays of the subtitles of the file or the link that is open.
+#[derive(Default)]
+struct FileDelays {
+    /// The opening that `rules` are of.
+    opening: Option<u64>,
+    rules: FileSubtitleDelays,
+    /// The first subtitle that the engine was asked for, until it tells of it.
+    asked: Option<(Option<i64>, Instant)>,
+    /// The viewer has asked for another one, and it is not seen yet.
+    chosen: bool,
+}
+
+impl FileDelays {
+    /// By then the engine has the track, or has refused it.
+    const ANSWERS: Duration = Duration::from_secs(2);
+}
+
+/// The film of a server has rules of its own for its subtitles.
+pub(crate) fn is_server_film(source: &PlaylistItem) -> bool {
+    matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
 }
 
 fn is_loaded(status: PlaybackStatus) -> bool {
