@@ -17,6 +17,7 @@ targets:
       - ../tvos/Session/Enrollment.swift
       - ../tvos/Session/TVCaptions.swift
       - ../tvos/Session/TVChoice.swift
+      - ../tvos/Session/TVPlaces.swift
       - ../tvos/Session/TVPlayback.swift
       - ../tvos/Session/TVSession.swift
       - ../tvos/App/Connection.swift
