@@ -67,8 +67,9 @@ impl Queue {
     fn check_waiting(&mut self, server: &Server) -> Result<(), Failure> {
         let policy = server.visibility()?;
         let mut allowed = HashSet::new();
-        // Keep a verified prefix. An in-flight retry may append to it but cannot
-        // change the first ready row while the player is advancing at EOF.
+        let mut failed = HashSet::new();
+        // Each retry appends newly verified rows, preserving the choice already
+        // made at EOF. A broken title waits without blocking later titles.
         let checked = super::in_turn(std::time::Duration::from_secs(12), || {
             for (index, entry) in self.waiting.iter().enumerate() {
                 if super::turn_is_over() {
@@ -78,24 +79,31 @@ impl Queue {
                     continue;
                 };
                 match server
-                    .item(id)
+                    .check_resource(&format!("/Items/{}", id.simple()), &[])
                     .and_then(|row| super::allowed(server, &policy, id, &row))
                 {
                     Ok(_) => {
                         allowed.insert(entry.order);
                     }
                     Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                    Err(Failure::ResourceFailed) => {
+                        failed.insert(entry.order);
+                    }
                     Err(Failure::Unavailable | Failure::RateLimited) => return Ok(index),
                     Err(_) => {}
                 }
             }
             Ok(self.waiting.len())
         })?;
-        self.ready.extend(
-            self.waiting
-                .drain(..checked)
-                .filter(|entry| allowed.contains(&entry.order)),
-        );
+        let unchecked = self.waiting.split_off(checked);
+        for entry in std::mem::take(&mut self.waiting) {
+            if allowed.contains(&entry.order) {
+                self.ready.push(entry);
+            } else if failed.contains(&entry.order) {
+                self.waiting.push(entry);
+            }
+        }
+        self.waiting.extend(unchecked);
         self.back_off();
         Ok(())
     }

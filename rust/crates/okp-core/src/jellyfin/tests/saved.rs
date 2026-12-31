@@ -1187,6 +1187,15 @@ fn scheduled_queue_retry_does_not_close_the_client_on_403() {
 
 #[test]
 fn retry_appends_the_waiting_suffix_without_changing_the_ready_choice_at_eof() {
+    check_three_queued_titles(false);
+}
+
+#[test]
+fn persistent_500_for_one_queued_title_only_holds_that_title() {
+    check_three_queued_titles(true);
+}
+
+fn check_three_queued_titles(isolated: bool) {
     let dir = tempfile::tempdir().unwrap();
     let ids = [
         ID.to_owned(),
@@ -1202,10 +1211,26 @@ fn retry_appends_the_waiting_suffix_without_changing_the_ready_choice_at_eof() {
         body(&json!({"Items":rows}).to_string()),
         (403, vec![]),
         body(r#"{"Items":[]}"#),
-        body(&rows[0].to_string()),
-        (429, vec![]),
-        body(&rows[1].to_string()),
-        body(&rows[2].to_string()),
+        if isolated {
+            (500, vec![])
+        } else {
+            body(&rows[0].to_string())
+        },
+        if isolated {
+            body(&rows[1].to_string())
+        } else {
+            (429, vec![])
+        },
+        if isolated {
+            body(&rows[2].to_string())
+        } else {
+            body(&rows[1].to_string())
+        },
+        if isolated {
+            (500, vec![])
+        } else {
+            body(&rows[2].to_string())
+        },
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1221,6 +1246,16 @@ fn retry_appends_the_waiting_suffix_without_changing_the_ready_choice_at_eof() {
     settings["libraries"] = true.into();
     request(&mut client, settings.clone());
     let first = request(&mut client, settings);
+    if isolated {
+        for reply in [first, request(&mut client, json!({"action":"retryqueue"}))] {
+            assert_eq!(reply["queueWaiting"], 1, "{reply}");
+            assert_eq!(reply["queued"][0]["id"], ids[1]);
+            assert_eq!(reply["queued"][1]["id"], ids[2]);
+            assert!(client.queue.next(&ids[0]).is_err());
+        }
+        calls.join().unwrap();
+        return;
+    }
     assert_eq!(first["queueWaiting"], 2, "{first}");
     let choice = first["queued"][0]["id"].as_str().unwrap();
     let restored = request(&mut client, json!({"action":"retryqueue"}));

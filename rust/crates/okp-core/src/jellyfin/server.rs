@@ -79,6 +79,7 @@ pub(super) enum Failure {
     /// The server lets the account do nothing now, as outside the hours that are set for it.
     AccountClosed,
     RateLimited,
+    ResourceFailed,
     Redirect,
     NoDirectPlay,
     DiscImage,
@@ -133,6 +134,7 @@ impl Failure {
             Self::AccountClosed => {
                 "Jellyfin does not let this account in now. Its hours may be limited."
             }
+            Self::ResourceFailed => "Jellyfin could not check this item.",
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
@@ -425,6 +427,34 @@ impl Server {
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// Checks of individual resources distinguish a broken item from an outage.
+    /// Keep normal playback and the general catalogue on their usual error mapping.
+    pub(super) fn check_resource(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Value, Failure> {
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied());
+        let response = self.ask(request, self.patience);
+        match response.as_ref().ok().map(|r| r.status().as_u16()) {
+            Some(500) => return Err(Failure::ResourceFailed),
+            Some(404) => return Err(Failure::NotListed),
+            Some(401) if path == "/Items" => {
+                self.account()?;
+                return Err(Failure::Denied);
+            }
+            Some(403) if path != "/Items" => return Err(Failure::AccountClosed),
+            Some(201..=299) => return Err(Failure::InvalidReply),
+            _ => {}
+        }
+        let body = Self::read(path, response)?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// An HTTP 5xx answers this probe, so the other items can still be checked.
