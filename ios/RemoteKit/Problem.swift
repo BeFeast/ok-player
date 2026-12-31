@@ -26,7 +26,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .unreachable(let name): return "Can’t reach \(name)"
         case .notListening(let name): return "\(name) is not taking remotes"
         case .privateSession(let name): return "\(name) is in a Private Session"
-        case .pairAgain(let name): return "Pair with \(name) again"
+        case .pairAgain(let name): return "\(name) no longer knows this phone"
         case .unavailable: return "Not available right now"
         case .updateNeeded: return "Update needed"
         case .wrongPlayer: return "A different player answered"
@@ -50,7 +50,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .privateSession:
             return "Remote control comes back when the Private Session ends."
         case .pairAgain:
-            return "The player no longer knows this phone."
+            return "Pair again to control it from here."
         case .unavailable(let message), .other(let message): return message
         case .updateNeeded(let name):
             return "\(name) and this app have different versions of remote control. Update both."
