@@ -1151,6 +1151,13 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
+        // Jellyfin can flatten several storage directories into a single library.
+        // A listed child can therefore have an ancestor we never navigated through.
+        // Prove this page individually while the initial folder index is unavailable.
+        let folders = visibility.folders();
+        if folders.waiting() {
+            visibility.prove_short(server, rows)?;
+        }
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_members = !visibility.shows_all();
         let mut requested = HashSet::new();
@@ -1159,6 +1166,7 @@ impl Libraries {
             .filter(|row| {
                 check_members
                     && row["Type"] == "BoxSet"
+                    && !folders.hides_row(row)
                     && in_scope(row)
                     && visibility.permits_child(row)
             })
@@ -1213,6 +1221,7 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
+                || folders.hides_row(row)
                 || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
