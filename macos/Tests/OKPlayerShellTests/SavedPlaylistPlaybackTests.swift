@@ -166,6 +166,16 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
 
     @MainActor
     func testPrivateSwitchReturnsToTheSameOccurrencePaused() async throws {
+        try await privateSwitch(throughBrowser: false)
+    }
+
+    @MainActor
+    func testLibraryBrowserLeavesTheReopenedVideoPausedWithAStaleGuestPlaylist() async throws {
+        try await privateSwitch(throughBrowser: true)
+    }
+
+    @MainActor
+    private func privateSwitch(throughBrowser: Bool) async throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: root, withIntermediateDirectories: true)
@@ -188,12 +198,35 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
         await expectPause(client, at: 37)
         let before = try currentQueue(client)
         XCTAssertEqual(before.currentIndex, 2)
+        let app = PlayerApp()
+        app.client = client
+        func applySwitch(_ enabled: Bool) {
+            let event = Event.history(event: .privateSession(enabled: enabled))
+            app.updateViewing(client.store, batch: EventBatch(schemaVersion: 1, events: [event]))
+        }
         XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: true))), .history(result: .done))
-        client.dispatch(.close)
+        if throughBrowser {
+            applySwitch(true)
+        } else {
+            client.dispatch(.close)
+        }
+        guard case .snapshot(let closed)? = client.query(.snapshot) else { return XCTFail("No snapshot") }
+        XCTAssertNil(closed.source)
         XCTAssertTrue(try currentQueue(client).items.isEmpty)
         XCTAssertTrue(client.store.playlist.items.isEmpty)
         XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: false))), .history(result: .done))
-        await expectPause(client, at: 37)
+        if client.store.snapshot.status != .paused || client.store.snapshot.source != a
+            || abs((client.store.snapshot.timePos ?? 0) - 37) >= 0.1 {
+            await expectPause(client, at: 37)
+        }
+        if throughBrowser {
+            // The public snapshot has arrived, but the playlist event is still behind it.
+            client.store.replace(playlist: PlaylistState(guest: true))
+            applySwitch(false)
+        }
+        guard case .snapshot(let live)? = client.query(.snapshot) else { return XCTFail("No snapshot") }
+        XCTAssertEqual(live.status, .paused)
+        XCTAssertEqual(try XCTUnwrap(live.timePos), 37, accuracy: 0.1)
         XCTAssertEqual(client.store.snapshot.source, a)
         XCTAssertEqual(try currentQueue(client), before)
     }

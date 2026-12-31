@@ -119,8 +119,15 @@ extension PlayerApp {
         history.posters.setPrivate(guest)
         navigation.clear()
         jellyfinLibrary.selection = nil
-        // On exit the public video may have reopened paused before this batch was drained.
-        if store.snapshot.source != nil, guest || store.playlist.guest == true { closeMedia() }
+        // Snapshot and playlist changes can drain separately. A guest video holds the
+        // public queue back until Close. Once the core has returned it, never close it.
+        if case .snapshot(let live)? = client?.query(.snapshot), live.source != nil {
+            if guest {
+                closeMedia()
+            } else if case .playlist(let queue)? = client?.query(.playlist), queue.guest == true {
+                closeMedia()
+            }
+        }
         MainActor.assumeIsolated { browse(.home) }
     }
 
