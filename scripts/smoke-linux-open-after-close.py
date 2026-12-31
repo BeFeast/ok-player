@@ -10,6 +10,7 @@ OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush. Ex
 when the old player was gone before the launch, so that nothing is known.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -48,6 +49,14 @@ def disk_took(log, ended):
     began = re.search(r"queue flush reached the disk at ([\d.]+)", log)
     done = re.search(r"queue flush completed at ([\d.]+)", log)
     return began and (float(done[1]) if done else ended) - float(began[1])
+
+
+def saved_files(config):
+    """The files of the queue that the next start would find. Empty when there is none."""
+    try:
+        return json.loads((config / "queue-resume.json").read_text())["paths"]
+    except FileNotFoundError:
+        return []
 
 
 def run(binary, output):
@@ -211,9 +220,16 @@ int main(void) {
             sys.exit(75)
         new, new_log = start("new", [next_file.name], cwd=next_dir)
         print("Opened a relative Unicode filename during the old process's queue flush", flush=True)
-        assert old.wait(timeout=10) == 0, "the original player failed during shutdown"
+        # The player does not wait for a slow flush to end (#1834), but the queue is in its place before it
+        # goes. The new one puts its own there later, so this looks while the old one is still here.
+        saved = []
+        deadline = time.monotonic() + 10
+        while old.poll() is None and time.monotonic() < deadline:
+            saved = saved or saved_files(config)
+            time.sleep(0.005)
+        assert old.wait(timeout=1) == 0, "the original player failed during shutdown"
         said = old_log.read_text()
-        lost = "queue flush completed" not in said
+        lost = (saved or saved_files(config)) != [str(first), str(other)]
         late = "Background file work did not stop" in said
         took = disk_took(said, time.monotonic())
         shown = "an unknown time" if took is None else f"{took:.3f} s"
@@ -221,7 +237,7 @@ int main(void) {
         if (lost or late) and took is not None and took >= SLOW_DISK_SECONDS:
             print(f"The machine was too slow: the disk took {took:.3f} s for the queue", flush=True)
             sys.exit(75)
-        assert not lost, "shutdown lost the queue flush"
+        assert not lost, f"shutdown lost the queue: {saved}"
         assert not late, f"the old player gave up, and the disk took {took} s for the queue"
         wait_for("the new file was lost when the old player quit", lambda:
                  loaded(new_log, next_file.name, 1), timeout=10)
@@ -235,7 +251,7 @@ int main(void) {
         assert initial >= 0
         wait_for("the new file's playback position did not advance", lambda:
                  position() >= initial + 300_000)
-        print("PASS: old queue flush completed; new file is Playing and its position advances",
+        print("PASS: the old queue was saved; new file is Playing and its position advances",
               flush=True)
 
         # Ordinary second-instance delivery must still reuse the live player.
