@@ -112,6 +112,14 @@ final class SavedPlaylistController {
         if needsList && !guest { load() }
     }
 
+    func youTubeAccountReplaced(_ selection: PlaylistVideoSelection) {
+        if pickSheet?.selection === selection { closeSaveSheet() }
+        if case .add(let current)? = actionKind, current === selection {
+            cancelAction()
+            if presented { load() }
+        }
+    }
+
     private func closeSaveSheet() {
         if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
     }
