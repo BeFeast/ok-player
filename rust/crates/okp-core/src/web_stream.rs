@@ -72,6 +72,23 @@ impl Landing {
         self.target.filter(|_| self.waits)
     }
 
+    /// The player has asked for a seek, and libmpv has not begun yet.
+    #[must_use]
+    pub fn is_asked(&self) -> bool {
+        self.asked
+    }
+
+    /// Where a seek by so many seconds starts: `at`, the clock, or where the one before it was to go.
+    /// None when nobody knows that.
+    #[must_use]
+    pub fn heads_from(&self, at: Option<f64>) -> Option<f64> {
+        match self.wanted() {
+            Wanted::Nothing => at,
+            Wanted::Unknown => None,
+            Wanted::Place(target) => Some(target),
+        }
+    }
+
     /// What the player has asked for and nothing has played after, whether libmpv has begun or not.
     fn wanted(&self) -> Wanted {
         match self.target {
@@ -166,8 +183,13 @@ impl LastSeen {
         duration: Option<f64>,
         searched: bool,
     ) {
+        let sized = |size: Option<i64>| size.is_some_and(|it| it > 0);
         // A playlist of parts never has a place, and a file without a size may have been closed.
-        self.nothing_came = read.is_none() && self.read.is_some() && size.is_some_and(|it| it > 0);
+        let none = read.is_none() && sized(size);
+        // One that has searched is open. When it has lost its size, the server did not take a new
+        // connection, and what was read are last pictures that had come long before.
+        let lost = searched && size.is_none() && sized(self.size);
+        self.nothing_came = self.read.is_some() && (none || lost);
         self.read = read.filter(|_| !searched).or(self.read);
         self.size = size.or(self.size);
         self.duration = duration.or(self.duration);
@@ -178,14 +200,33 @@ impl LastSeen {
     #[must_use]
     pub fn searches(&self, at: Option<f64>, duration: Option<f64>) -> bool {
         let left = |at: Option<f64>| duration.zip(at).map(|(length, at)| length - at);
-        // One look after the other finds a film that plays far less further on.
-        let jumped = left(at).is_some_and(|left| left <= 1.0)
-            && left(self.position).is_some_and(|left| left > TAIL_SECONDS);
-        jumped
+        let near = left(at).is_some_and(|left| left <= 1.0);
+        let far = |at| left(at).is_some_and(|left| left > TAIL_SECONDS);
+        near && match self.landing.wanted() {
+            // One look after the other finds a film that plays far less further on.
+            Wanted::Nothing => far(self.position),
+            Wanted::Unknown => false,
+            Wanted::Place(target) => far(Some(target)),
+        }
+    }
+
+    /// Whether `at` is in the last seconds. After a refused seek libmpv can play those from what it has.
+    #[must_use]
+    pub fn is_tail(&self, at: Option<f64>, duration: Option<f64>) -> bool {
+        let left = duration.or(self.duration).zip(at);
+        left.is_some_and(|(length, at)| length - at <= TAIL_SECONDS)
+    }
+
+    /// Whether the last seconds play although the viewer asked for a place far before them, and nothing has
+    /// played there. The end that libmpv came to first can be over before anybody has seen it.
+    #[must_use]
+    pub fn is_led_to_tail(&self, at: Option<f64>, duration: Option<f64>) -> bool {
+        self.is_tail(at, duration)
             && match self.landing.wanted() {
-                Wanted::Nothing => true,
-                Wanted::Unknown => false,
-                Wanted::Place(target) => left(Some(target)).is_some_and(|it| it > TAIL_SECONDS),
+                Wanted::Place(target) => at.is_some_and(|at| {
+                    at - self.landing.from.unwrap_or(target).max(target) > TAIL_SECONDS
+                }),
+                _ => false,
             }
     }
 
@@ -287,6 +328,14 @@ mod tests {
         };
         seen.held(None, SIZE, Some(600.0), false);
         assert_eq!(seen.end(), WebEnd::Whole, "no place ever");
+        // The last pictures came from what had been read before, and the connection is there.
+        let mut seen = refused();
+        seen.held(Some(99 * MIB), SIZE, Some(600.0), true);
+        assert_eq!(seen.end(), WebEnd::Whole, "it searched");
+        // It is gone, and nobody searched: that was read for the viewer.
+        let mut seen = refused();
+        seen.held(Some(99 * MIB), None, Some(600.0), false);
+        assert_eq!(seen.end(), WebEnd::Whole, "it read on");
         // Something has played since.
         let landing = sought(&[240.0, 240.04]);
         let seen = LastSeen {
@@ -341,6 +390,43 @@ mod tests {
         }
     }
 
+    /// The viewer goes back from the end, which is still in memory, and the server refuses that.
+    #[test]
+    fn the_last_pictures_from_memory_are_not_what_a_seek_brought() {
+        let mut seen = LastSeen {
+            position: Some(599.9),
+            read: SIZE,
+            ..refused()
+        };
+        assert!(seen.searches(Some(600.0), Some(600.0)));
+        // They have been read by then, or not yet.
+        for read in [Some(99 * MIB), None] {
+            let mut seen = seen;
+            seen.held(read, None, Some(600.0), true);
+            assert_eq!(seen.end(), WebEnd::Stopped, "{read:?}");
+        }
+        for (at, tail) in [
+            (Some(595.0), true),
+            (Some(594.9), false),
+            (Some(600.1), true),
+            (None, false),
+        ] {
+            assert_eq!(seen.is_tail(at, None), tail, "{at:?}");
+            assert_eq!(seen.is_led_to_tail(at, None), tail, "{at:?}");
+        }
+        // The film plays into them from where the viewer went, with a picture now and then.
+        for (target, from) in [(594.5, None), (594.5, Some(594.6)), (580.0, Some(591.0))] {
+            let mut seen = seen;
+            seen.landing = Landing::default();
+            seen.landing.asks(Some(target));
+            seen.landing.seeks(Some(60.0));
+            from.into_iter().for_each(|at| seen.landing.is_at(at));
+            assert!(!seen.is_led_to_tail(Some(595.5), None), "{target}");
+        }
+        seen.landing = Landing::default();
+        assert!(!seen.is_led_to_tail(Some(598.0), None), "nobody asked");
+    }
+
     #[test]
     fn libmpv_looks_for_a_last_picture_by_itself() {
         // Nobody asked for that seek, so it is none of the viewer's.
@@ -368,6 +454,21 @@ mod tests {
             seen.held(SIZE, SIZE, length, searched);
             assert_eq!(seen.end(), end, "searched {searched}");
         }
+    }
+
+    #[test]
+    fn the_next_seek_starts_where_the_last_one_was_to_go() {
+        let mut landing = Landing::default();
+        assert_eq!(landing.heads_from(Some(60.0)), Some(60.0));
+        landing.asks(Some(240.0));
+        assert!(landing.is_asked());
+        assert_eq!(landing.heads_from(Some(60.0)), Some(240.0));
+        landing.seeks(Some(60.0));
+        assert!(!landing.is_asked());
+        assert_eq!(landing.heads_from(Some(238.5)), Some(240.0));
+        landing.asks(None);
+        assert_eq!(landing.heads_from(Some(60.0)), None);
+        assert_eq!(sought(&[240.0, 240.1]).heads_from(Some(240.1)), Some(240.1));
     }
 
     #[test]

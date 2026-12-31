@@ -809,6 +809,44 @@ fn a_seek_to_a_server_that_is_gone_is_no_end() {
     }
 }
 
+/// The film stands at its honest end, paused, and its last picture keeps it there. The server goes, and
+/// the viewer goes back to what has not come yet. That second end is none.
+#[test]
+fn a_seek_back_from_a_paused_end_is_looked_at_too() {
+    let _lock = engine_lock();
+    let film = Page {
+        body: mp4_with_a_picture(),
+        stalls: Some(2 * 1024 * 1024),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![film, whole(3)], RepeatMode::Off);
+    web.seek(20.0);
+    web.until("it plays", |web| web.at() > 20.4);
+    web.session.dispatch(&Command::SetPaused { paused: true });
+    web.seek(899.9);
+    web.until("it is at its end", |web| web.at() > 899.0);
+    web.seek(905.0);
+    std::thread::sleep(Duration::from_millis(1000));
+    web.until("it stays there", |web| web.row() == 0 && !web.ended());
+    web.host.lock().unwrap().pages[0].refuses = Some("404 Not Found");
+    web.seek(500.0);
+    // libmpv closes the file at once, or has its last pictures left and closes it after them.
+    std::thread::sleep(Duration::from_millis(1000));
+    web.until("nothing follows", |web| web.row() == 0);
+    if web.failures.is_empty() {
+        web.session.dispatch(&Command::SetPaused { paused: false });
+    }
+    web.until("a card", |web| {
+        assert_eq!(web.row(), 0, "the next row plays");
+        !web.failures.is_empty() && web.ended()
+    });
+    assert!(is_break(&web.failures[0]), "{:?}", web.failures);
+    let kept = || web.history(0);
+    assert!(wait_for(|| kept().is_some_and(
+        |(watched, at)| !watched && (20.0..30.0).contains(&at)
+    )));
+}
+
 /// The same with a picture. libmpv looks for a last one at an end, and shows its place meanwhile.
 fn mp4_with_a_picture() -> Vec<u8> {
     let picture = "testsrc2=s=128x72:r=5:d=900";
