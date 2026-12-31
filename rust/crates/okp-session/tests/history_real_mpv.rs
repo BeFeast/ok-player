@@ -202,3 +202,71 @@ fn a_reopened_file_resumes_and_gets_its_tracks_and_delay_back() {
     assert_eq!(preferences.subtitle_delay, Some(0.5));
     root.close().expect("fixture directory is removed");
 }
+
+/// #1880. The delay is asked for right after the subtitle, before the engine has told of it.
+#[test]
+fn each_subtitle_beside_a_film_keeps_its_own_delay() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-delays-real-mpv");
+    let media = write_two_audio_fixture(root.path());
+    for language in ["en", "he"] {
+        let text = "1\n00:00:00,000 --> 00:00:02,000\nLine\n";
+        fs::write(media.with_extension(format!("{language}.srt")), text).unwrap();
+    }
+    let location = media.to_string_lossy().into_owned();
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    let mut store = Store {
+        state: SessionSnapshot::default(),
+        history: Vec::new(),
+    };
+    let choose = |language: &str, store: &Store| {
+        let mut tracks = store.state.tracks.iter();
+        let track = tracks
+            .find(|it| it.kind == TrackKind::Subtitle && it.lang.as_deref() == Some(language));
+        let id = Some(track.expect(language).id);
+        accepted(session.dispatch(&Command::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id,
+        }));
+        id
+    };
+    let is_on = |store: &mut Store, id: Option<i64>, delay: f64| {
+        let is_there = wait_for(|| {
+            store.drain(&session);
+            store.selected(TrackKind::Subtitle) == id && store.state.subtitle_delay == delay
+        });
+        assert!(is_there, "{id:?} {delay}: {:?}", store.state);
+    };
+    let opens = |store: &mut Store| {
+        accepted(session.dispatch(&open(&location)));
+        let is_open = wait_for(|| {
+            store.drain(&session);
+            let tracks = store.state.tracks.iter();
+            let subtitles = tracks.filter(|it| it.kind == TrackKind::Subtitle).count();
+            store.loaded(&location) && subtitles == 2
+        });
+        assert!(is_open, "{:?}", store.state);
+    };
+    opens(&mut store);
+    let english = choose("en", &store);
+    accepted(session.dispatch(&Command::SetSubtitleDelay { seconds: -2.0 }));
+    is_on(&mut store, english, -2.0);
+    let hebrew = choose("he", &store);
+    is_on(&mut store, hebrew, 0.0);
+    accepted(session.dispatch(&Command::SetSubtitleDelay { seconds: 0.5 }));
+    is_on(&mut store, hebrew, 0.5);
+    choose("en", &store);
+    is_on(&mut store, english, -2.0);
+
+    accepted(session.dispatch(&Command::Close {}));
+    assert!(wait_for(|| {
+        store.drain(&session);
+        store.state.status == Status::Idle
+    }));
+    opens(&mut store);
+    is_on(&mut store, english, -2.0);
+    choose("he", &store);
+    is_on(&mut store, hebrew, 0.5);
+    drop(session);
+    root.close().expect("fixture directory is removed");
+}

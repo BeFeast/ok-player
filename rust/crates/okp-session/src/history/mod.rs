@@ -167,6 +167,8 @@ struct Current {
     resumed_at: Option<f64>,
     /// Remembered tracks and subtitle delay, applied once it has loaded.
     file_choices: Option<Preferences>,
+    /// The same once it has loaded, for the delays of its subtitles.
+    loaded_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
     /// The target of the seek that is under way, with the duration.
@@ -709,6 +711,7 @@ impl SessionHistory {
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
+            loaded_choices: None,
             sample: None,
             target: None,
             title: HistoryTitleUpdate::Preserve,
@@ -957,6 +960,10 @@ impl SessionHistory {
         }
     }
 
+    pub(crate) fn take_loaded_choices(&mut self) -> Option<Preferences> {
+        self.current.as_mut()?.loaded_choices.take()
+    }
+
     /// Record a per-file secondary subtitle selection for the currently loaded media.
     pub(crate) fn record_secondary_subtitle(&mut self, id: Option<i64>, now: Instant) {
         let choice = Preferences {
@@ -1015,7 +1022,14 @@ impl SessionHistory {
             title,
         };
         let followed = self.observe(observed, queue, now);
-        if let Some(choices) = followed.apply {
+        if let Some(mut choices) = followed.apply {
+            if let Some(current) = &mut self.current
+                && !crate::session::is_server_film(&current.source)
+            {
+                // Each subtitle gets its own (#1880).
+                current.loaded_choices = Some(choices.clone());
+                choices.subtitle_delay = None;
+            }
             apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
         }
     }

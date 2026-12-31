@@ -24,6 +24,7 @@ pub mod drive;
 pub mod extractor_error;
 pub mod fedora_acceptance;
 pub mod feedback;
+pub mod file_subtitle_delays;
 pub mod focus_trace;
 pub mod fullscreen_toggle;
 pub mod gapless;

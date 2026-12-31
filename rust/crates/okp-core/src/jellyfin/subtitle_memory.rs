@@ -30,7 +30,6 @@ use crate::subtitle_sidecars::Language;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Read;
 
 /// Whose choices these are.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -80,8 +79,6 @@ pub enum Chosen {
 
 /// The rank of a forced track.
 const FORCED: u8 = 2;
-/// An added file that is larger is known by its address.
-const LARGEST_ADDED: u64 = 5 << 20;
 /// Two delays that are closer are one: the engine gives a number back but for its last bits.
 const SAME: f64 = 0.0005;
 
@@ -402,16 +399,7 @@ impl Playing {
     fn subtitle(&self, id: i64) -> Option<Subtitle> {
         let track = self.track(Some(id))?;
         let known = self.subtitle_of_film(track);
-        known.or_else(|| {
-            let file = track.file.as_deref()?;
-            let mut text = Vec::new();
-            let read = std::fs::File::open(file)
-                .and_then(|it| it.take(LARGEST_ADDED + 1).read_to_end(&mut text));
-            if read.is_err() || text.len() as u64 > LARGEST_ADDED {
-                text = file.as_bytes().to_vec();
-            }
-            Some(Subtitle::Kept(crate::sha256sums::sha256_hex(&text)))
-        })
+        known.or_else(|| Some(Subtitle::added(track.file.as_deref()?)))
     }
 
     /// None for an added file.

@@ -801,6 +801,13 @@ pub struct Preferences {
     pub secondary_subtitle_track_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_delay: Option<f64>,
+    /// The name of the subtitle that `subtitle_delay` is of. It goes along with that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_delay_of: Option<String>,
+    /// The delay of each subtitle by its name: see [`crate::subtitle_delays`]. None in an entry of a
+    /// player that knows only the one `subtitle_delay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_delays: Option<std::collections::BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_scale: Option<f64>,
     /// Per-file audio delay in seconds, remembered like [`Self::subtitle_delay`]
@@ -833,6 +840,7 @@ impl Preferences {
             && self.secondary_subtitle_enabled.is_none()
             && self.secondary_subtitle_track_id.is_none()
             && self.subtitle_delay.is_none()
+            && self.subtitle_delays.is_none()
             && self.subtitle_scale.is_none()
             && self.audio_delay.is_none()
             && self.speed.is_none()
@@ -859,6 +867,10 @@ impl Preferences {
         }
         if updated.subtitle_delay.is_some() {
             self.subtitle_delay = updated.subtitle_delay;
+            self.subtitle_delay_of = updated.subtitle_delay_of;
+        }
+        if updated.subtitle_delays.is_some() {
+            self.subtitle_delays = updated.subtitle_delays;
         }
         if updated.subtitle_scale.is_some() {
             self.subtitle_scale = updated.subtitle_scale;
