@@ -77,6 +77,8 @@ public final class PagedList {
     public private(set) var isLoaded = false
     public private(set) var isLoading = false
     public private(set) var problem: RemoteProblem?
+    /// Something is not in the list because the player could not check it.
+    public private(set) var notice: String?
     @ObservationIgnored private var next: String?
     @ObservationIgnored private var run = 0
     @ObservationIgnored private var fetch: Fetch
@@ -111,6 +113,12 @@ public final class PagedList {
         isLoaded = false
         isLoading = false
         problem = nil
+        notice = nil
+    }
+
+    /// Each page counts for itself, so no sentence of one page is right for two.
+    private static func notice(_ told: [String]) -> String? {
+        told.count > 1 ? "Some entries could not be checked. Try again." : told.first
     }
 
     private func load(cursor: String?) async {
@@ -122,6 +130,8 @@ public final class PagedList {
             var page = try await fetch(cursor)
             guard current == run else { return }
             var asked = cursor
+            // Also of the pages that are passed over: what is left out can be all there was on one.
+            var told = [cursor == nil ? nil : notice, page.missing].compactMap { $0 }
             // A page can repeat an item when the library changed in between.
             var known = Set(cursor == nil ? [] : items.map(\.id))
             var fresh = page.items.filter { known.insert($0.id).inserted }
@@ -131,11 +141,13 @@ public final class PagedList {
                 asked = further
                 page = try await fetch(further)
                 guard current == run else { return }
+                if let missing = page.missing { told.append(missing) }
                 fresh = page.items.filter { known.insert($0.id).inserted }
             }
             items = cursor == nil ? fresh : items + fresh
             layout = cursor == nil ? page.layout : layout
             next = page.next == asked ? nil : page.next
+            notice = Self.notice(told)
             isLoaded = true
             isLoading = false
         } catch {

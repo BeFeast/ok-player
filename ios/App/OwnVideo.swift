@@ -38,8 +38,11 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var subtitles: SubtitleButton?
     /// Shown while the first frame is loading so the screen never sits blank.
     @ObservationIgnored private var loadingOverlay: UIView?
-    /// Once the current runner has shown a picture, mid-playback buffering uses AVKit's own indicator.
+    @ObservationIgnored private var loadingIsCompact = false
+    /// Once the current runner has shown a picture, a small spinner stands for a film that waits.
     @ObservationIgnored private var hadPicture = false
+    @ObservationIgnored private var wait = VideoWait()
+    @ObservationIgnored private var waitSpinner: UIActivityIndicatorView?
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -98,6 +101,7 @@ final class OwnVideo: NSObject {
         hadPicture = false
         presence = VideoPresence()
         rest = VideoRest()
+        wait = VideoWait()
         turns = VideoTurns()
         isFloating = false
         tasks = [Task { [weak self] in await self?.play(runner) }, Task { [weak self] in await self?.watch(runner) }]
@@ -117,6 +121,7 @@ final class OwnVideo: NSObject {
         subtitles = nil
         loadingOverlay?.removeFromSuperview()
         loadingOverlay = nil
+        endWaiting()
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
@@ -155,6 +160,7 @@ final class OwnVideo: NSObject {
         guard runner.failure == nil else {
             loadingOverlay?.removeFromSuperview()
             loadingOverlay = nil
+            endWaiting()
             lockScreen.clear()
             // The message is below the player. So the player has to arrive first and then to go.
             guard !isComing, !controller.isBeingPresented else { return }
@@ -187,6 +193,7 @@ final class OwnVideo: NSObject {
         rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
         tellLoading(runner, controller)
+        tellWaiting(runner, controller)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
         offerSubtitles(runner, controller)
@@ -317,8 +324,13 @@ final class OwnVideo: NSObject {
             }
             return
         }
-        guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
+        guard let overlay = controller.contentOverlayView else { return }
         let compact = controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
+        // The player can turn after the note was made, and the upright one has no room for its text then.
+        guard loadingOverlay == nil || loadingIsCompact != compact else { return }
+        let isTurned = loadingOverlay != nil
+        loadingOverlay?.removeFromSuperview()
+        loadingIsCompact = compact
         let pill = UIView()
         pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
         pill.layer.cornerRadius = compact ? 12 : 16
@@ -373,7 +385,39 @@ final class OwnVideo: NSObject {
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         loadingOverlay = pill
-        UIAccessibility.post(notification: .announcement, argument: "Opening \(runner.request.item.title)")
+        if !isTurned { UIAccessibility.post(notification: .announcement, argument: "Opening \(runner.request.item.title)") }
+    }
+
+    /// AVKit hides the status bar with its buttons, and says so on its side too, where there is no bar.
+    private static func showsControls(_ controller: AVPlayerViewController) -> Bool { !controller.prefersStatusBarHidden }
+
+    /// After a jump on a slow server the old picture stands still, and without a sign the app looks frozen.
+    private func tellWaiting(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        let told = wait.isTold(isWaiting: runner.loading, hadPicture: hadPicture, isOutOfSight: isFloating || isInBackground || session.asleep,
+                               controlsShown: Self.showsControls(controller))
+        guard told else { endWaiting(); return }
+        guard waitSpinner == nil, let overlay = controller.contentOverlayView else { return }
+        let spinner = UIActivityIndicatorView(style: .large)
+        spinner.color = .white
+        spinner.layer.shadowOpacity = 0.6
+        spinner.layer.shadowRadius = 4
+        spinner.layer.shadowOffset = .zero
+        spinner.isUserInteractionEnabled = false
+        // VoiceOver would name it at every jump.
+        spinner.isAccessibilityElement = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
+        ])
+        spinner.startAnimating()
+        waitSpinner = spinner
+    }
+
+    private func endWaiting() {
+        waitSpinner?.removeFromSuperview()
+        waitSpinner = nil
     }
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
@@ -394,8 +438,7 @@ final class OwnVideo: NSObject {
         subtitles = button
         button.isHidden = false
         button.show(rows)
-        // AVKit hides the status bar with its buttons, and says so on its side too, where there is no bar.
-        button.follow(controlsShown: !controller.prefersStatusBarHidden)
+        button.follow(controlsShown: Self.showsControls(controller))
     }
 
     private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
@@ -416,7 +459,9 @@ final class OwnVideo: NSObject {
     /// the bottom would cover them there, and so would the lines of the subtitles.
     private func addNote(over overlay: UIView, _ controller: AVPlayerViewController) -> UILabel {
         let label = UILabel()
-        label.font = .preferredFont(forTextStyle: .footnote)
+        // Larger ones would cover the middle of the film on a small phone.
+        label.font = .preferredFont(forTextStyle: .footnote, compatibleWith: UITraitCollection(
+            preferredContentSizeCategory: min(overlay.traitCollection.preferredContentSizeCategory, .accessibilityMedium)))
         label.textColor = .white
         label.textAlignment = .center
         label.numberOfLines = 0

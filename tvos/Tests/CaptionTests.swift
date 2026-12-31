@@ -99,6 +99,9 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(rows.trouble, "Did not load. Choose it again to retry.")
         rows.failed = false
         XCTAssertNil(rows.trouble)
+        rows.silent = true
+        XCTAssertEqual(rows.trouble, "There are no lines in it.")
+        rows.silent = false
         rows.pictures = 1
         XCTAssertEqual(rows.remark, "1 more is pictures, which this iPhone cannot show")
         rows.pictures = 3

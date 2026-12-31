@@ -138,16 +138,32 @@ struct PagedItems: View {
             if list.problem != nil, list.hasMore {
                 Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding()
             }
+            notice
         } else if let problem = list.problem {
             ProblemView(problem: problem) { Task { await list.reload() } }.padding(.top, 40)
         } else if list.isLoaded, list.hasMore {
             // Many pages without anything to show.
             Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding(.top, 80)
+            notice
+        } else if list.isLoaded, list.notice != nil {
+            notice.padding(.top, 80)
         } else if list.isLoaded {
             Text(empty).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center).padding(.horizontal, 32)
                 .frame(maxWidth: .infinity).padding(.top, 80)
         } else {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
+        }
+    }
+
+    /// The list is not complete. Trying again loads it from its beginning.
+    @ViewBuilder private var notice: some View {
+        if let text = list.notice {
+            VStack(spacing: 4) {
+                Text(text).font(.footnote).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center)
+                Button("Try again") { Task { await list.reload() } }.frame(minHeight: 44).disabled(list.isLoading)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 32)
         }
     }
 }

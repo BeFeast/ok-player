@@ -29,8 +29,8 @@ final class CatalogTests: XCTestCase {
                        ["jellyfin", "youtube"])
     }
 
-    private func page(_ ids: [String], next: String?) -> BrowsePage {
-        BrowsePage(title: "", layout: .posters, next: next, items: ids.map { BrowseItem(id: $0, kind: .video, title: $0) })
+    private func page(_ ids: [String], next: String?, missing: String? = nil) -> BrowsePage {
+        BrowsePage(title: "", layout: .posters, next: next, items: ids.map { BrowseItem(id: $0, kind: .video, title: $0) }, missing: missing)
     }
 
     func testPagesAreJoinedWithoutRepeats() async {
@@ -61,6 +61,49 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(list.items.map(\.id), ["a", "b"])
         XCTAssertFalse(list.hasMore)
         XCTAssertEqual(asked, [nil, "2", "3", "4", "5"])
+    }
+
+    func testWhatAPassedPageLeftOutIsToldUntilATryFindsEverything() async {
+        var isWhole = false
+        let list = PagedList { cursor in
+            if isWhole { return self.page(["a", "b"], next: nil) }
+            switch cursor {
+            case nil: return self.page([], next: "2")
+            case "2": return self.page([], next: "3", missing: "Could not check 2 collections.")
+            default: return self.page(["b"], next: nil)
+            }
+        }
+        await list.reload()
+        XCTAssertEqual(list.items.map(\.id), ["b"])
+        XCTAssertEqual(list.notice, "Could not check 2 collections.")
+        isWhole = true
+        await list.reload()
+        XCTAssertEqual(list.items.map(\.id), ["a", "b"])
+        XCTAssertNil(list.notice)
+    }
+
+    func testANoticeStaysWithFurtherPagesAndCountsForNoneOfThemAlone() async {
+        var fails = false
+        let list = PagedList { cursor in
+            if fails { throw PlayerFault(status: 503, code: "unavailable", message: "Busy.") }
+            switch cursor {
+            case nil: return self.page(["a"], next: "2", missing: "Could not check 1 collection.")
+            case "2": return self.page(["b"], next: "3")
+            default: return self.page(["c"], next: nil, missing: "Could not check 1 collection.")
+            }
+        }
+        await list.reload()
+        await list.loadMore()
+        XCTAssertEqual(list.notice, "Could not check 1 collection.")
+        fails = true
+        await list.loadMore()
+        XCTAssertEqual(list.notice, "Could not check 1 collection.", "the list is still the one it was about")
+        fails = false
+        await list.loadMore()
+        XCTAssertEqual(list.items.map(\.id), ["a", "b", "c"])
+        XCTAssertEqual(list.notice, "Some entries could not be checked. Try again.", "it was not one collection but two")
+        list.clear()
+        XCTAssertNil(list.notice)
     }
 
     /// A player that never comes to an end is not asked for ever, and the viewer can go on.

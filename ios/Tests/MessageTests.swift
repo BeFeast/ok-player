@@ -63,6 +63,9 @@ final class MessageTests: XCTestCase {
         XCTAssertEqual(page.layout, .list)
         XCTAssertEqual(page.items.map(\.id), ["2"])
         XCTAssertEqual(page.items[0].progress, 1)
+        XCTAssertNil(page.missing, "a player from before does not send it")
+        let short = try JSONDecoder().decode(BrowsePage.self, from: Data(#"{"title":"T","items":[],"missing":"Could not check 1 collection."}"#.utf8))
+        XCTAssertEqual(short.missing, "Could not check 1 collection.")
     }
 
     func testCommandsUseTheContractsWordsAndValues() throws {

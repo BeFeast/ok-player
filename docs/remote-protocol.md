@@ -390,6 +390,9 @@ An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and whe
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
 page or null; only cursors the player gave out are accepted for account feeds.
+`missing` is there only when the player had to leave something out of this page that it could
+not check, for example collections: a sentence that the phone shows with the list. It can come
+with a page without items, and asking again can find everything.
 An `artwork` that starts with `/` is read from the player with a
 signed request. One that starts with `https://` is a public picture the phone loads itself.
 
