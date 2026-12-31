@@ -553,7 +553,12 @@ impl State {
                 if self.relaunch.has_unshown() {
                     // Only what is in that queue costs it, and nobody else has to pay.
                     self.relaunch.restoring = None;
-                    if self.relaunch.public_queue.is_none() && open {
+                    // What a private session put aside is kept too.
+                    let kept = match &self.relaunch.public_queue {
+                        Some(queue) => queue_resume::contains_source(queue.list(), &item),
+                        None => open,
+                    };
+                    if kept {
                         self.relaunch.not_kept.push(item.clone());
                     }
                     // It still opens in this run, from its start.
@@ -880,9 +885,17 @@ impl State {
         Some((profile, queue))
     }
 
-    /// Nothing that was removed from the history is in the queue. One that plays with it is not kept.
-    fn is_clean(&self, queue: &ResumeQueue) -> bool {
-        !self.relaunch.not_kept.iter().any(|it| queue.contains(it))
+    /// The viewer wants these in Up Next after all.
+    pub(super) fn wanted_again(&mut self, action: &PlaylistAction) {
+        let PlaylistAction::Queue { sources, .. } = action else {
+            return;
+        };
+        if self.relaunch.not_kept.is_empty() || self.history.is_private() {
+            return;
+        }
+        for item in sources.iter().map(MediaSource::to_item) {
+            self.relaunch.not_kept.retain(|it| !same_source(it, &item));
+        }
     }
 
     /// The quit leaves the saved queue as it is, and keeps what waits for Play in this launch beside it,
@@ -2011,7 +2024,7 @@ impl Session {
                         .or_else(|| state.capture_restoring())
                 })
                 .flatten()
-                .filter(|(_, queue)| state.is_clean(queue))
+                .and_then(|it| state.without_removed(it))
                 .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)));
             // Nothing that has not played goes over a queue that nobody has seen.
             let free = capture.is_none() && !apart;
@@ -2019,7 +2032,7 @@ impl Session {
             let unopened = (free && page.is_none() && !queue_incomplete)
                 .then(|| state.capture_unopened_page())
                 .flatten()
-                .filter(|(_, queue)| state.is_clean(queue));
+                .and_then(|it| state.without_removed(it));
             let films = films.filter(|_| free && page.is_none() && unopened.is_none());
             // What waits for Play must not start by itself in the next launch.
             let waits = page.is_some() || films.is_some();
