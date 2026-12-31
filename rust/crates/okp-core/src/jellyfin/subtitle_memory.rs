@@ -790,8 +790,15 @@ impl SubtitleMemory {
 
     /// For hosts that clear subtitle choices in one call.
     pub fn clear_now(&mut self) -> std::io::Result<()> {
-        let lock = self.lock_to_clear()?;
-        self.clear(lock)
+        match self.lock_to_clear() {
+            Ok(lock) => self.clear(lock),
+            // The history itself is gone already. The choices stay, which the viewer is told, but the files
+            // go as soon as the store is free.
+            Err(error) => {
+                self.choices.remove_all_files_soon()?;
+                Err(error)
+            }
+        }
     }
 
     /// The viewer asked for something, and the engine was told. Subtitles end the wait for the
@@ -1533,7 +1540,8 @@ impl Rules {
                     wish.select(track.id, now, actions);
                     return;
                 }
-                if now.stored_pending {
+                // While a content policy is applied nobody can say whose film this is. The file comes after it.
+                if now.stored_pending || now.film == Film::Unknown {
                     return;
                 }
                 wish.pick = None;

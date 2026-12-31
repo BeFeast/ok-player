@@ -40,6 +40,8 @@ final class JellyfinStoredSubtitles {
     private var awaited: Set<String> = []
     /// What the viewer has added to this opening, until the engine has it.
     private var added: Set<String> = []
+    /// The same while nobody can say yet whose film it is.
+    private var early: (opening: UInt64, paths: Set<String>)?
     private var copies: [String: [String: String]] = [:]
     private var known: [String: (origin: Origin, language: String)] = [:]
 
@@ -70,8 +72,9 @@ final class JellyfinStoredSubtitles {
 
     /// The viewer added `path`, and the player took it. Only in public: `playback` says so.
     func wasAdded(_ path: String, playback: JellyfinSubtitlePlayback) {
-        guard !playback.privateSession, opening?.number == playback.opening else { return }
-        added.insert(path)
+        guard !playback.privateSession else { early = nil; return }
+        if opening?.number == playback.opening { added.insert(path); return }
+        early = (playback.opening, (early?.opening == playback.opening ? early?.paths ?? [] : []).union([path]))
     }
 
     /// With each change of what plays. `add` hands a kept file to the player, which answers nil when it cannot
@@ -81,6 +84,7 @@ final class JellyfinStoredSubtitles {
                 chosen: @escaping (String) -> Void) {
         guard case .film(let key) = film, let edition, !playback.privateSession else {
             // Unknown for a moment, as while the content policy is applied: the opening goes on.
+            if playback.privateSession || film == .nobody { early = nil }
             if playback.privateSession || film == .nobody || opening?.number != playback.opening { close() }
             return
         }
@@ -88,6 +92,8 @@ final class JellyfinStoredSubtitles {
         if opening != now {
             close()
             opening = now
+            if let early, early.opening == now.number { added = early.paths }
+            early = nil
             Task { [weak self, store] in
                 let files = await store.open(edition, now.number)
                 guard let self, opening == now else { store.close(now.number); return }
@@ -111,7 +117,8 @@ final class JellyfinStoredSubtitles {
         }
         for path in added.intersection(here) {
             added.remove(path)
-            guard !serverFiles.contains(path), copies[key]?[path] == nil else { continue }
+            // Also one that was added before: its text can be another one by now.
+            guard !serverFiles.contains(path) else { continue }
             let (origin, language) = known.removeValue(forKey: path) ?? (.added, "")
             Task { [weak self, store] in
                 guard let file = await store.keep(now.number, path, origin, language),
