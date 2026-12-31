@@ -2828,6 +2828,7 @@ fn main() -> glib::ExitCode {
     // process was started from, the path can no longer be resolved from
     // `/proc/self/exe` (#707).
     record_startup_install();
+    signed_appimage::keep_install_lock_to_ourselves();
     // `--install-appimage`: install the running AppImage without opening a window (#1332).
     if env::args_os()
         .skip(1)

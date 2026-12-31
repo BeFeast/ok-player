@@ -6,7 +6,10 @@ channel="${1:?usage: install-linux-appimage.sh <beta|stable>}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 launcher="$HOME/.local/bin/ok-player"
 if [[ -e "$launcher" || -L "$launcher" ]]; then
-  cmp -s "$launcher" "$root/scripts/launch-linux-appimage.sh" || {
+  # Also the one before, which this replaces.
+  before=f39d3fcb518d49b89306f43326f1ede1f3d672ca2fbc1e8ab42e35f870d7a3f8
+  cmp -s "$launcher" "$root/scripts/launch-linux-appimage.sh" ||
+    [[ "$(sha256sum "$launcher" | cut -d' ' -f1)" == "$before" ]] || {
     echo "Move the existing launcher aside before installing: $launcher" >&2
     exit 1
   }

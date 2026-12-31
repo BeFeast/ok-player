@@ -16,6 +16,7 @@ import time
 import unittest
 
 UPDATER = Path(sys.argv.pop(1)).resolve()
+LAUNCHER = Path(__file__).resolve().parents[1] / "launch-linux-appimage.sh"
 SOURCE = "1" * 40
 OLD_BUILD = 100
 NEW_BUILD = 101
@@ -95,6 +96,19 @@ int main(int count, char **arguments) {
         printf("%d\\n%s\\n", BUILD, SOURCE);
         return 0;
     }
+    const char *opened = getenv("OKP_TEST_OPENED");
+    if (opened) {
+        FILE *list = fopen(opened, "a");
+        if (!list) return 5;
+        fprintf(list, "%d", BUILD);
+        for (int at = 1; at < count; at++) fprintf(list, "|%s", arguments[at]);
+        fprintf(list, "\\n");
+        fclose(list);
+    }
+    const char *how = BUILD > OLD_BUILD ? getenv("OKP_TEST_REAL_START") : 0;
+    if (how && !strcmp(how, "hangs")) sleep(60);
+    if (how && !strcmp(how, "forwards")) return 0;
+    if (how && !strcmp(how, "is ended")) raise(SIGKILL);
     const char *receipt = getenv("OKP_UPDATE_RESTART_RECEIPT");
     const char *reopened = getenv("OKP_UPDATE_RESTART_ERROR");
     const char *record = getenv("OKP_TEST_REOPEN_RECORD");
@@ -139,7 +153,7 @@ int main(int count, char **arguments) {
         path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cc", f"-DBUILD={build}", f'-DSOURCE="{SOURCE}"',
                         f"-DPUBLISH_RECEIPT={int(publish_startup)}",
-                        f"-DFIRST_START={first_start}", self.player, "-o", path],
+                        f"-DFIRST_START={first_start}", f"-DOLD_BUILD={OLD_BUILD}", self.player, "-o", path],
                        check=True, capture_output=True)
         path.chmod(0o755)
         with path.open("r+b") as exe:
@@ -363,9 +377,35 @@ int main(int count, char **arguments) {
             time.sleep(0.05)
         self.assertEqual([pid for pid in processes if Path(f"/proc/{pid}").exists()], [])
 
-    def close(self, release, player):
+    def goes_in(self, release, limit="20000"):
+        """`release` waits, and the only player closes: it is the next start now."""
+        self.assertEqual(self.keep(release), (0, "ready\n", ""))
+        player = self.open_player()
+        helper = self.close(release, player, OKP_TEST_FIRST_WINDOW_MS=limit)
+        self.quit(player)
+        self.assertEqual(helper.wait(timeout=30), 0, helper.stderr.read())
+        self.assertEqual(self.target.readlink(), Path(f"builds/{release['build']}/{name(release['build'])}"))
+
+    def launch(self, *arguments, wait=True, **more):
+        """The viewer opens the player with the launcher that is installed."""
+        data = self.work / "data"
+        if not data.exists():
+            data.mkdir()
+            (data / "ok-player").symlink_to(self.work)
+        environment = {**os.environ, "XDG_DATA_HOME": str(data), "DISPLAY": ":99",
+                       "OKP_TEST_OPENED": str(self.work / "opened"),
+                       "OKP_TEST_REOPEN_RECORD": str(self.work / "said"), **more}
+        launcher = subprocess.Popen([LAUNCHER, *arguments], env=environment, stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: launcher.poll() is None and launcher.kill())
+        return launcher.wait(timeout=40) if wait else launcher
+
+    def opened(self):
+        path = self.work / "opened"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def close(self, release, player, **more):
         """A player closes: the helper that puts the waiting build in place, watching it."""
-        helper = subprocess.Popen(self.command("switch", release["sha256"], str(player.pid)),
+        helper = subprocess.Popen(self.command("switch", release["sha256"], str(player.pid)), env={**os.environ, **more},
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: helper.poll() is None and helper.kill())
         self.assertEqual(helper.stdout.readline(), "watching\n")
@@ -525,6 +565,220 @@ int main(int count, char **arguments) {
         self.assertEqual(self.target.readlink(), self.previous)
         # There is room again.
         self.assertEqual(self.keep(release), (0, "ready\n", ""))
+
+    def test_build_that_opens_no_window_is_taken_back_by_the_launcher(self):
+        # Both get through the check without a window, and go in at a close that nobody watches.
+        for build, how, options, limit in ((NEW_BUILD, "ended before its first window", {"publish_startup": False}, "20000"),
+                                           (NEW_BUILD + 1, "did not open a window", {}, "1500")):
+            with self.subTest(how=how):
+                release = self.release(build=build, **options)
+                self.goes_in(release, limit)
+                more = {} if options else {"OKP_TEST_REAL_START": "hangs"}
+                (self.work / "opened").unlink(missing_ok=True)
+                self.assertEqual(self.launch("/films/a b.mkv", "--x", **more), 0)
+                self.assertEqual(self.opened(), [f"{build}|/films/a b.mkv|--x", f"{OLD_BUILD}|/films/a b.mkv|--x"])
+                self.assertEqual(self.target.readlink(), self.previous)
+                said = (self.work / "said").read_text()
+                self.assertEqual(said, f"{OLD_BUILD}\nBuild {build} {how}, so you have build {OLD_BUILD} again. "
+                                       "It is not installed by itself any more.\n")
+                self.assertFalse((self.work / "first-start").exists())
+                # It does not come back, neither with the next check nor with the next close.
+                status, line, error = self.keep(release)
+                self.assertEqual(line, "later\n")
+                self.assertIn("does not start on this computer", error)
+                self.assertFalse((self.work / "waiting").exists())
+                self.assertEqual(self.launch(), 0)
+                self.assertEqual(self.opened()[-1], str(OLD_BUILD))
+
+    def test_build_that_opens_its_window_stays(self):
+        self.goes_in(self.release())
+        self.assertTrue((self.work / "first-start").exists())
+        self.assertEqual(self.launch("film.mkv"), 0)
+        self.assertEqual(self.opened(), [f"{NEW_BUILD}|film.mkv"])
+        self.assertFalse((self.work / "first-start").exists())
+        # From now on it is a start like any other, also when it fails.
+        self.launch(OKP_TEST_REAL_START="is ended")
+        self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
+
+    def test_first_start_that_says_nothing_of_the_build_does_not_count(self):
+        self.goes_in(self.release(publish_startup=False))
+        link = Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}")
+        for more in ({"OKP_TEST_REAL_START": "forwards"}, {"OKP_TEST_REAL_START": "is ended"},
+                     {"DISPLAY": "", "WAYLAND_DISPLAY": ""}):
+            with self.subTest(**more):
+                self.launch(**more)
+                self.assertEqual(self.target.readlink(), link)
+                self.assertTrue((self.work / "first-start").exists())
+        self.launch()
+        self.assertEqual(self.target.readlink(), self.previous)
+
+    def test_second_click_during_the_first_start_opens_as_always(self):
+        self.goes_in(self.release(), "4000")
+        first = self.launch(wait=False, OKP_TEST_REAL_START="hangs")
+        deadline = time.monotonic() + 10
+        while not self.opened() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.launch("second.mkv"), 0)
+        self.assertEqual(self.opened()[1], f"{NEW_BUILD}|second.mkv")
+        self.assertIsNone(first.poll())
+        first.wait(timeout=30)
+        self.assertEqual(self.target.readlink(), self.previous)
+
+    def test_owner_who_went_back_is_not_sent_forward_again(self):
+        release = self.release()
+        self.goes_in(release)
+        self.assertEqual(self.launch(), 0)
+        link = self.work / "set-by-hand"
+        link.symlink_to(self.previous)
+        link.rename(self.target)
+        status, line, error = self.keep(release)
+        self.assertEqual(line, "later\n")
+        self.assertIn("you went back", error)
+        player = self.open_player()
+        helper = self.close(release, player)
+        self.quit(player)
+        self.assert_left_alone(helper)
+        # A click is a choice.
+        status, phase, error = self.apply(release)
+        self.assertEqual((status, phase), (0, "ready\n"), error)
+        self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
+
+    def test_folders_of_helpers_that_were_ended_are_removed(self):
+        self.release()
+        dropped, used, unmarked, old = (self.work / f".okp-update-{which}" for which in ("a", "b", "c", "d"))
+        for folder in (dropped, used, unmarked, old):
+            folder.mkdir(mode=0o700)
+            (folder / "part").write_bytes(b"x")
+        (dropped / "claim").touch(mode=0o600)
+        (used / "claim").touch(mode=0o600)
+        os.utime(old, (time.time() - 3 * 86400,) * 2)
+        with (used / "claim").open("a") as claim:
+            fcntl.flock(claim, fcntl.LOCK_EX)
+            subprocess.run(self.command("check"), check=True, capture_output=True)
+        self.assertEqual({path.name[-1] for path in self.stages()}, {"b", "c"})
+
+    def test_download_that_the_disk_has_no_room_for_does_not_begin(self):
+        release = self.release()
+        package = self.feed / release["key"]
+        hidden = package.with_suffix(".hidden")
+        package.rename(hidden)  # asking for it would be another error
+        status, line, error = self.keep(release, env=self.first_start(OKP_TEST_FREE_BYTES="1000"))
+        self.assertNotEqual(status, 0)
+        self.assertEqual(line, "later\n")
+        self.assertIn("not enough room", error)
+        self.assertEqual(self.stages(), [])
+        hidden.rename(package)
+        self.assertEqual(self.keep(release), (0, "ready\n", ""))
+
+    def test_old_builds_go_when_a_new_one_goes_in(self):
+        builds = self.work / "builds"
+
+        def put(build, **known):
+            folder = builds / str(build)
+            folder.mkdir(mode=0o700, exist_ok=True)
+            (folder / name(build)).touch()
+            (folder / "release.json").write_text(json.dumps({"build": build, **known}))
+            return folder
+
+        first = OLD_BUILD - 3
+        put(first), put(OLD_BUILD - 2)
+        (put(OLD_BUILD - 1) / "notes.txt").write_text("mine")
+        (builds / "hotfix").mkdir()
+        (builds / str(first - 1)).mkdir()  # nobody knows what that is
+        # Both were installed after the one that runs, and somebody went back.
+        put(NEW_BUILD), put(NEW_BUILD + 1)
+        newest = NEW_BUILD + 2
+        self.goes_in(self.release(build=newest))
+        self.assertEqual({path.name for path in builds.iterdir()},
+                         {str(OLD_BUILD - 1), "hotfix", str(first - 1), str(OLD_BUILD), str(NEW_BUILD + 1), str(newest)})
+
+    def close_beside_another(self, release):
+        """A player closes while another one is open: the helper waits for that one."""
+        first, second = self.open_player(), self.open_player()
+        self.assertEqual(self.keep(release)[0], 0)
+        helper = self.close(release, first)
+        self.quit(first)
+        time.sleep(1)
+        self.assertIsNone(helper.poll())
+        return helper, second
+
+    def assert_left_alone(self, helper, link=None):
+        helper.wait(timeout=30)
+        self.assertEqual(self.target.readlink(), link or self.previous)
+        self.assertEqual(self.stages(), [])
+
+    def test_build_that_was_taken_back_does_not_come_back_at_the_close(self):
+        # It gets through its first start, and falls when it is opened.
+        release = self.release(publish_startup=False)
+        self.assertEqual(self.keep(release), (0, "ready\n", ""))
+        status, _, error = self.apply(release)
+        self.assertNotEqual(status, 0)
+        self.assertIn("exited before confirming startup", error)
+        self.assertEqual(self.target.readlink(), self.previous)
+        player = self.open_player()
+        self.quit(player)
+        helper = subprocess.run(self.command("switch", release["sha256"], str(os.getpid())),
+                                capture_output=True, text=True, timeout=20)
+        self.assertIn("has not started here yet", helper.stderr)
+        self.assertEqual(self.target.readlink(), self.previous)
+        status, line, error = self.keep(release)
+        self.assertEqual(line, "later\n")
+        self.assertIn("does not start on this computer", error)
+        self.assertFalse((self.work / "waiting").exists())
+
+    def test_build_that_changes_while_another_player_is_open_does_not_go_in(self):
+        release = self.release()
+        helper, other = self.close_beside_another(release)
+        waiting = self.work / "waiting" / str(NEW_BUILD) / name(NEW_BUILD)
+        inode = waiting.stat().st_ino
+        with waiting.open("r+b") as image:
+            image.seek(-1, os.SEEK_END)
+            last = image.read(1)
+            image.seek(-1, os.SEEK_END)
+            image.write(bytes([last[0] ^ 1]))
+        self.assertEqual(waiting.stat().st_ino, inode)
+        self.quit(other)
+        self.assert_left_alone(helper)
+        self.assertNotEqual(helper.returncode, 0)
+
+    def test_build_that_is_withdrawn_while_another_player_is_open_does_not_go_in(self):
+        for build in (OLD_BUILD, NEW_BUILD + 1):
+            with self.subTest(published=build):
+                helper, other = self.close_beside_another(self.release())
+                self.release(build=build)
+                self.quit(other)
+                self.assert_left_alone(helper)
+                self.assertNotEqual(helper.returncode, 0)
+
+    def test_link_that_the_owner_has_set_stays(self):
+        release = self.release()
+        older = Path(f"builds/{OLD_BUILD - 1}/{name(OLD_BUILD - 1)}")
+        self.image(OLD_BUILD - 1, self.work / older)
+        helper, other = self.close_beside_another(release)
+        link = self.work / "set-by-hand"
+        link.symlink_to(older)
+        link.rename(self.target)
+        self.quit(other)
+        self.assert_left_alone(helper, older)
+
+    def test_what_another_player_has_chosen_in_settings_counts_at_the_close(self):
+        for file, value in (("update-mode", "off"), ("update-mode", "ask"),
+                            ("skipped-beta", str(NEW_BUILD)), ("update-channel", "stable")):
+            with self.subTest(file=file, value=value):
+                helper, other = self.close_beside_another(self.release())
+                chosen = self.work / file
+                chosen.write_text(f"{value}\n")
+                self.quit(other)
+                self.assert_left_alone(helper)
+                chosen.unlink()
+        # What does not speak against it does not hold it up.
+        helper, other = self.close_beside_another(self.release())
+        (self.work / "update-mode").write_text("background\n")
+        (self.work / "skipped-beta").write_text(f"{OLD_BUILD}\n")
+        (self.work / "update-channel").write_text("beta\n")
+        self.quit(other)
+        self.assertEqual(helper.wait(timeout=30), 0, helper.stderr.read())
+        self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
 
     def test_withdrawn_replaced_or_changed_build_does_not_go_in_at_the_close(self):
         for change in ("withdraw", "replace", "offline", "bytes"):

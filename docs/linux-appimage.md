@@ -25,8 +25,13 @@ with a five-minute throttle. **New builds** says what follows:
   the result. Closing the player ends the check, and that does not count.
   One that passes waits in `waiting/<number>/` beside the installed ones, and the title bar says
   **Close to update**. When the last open player closes, a helper asks the signed channel once more,
-  moves the build to `builds/<number>/` and advances the current link. The next start is the new
-  build, and the one before stays in `builds/`. Nothing is installed while another player is open,
+  reads the choices in Settings again, checks the file, moves the build to `builds/<number>/` and
+  advances the current link. It leaves a link alone that no longer names the build of that player.
+  A build that was taken back after **Install & Relaunch** is refused too. The next start is the new
+  build, and the launcher watches it: when it ends or shows no window within a minute, the link goes
+  back, the build before opens with a line that says so, and the new one is refused. The launcher of an
+  earlier install is brought up to date when the player starts; with one that you wrote yourself nothing
+  goes in by itself. `builds/` keeps the new build, the one before and the last one that was taken back. Nothing is installed while another player is open,
   when the channel cannot be reached or no longer names this build, or when the player ends by a
   signal.
 - **Ask first** only says that there is a build.
@@ -48,7 +53,8 @@ Only newer builds are installed. Settings and history carry forward across build
 
 The managed `OK-Player.AppImage` link identifies the installed build. For a manual
 rollback, close the player and point the link at the previous executable under
-`builds/<number>/`.
+`builds/<number>/`. The build that you left does not go in again until you choose
+**Install & Relaunch**.
 
 ## YouTube and other web pages
 

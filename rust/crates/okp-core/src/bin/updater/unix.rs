@@ -31,6 +31,20 @@ pub fn run() -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        // Before the others, which are text: the player also opens files whose names are none.
+        let args: Vec<_> = env::args_os().skip(1).collect();
+        match args.first().and_then(|operation| operation.to_str()) {
+            // The launcher asks whether this program runs here at all.
+            Some("works") => return Ok(()),
+            Some("first-start") => {
+                let root = args.get(1).ok_or("Missing installation folder.")?;
+                process::exit(adapter::first_start(Path::new(root), &args[2..])?);
+            }
+            _ => {}
+        }
+    }
     let mut args = env::args().skip(1);
     let mode = args.next().ok_or("Missing updater operation.")?;
     let (operation, fixture) = match mode.as_str() {
@@ -86,6 +100,8 @@ pub fn run() -> Result<()> {
         if args.next().is_some() {
             return Err("Unexpected check arguments.".into());
         }
+        #[cfg(target_os = "linux")]
+        let _ = adapter::remove_abandoned_stages(&target, fixture);
         let release = feed.check(adapter::PLATFORM, channel, &build, &source)?;
         println!("{}", serde_json::to_string(&release)?);
         return Ok(());
@@ -107,11 +123,16 @@ pub fn run() -> Result<()> {
     if operation == "switch" {
         // The player may end now: its end is seen from here.
         say("watching");
-        let release = feed
-            .check(adapter::PLATFORM, channel, &build, &source)?
-            .filter(|release| release.sha256 == expected)
-            .ok_or("The channel changed. Nothing was installed.")?;
-        return adapter::switch(&release, &target, fixture, &player);
+        let asked = adapter::Switch {
+            channel,
+            running: &build,
+            expected: &expected,
+            target: &target,
+            fixture,
+        };
+        return adapter::switch(&asked, &player, || {
+            Ok(feed.check(adapter::PLATFORM, channel, &build, &source)?)
+        });
     }
     let (commands, staging_guard) = watch_input(adapter::quit_limit(fixture));
     let release = feed
@@ -136,7 +157,6 @@ pub fn run() -> Result<()> {
         *path = Some(staging.path().to_owned());
     }
     // Held until this process ends, whatever ends it: a stage nobody holds is abandoned.
-    #[cfg(target_os = "macos")]
     let _claim = adapter::claim(staging.path())?;
     drop(preparing);
     let payload = match adapter::kept(old.directory(), &release, staging.path())? {
@@ -450,8 +470,12 @@ fn say(line: &str) {
 }
 
 fn install_lock(path: &Path) -> Result<File> {
+    install_lock_within(path, Duration::from_secs(15))
+}
+
+fn install_lock_within(path: &Path, limit: Duration) -> Result<File> {
     let file = lock_file(path)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);

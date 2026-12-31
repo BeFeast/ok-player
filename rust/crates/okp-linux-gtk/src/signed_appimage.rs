@@ -26,6 +26,24 @@ pub(crate) fn self_check() -> glib::ExitCode {
     }
 }
 
+/// The launcher hands its lock over to this process, and it says that a player is open. A browser that
+/// is opened from here would keep it long after that.
+pub(crate) fn keep_install_lock_to_ourselves() {
+    let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for entry in open.flatten() {
+        let is_lock = std::fs::read_link(entry.path()).is_ok_and(|file| {
+            file.file_name()
+                .is_some_and(|name| name == ".appimage.lock")
+        });
+        let number = entry.file_name().to_str().and_then(|it| it.parse().ok());
+        if let Some(number) = number.filter(|_| is_lock) {
+            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+}
+
 pub(crate) struct AppImageUpdates {
     root: PathBuf,
     helper: PathBuf,
@@ -82,10 +100,7 @@ impl AppImageUpdates {
     }
 
     fn new(root: PathBuf, helper: PathBuf, build: &str, channel: Channel) -> Self {
-        let mode = std::fs::read_to_string(root.join("update-mode"))
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_default();
+        let mode = saved_mode(&root).unwrap_or_default();
         Self {
             root,
             helper,
@@ -124,6 +139,9 @@ impl AppImageUpdates {
             }
         });
         self.follow_earlier_switch(state.borrow().settings.auto_check_updates());
+        let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+        let watched = appimage_install::update_launchers(&self.root, &home);
+        self.lifecycle.borrow_mut().set_watched(watched);
         let weak = Rc::downgrade(self);
         let notices = Rc::clone(toast);
         let focus_notices = Rc::clone(toast);
@@ -202,12 +220,19 @@ impl AppImageUpdates {
             let Some(mode) = MODES.get(choice.selected() as usize).copied() else {
                 return;
             };
+            if mode == updates.lifecycle.borrow().mode() {
+                return;
+            }
             updates.lifecycle.borrow_mut().choose_mode(mode, |mode| {
                 updates
                     .save_preference("update-mode", mode.name())
                     .map_err(|error| error.to_string())
             });
             let mode = updates.lifecycle.borrow().mode();
+            // One that could not be saved does not count, and the menu does not claim it.
+            if let Some(place) = MODES.iter().position(|it| *it == mode) {
+                choice.set_selected(place as u32);
+            }
             explained.set_text(mode.description(true));
             updates.refresh();
             updates.download();
@@ -285,6 +310,9 @@ impl AppImageUpdates {
     }
 
     fn check(self: &Rc<Self>, automatic: bool, toast: Option<Rc<StatusToast>>) {
+        if let Some(mode) = saved_mode(&self.root) {
+            self.lifecycle.borrow_mut().follow_mode(mode);
+        }
         let Some(channel) = self
             .lifecycle
             .borrow_mut()
@@ -331,6 +359,8 @@ impl AppImageUpdates {
         command
             .arg(sha256)
             .arg(std::process::id().to_string())
+            // A Ctrl+C in the terminal of the player would leave the download lying there.
+            .process_group(0)
             // It ends when this closes, which it does with the player at the latest.
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -508,6 +538,11 @@ impl AppImageUpdates {
             let _ = writeln!(receipt, "{}\n{}", self.build, UPDATE_SOURCE);
         }
     }
+}
+
+fn saved_mode(root: &Path) -> Option<Mode> {
+    let mode = std::fs::read_to_string(root.join("update-mode")).ok()?;
+    mode.trim().parse().ok()
 }
 
 /// In the order of the menu.
@@ -704,6 +739,25 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         });
     }
 
+    #[test]
+    fn a_program_that_the_player_opens_does_not_keep_the_install_lock() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let lock = std::fs::File::create(root.path().join(".appimage.lock")).unwrap();
+        // As the launcher hands it over.
+        unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) };
+        let inherits = || {
+            let list = Command::new("/bin/ls")
+                .args(["-l", "/proc/self/fd"])
+                .output();
+            let list = String::from_utf8(list.unwrap().stdout).unwrap();
+            list.contains(root.path().to_str().unwrap())
+        };
+        assert!(inherits());
+        keep_install_lock_to_ourselves();
+        assert!(!inherits());
+    }
+
     /// The updater of the test writes down what it is asked for. It is a program like the real one: the
     /// copy that outlives the player is deleted as soon as it runs, and a script would not be read by then.
     fn recording_updater(root: &Path) -> Rc<AppImageUpdates> {
@@ -811,6 +865,49 @@ int main(int count, char **arguments) {
             // The switch from before does not count any more.
             updates.follow_earlier_switch(false);
             assert_eq!(updates.lifecycle.borrow().mode(), Mode::Background);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn a_mode_that_cannot_be_saved_is_not_shown_as_chosen() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let updates = recording_updater(root.path());
+            let section = updates.section(&Rc::new(RefCell::new(PlayerState::default())));
+            let mode = mode_menu(section.upcast_ref()).unwrap();
+            // No file can take the place of a folder.
+            std::fs::create_dir(root.path().join("update-mode")).unwrap();
+            mode.set_selected(2);
+            assert_eq!(updates.lifecycle.borrow().mode(), Mode::Background);
+            assert_eq!(mode.selected(), 0);
+            let texts =
+                crate::tests::descendants_with_class(section.upcast_ref(), "okp-update-status");
+            let texts = texts
+                .into_iter()
+                .filter_map(|it| it.downcast::<gtk::Label>().ok());
+            let texts: Vec<_> = texts.map(|label| label.text().to_string()).collect();
+            let described = |mode: Mode| texts.iter().any(|it| it == mode.description(true));
+            assert!(
+                described(Mode::Background) && !described(Mode::Off),
+                "{texts:?}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn the_mode_that_another_player_has_chosen_counts() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let updates = recording_updater(root.path());
+            updates.check(true, None);
+            settle(|| updates.lifecycle.borrow().at_close().is_some());
+            let before = asked(root.path()).len();
+            std::fs::write(root.path().join("update-mode"), "off\n").unwrap();
+            updates.check(true, None);
+            assert!(updates.install_after_close().is_none());
+            assert_eq!(asked(root.path()).len(), before);
         });
     }
 

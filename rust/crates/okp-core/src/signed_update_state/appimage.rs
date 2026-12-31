@@ -23,6 +23,10 @@ pub struct AppImageUpdateLifecycle {
     /// The digest of a build that did not get through its first start, and why. It is not asked for
     /// again before the player is opened anew.
     failed_start: Option<(String, String)>,
+    /// The digest of a build whose download failed, and how often.
+    failed_downloads: Option<(String, u8)>,
+    /// The launcher watches the first start of a build that goes in at a close.
+    watched: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +64,14 @@ impl AppImageUpdateLifecycle {
             skipped: false,
             waiting: None,
             failed_start: None,
+            failed_downloads: None,
+            watched: true,
         }
+    }
+
+    /// Without a launcher that would notice a build which does not open, none goes in by itself.
+    pub fn set_watched(&mut self, watched: bool) {
+        self.watched = watched;
     }
 
     pub fn mode(&self) -> Mode {
@@ -74,6 +85,11 @@ impl AppImageUpdateLifecycle {
             Ok(()) => self.mode = mode,
             Err(problem) => self.problem = Some(problem),
         }
+    }
+
+    /// Another player has chosen this mode, and it counts here too.
+    pub fn follow_mode(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     /// Persist the channel before changing the current view. A successful change calls for
@@ -169,6 +185,7 @@ impl AppImageUpdateLifecycle {
             || self.skipped
             || self.waiting.is_some()
             || self.start_problem().is_some()
+            || self.gave_up()
             || self.mode != Mode::Background
         {
             return None;
@@ -202,8 +219,26 @@ impl AppImageUpdateLifecycle {
         self.work = None;
         match result {
             Ok(()) => self.waiting = self.offer.as_ref().map(|release| release.sha256.clone()),
-            Err(problem) => self.problem = Some(problem),
+            Err(problem) => {
+                self.problem = Some(problem);
+                if let Some(offer) = &self.offer {
+                    let before = self.failed_downloads.take();
+                    let before = before.filter(|(sha256, _)| *sha256 == offer.sha256);
+                    let times = before.map_or(0, |(_, times)| times) + 1;
+                    self.failed_downloads = Some((offer.sha256.clone(), times));
+                }
+            }
         }
+    }
+
+    /// The download has failed so often that it waits for the next start of the player.
+    fn gave_up(&self) -> bool {
+        const MOST: u8 = 3;
+        let offer = self.offer.as_ref();
+        let failed = self.failed_downloads.as_ref();
+        offer
+            .zip(failed)
+            .is_some_and(|(offer, (sha256, times))| *sha256 == offer.sha256 && *times >= MOST)
     }
 
     /// The channel and the digest of what is to be put in place, when this player closes.
@@ -216,6 +251,7 @@ impl AppImageUpdateLifecycle {
     fn waits_for_close(&self) -> Option<&Release> {
         let release = self.offer.as_ref()?;
         (self.mode == Mode::Background
+            && self.watched
             && !self.skipped
             && self.work != Some(AppImageWork::Install)
             && self.waiting.as_ref() == Some(&release.sha256))
@@ -253,6 +289,14 @@ impl AppImageUpdateLifecycle {
                 "Build {} is ready. It is installed when you close OK Player.",
                 offer.build
             ),
+            (_, _, Some(offer))
+                if self.waiting.as_ref() == Some(&offer.sha256) && !self.watched =>
+            {
+                format!(
+                    "Build {} is ready. Choose Install & Relaunch: the launcher you use does not update OK Player by itself.",
+                    offer.build
+                )
+            }
             (_, _, Some(offer)) => format!(
                 "Available version {} · Build {}{}",
                 offer.version,
@@ -324,6 +368,32 @@ mod tests {
         assert!(updates.view().can_install, "the viewer may still insist");
         check(&mut updates, Some(186));
         assert_eq!(updates.start_download().unwrap().1, "digest-186");
+    }
+
+    #[test]
+    fn a_download_that_fails_again_and_again_waits_for_the_next_start() {
+        let (mut updates, _) = found(Mode::Background, 185);
+        for _ in 0..3 {
+            assert!(updates.start_download().is_some());
+            updates.finish_download(Err("Offline".to_owned()));
+            check(&mut updates, Some(185));
+        }
+        assert_eq!(updates.start_download(), None);
+        check(&mut updates, Some(186));
+        assert!(updates.start_download().is_some(), "another build");
+    }
+
+    #[test]
+    fn nothing_goes_in_by_itself_when_nobody_would_see_it_fail() {
+        let (mut updates, _) = found(Mode::Background, 185);
+        updates.set_watched(false);
+        assert!(updates.start_download().is_some());
+        updates.finish_download(Ok(()));
+        assert_eq!(updates.at_close(), None);
+        let status = updates.view().status;
+        assert!(status.contains("Choose Install & Relaunch"), "{status}");
+        updates.set_watched(true);
+        assert!(updates.at_close().is_some());
     }
 
     #[test]

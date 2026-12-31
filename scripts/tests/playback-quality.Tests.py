@@ -508,4 +508,8 @@ class GateTests(Judged):
 
 
 if __name__ == "__main__":
+    # This file stands in for the AppImage too, and that has to pass its own check first.
+    if sys.argv[1:] == ["--self-check"]:
+        print("1", "0" * 40, sep="\n")
+        sys.exit()
     unittest.main()
