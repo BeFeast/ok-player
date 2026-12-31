@@ -132,7 +132,7 @@ final class VideoLayer: CAOpenGLLayer {
     private var revealed: (() -> Void)?
     /// Waits until the old frame is really gone from the layer.
     private var wiped: (() -> Void)?
-    /// How often a `reveal` or a `conceal` asks for another draw by itself, when nothing was drawn.
+    /// How often a `conceal` asks for another draw by itself, when nothing was drawn.
     private var tries = 0
     private var cleared = false
     private var drawing = false
@@ -266,10 +266,12 @@ final class VideoLayer: CAOpenGLLayer {
         DispatchQueue.main.async(execute: wiped)
     }
 
-    /// Core Animation drew nothing, as with a layer that has no size. Later the view asks by itself.
+    /// Core Animation drew nothing, as with a layer that has no size or a view that is hidden. A film that
+    /// is to be shown asks with every tick, for as long as that takes. AppKit stops the ticks of a view
+    /// that is hidden or in no window.
     private func drawAgain() {
-        guard tries > 0 else { return }
-        tries -= 1
+        guard revealed != nil || tries > 0 else { return }
+        if revealed == nil { tries -= 1 }
         if pacer.with({ $0.redrawRequested() }) { startLink?() }
     }
 
@@ -280,7 +282,6 @@ final class VideoLayer: CAOpenGLLayer {
             concealed = false
             wiped = nil
             revealed = drawn
-            tries = 3
             present()
         }
     }

@@ -69,6 +69,32 @@ final class VideoColorSpaceTests: XCTestCase {
         XCTAssertTrue(video.isSeen)
     }
 
+    /// Compact Music hides the view, and the film has begun before it is there again.
+    func testAFilmThatCannotBeDrawnYetIsAskedForUntilItCan() throws {
+        let lock = NSLock()
+        var works = false
+        let video = try view { lock.withLock { works } }
+        defer { video.shutdown() }
+        video.hasVideo = true
+        drain(video)
+        // As the ticks of the display link do, which may run here as well.
+        func draw() {
+            _ = video.videoLayer.pacer.with { $0.tick() }
+            video.videoLayer.scheduleDraw()
+            drain(video)
+        }
+        func isAsked() -> Bool { video.videoLayer.pacer.with { $0.frameDue || $0.drawInFlight } }
+        for _ in 0..<20 {
+            draw()
+            XCTAssertFalse(video.isSeen)
+            XCTAssertTrue(isAsked())
+        }
+        lock.withLock { works = true }
+        draw()
+        XCTAssertTrue(video.isSeen)
+        XCTAssertFalse(isAsked(), "it is there, and nothing is asked for any more")
+    }
+
     private var windows: [NSWindow] = []
 
     override func tearDown() {
