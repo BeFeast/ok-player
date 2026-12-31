@@ -107,7 +107,14 @@ pub(crate) fn resolved(
         on,
         from,
     });
-    if wants_av1 && !on && !std::mem::replace(&mut state.av1.unavailable_told, true) {
+    if wants_av1
+        && !on
+        && !state.av1.unavailable_told
+        && !configured_raw_mpv_options(&state.settings)
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"))
+    {
+        state.av1.unavailable_told = true;
         return Some("AV1 is unavailable. Playing in H.264.".to_owned());
     }
     std::mem::take(&mut state.av1.untold).then(|| "AV1 did not open. Playing in H.264.".to_owned())

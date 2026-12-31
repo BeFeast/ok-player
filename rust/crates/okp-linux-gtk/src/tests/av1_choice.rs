@@ -274,5 +274,17 @@ fn a_remembered_av1_choice_survives_hls_and_is_explained_once() {
         assert_eq!(hls(OTHER), None);
         route_open_url_text(&state, PAGE.to_owned());
         assert_eq!(plays(&state), ("av1", None));
+
+        // The viewer's own selector can supply VP9 or even AV1 without an AV1 alternative.
+        assert_eq!(hls(OTHER), None);
+        let mut custom = resolve(PAGE);
+        custom.outcome.as_mut().unwrap().av1 = None;
+        let mut player = state.borrow_mut();
+        player
+            .settings
+            .set_raw_mpv_config("--ytdl-format=best[vcodec^=vp9]\n");
+        assert_eq!(crate::av1_choice::resolved(&mut player, &mut custom), None);
+        drop(player);
+        assert_eq!(remembered(&state, PAGE), Some(true));
     });
 }
