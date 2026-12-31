@@ -1345,6 +1345,49 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
     }
 }
 
+/// Two tracks of one language, of which the file prefers one. The second place keeps the other one when the viewer
+/// turns the preferred one on.
+#[test]
+fn a_twin_of_the_second_subtitle_does_not_take_its_place_during_a_handoff() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+
+    for (chosen, stays) in [(2, true), (3, false)] {
+        let dir = unique_temp_dir("okp-session-twin-handoff");
+        let (session, handle) = session_with_profile(dir.path());
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, true),
+            mpv_sub(2, "he", "subrip", false, None, false),
+            mpv_sub(3, "he", "subrip", false, None, false),
+        ];
+        tracks[1].default = true;
+        load_file(&session, &handle, "/media/test.mkv", tracks);
+        let kept = {
+            let mut state = lock(&session.shared.state);
+            let intent = |id| state.tracks.subtitle_intent(Some(id));
+            let (first, second) = (intent(1), intent(3));
+            state.handoff_waits_for(Some(PendingHandoffSubtitles {
+                expected_external_paths: vec!["/media/late.srt".to_owned()],
+                subtitle_intent: first,
+                secondary_subtitle_intent: second.clone(),
+                subtitle_delay: 0.0,
+                strict: false,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }));
+            second
+        };
+        session.dispatch(&primary_command(Some(chosen)));
+        let state = lock(&session.shared.state);
+        let files = state.pending_handoff_subtitles.as_ref().unwrap();
+        let expected = if stays {
+            kept
+        } else {
+            SelectedTrackIntent::Off
+        };
+        assert_eq!(files.secondary_subtitle_intent, expected, "{chosen}");
+    }
+}
+
 /// Without files to wait for: the engine has the second subtitle, which the viewer made the first one meanwhile.
 #[test]
 fn a_second_subtitle_that_became_the_first_during_a_handoff_is_not_both() {
