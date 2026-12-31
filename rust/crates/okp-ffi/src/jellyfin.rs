@@ -1,7 +1,7 @@
 //! The shell serializes requests for each client on a background queue.
 
 use okp_core::jellyfin::{
-    Jellyfin, Places, ReportCancellation, ScenePermission, SignOut, mpv_stream,
+    Jellyfin, News, Places, ReportCancellation, ScenePermission, SignOut, mpv_stream,
 };
 use okp_core::remote::LocalLibrary;
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
@@ -18,6 +18,7 @@ pub struct OkpJellyfin {
     places: Places,
     scenes: ScenePermission,
     sign_out: SignOut,
+    news: News,
     library: LocalLibrary,
 }
 
@@ -27,12 +28,14 @@ pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     let client = Jellyfin::default();
     let (reports, places) = (client.report_cancellation(), client.places());
     let (scenes, sign_out) = (client.scene_permission(), client.sign_out());
+    let news = client.news();
     let client = Arc::new(Mutex::new(client));
     Box::into_raw(Box::new(OkpJellyfin {
         reports,
         places,
         scenes,
         sign_out,
+        news,
         library: LocalLibrary::new(&client),
         client,
     }))
@@ -60,6 +63,30 @@ pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn okp_jellyfin_sign_out(client: *const OkpJellyfin) -> u64 {
     unsafe { client.as_ref() }.map_or(0, |client| client.sign_out.now())
+}
+
+/// A number that grows when titles came to the server or went from it, and the client has read what
+/// is new. Take it with the request `news` then. It needs `"live": true` in `visibility`, never gets
+/// smaller and never waits. Null gives 0.
+///
+/// # Safety
+/// `client` must be null or a live handle. Any thread may call this, also while
+/// `okp_jellyfin_request` runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_news(client: *const OkpJellyfin) -> u64 {
+    unsafe { client.as_ref() }.map_or(0, |client| client.news.number())
+}
+
+/// The network is back or another one, or the computer woke up: connect for `okp_jellyfin_news`
+/// again now, and not after the pause. It never waits.
+///
+/// # Safety
+/// The same as for `okp_jellyfin_news`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_network_changed(client: *const OkpJellyfin) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.news.network_changed();
+    }
 }
 
 /// Let this client work out who is on screen, or stop it at once: the download
