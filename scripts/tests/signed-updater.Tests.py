@@ -312,10 +312,18 @@ int main(int count, char **arguments) {
         return [[int(pid) for pid in line.split()] for line in path.read_text().splitlines()] if path.exists() else []
 
     def assert_gone(self, processes):
+        def runs(pid):
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+            # In a container nobody may collect an orphan that has ended.
+            return state != "Z"
+
         deadline = time.monotonic() + 5
-        while any(Path(f"/proc/{pid}").exists() for pid in processes) and time.monotonic() < deadline:
+        while any(map(runs, processes)) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertEqual([pid for pid in processes if Path(f"/proc/{pid}").exists()], [])
+        self.assertEqual([pid for pid in processes if runs(pid)], [])
 
     @contextmanager
     def telling_of(self, helper):
