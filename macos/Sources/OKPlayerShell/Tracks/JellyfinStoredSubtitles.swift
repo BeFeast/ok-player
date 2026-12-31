@@ -151,6 +151,7 @@ final class JellyfinStoredSubtitles {
     /// The files are gone, with the history or with the account.
     func forget() {
         close()
+        early = nil
         copies = [:]
         known = [:]
     }

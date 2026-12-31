@@ -57,11 +57,17 @@ struct JellyfinSortStore {
         defaults.set(all, forKey: Self.key)
     }
 
-    /// The account that was signed in last, by the same digest. It says whose files go when the viewer forgets
-    /// a sign-in that never came back.
-    static let lastProfileKey = "jellyfin.lastProfile"
-    var lastProfile: String? {
-        get { defaults.string(forKey: Self.lastProfileKey) }
-        nonmutating set { defaults.set(newValue, forKey: Self.lastProfileKey) }
+    /// Whose sign-in the Keychain has, by the same digest.
+    static let savedProfileKey = "JellyfinSavedProfile"
+    var savedProfile: String? {
+        get { defaults.string(forKey: Self.savedProfileKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.savedProfileKey) }
+    }
+
+    /// Accounts whose files are still to be removed, as the disk took no word of that.
+    static let leftProfilesKey = "JellyfinLeftProfiles"
+    var leftProfiles: [String] {
+        get { defaults.stringArray(forKey: Self.leftProfilesKey) ?? [] }
+        nonmutating set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Self.leftProfilesKey) }
     }
 }
