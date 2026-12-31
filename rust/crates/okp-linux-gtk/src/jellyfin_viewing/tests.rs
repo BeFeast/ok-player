@@ -19,6 +19,8 @@ struct Server {
     lines: Arc<Mutex<Vec<String>>>,
     /// It cannot say anything about a film for a while.
     away: Arc<AtomicBool>,
+    /// One `/Ancestors` check fails before the server answers again.
+    ancestors_away_once: Arc<AtomicBool>,
     /// The account does not see the film any more.
     gone: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -33,10 +35,15 @@ impl Server {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let away = Arc::new(AtomicBool::new(false));
+        let ancestors_away_once = Arc::new(AtomicBool::new(false));
         let gone = Arc::new(AtomicBool::new(false));
         let thread = {
             let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
-            let (away, gone) = (Arc::clone(&away), Arc::clone(&gone));
+            let (away, ancestors_away_once, gone) = (
+                Arc::clone(&away),
+                Arc::clone(&ancestors_away_once),
+                Arc::clone(&gone),
+            );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -44,7 +51,7 @@ impl Server {
                             stream.set_nonblocking(false).unwrap();
                             let (away, gone) =
                                 (away.load(Ordering::SeqCst), gone.load(Ordering::SeqCst));
-                            answer(&stream, &lines, away, gone);
+                            answer(&stream, &lines, away, &ancestors_away_once, gone);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -58,6 +65,7 @@ impl Server {
             url,
             lines,
             away,
+            ancestors_away_once,
             gone,
             stop,
             thread: Some(thread),
@@ -78,7 +86,13 @@ impl Drop for Server {
     }
 }
 
-fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: bool) {
+fn answer(
+    mut stream: &TcpStream,
+    lines: &Mutex<Vec<String>>,
+    away: bool,
+    ancestors_away_once: &AtomicBool,
+    gone: bool,
+) {
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -111,7 +125,12 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
             format!("Content-Range: bytes 0-0/{LENGTH}\r\nETag: \"one\"\r\n"),
             vec![0],
         )
-    } else if away && (route.ends_with("/PlaybackInfo") || route.ends_with("/Items")) {
+    } else if (away
+        && (route.ends_with("/PlaybackInfo")
+            || route.ends_with("/Items")
+            || route.ends_with("/Ancestors")))
+        || (route.ends_with("/Ancestors") && ancestors_away_once.swap(false, Ordering::SeqCst))
+    {
         (503, String::new(), Vec::new())
     } else {
         let json = if route.ends_with("/Users/AuthenticateByName") {
@@ -122,6 +141,9 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
         } else if route.ends_with(&format!("/Items/{ID}/PlaybackInfo")) {
             json!({"MediaSources":[{"Id":"edit","Protocol":"File","SupportsDirectPlay":true,
                 "Container":"mkv","RunTimeTicks":RUNTIME_TICKS,"Size":LENGTH}]})
+        } else if route.ends_with("/Ancestors") {
+            json!([{"Id":"0000000000000000000000000000f00d","Name":"Library",
+                "Type":"CollectionFolder"}])
         } else if gone && route.ends_with("/Items") {
             json!({"Items":[],"TotalRecordCount":0})
         } else if route.ends_with("/UserItems/Resume") || route.ends_with("/Items") {
@@ -589,7 +611,40 @@ fn a_film_keeps_its_place_across_a_new_content_policy() {
     assert!(player.viewing.follows(&stream));
     player.poll(Some(&stream), 4800.0, true, false);
     player.poll(None, 0.0, false, false);
-    assert!(player.notices.borrow().is_empty());
+    assert!(player.notices.borrow().is_empty(), "{:?}", player.notices);
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 4800.0);
+    no_report_reached_the_server(&server);
+}
+
+/// #1859: one failed `/Ancestors` check after a policy change tells the viewer at most once,
+/// keeps following the film, and saves the next place once `/Ancestors` answers.
+#[test]
+fn a_film_stays_followed_when_ancestors_fails_once_after_a_new_content_policy() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 1200.0, true, false);
+    player.new_policy(Some(&stream));
+    server.ancestors_away_once.store(true, Ordering::SeqCst);
+    player.poll(Some(&stream), 2400.0, true, false);
+    assert!(!server.ancestors_away_once.load(Ordering::SeqCst));
+    assert!(
+        player.notices.borrow().len() <= 1,
+        "{:?}",
+        player.notices.borrow()
+    );
+    assert!(player.viewing.follows(&stream));
+    player.poll(Some(&stream), 3600.0, false, false);
+    assert!(player.viewing.follows(&stream));
+    player.poll(Some(&stream), 4800.0, true, false);
+    player.poll(None, 0.0, false, false);
+    assert!(
+        player.notices.borrow().len() <= 1,
+        "{:?}",
+        player.notices.borrow()
+    );
     let again = Player::start(&server, folder.path(), false);
     assert_eq!(again.play(false).1, 4800.0);
     no_report_reached_the_server(&server);

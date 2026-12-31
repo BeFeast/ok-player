@@ -1293,6 +1293,14 @@ impl SavedFolderServer {
             .insert(id, (parent, "MusicAlbum", name.to_owned(), Vec::new()));
     }
 
+    fn add_artist(&self, id: Uuid, parent: Uuid, name: &str) {
+        self.world
+            .folders
+            .lock()
+            .unwrap()
+            .insert(id, (parent, "MusicArtist", name.to_owned(), Vec::new()));
+    }
+
     fn mark_folder(&self, id: Uuid, adult: bool) {
         let mut folders = self.world.folders.lock().unwrap();
         let entry = folders.get_mut(&id).expect("known folder");
@@ -2896,4 +2904,76 @@ fn forbidden_parent_library_row_hides_only_itself_while_own_adult_row_still_reje
     );
     assert_eq!(forged["error"], Failure::NotListed.message());
     assert!(forged["playlistStreams"].is_null());
+}
+
+#[test]
+fn saved_song_with_album_artist_library_ancestors_opens_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let artist = Uuid::from_u128(0x7501);
+    let album = Uuid::from_u128(0x7502);
+    let song = Uuid::from_u128(0x7503);
+    server.add_artist(artist, SavedFolderServer::MUSIC_LIBRARY, "John Coltrane");
+    server.add_album(album, artist, "Blue Train");
+    server.add_song(song, album, "Locomotion");
+
+    let (_, raw_chain, _) = server
+        .world
+        .reply(&format!("/Items/{}/Ancestors", song.simple()));
+    let chain: Value = serde_json::from_slice(&raw_chain).unwrap();
+    let kinds: Vec<&str> = chain
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["Type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["MusicAlbum", "MusicArtist", "CollectionFolder"]);
+    server.take_ancestors_log();
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    for private_libraries in [json!([]), json!([SavedFolderServer::PRIVATE_LIBRARY])] {
+        let mut settings = policy(&dir, false);
+        settings["show_adult"] = false.into();
+        settings["libraries"] = true.into();
+        settings["check_folders"] = true.into();
+        settings["private_libraries"] = private_libraries.clone();
+        let profile = request(&mut client, settings)["playlistProfile"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 1);
+        server.take_ancestors_log();
+
+        let prepared = request(
+            &mut client,
+            json!({
+                "action": "prepareplaylist",
+                "sources": [{
+                    "kind": "jellyfin",
+                    "profile": profile,
+                    "item": song,
+                    "edition": "cut"
+                }]
+            }),
+        );
+        assert_eq!(
+            server.take_ancestors_log(),
+            vec![song],
+            "{private_libraries}"
+        );
+        let stream = prepared["playlistStreams"][0].as_str().unwrap();
+        assert!(!is_unavailable_playlist_stream(stream));
+        assert_eq!(direct_play_title(stream).as_deref(), Some("Locomotion"));
+        assert_eq!(
+            request(
+                &mut client,
+                json!({"action": "activateplaylist", "batch": prepared["playlistBatch"]})
+            ),
+            json!({})
+        );
+        let reader = DirectStream::open(stream).expect("saved song opens");
+        drop(reader);
+        assert!(DirectStream::open(stream).is_some());
+    }
 }

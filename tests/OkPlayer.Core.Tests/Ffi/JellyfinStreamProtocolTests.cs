@@ -30,6 +30,7 @@ internal sealed class LibmpvFactAttribute : FactAttribute
 public sealed class JellyfinStreamProtocolTests : IDisposable
 {
     private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const string Library = "00000000000000000000000000000001";
     private const string Token = "private-token";
     private const int Seconds = 60;
 
@@ -58,7 +59,10 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             """{"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav"}]}"""),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
-        var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
+        var target when target.Contains("Views") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]}"""),
+        var target when target.EndsWith("/Ancestors") => HttpAnswer.Json(
+            $$"""[{"Id":"{{Library}}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}]"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
             $$"""{"Items":[{"Id":"{{Film}}","Name":"Tone","Type":"Movie"}]}"""),
         _ => HttpAnswer.Json("", 404),

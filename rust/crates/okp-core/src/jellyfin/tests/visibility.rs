@@ -516,3 +516,146 @@ fn a_long_list_is_confirmed_in_parts() {
     drop(TcpStream::connect(address));
     host.join().unwrap();
 }
+
+/// #1864: a lasting 500 for one title's ancestry concerns that title only.
+/// The other titles of the same page are still checked.
+#[test]
+fn a_500_for_one_ancestry_does_not_hold_up_the_others() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (500, vec![]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    policy.prepare(server, &rows).unwrap();
+    assert!(!policy.permits(&film(1)), "the refused title is not shown");
+    assert!(policy.permits(&film(2)), "the other title is still checked");
+    calls.join().unwrap();
+}
+
+/// #1864 review: a 500 ancestry is not cached as hidden. The next request
+/// asks again, and a later 200 makes the film visible.
+#[test]
+fn a_500_ancestry_is_asked_again_on_the_next_request() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (500, vec![]),
+        ancestry(vec![root(800)]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    policy.prepare(server, &rows).unwrap();
+    assert!(!policy.permits(&film(1)));
+    assert!(policy.permits(&film(2)));
+    policy.prepare(server, &rows).unwrap();
+    assert!(
+        policy.permits(&film(1)),
+        "a transient 500 must not hide the film for good"
+    );
+    calls.join().unwrap();
+}
+
+/// #1864 review, without a restricted policy: a sibling in the same folder
+/// proves the place, and with it the title whose ancestry got a 500 is
+/// answered too. Its unchecked mark does not outlive the proof.
+#[test]
+fn a_sibling_proving_the_place_clears_an_unchecked_ancestry() {
+    let member = |n: u32| {
+        let mut row = film(n);
+        row["ParentId"] = root(800)["Id"].clone();
+        row
+    };
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (500, vec![]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+    );
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    assert!(!policy.restricted());
+    policy.prepare_found(server, &[member(3)]).unwrap();
+    assert!(policy.ancestry_unchecked(Uuid::from_u128(3)));
+    assert!(!policy.permits_found(&member(3)));
+    policy.prepare_found(server, &[member(4)]).unwrap();
+    assert!(policy.permits_found(&member(4)));
+    // The place is known now: no further request is needed for the first.
+    policy.prepare_found(server, &[member(3)]).unwrap();
+    assert!(!policy.ancestry_unchecked(Uuid::from_u128(3)));
+    assert!(policy.permits_found(&member(3)));
+    calls.join().unwrap();
+}
+
+/// #1864 review: a 403 for an ancestry is the account being closed, as
+/// `Server::get` already said, and does not hide the film either.
+#[test]
+fn a_403_ancestry_is_account_closed_and_not_cached_hidden() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (403, vec![]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1)];
+    assert!(matches!(
+        policy.prepare(server, &rows),
+        Err(Failure::AccountClosed)
+    ));
+    policy.prepare(server, &rows).unwrap();
+    assert!(policy.permits(&film(1)));
+    calls.join().unwrap();
+}
+
+/// #1864: a 503 is a server that is away, and ends the round.
+#[test]
+fn a_503_for_an_ancestry_ends_the_round() {
+    let (address, calls) = serve(vec![body(LOGIN), page(vec![root(800)]), (503, vec![])]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    assert!(matches!(
+        policy.prepare(server, &rows),
+        Err(Failure::Unavailable)
+    ));
+    assert_eq!(
+        calls.join().unwrap().len(),
+        3,
+        "the second title is not asked"
+    );
+}

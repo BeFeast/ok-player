@@ -573,6 +573,308 @@ fn retry_of_a_restored_film_plays_when_it_has_played() {
     });
 }
 
+/// #1660: a restored Jellyfin film played and broke off; toggling a private session must not start
+/// it by itself.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn switching_private_session_off_leaves_failed_restored_film_on_its_card() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, _left) = Player::returned(&server, folder.path());
+        crate::playback::toggle_play_pause(&player.state);
+        player.until("it plays", || !player.playback().paused);
+        player.poll();
+        assert!(!player.state.borrow().history.awaiting_play());
+
+        let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+        crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+
+        player.set_private(true);
+        player.set_private(false);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed,
+            "switching a private session off must not start a failed film by itself"
+        );
+    });
+}
+
+/// #1660: Play pressed while a restored film is still loading must survive a load failure so Retry
+/// brings the film back playing.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_plays_after_play_was_pressed_while_restored_film_was_loading() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+        assert!(player.state.borrow().history.awaiting_play());
+        assert!(player.state.borrow().history.is_held());
+
+        // Play while still loading: refresh reports Opening, not Playing.
+        crate::playback::toggle_play_pause(&player.state);
+        player.until("engine unpaused", || !player.playback().paused);
+        player.poll();
+
+        let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+        player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+        player.until("engine idle after failure", || {
+            player.playback().time_pos.is_none()
+        });
+        crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+
+        crate::playlist_ops::retry_failed_media(&player.state);
+        player.until("it is back at its place", || {
+            let playback = player.playback();
+            let at = |time: f64| (time - left).abs() < 5.0;
+            playback.time_pos.is_some_and(at)
+        });
+        assert!(
+            !player.playback().paused && !player.state.borrow().history.is_held(),
+            "Retry must bring the film back playing after Play was pressed while loading"
+        );
+    });
+}
+
+/// #1660: a double-click that immediately takes Play back while a restored film is still loading
+/// must leave Retry paused after a load failure, even before libmpv echoes the first unpause.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_stays_paused_after_double_click_takes_play_back_while_loading() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+        assert!(player.state.borrow().history.awaiting_play());
+        assert!(player.state.borrow().history.is_held());
+
+        // First click starts Play; second click immediately cancels it before mpv echoes unpause.
+        assert!(crate::playback::click_on_the_picture(&player.state));
+        assert!(crate::playback::take_play_back(&player.state, true, true));
+
+        let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+        player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+        player.until("engine idle after failure", || {
+            player.playback().time_pos.is_none()
+        });
+        crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+
+        crate::playlist_ops::retry_failed_media(&player.state);
+        player.until("it is back at its place", || {
+            let playback = player.playback();
+            let at = |time: f64| (time - left).abs() < 5.0;
+            playback.time_pos.is_some_and(at)
+        });
+        assert!(
+            player.playback().paused,
+            "Retry must stay paused after a double-click took Play back while loading"
+        );
+    });
+}
+
+/// #1660: Play while loading followed by two consecutive load failures must still play on the
+/// second Retry even though `source_generation` advanced on the first Retry.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_plays_after_second_failure_following_play_while_loading() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+
+        crate::playback::toggle_play_pause(&player.state);
+        player.until("engine unpaused", || !player.playback().paused);
+        player.poll();
+
+        for _ in 0..2 {
+            let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+            player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+            player.until("engine idle after failure", || {
+                player.playback().time_pos.is_none()
+            });
+            crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+            assert_eq!(
+                player.state.borrow().media_load_state,
+                network_media::MediaLoadState::Failed
+            );
+            crate::playlist_ops::retry_failed_media(&player.state);
+        }
+
+        player.until("it is back at its place", || {
+            let playback = player.playback();
+            let at = |time: f64| (time - left).abs() < 5.0;
+            playback.time_pos.is_some_and(at)
+        });
+        assert!(
+            !player.playback().paused && !player.state.borrow().history.is_held(),
+            "second Retry must still play after Play while loading and a failed first Retry"
+        );
+    });
+}
+
+/// #1660: Play while loading cancelled by an MPRIS/phone Pause before libmpv echoes unpause must
+/// leave Retry paused after a load failure.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_stays_paused_after_mpris_pause_cancels_play_while_loading() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+        assert!(player.state.borrow().history.awaiting_play());
+        assert!(player.state.borrow().history.is_held());
+
+        // Play while loading, then immediate MPRIS/phone Pause while observed_playback_state is
+        // still paused (takes the `else if paused` branch in `mpris::set_playback_paused`).
+        crate::playback::toggle_play_pause(&player.state);
+        crate::mpris::set_playback_paused(&player.state, true);
+
+        let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+        player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+        player.until("engine idle after failure", || {
+            player.playback().time_pos.is_none()
+        });
+        crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+
+        crate::playlist_ops::retry_failed_media(&player.state);
+        player.until("it is back at its place", || {
+            let playback = player.playback();
+            let at = |time: f64| (time - left).abs() < 5.0;
+            playback.time_pos.is_some_and(at)
+        });
+        assert!(
+            player.playback().paused,
+            "Retry must stay paused after MPRIS/phone Pause cancelled Play while loading"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_preserves_play_requested_before_a_restored_jellyfin_film_failed_to_load() {
+    on_gtk_thread(|| {
+        for play in [true, false] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let left = Player::watched(&server, folder.path());
+            let player = Player::plain_start(folder.path());
+            player.shows_the_film();
+            player.sign_in(&server);
+            player.until("the film is back at its place", || player.paused_at(left));
+            assert_eq!(
+                player.state.borrow().media_load_state,
+                network_media::MediaLoadState::Loading
+            );
+            if play {
+                crate::playback::toggle_play_pause(&player.state);
+                player.until("engine unpaused", || !player.playback().paused);
+            }
+            player.poll();
+            assert!(
+                player.state.borrow().history.awaiting_play(),
+                "no Playing report yet"
+            );
+
+            let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+            player.state.borrow().mpv.as_ref().unwrap().stop().unwrap();
+            player.until("engine idle after failure", || {
+                player.playback().time_pos.is_none()
+            });
+            crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+            assert!(crate::queue_resume::title_waits(&player.state.borrow()));
+
+            player.play_song("song.wav");
+            player.until("the song plays", || {
+                player.playback().time_pos.is_some_and(|time| time < 30.0)
+                    && !player.playback().paused
+            });
+            player.return_to_film();
+            player.settle();
+            player.until("the film is back at its place", || {
+                player
+                    .playback()
+                    .time_pos
+                    .is_some_and(|time| (time - left).abs() < 5.0)
+            });
+            assert_eq!(
+                player.playback().paused,
+                !play,
+                "Play while loading: {play}"
+            );
+        }
+    });
+}
+
+/// #1660: a restored Jellyfin film that already played and broke off must come back unpaused from
+/// under a song, and Next after it must play as well.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn failed_restored_jellyfin_film_returns_unpaused_from_under_a_song() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        crate::playback::toggle_play_pause(&player.state);
+        player.until("it plays", || !player.playback().paused);
+        player.poll();
+        assert!(!player.state.borrow().history.awaiting_play());
+
+        let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+        crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+        assert_eq!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+
+        player.play_song("song.wav");
+        player.until("the song plays", || {
+            player.playback().time_pos.is_some_and(|time| time < 30.0) && !player.playback().paused
+        });
+        player.return_to_film();
+        player.settle();
+        player.until("the film is back at its place", || {
+            let playback = player.playback();
+            playback
+                .time_pos
+                .is_some_and(|time| (time - left).abs() < 5.0)
+        });
+        assert!(
+            !player.playback().paused,
+            "a restored Jellyfin film that broke off must not come back paused from under a song"
+        );
+        assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+        player.until("next plays", || {
+            let playback = player.playback();
+            playback.time_pos.is_some_and(|time| time < 10.0)
+        });
+        assert!(
+            !player.playback().paused,
+            "Next after a returned film must not open paused"
+        );
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn what_is_watched_of_a_restored_film_is_its_place_in_the_library() {

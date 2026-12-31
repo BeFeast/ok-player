@@ -511,8 +511,8 @@ pub(crate) fn load_saved_copy(
     keeps_queue: bool,
 ) -> bool {
     let url = &split.url;
-    // The copy is of the track that the player takes by itself.
-    if crate::av1_choice::wanted(&state.borrow(), url) {
+    // The copy is of the track that yt-dlp takes by itself.
+    if crate::av1_choice::saved_for_open(&state.borrow(), url) == Some(true) {
         return false;
     }
     let cached = {
@@ -531,7 +531,7 @@ pub(crate) fn load_saved_copy(
     };
 
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, false);
     let path = cached.path.clone();
     let replay_title = {
         let state = state.borrow();
@@ -646,13 +646,14 @@ pub(crate) fn prepare_history_open(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
 ) -> Option<f64> {
-    prepare_history_open_at(state, source, None)
+    prepare_history_open_at(state, source, None, false)
 }
 
 fn prepare_history_open_at(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
     url_start: Option<f64>,
+    private: bool,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
     crate::file_choices::settle_server_film(&mut state);
@@ -663,8 +664,13 @@ fn prepare_history_open_at(
         .and_then(|directives| directives.resume_seconds)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(url_start);
+    // The caller already used queue_is_private for a queue step. A new
+    // public open can still have the previous private queue in front.
     let resume_enabled = state.settings.resume_enabled();
-    state.history.prepare(source, start, resume_enabled)
+    state
+        .history
+        .prepare(source, start, resume_enabled)
+        .filter(|_| !private && !state.private_session && !state.opening_from_private)
 }
 
 /// The engine refused `source`: the history follows nothing now.
@@ -1133,7 +1139,7 @@ fn load_media_path_source(
         return false;
     }
     let source = PlaylistItem::Local(path.clone());
-    let start = prepare_history_open(state, &source);
+    let start = prepare_history_open_at(state, &source, None, private);
     let lane_start = state.borrow_mut().lane_start.take();
 
     let result = {
@@ -1299,7 +1305,7 @@ fn load_media_url_source(
         return false;
     }
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open_at(state, &source, split.start);
+    let start = prepare_history_open_at(state, &source, split.start, private);
     let lane_start = state.borrow_mut().lane_start.take();
     if okp_core::jellyfin::is_direct_play(url)
         && okp_core::jellyfin::direct_play_title(url).is_none()
@@ -1992,7 +1998,8 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
 pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    let enabled = state.settings.replay_cache_enabled() && !crate::av1_choice::wanted(&state, &url);
+    let enabled =
+        state.settings.replay_cache_enabled() && !crate::av1_choice::is_chosen(&state, &url);
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);

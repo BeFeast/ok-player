@@ -387,6 +387,9 @@ fn visible_set(
     }
     let parent = set.simple().to_string();
     let mut offset = 0;
+    // A member that could not be checked at all leaves the set itself
+    // unchecked, not empty, unless another member proves it visible.
+    let mut unchecked = false;
     loop {
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
@@ -443,8 +446,18 @@ fn visible_set(
             if visibility.permits_found(member) {
                 return Ok(true);
             }
+            if visibility.ancestry_unchecked(child) {
+                unchecked = true;
+                continue;
+            }
         }
-        let Some(start) = next else { return Ok(false) };
+        let Some(start) = next else {
+            return if unchecked {
+                Err(Failure::AncestryRefused)
+            } else {
+                Ok(false)
+            };
+        };
         offset = start;
     }
 }
@@ -490,11 +503,7 @@ fn check_sets(
 fn describe_missing(reply: &mut Value, count: usize) {
     if count > 0 {
         reply["missingCount"] = count.into();
-        reply["missing"] = if count == 1 {
-            "Could not check 1 collection. Try again.".into()
-        } else {
-            format!("Could not check {count} collections. Try again.").into()
-        };
+        reply["missing"] = super::remote::collections_missing(count).into();
     }
 }
 

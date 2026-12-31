@@ -25,6 +25,8 @@ pub(crate) enum VaapiProbe {
         node: PathBuf,
         major: i32,
         minor: i32,
+        /// It has a decoder for the AV1 of YouTube.
+        decodes_av1: bool,
     },
     /// No render node initialized VA-API; the text says why.
     Unavailable(String),
@@ -33,6 +35,16 @@ pub(crate) enum VaapiProbe {
 impl VaapiProbe {
     pub(crate) const fn is_usable(&self) -> bool {
         matches!(self, Self::Usable { .. })
+    }
+
+    pub(crate) const fn decodes_av1(&self) -> bool {
+        matches!(
+            self,
+            Self::Usable {
+                decodes_av1: true,
+                ..
+            }
+        )
     }
 }
 
@@ -90,11 +102,12 @@ fn probe_render_nodes(nodes: &[PathBuf]) -> VaapiProbe {
             }
         };
         match api.initialize(file.as_raw_fd()) {
-            Ok((major, minor)) => {
+            Ok((major, minor, decodes_av1)) => {
                 return VaapiProbe::Usable {
                     node: node.clone(),
                     major,
                     minor,
+                    decodes_av1,
                 };
             }
             Err(error) => failures.push(format!("{}: {error}", node.display())),
@@ -107,6 +120,10 @@ type VaDisplay = *mut c_void;
 type VaMessageCallback = unsafe extern "C" fn(*mut c_void, *const c_char);
 type VaGetDisplayDrm = unsafe extern "C" fn(c_int) -> VaDisplay;
 type VaInitialize = unsafe extern "C" fn(VaDisplay, *mut c_int, *mut c_int) -> c_int;
+type VaMaxNumber = unsafe extern "C" fn(VaDisplay) -> c_int;
+type VaQueryConfigProfiles = unsafe extern "C" fn(VaDisplay, *mut c_int, *mut c_int) -> c_int;
+type VaQueryConfigEntrypoints =
+    unsafe extern "C" fn(VaDisplay, c_int, *mut c_int, *mut c_int) -> c_int;
 type VaTerminate = unsafe extern "C" fn(VaDisplay) -> c_int;
 type VaErrorStr = unsafe extern "C" fn(c_int) -> *const c_char;
 type VaSetCallback = unsafe extern "C" fn(
@@ -120,6 +137,10 @@ struct VaApi {
     get_display_drm: VaGetDisplayDrm,
     initialize: VaInitialize,
     terminate: VaTerminate,
+    max_num_profiles: VaMaxNumber,
+    query_profiles: VaQueryConfigProfiles,
+    max_num_entrypoints: VaMaxNumber,
+    query_entrypoints: VaQueryConfigEntrypoints,
     error_str: Option<VaErrorStr>,
     set_error_callback: Option<VaSetCallback>,
     set_info_callback: Option<VaSetCallback>,
@@ -146,6 +167,19 @@ impl VaApi {
                     va,
                     c"vaTerminate",
                 )?),
+                max_num_profiles: std::mem::transmute::<*mut c_void, VaMaxNumber>(required_symbol(
+                    va,
+                    c"vaMaxNumProfiles",
+                )?),
+                query_profiles: std::mem::transmute::<*mut c_void, VaQueryConfigProfiles>(
+                    required_symbol(va, c"vaQueryConfigProfiles")?,
+                ),
+                max_num_entrypoints: std::mem::transmute::<*mut c_void, VaMaxNumber>(
+                    required_symbol(va, c"vaMaxNumEntrypoints")?,
+                ),
+                query_entrypoints: std::mem::transmute::<*mut c_void, VaQueryConfigEntrypoints>(
+                    required_symbol(va, c"vaQueryConfigEntrypoints")?,
+                ),
                 error_str: optional_symbol(va, c"vaErrorStr")
                     .map(|symbol| std::mem::transmute::<*mut c_void, VaErrorStr>(symbol)),
                 set_error_callback: optional_symbol(va, c"vaSetErrorCallback")
@@ -156,7 +190,7 @@ impl VaApi {
         }
     }
 
-    fn initialize(&self, fd: c_int) -> Result<(i32, i32), String> {
+    fn initialize(&self, fd: c_int) -> Result<(i32, i32, bool), String> {
         let display = unsafe { (self.get_display_drm)(fd) };
         if display.is_null() {
             return Err("vaGetDisplayDRM returned no display".to_owned());
@@ -172,13 +206,36 @@ impl VaApi {
         }
         let (mut major, mut minor) = (0, 0);
         let status = unsafe { (self.initialize)(display, &mut major, &mut minor) };
+        let decodes_av1 = status == 0 && self.decodes_av1(display);
         unsafe {
             (self.terminate)(display);
         }
         if status == 0 {
-            Ok((major, minor))
+            Ok((major, minor, decodes_av1))
         } else {
             Err(self.describe(status))
+        }
+    }
+
+    fn decodes_av1(&self, display: VaDisplay) -> bool {
+        // VAProfileAV1Profile0 and VAEntrypointVLD of va.h.
+        const AV1_MAIN: c_int = 32;
+        const DECODES: c_int = 1;
+        let has = |most: c_int, wanted, query: &dyn Fn(*mut c_int, *mut c_int) -> c_int| {
+            let mut all = vec![0; usize::try_from(most).unwrap_or(0)];
+            let mut count = 0;
+            let status = query(all.as_mut_ptr(), &mut count);
+            let count = usize::try_from(count).unwrap_or(0);
+            !all.is_empty() && status == 0 && all.iter().take(count).any(|it| *it == wanted)
+        };
+        unsafe {
+            has((self.max_num_profiles)(display), AV1_MAIN, &|all, count| {
+                (self.query_profiles)(display, all, count)
+            }) && has(
+                (self.max_num_entrypoints)(display),
+                DECODES,
+                &|all, count| (self.query_entrypoints)(display, AV1_MAIN, all, count),
+            )
         }
     }
 

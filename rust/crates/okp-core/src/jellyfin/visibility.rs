@@ -33,6 +33,9 @@ pub(super) struct Visibility {
     // Unlike invalid ancestry, a server 404 may change when a library reopens.
     absent: RwLock<HashSet<Uuid>>,
     confirmed: RwLock<Confirmed>,
+    /// Titles whose last ancestry check got a 500. They are not shown now,
+    /// but nothing about them is cached as hidden: the next request asks again.
+    unchecked: RwLock<HashSet<Uuid>>,
     /// Whether browsing would get to what is in this place, when no whole library is hidden.
     places: RwLock<Places>,
     /// The same for what a shelf lists, which is asked about once and without waiting.
@@ -362,6 +365,7 @@ impl Visibility {
         if roots != 1 {
             return Err(Failure::InvalidReply);
         }
+        self.clear_unchecked(item);
         if self.restricted() {
             let root = self.public_ancestry(item, reply);
             if overwrite {
@@ -472,7 +476,30 @@ impl Visibility {
         }
     }
 
+    /// Whether the last ancestry check of this title was refused with a 500,
+    /// so a caller that must tell "not checked" from "hidden" can do so.
+    pub(super) fn ancestry_unchecked(&self, item: Uuid) -> bool {
+        self.unchecked
+            .read()
+            .is_ok_and(|unchecked| unchecked.contains(&item))
+    }
+
+    fn clear_unchecked(&self, item: Uuid) {
+        if let Ok(mut unchecked) = self.unchecked.write() {
+            unchecked.remove(&item);
+        }
+    }
+
+    fn mark_unchecked(&self, item: Uuid) {
+        if let Ok(mut unchecked) = self.unchecked.write()
+            && unchecked.len() < MAX_ENTRIES
+        {
+            unchecked.insert(item);
+        }
+    }
+
     fn remember(&self, item: Uuid, root: Option<Uuid>) {
+        self.clear_unchecked(item);
         if let Ok(mut membership) = self.membership.write() {
             if let Some(previous) = membership.get_mut(&item) {
                 // A concurrent In Focus lookup can finish after this listing.
@@ -584,12 +611,15 @@ impl Visibility {
                 .iter()
                 .filter(|row| row["Type"] != "BoxSet" && self.permits(row))
             {
-                if let (Ok(item), Some(place)) = (id(row), Place::of(row))
-                    && !known.open.contains_key(&place)
-                    && unique.insert(place)
-                {
-                    items.push(item);
-                    places.insert(item, place);
+                if let (Ok(item), Some(place)) = (id(row), Place::of(row)) {
+                    if known.open.contains_key(&place) {
+                        // A sibling already proved this place. Whatever an
+                        // earlier 500 left unanswered is answered by it.
+                        self.clear_unchecked(item);
+                    } else if unique.insert(place) {
+                        items.push(item);
+                        places.insert(item, place);
+                    }
                 }
             }
         }
@@ -600,11 +630,18 @@ impl Visibility {
                 if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
                     return Err(Failure::InvalidRequest);
                 }
-                let path = format!("/Items/{}/Ancestors", item.simple());
-                let open = match server.get(&path, &[]) {
-                    Ok(reply) => self.open_ancestry(item, &reply),
+                let open = match server.ancestors(item) {
+                    Ok(reply) => {
+                        self.clear_unchecked(item);
+                        self.open_ancestry(item, &reply)
+                    }
                     // Nobody knows where it is, so it is not shown. The next search asks again.
                     Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => {
+                        self.clear_unchecked(item);
+                        return Ok(());
+                    }
+                    Err(Failure::AncestryRefused) => {
+                        self.mark_unchecked(item);
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -831,8 +868,7 @@ impl Visibility {
         if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
             return Err(Failure::InvalidRequest);
         }
-        let path = format!("/Items/{}/Ancestors", item.simple());
-        match server.get(&path, &[]) {
+        match server.ancestors(item) {
             Ok(reply) => self.remember(item, self.public_ancestry(item, &reply)),
             Err(Failure::NotListed) => {
                 self.remember(item, None);
@@ -843,6 +879,8 @@ impl Visibility {
                 }
             }
             Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
+            // Not shown now, but never cached as hidden: the next request asks again.
+            Err(Failure::AncestryRefused) => self.mark_unchecked(item),
             Err(error) => return Err(error),
         }
         Ok(())
@@ -865,5 +903,43 @@ impl Visibility {
             }
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_ancestry_overwrite_clears_unchecked_mark() {
+        let root = Uuid::from_u128(1);
+        let item = Uuid::from_u128(2);
+        let visibility = Visibility {
+            choices: Some(Vec::new()),
+            physical: HashSet::from([root]),
+            ..Default::default()
+        };
+        assert!(visibility.restricted());
+
+        visibility.mark_unchecked(item);
+        assert!(visibility.ancestry_unchecked(item));
+
+        let row = json!({
+            "Id": item.simple().to_string(),
+            "Type": "Movie",
+            "ParentId": root.simple().to_string(),
+        });
+        let reply = json!([{
+            "Id": root.simple().to_string(),
+            "Type": "CollectionFolder",
+            "Name": "Movies",
+            "CollectionType": "movies",
+        }]);
+
+        let allowed = visibility
+            .record_ancestry(item, &row, 0, &reply, true)
+            .expect("valid ancestry reply");
+        assert!(allowed);
+        assert!(!visibility.ancestry_unchecked(item));
     }
 }
