@@ -286,6 +286,7 @@ impl Installation {
             if fs::read_link(&self.target)? == relative
                 && image_identity(&image)? == next_inode
                 && image_identity(&previous_image)? == self.inode
+                && self.whole(&self.previous).is_ok()
             {
                 self.set_current(&self.previous, stage)?;
                 File::open(&self.directory)?.sync_all()?;
@@ -305,6 +306,7 @@ impl Installation {
     /// The player has quit, so a player has to open again: the installed build, or when that one is
     /// not to be used another one, which the launcher then opens too.
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
+        note(error);
         self.reopen(error).inspect_err(|reason| {
             note(&reason.to_string());
             tell(NOTHING_OPENS);
@@ -319,7 +321,7 @@ impl Installation {
                 .filter(|link| Some(*link) != self.failed.get())
             {
                 match self.whole(link) {
-                    Ok(image) => return self.launch(&image, None, Some(error)).map(drop),
+                    Ok(image) => return self.reopen_image(&image, error),
                     Err(reason) => note(&reason.to_string()),
                 }
             }
@@ -331,10 +333,20 @@ impl Installation {
                 Ok(false) => continue,
                 Err(reason) => note(&reason.to_string()),
             }
-            let image = self.directory.join(other);
-            return self.launch(&image, None, Some(error)).map(drop);
+            return self.reopen_image(&self.directory.join(other), error);
         }
         Err("No whole build is left to open.".into())
+    }
+
+    /// A build from before there were receipts writes none here, so what is seen is that it did not end
+    /// at once with an error.
+    fn reopen_image(&self, image: &Path, error: &str) -> Result<()> {
+        let mut child = self.launch(image, None, Some(error))?;
+        std::thread::sleep(Duration::from_secs(1));
+        match child.try_wait()? {
+            Some(status) if !status.success() => Err(format!("No player opened: {status}.").into()),
+            _ => Ok(()),
+        }
     }
 
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
@@ -376,25 +388,55 @@ impl Installation {
     }
 }
 
-/// The player that started the updater is gone, and with it the reader of these words. That must not
-/// end the updater before a player is open again.
+/// The player that started the updater is gone, and with it the reader of its words, so they go to the
+/// system log too. A write that fails must not end the updater before a player is open again.
 fn note(reason: &str) {
     let _ = writeln!(io::stderr(), "{reason}");
+    if let Ok(reason) = std::ffi::CString::new(reason) {
+        unsafe {
+            libc::openlog(c"okp-updater".as_ptr(), 0, libc::LOG_USER);
+            libc::syslog(libc::LOG_WARNING, c"%s".as_ptr(), reason.as_ptr());
+        }
+    }
 }
 
 /// No player is left to say it, so the desktop does.
 fn tell(message: &str) {
-    let _ = Command::new("notify-send")
-        .args([
+    let said = |program: &str, arguments: &[&str]| {
+        Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let _ = said(
+        "notify-send",
+        &[
             "--app-name=OK Player",
             "--urgency=critical",
             "OK Player",
             message,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        ],
+    ) || said(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest=org.freedesktop.Notifications",
+            "--object-path=/org/freedesktop/Notifications",
+            "--method=org.freedesktop.Notifications.Notify",
+            "OK Player",
+            "0",
+            "",
+            "OK Player",
+            message,
+            "[]",
+            "{}",
+            "0",
+        ],
+    );
 }
 
 /// The note beside an image has the sum of the bytes that were installed there. An image without one

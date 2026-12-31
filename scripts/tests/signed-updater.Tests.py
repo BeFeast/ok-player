@@ -319,17 +319,39 @@ int main(void) {
         self.assertEqual(self.opened(record)[0], OLD_BUILD - 1)
         self.assertEqual(self.target.readlink(), whole)
 
-    def test_when_no_whole_build_is_left_the_desktop_says_what_to_download(self):
-        said = self.work / "said"
+    def desktop(self, **results):
+        """The programs that show a notification: what each was given is kept, and how each ends."""
         tools = self.work / "tools"
         tools.mkdir()
-        (tools / "notify-send").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{said}"\n')
-        (tools / "notify-send").chmod(0o755)
+        for tool, status in results.items():
+            path = tools / tool.replace("_", "-")
+            path.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.work}/said-{path.name}"\nexit {status}\n')
+            path.chmod(0o755)
+        return f"{tools}:{os.environ['PATH']}"
+
+    def test_when_no_whole_build_is_left_the_desktop_says_what_to_download(self):
+        path = self.desktop(notify_send=1, gdbus=0)
         record = self.work / "opened"
         self.confirmed_then_quit(self.release(publish_startup=False), record, lambda: self.damage(self.previous),
-                                 PATH=f"{tools}:{os.environ['PATH']}")
+                                 PATH=path)
         self.assertFalse(record.exists())
-        self.assertIn("Download OK Player again", said.read_text())
+        for tool in ("notify-send", "gdbus"):  # the second one when the first does not show it
+            self.assertIn("Download OK Player again", (self.work / f"said-{tool}").read_text())
+
+    def test_when_the_last_build_does_not_open_the_desktop_says_what_to_download(self):
+        path = self.desktop(notify_send=0, gdbus=0)
+        lock = self.work / ".appimage.lock"
+        self.addCleanup(lock.chmod, 0o600)
+
+        def close_lock():
+            lock.touch()
+            lock.chmod(0)
+
+        record = self.work / "opened"
+        self.confirmed_then_quit(self.release(), record, close_lock, PATH=path)
+        self.assertFalse(record.exists())
+        self.assertIn("Download OK Player again", (self.work / "said-notify-send").read_text())
+        self.assertFalse((self.work / "said-gdbus").exists())
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()
