@@ -11,6 +11,7 @@ use okp_core::replay_handoff::{
 use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
 use okp_core::url_resolver::{ResolvedChapter, ResolvedUrlStream};
 use okp_core::video_geometry::VideoGeometry;
+use okp_core::web_stream::WebEnd;
 use okp_mpv::{
     AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate,
     SubtitleLayout, Track, VideoDimensions,
@@ -174,9 +175,9 @@ pub(crate) trait Engine: Send + Sync {
         crate::repeat_round::broke_off(source)
     }
 
-    /// Whether the file that has just ended is a web address whose server went away.
-    fn cut_short(&self) -> bool {
-        false
+    /// How the file that has just ended did it, when it is a web address.
+    fn web_end(&self) -> WebEnd {
+        WebEnd::Whole
     }
 
     /// Where the open file, or the one that has just ended, was last played.
@@ -858,6 +859,8 @@ impl MpvEngine {
                     }
                     options.extend_from_slice(&self.jellyfin_options);
                     options.extend(okp_core::jellyfin::load_options(&url, resume_from));
+                } else if crate::repeat_round::is_plain_address(&PlaylistItem::Url(url.clone())) {
+                    options.extend(self.mpv.held_end(&url));
                 }
                 url
             }
@@ -2048,8 +2051,8 @@ impl Engine for MpvEngine {
         }
     }
 
-    fn cut_short(&self) -> bool {
-        self.mpv.cut_short()
+    fn web_end(&self) -> WebEnd {
+        self.mpv.web_end()
     }
 
     fn last_place(&self) -> Option<f64> {

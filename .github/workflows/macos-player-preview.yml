@@ -123,7 +123,7 @@ jobs:
   build:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    # Alone, with no helper, it needs about 15 minutes for the app, 20 for the unit tests and
+    # Alone, with no helper, it needs about 15 minutes for the app, 30 for the unit tests and
     # 80 for the scenarios. The limits in scripts/mac-ci-bridge.py and macos-pr-check.yml
     # have to leave room for this one.
     timeout-minutes: 135
@@ -443,7 +443,8 @@ jobs:
       - name: Rust session tests
         if: steps.unit_1.outputs.part != ''
         continue-on-error: true
-        timeout-minutes: 15
+        # Real playback, one engine at a time: more than 15 minutes since the web address tests.
+        timeout-minutes: 30
         shell: bash
         run: >-
           python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session
@@ -903,7 +904,8 @@ jobs:
       - name: Rust session tests
         if: steps.unit_1.outputs.part != ''
         continue-on-error: true
-        timeout-minutes: 15
+        # Real playback, one engine at a time: more than 15 minutes since the web address tests.
+        timeout-minutes: 30
         shell: bash
         run: >-
           python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session

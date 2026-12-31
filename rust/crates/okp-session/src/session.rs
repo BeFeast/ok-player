@@ -9451,6 +9451,12 @@ impl State {
                 }
             }
         };
+        if !matches!(
+            result,
+            DispatchResult::Rejected { .. } | DispatchResult::Failed { .. }
+        ) {
+            self.wanted_again(action);
+        }
         if matches!(
             result,
             DispatchResult::NoOp {} | DispatchResult::Rejected { .. }
@@ -10298,13 +10304,15 @@ impl State {
                     .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()))
                     .or_else(|| {
                         let source = self.machine.machine().snapshot().source.as_ref();
-                        source
-                            .filter(|_| reason == EndFileReason::Eof)
-                            .filter(|source| {
-                                engine.broke_off(source)
-                                    || self.reads_plain_address(source) && engine.cut_short()
-                            })
-                            .map(|source| repeat_round::reason(source).to_owned())
+                        let source = source.filter(|_| reason == EndFileReason::Eof)?;
+                        let reason = if engine.broke_off(source) {
+                            Some(repeat_round::reason(source))
+                        } else if self.reads_plain_address(source) {
+                            repeat_round::web_reason(engine.web_end())
+                        } else {
+                            None
+                        };
+                        reason.map(str::to_owned)
                     });
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
@@ -10354,14 +10362,7 @@ impl State {
                 }
                 self.guest_start = None;
                 // A film of the server whose connection broke has the same end as a whole one (#1762).
-                let broke = matches!(
-                    error.as_deref(),
-                    Some(
-                        repeat_round::BROKE_OFF
-                            | repeat_round::SONG_BROKE_OFF
-                            | repeat_round::WEB_BROKE_OFF
-                    )
-                );
+                let broke = error.as_deref().is_some_and(repeat_round::is_break);
                 let end_failure = self.end_failure.take();
                 engine.started_again();
                 self.round.opened();
@@ -11225,6 +11226,7 @@ mod tests {
     use crate::WAIT_LIMIT;
     use crate::engine::ChangeListener;
     use crate::protocol::{EndReason, SnapshotChange, SourceKind, Status};
+    use okp_core::web_stream::WebEnd;
     use okp_mpv::{Chapter, VideoDimensions};
     use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
     use std::time::Duration;
@@ -11315,7 +11317,7 @@ mod tests {
         /// The last read of the stream failed.
         broke: AtomicBool,
         /// The web address that ended last had lost its server.
-        cut_short: AtomicBool,
+        web_end: Mutex<WebEnd>,
     }
 
     impl FakeState {
@@ -11486,8 +11488,8 @@ mod tests {
             *lock(&self.0.last_place)
         }
 
-        fn cut_short(&self) -> bool {
-            self.0.cut_short.load(Ordering::SeqCst)
+        fn web_end(&self) -> WebEnd {
+            *lock(&self.0.web_end)
         }
 
         fn broke_off(&self, _source: &PlaylistItem) -> bool {

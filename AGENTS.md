@@ -27,8 +27,8 @@ Durations are from Forgejo CI (2026-11-09); local runs not measured.
 
 | What | Command | Where | Time |
 |---|---|---|---|
-| Rust format, lint, test | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` in `rust/` | a build host or CI job «Rust workspace (Linux)» (needs GTK4, libadwaita, libmpv dev packages); the job leaves out the test binary `real_mpv_local_handoff` | whole job: 876–908 s (2026-12-21, two green runs) |
-| Display smokes, packaging and updater policy tests, `real_mpv_local_handoff` | `./scripts/smoke-linux-*.sh`, `./scripts/tests/*.Tests.sh`, `cargo test --workspace --test real_mpv_local_handoff` in `rust/` | a build host or CI job «Linux smokes» | whole job: 1737 s (2026-12-21, one run) |
+| Rust format, lint, test | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` in `rust/` | a build host or CI job «Rust workspace (Linux)» (needs GTK4, libadwaita, libmpv dev packages); the job leaves out the test binaries `real_mpv_local_handoff` and `real_mpv_web` | whole job: 876–908 s (2026-12-21, two green runs) |
+| Display smokes, packaging and updater policy tests, `real_mpv_local_handoff`, `real_mpv_web` | `./scripts/smoke-linux-*.sh`, `./scripts/tests/*.Tests.sh`, `cargo test --workspace --test real_mpv_local_handoff` (and `--test real_mpv_web`) in `rust/` | a build host or CI job «Linux smokes» | whole job: 1737 s (2026-12-21, one run) |
 | Linux shell build | `cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk` | same | (in the job above) |
 | Gate scripts | `python3 scripts/check-unfinished-work.py --root .`, `python3 scripts/check-source-grep-tests.py --root .` | anywhere with Python 3 | not measured |
 | Browser bridge tests | `node --test browser-extension/tests/bridge.test.mjs`, `python3 -m unittest discover -s browser-extension/tests -p 'test_*.py'` | anywhere | not measured |
