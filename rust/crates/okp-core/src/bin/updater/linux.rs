@@ -305,6 +305,13 @@ impl Installation {
     /// The player has quit, so a player has to open again: the installed build, or when that one is
     /// not to be used another one, which the launcher then opens too.
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
+        self.reopen(error).inspect_err(|reason| {
+            note(&reason.to_string());
+            tell(NOTHING_OPENS);
+        })
+    }
+
+    fn reopen(&self, error: &str) -> Result<()> {
         for _ in 0..3 {
             let installed = fs::read_link(&self.target).ok();
             if let Some(link) = installed
@@ -327,8 +334,7 @@ impl Installation {
             let image = self.directory.join(other);
             return self.launch(&image, None, Some(error)).map(drop);
         }
-        tell(NOTHING_OPENS);
-        Err(NOTHING_OPENS.into())
+        Err("No whole build is left to open.".into())
     }
 
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
@@ -378,7 +384,6 @@ fn note(reason: &str) {
 
 /// No player is left to say it, so the desktop does.
 fn tell(message: &str) {
-    note(message);
     let _ = Command::new("notify-send")
         .args([
             "--app-name=OK Player",
