@@ -18,6 +18,8 @@ struct Server {
     files: Arc<Mutex<Vec<Value>>>,
     /// The libraries it lists to nobody.
     refused: Arc<Mutex<Vec<String>>>,
+    /// The questions it is too busy for.
+    busy: Arc<Mutex<Vec<String>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -47,12 +49,14 @@ impl Server {
             titles: Arc::new(Mutex::new(titles)),
             files: Arc::new(Mutex::new(vec![file("file")])),
             refused: Arc::default(),
+            busy: Arc::default(),
         };
         let asked = Arc::clone(&server.asked);
         let libraries = Arc::clone(&server.libraries);
         let titles = Arc::clone(&server.titles);
         let files = Arc::clone(&server.files);
         let refused = Arc::clone(&server.refused);
+        let busy = Arc::clone(&server.busy);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -78,10 +82,16 @@ impl Server {
                 } else {
                     Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap())
                 };
-                let refused = refused.lock().unwrap();
-                let (status, body) = match refused.iter().any(|id| line.contains(id.as_str())) {
-                    true => ("401 Unauthorized", not_permitted()),
-                    false => ("200 OK", reply.to_string()),
+                let among = |list: &Mutex<Vec<String>>| {
+                    let list = list.lock().unwrap();
+                    list.iter().any(|id| line.contains(id.as_str()))
+                };
+                let (status, body) = if among(&refused) {
+                    ("401 Unauthorized", not_permitted())
+                } else if among(&busy) {
+                    ("503 Service Unavailable", String::new())
+                } else {
+                    ("200 OK", reply.to_string())
                 };
                 let _ = write!(
                     stream,
@@ -1359,9 +1369,9 @@ fn an_apple_tv_goes_on_at_the_last_place_of_its_own_and_the_servers() {
     // The list on the screen is from before that.
     assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 1800.0);
     // The server does not answer for this one: what is kept here is known all the same.
-    server.refused.lock().unwrap().push("/UserData".into());
+    server.busy.lock().unwrap().push("/UserData".into());
     assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 1800.0);
-    server.refused.lock().unwrap().clear();
+    server.busy.lock().unwrap().clear();
     // Another device went on with it, and no list was read since.
     *server.titles.lock().unwrap() = vec![film(2400, LATER)];
     assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 2400.0);
