@@ -41,6 +41,10 @@ pub(super) fn register_load_hook(handle: NonNull<mpv_handle>) {
 }
 
 const TRACK_WAIT: Duration = Duration::from_millis(2500);
+
+// Each real mpv case sets its budget in an isolated subprocess before starting the pump.
+#[cfg(test)]
+pub(super) static TEST_TRACK_WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 const TRACK_POLL: Duration = Duration::from_millis(20);
 type Options = Vec<(&'static str, String)>;
 
@@ -73,7 +77,10 @@ impl LoadHook {
             return None;
         }
 
-        let deadline = Instant::now() + TRACK_WAIT;
+        let track_wait = TRACK_WAIT;
+        #[cfg(test)]
+        let track_wait = TEST_TRACK_WAIT.get().copied().unwrap_or(track_wait);
+        let deadline = Instant::now() + track_wait;
         let (send, options) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();

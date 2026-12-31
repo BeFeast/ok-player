@@ -1,4 +1,5 @@
 //! A loopback Jellyfin origin and a real libmpv on_load hook.
+use super::super::jellyfin::TEST_TRACK_WAIT;
 use super::{Mpv, MpvEvent, TrackKind, enter_real_mpv_case, unique_temp_dir};
 use okp_core::jellyfin::{self, Jellyfin};
 use serde_json::{Value, json};
@@ -15,6 +16,11 @@ use std::time::{Duration, Instant};
 const ITEM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const CUT: &str = "61d0a6ed629f4ef78fbe19b4c451952b";
 const SUBTITLE: &str = "1\n00:00:00,000 --> 00:00:01,000\nTest subtitle\n";
+
+const LONG_TRACK_WAIT: Duration = Duration::from_secs(30);
+const SHORT_TRACK_WAIT: Duration = Duration::from_secs(1);
+const TEST_TIMEOUT: Duration = Duration::from_secs(8);
+const RESPONSE_HOLD: Duration = Duration::from_secs(45);
 
 enum PlaybackInfo {
     Fail,
@@ -122,7 +128,7 @@ fn respond(mut socket: TcpStream, media: &[u8], row: &Value, next: &Mutex<Option
                 answered,
             }) => {
                 let _ = entered.send(());
-                let _ = release.recv_timeout(Duration::from_secs(10));
+                let _ = release.recv_timeout(RESPONSE_HOLD);
                 sent = Some(answered);
             }
             None => {}
@@ -195,7 +201,8 @@ fn pending_row(root: &Path) -> (Jellyfin, String, Arc<Mutex<Option<PlaybackInfo>
     (client, row, next)
 }
 
-fn player() -> Mpv {
+fn player(track_wait: Duration) -> Mpv {
+    TEST_TRACK_WAIT.set(track_wait).unwrap();
     let options = [("vo", "null"), ("ao", "null"), ("pause", "yes")]
         .map(|(key, value)| (key.into(), value.into()));
     let mut mpv = Mpv::new_with_options("no", &options).unwrap();
@@ -271,19 +278,19 @@ fn on_load_applies_recovered_audio_and_subtitle_choices() {
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
     let (_client, row, _) = pending_row(root.path());
-    let mpv = player();
+    let mpv = player(LONG_TRACK_WAIT);
     let entry = load(&mpv, &row);
-    loaded(&mpv, entry, Instant::now() + Duration::from_secs(5));
+    loaded(&mpv, entry, Instant::now() + TEST_TIMEOUT);
     assert_tracks(&mpv, 2);
 }
 
 #[test]
-fn on_load_keeps_delivering_events_and_times_out() {
+fn on_load_keeps_delivering_events_while_waiting() {
     if !enter_real_mpv_case(
-        "jellyfin-hook-timeout",
+        "jellyfin-hook-events",
         concat!(
             module_path!(),
-            "::on_load_keeps_delivering_events_and_times_out"
+            "::on_load_keeps_delivering_events_while_waiting"
         )
         .split_once("::")
         .unwrap()
@@ -293,19 +300,23 @@ fn on_load_keeps_delivering_events_and_times_out() {
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
     let (_client, row, next) = pending_row(root.path());
-    let mpv = player();
-    let (waiting, _release, _answered) = hold(&next);
-    let began = Instant::now();
+    let mpv = player(LONG_TRACK_WAIT);
+    let (waiting, release, answered) = hold(&next);
     let entry = load(&mpv, &row);
-    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    waiting.recv_timeout(TEST_TIMEOUT).unwrap();
 
-    let reply_deadline = Instant::now() + Duration::from_secs(1);
+    let reply_deadline = Instant::now() + TEST_TIMEOUT;
     mpv.command_async_with_userdata(&["set", "pause", "yes"], 42)
         .unwrap();
     loop {
-        if mpv.take_lifecycle_events().into_iter().any(|event| {
+        let events = mpv.take_lifecycle_events_with_entries();
+        assert!(!events.iter().any(|event| {
+            matches!(event.event, MpvEvent::FileLoaded { .. })
+                && event.playlist_entry_id == Some(entry)
+        }));
+        if events.into_iter().any(|event| {
             matches!(
-                event,
+                event.event,
                 MpvEvent::CommandReply {
                     request_id: 42,
                     error: 0
@@ -320,8 +331,38 @@ fn on_load_keeps_delivering_events_and_times_out() {
         );
         thread::sleep(Duration::from_millis(5));
     }
-    loaded(&mpv, entry, began + Duration::from_secs(3));
+    assert!(Instant::now() < reply_deadline, "the command reply exceeded the test deadline");
+    release.send(()).unwrap();
+    answered.recv_timeout(TEST_TIMEOUT).unwrap();
+    loaded(&mpv, entry, Instant::now() + TEST_TIMEOUT);
+    assert_tracks(&mpv, 2);
+}
+
+#[test]
+fn on_load_times_out_before_jellyfin_replies() {
+    if !enter_real_mpv_case(
+        "jellyfin-hook-timeout",
+        concat!(module_path!(), "::on_load_times_out_before_jellyfin_replies")
+            .split_once("::")
+            .unwrap()
+            .1,
+    ) {
+        return;
+    }
+    let root = unique_temp_dir("okp-jellyfin-hook");
+    let (_client, row, next) = pending_row(root.path());
+    let mpv = player(SHORT_TRACK_WAIT);
+    let (waiting, release, answered) = hold(&next);
+    let began = Instant::now();
+    let deadline = began + TEST_TIMEOUT;
+    let entry = load(&mpv, &row);
+    waiting.recv_timeout(TEST_TIMEOUT).unwrap();
+    loaded(&mpv, entry, deadline);
+    assert!(began.elapsed() >= SHORT_TRACK_WAIT);
+    assert!(Instant::now() < deadline, "the entry exceeded the test deadline");
     assert_tracks(&mpv, 1);
+    release.send(()).unwrap();
+    answered.recv_timeout(TEST_TIMEOUT).unwrap();
 }
 
 #[test]
@@ -340,17 +381,18 @@ fn on_load_releases_a_replaced_entry_before_jellyfin_replies() {
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
     let (_client, row, next) = pending_row(root.path());
-    let mpv = player();
+    let mpv = player(LONG_TRACK_WAIT);
     let (waiting, release, answered) = hold(&next);
     let old = load(&mpv, &row);
-    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    waiting.recv_timeout(TEST_TIMEOUT).unwrap();
 
-    let replaced = Instant::now();
+    let deadline = Instant::now() + TEST_TIMEOUT;
     let new = load(&mpv, root.path().join("movie.mkv").to_str().unwrap());
     assert!(new > old);
-    loaded(&mpv, new, replaced + Duration::from_secs(1));
+    loaded(&mpv, new, deadline);
+    assert!(Instant::now() < deadline, "the replacement exceeded the test deadline");
     release.send(()).unwrap();
-    answered.recv_timeout(Duration::from_secs(1)).unwrap();
+    answered.recv_timeout(TEST_TIMEOUT).unwrap();
 
     // The late answer specifies both second tracks. Give the pump several passes
     // to surface any selection change after the origin has sent that answer.
