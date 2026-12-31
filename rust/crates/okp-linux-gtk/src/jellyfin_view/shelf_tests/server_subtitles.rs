@@ -125,6 +125,78 @@ fn a_file_added_to_a_jellyfin_film_just_before_a_song_returns_with_the_film() {
     });
 }
 
+/// #1879: the copies that are kept for the next opening of a film.
+fn kept_copies(folder: &Path) -> Vec<String> {
+    let mut kept = Vec::new();
+    let films = fs::read_dir(folder.join("jellyfin-subtitle-files"));
+    for film in films.into_iter().flatten().flatten() {
+        for file in fs::read_dir(film.path()).into_iter().flatten().flatten() {
+            let name = file.file_name().into_string().unwrap();
+            if name != ".open" {
+                kept.push(name);
+            }
+        }
+    }
+    kept
+}
+
+/// #1879: a file that the viewer adds to a film of the library is kept, but none that has to do with a
+/// private session: added in one, or before it or in it with the answer of the engine on the other side.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_of_a_private_session_is_never_kept_for_the_film() {
+    // Whether the session is private when the file is added, and when the engine answers.
+    for (added, answered) in [(false, false), (true, true), (true, false), (false, true)] {
+        on_gtk_thread(move || {
+            let said = format!("private when added: {added}, when answered: {answered}");
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            // The film is known, and its folder is open.
+            let store = folder.path().join("jellyfin-subtitle-files");
+            after_polls(&player, "the store is open", || store.is_dir());
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            if added {
+                crate::playback::switch_private_session(&player.state);
+            }
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            if added != answered {
+                crate::playback::switch_private_session(&player.state);
+            }
+            let toast = crate::StatusToast::new();
+            let is_there = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                files(&player).iter().any(|it| Path::new(it) == file)
+            };
+            after_polls(&player, "the engine has the file", is_there);
+            let keeps = !added && !answered;
+            if keeps {
+                after_polls(&player, "it is kept", || {
+                    !kept_copies(folder.path()).is_empty()
+                });
+            } else {
+                // Also not when the film goes on in public.
+                if answered {
+                    crate::playback::switch_private_session(&player.state);
+                }
+                let since = Instant::now();
+                after_polls(&player, "a while", || {
+                    since.elapsed() > Duration::from_secs(1)
+                });
+                assert_eq!(kept_copies(folder.path()), [""; 0], "{said}");
+                let index = fs::read_to_string(folder.path().join("jellyfin-subtitles.json"));
+                assert!(!index.unwrap_or_default().contains("kept"), "{said}");
+            }
+        });
+    }
+}
+
 fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
     on_gtk_thread(move || {
         let films = vec![with_files(FILM, &[HEBREW, RUSSIAN])];
