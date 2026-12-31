@@ -668,3 +668,49 @@ fn an_added_file_is_known_by_its_text() {
     player.add_file(&copy);
     assert_eq!(player.now.delay, 1.5);
 }
+
+#[test]
+fn a_stored_subtitle_is_picked_by_hash_and_restores_its_delay() {
+    use crate::jellyfin::{SubtitleEdition, SubtitleOrigin};
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("local.srt");
+    std::fs::write(&file, "One").unwrap();
+    let edition = SubtitleEdition {
+        account: "account".into(),
+        item: "movie".into(),
+        edition: "edition".into(),
+    };
+    let mut player = Player::of(folder.path(), "");
+    player.now.film = known(&edition.key());
+    let (open, _) = player
+        .memory
+        .choices
+        .open_subtitle_edition(&edition, false)
+        .unwrap()
+        .unwrap();
+    let saved = player
+        .memory
+        .choices
+        .store_subtitle(&open, &file, SubtitleOrigin::Added, "eng", false)
+        .unwrap()
+        .unwrap();
+    player.open(&["fra"]);
+    player.add_file(file.to_str().unwrap());
+    player.set_delay(1.5);
+    player.rests();
+    let index: Value = serde_json::from_slice(
+        &std::fs::read(folder.path().join("jellyfin-subtitles.json")).unwrap(),
+    )
+    .unwrap();
+    let entry = &index[&edition.key()];
+    assert_eq!(entry["pick"], json!({"kept":{"id":saved.id}}));
+    assert_eq!(entry["delay"], 1.5);
+    assert_eq!(entry["delayOf"], format!("f:{}", saved.id));
+
+    let mut reopened = Player::of(folder.path(), "");
+    reopened.now.film = known(&edition.key());
+    reopened.open(&["fra"]);
+    let id = reopened.add(saved.path.to_str().unwrap(), Some("eng"));
+    reopened.look();
+    assert_eq!((reopened.on(), reopened.now.delay), (Some(id), 1.5));
+}

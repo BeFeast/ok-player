@@ -1043,7 +1043,14 @@ fn subtitles_for_a_file_that_is_still_loading_wait_for_it() {
     run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
     assert!(load_subtitle_path(&run.state, subtitles.clone()));
     try_pending_subtitles(&run.state);
-    assert_eq!(run.state.borrow().pending_subtitles, [subtitles]);
+    assert!(
+        run.state
+            .borrow()
+            .pending_subtitles
+            .iter()
+            .map(|file| file.path())
+            .eq([subtitles.as_path()])
+    );
 
     run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
     try_pending_subtitles(&run.state);
@@ -1069,7 +1076,13 @@ fn selected_subtitles_go_onto_the_file_that_is_there_once_each() {
     assert!(load_selected_local_paths(&run.state, selection));
 
     let state = run.state.borrow();
-    assert_eq!(state.pending_subtitles, [first, second]);
+    assert!(
+        state
+            .pending_subtitles
+            .iter()
+            .map(|file| file.path())
+            .eq([first.as_path(), second.as_path()])
+    );
     assert_eq!(state.current_file, current);
 }
 

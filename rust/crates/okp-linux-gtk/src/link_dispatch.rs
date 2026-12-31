@@ -1464,7 +1464,15 @@ mod tests {
             player.state.borrow().m3u_opening.choice().is_none()
         });
         assert_eq!(player.current_file(), Some(film));
-        assert_eq!(player.state.borrow().pending_subtitles, subtitles);
+        assert!(
+            player
+                .state
+                .borrow()
+                .pending_subtitles
+                .iter()
+                .map(|file| file.path())
+                .eq(subtitles.iter())
+        );
     }
 
     #[test]

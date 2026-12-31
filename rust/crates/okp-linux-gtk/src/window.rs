@@ -202,6 +202,17 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
     }
+    {
+        let state = state.borrow();
+        if let Err(error) = state
+            .server_film
+            .memory
+            .choices
+            .reconcile_stored_subtitles(state.private_session)
+        {
+            eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
+        }
+    }
     let explicit_launch = match &launch {
         CommandLineLaunch::Args(launch_args) => launch_args.explicit,
         CommandLineLaunch::Link(_) => true,
