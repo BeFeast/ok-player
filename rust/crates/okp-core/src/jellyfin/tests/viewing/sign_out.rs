@@ -886,3 +886,133 @@ fn sign_out_during_folder_check_preserves_place_on_unavailable_and_drops_it_when
         assert_eq!(logouts(&server.calls.join().unwrap()), 1);
     }
 }
+
+/// Server A of a sign-in that was kept, and the request that takes it up again. It is silent then.
+fn kept_on(dir: &tempfile::TempDir, client: &mut Jellyfin) -> (Silent, Value) {
+    let json = |value: Value| (200, value.to_string().into_bytes(), "");
+    let server = silent(
+        vec![
+            (200, account(1), ""),
+            json(json!({"Id":Uuid::from_u128(801)})),
+            json(json!({"Id":Uuid::from_u128(1),"Name":"Viewer"})),
+        ],
+        "/System/Info/Public",
+        1,
+    );
+    login(client, &server.url);
+    request(client, scope(dir, false));
+    let kept = request(client, json!({"action":"credential"}));
+    assert!(kept["credential"].is_string(), "{kept}");
+    request(client, json!({"action":"disconnect"}));
+    let restore = json!({"action":"restore","server":kept["server"],
+        "credential":kept["credential"]});
+    (server, restore)
+}
+
+/// Whether it ends within a second. The server waits for much longer.
+fn ends_soon(work: &thread::JoinHandle<Value>) -> bool {
+    let began = Instant::now();
+    while !work.is_finished() && began.elapsed() < Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    work.is_finished()
+}
+
+/// The viewer signs in somewhere else while the last server says nothing (#1913). A shell that does not
+/// ask for it waits as before.
+#[test]
+fn a_restore_that_gives_way_does_not_hold_up_the_sign_in_on_another_server() {
+    for gives_way in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(Mutex::new(Jellyfin::default()));
+        let sign_out = client.lock().unwrap().sign_out();
+        let (silent, mut restore) = kept_on(&dir, &mut client.lock().unwrap());
+        restore["after"] = 0.into();
+        if gives_way {
+            restore["gives_way"] = true.into();
+        }
+        let restores = begins(&client, restore);
+        silent.asked.recv_timeout(SERVER_WAIT).unwrap();
+        let number = sign_out.now();
+        assert_eq!(ends_soon(&restores), gives_way);
+        if !gives_way {
+            silent.go.send(()).unwrap();
+            assert!(restores.join().unwrap()["user"].is_string());
+            silent.calls.join().unwrap();
+            continue;
+        }
+        let reply = restores.join().unwrap();
+        assert!(reply["error"].is_string(), "{reply}");
+        assert!(
+            reply["user"].is_null() && reply["expired"] != true,
+            "{reply}"
+        );
+        assert!(reply["serverChanged"].is_null(), "{reply}");
+
+        let (other, calls) = serve_with_headers(vec![(200, account(1), "")]);
+        let signs_in = begins(
+            &client,
+            json!({"action":"login","server":other,"username":"Ada","password":"a secret",
+                "after":number}),
+        );
+        assert!(ends_soon(&signs_in));
+        assert!(signs_in.join().unwrap()["user"].is_string());
+        // The silent one speaks at last.
+        silent.go.send(()).unwrap();
+        assert_eq!(logouts(&silent.calls.join().unwrap()), 0);
+        let client = &mut client.lock().unwrap();
+        request(client, scope(&dir, false));
+        let kept = request(client, json!({"action":"credential"}));
+        assert!(
+            other.starts_with(kept["server"].as_str().unwrap()),
+            "{kept}"
+        );
+        assert_eq!(logouts(&calls.join().unwrap()), 0);
+    }
+}
+
+/// The answer comes in the moment in which the viewer leaves. Either way the grant on the server stays,
+/// and the next account is the one that was asked for.
+#[test]
+fn an_answer_in_the_moment_of_leaving_lets_nobody_in_and_revokes_nothing() {
+    for round in 0..12_u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(Mutex::new(Jellyfin::default()));
+        let sign_out = client.lock().unwrap().sign_out();
+        let (silent, mut restore) = kept_on(&dir, &mut client.lock().unwrap());
+        restore["after"] = 0.into();
+        restore["gives_way"] = true.into();
+        let restores = begins(&client, restore);
+        silent.asked.recv_timeout(SERVER_WAIT).unwrap();
+        silent.go.send(()).unwrap();
+        thread::sleep(Duration::from_millis(round));
+        sign_out.now();
+        assert!(ends_soon(&restores));
+        let reply = restores.join().unwrap();
+        assert!(reply["expired"] != true, "{round}: {reply}");
+        assert!(reply["serverChanged"].is_null(), "{round}: {reply}");
+        // As the shell leaves it: the client goes, the grant stays.
+        let (other, calls) = serve_with_headers(vec![(200, account(1), "")]);
+        let client = &mut client.lock().unwrap();
+        request(client, json!({"action":"disconnect"}));
+        let reply = login(client, &other);
+        request(client, scope(&dir, false));
+        let kept = request(client, json!({"action":"credential"}));
+        assert!(
+            other.starts_with(kept["server"].as_str().unwrap()),
+            "{round}: {kept} {reply:?}"
+        );
+        assert_eq!(logouts(&silent.calls.join().unwrap()), 0, "{round}");
+        calls.join().unwrap();
+    }
+}
+
+/// It had no turn before the viewer left: no server is asked.
+#[test]
+fn a_restore_that_gives_way_and_comes_late_asks_nobody() {
+    let sign_out = SignOut::default();
+    let term = sign_out.term(Some(0));
+    assert_eq!(term.unless_left(|| 1), Some(1));
+    sign_out.now();
+    assert_eq!(term.unless_left(|| panic!("asked")), None::<u8>);
+}
