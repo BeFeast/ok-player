@@ -43,7 +43,14 @@ final class JellyfinStoredSubtitlesTests: XCTestCase {
                       changed: { [unowned self] in changes += 1 }, chosen: { [unowned self] in chosen.append($0) })
     }
 
-    private func settle() async { for _ in 0..<20 { await Task.yield() } }
+    /// The answers of the store come in tasks of their own. When nothing comes, this waits for all of its time.
+    private func settle() async {
+        var before = -1
+        for _ in 0..<50 where before != asked.count + changes + chosen.count + closed.count {
+            before = asked.count + changes + chosen.count + closed.count
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
 
     func testAKeptFileComesBackAndTheChoiceWaitsUntilTheEngineHasIt() async throws {
         kept = [copy]
@@ -129,6 +136,16 @@ final class JellyfinStoredSubtitlesTests: XCTestCase {
         XCTAssertFalse(closed.isEmpty)
         XCTAssertEqual(given, [])
         XCTAssertEqual(changes, 0)
+    }
+
+    func testNothingFromBeforeAClearedHistoryIsKept() async {
+        stored.wasAdded("/mine.srt", playback: playback())
+        stored.forget()
+        follow(playback(files: ["/mine.srt"]))
+        await settle()
+        follow(playback(files: ["/mine.srt"]))
+        await settle()
+        XCTAssertEqual(asked, ["open 1"])
     }
 
     /// The text of a file can be another one when it is added again.

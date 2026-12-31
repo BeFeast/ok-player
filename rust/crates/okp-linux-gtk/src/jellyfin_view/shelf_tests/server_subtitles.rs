@@ -141,6 +141,54 @@ fn kept_copies(folder: &Path) -> Vec<String> {
     kept
 }
 
+/// #1879: a film that came back with the player plays before its account is known, and the viewer adds a file.
+/// It is kept once the account is there, but not over a private session or a cleared history in between.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_is_added_before_the_account_is_known_is_kept() {
+    for between in ["nothing", "private", "cleared"] {
+        on_gtk_thread(move || {
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            // Nobody has signed in yet, as far as the film can tell.
+            let account = player.library.hide_account();
+            film_has_loaded(&player);
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            let toast = crate::StatusToast::new();
+            let is_there = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                files(&player).iter().any(|it| Path::new(it) == file)
+            };
+            after_polls(&player, "the engine has the file", is_there);
+            assert_eq!(kept_copies(folder.path()), [""; 0]);
+            match between {
+                "private" => short_private_session(&player),
+                "cleared" => player.state.borrow_mut().server_film.forget_late(),
+                _ => {}
+            }
+            player.library.show_account(account);
+            if between == "nothing" {
+                after_polls(&player, "it is kept", || {
+                    kept_copies(folder.path()).len() == 1
+                });
+            } else {
+                let since = Instant::now();
+                after_polls(&player, "a while", || {
+                    since.elapsed() > Duration::from_secs(1)
+                });
+                assert_eq!(kept_copies(folder.path()), [""; 0], "{between}");
+            }
+        });
+    }
+}
+
 /// #1879: the film loads again and still has the file that was added. The copy of it in the store is no
 /// second subtitle beside it, and it is the one to come when the file itself has gone.
 #[test]
