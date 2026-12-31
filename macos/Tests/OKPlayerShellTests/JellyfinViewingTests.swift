@@ -1493,6 +1493,54 @@ extension JellyfinViewingTests {
         XCTAssertEqual(lists, 1, "the shelves are read again, also when nothing new was written")
     }
 
+    func testLeavingDuringASeekKeepsOnlyARecentTarget() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        for leave in ["close", "stop", "switch", "quit", "late", "another seek"] {
+            var stops: [Double] = []
+            let library = session { request, reply in
+                switch request["action"] as? String {
+                case "history": reply(JellyfinReply(items: [title]))
+                case "play": reply(JellyfinReply(stream: source.location))
+                case "observe":
+                    if request["stopped"] as? Bool == true, let place = request["position"] as? Double {
+                        stops.append(place)
+                    }
+                    reply(JellyfinReply(saved: true))
+                default: break
+                }
+            }
+            var now = 10.0
+            library.seekClock = { now }
+            library.resumeViewing(title) { _, _ in }
+            var film = SessionSnapshot(status: .playing, source: source, timePos: 400, duration: 7200)
+            library.observePlayback(film, privateSession: false)
+            film.status = .paused
+            library.observePlayback(film, privateSession: false)
+            film.seeking = true
+            film.timePos = 1900
+            library.observePlayback(film, privateSession: false)
+            if leave == "late" || leave == "another seek" {
+                now += 10
+                if leave == "another seek" { film.timePos = 2000 }
+                library.observePlayback(film, privateSession: false)
+            }
+            XCTAssertTrue(stops.isEmpty)
+            switch leave {
+            case "quit": XCTAssertTrue(library.flushViewingBeforeQuit {})
+            case "stop":
+                film.status = .ended
+                film.endReason = .stopped
+                library.observePlayback(film, privateSession: false)
+            case "switch":
+                let other = MediaSource(kind: .local, location: "other.mkv")
+                library.observePlayback(SessionSnapshot(status: .opening, source: other), privateSession: false)
+            default: library.observePlayback(SessionSnapshot(), privateSession: false)
+            }
+            XCTAssertEqual(stops, [leave == "late" ? 400 : leave == "another seek" ? 2000 : 1900], leave)
+        }
+    }
+
     /// The server hangs while the viewer seeks. Buffering looks like a pause then, which is told at once.
     func testNothingIsToldOfAPlaceThatASeekHasNotReached() {
         let title = movie()
