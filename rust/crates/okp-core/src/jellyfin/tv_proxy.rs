@@ -583,11 +583,10 @@ impl Asking {
         (part..=part + NEAR).contains(&self.last)
     }
 
-    /// Whether to ask for `part` again when it failed or its copy was ended. It can be the first one
-    /// of a row that the player asked for at once. Or the player may have asked for it just
-    /// before the one that it plays first, and it is near that one.
+    /// Whether to ask for `part` again when it failed or its copy was ended. The player asks for a
+    /// row of parts at once, and they are noted in any order.
     fn wants_again(&self, part: usize) -> bool {
-        (part..part + ROW).contains(&self.last) || (self.last..=self.last + NEAR).contains(&part)
+        self.last.abs_diff(part) < ROW
     }
 
     /// How long to wait for `part`. None if the copy that runs is about to get there.
@@ -2767,22 +2766,28 @@ mod tests {
         assert_eq!(film.asked(), ["0", "1", "1"]);
     }
 
-    /// Each part takes longer than the timer of a jump, and the player asks for three at once.
+    /// Each part takes longer than the timer of a jump, and the player asks for a row of them at once.
     #[test]
     fn a_slow_server_that_keeps_up_is_left_alone() {
-        let orders: [(&[usize], bool, &[&str]); 3] = [
+        let orders: [(&[usize], bool, &[&str]); 4] = [
             (&[1, 2, 3, 4], false, &["1", "2", "3", "4"]),
             (&[1, 3, 2], false, &["1", "3", "2"]),
             // The first one fails once, and the player hears nothing of it.
             (&[1, 2, 3, 4], true, &["1", "1", "2", "3", "4"]),
+            (&[4, 3, 2, 1], true, &["4", "4", "3", "2", "1"]),
         ];
         for (order, fails, asked) in orders {
             let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
             assert!(film.plays(0));
             film.asked();
+            let slow = if order[0] == 1 {
+                JUMP_WAITS
+            } else {
+                Duration::ZERO
+            };
             *film.odd.lock().unwrap() = Odd {
-                slow: Some((1, JUMP_WAITS + Duration::from_millis(500))),
-                fails: fails.then_some(1),
+                slow: Some((order[0], slow + Duration::from_millis(300))),
+                fails: fails.then_some(order[0]),
             };
             thread::scope(|scope| {
                 for part in order {
@@ -2946,7 +2951,7 @@ mod tests {
         asking.ask(19, 19, 24);
         assert!(asking.wants_again(19) && asking.wants_again(20) && asking.wants_again(18));
         assert!(!asking.wants(20), "but it begins no copy of its own");
-        assert!(asking.wants_again(21) && !asking.wants_again(22));
+        assert!(asking.wants_again(22) && !asking.wants_again(23));
         assert!(asking.wants_again(16) && !asking.wants_again(15));
     }
 
