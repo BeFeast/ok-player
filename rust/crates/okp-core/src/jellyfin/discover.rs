@@ -512,11 +512,27 @@ impl Catalogue {
         .any(|shelf| self.rows(shelf).iter().any(|row| self.is_hidden(row)))
     }
 
-    /// A library is closed. The newest titles come from all libraries in one list, and nobody knows
-    /// which of them were in that one: they are to be read again.
-    pub(super) fn forget_newest(&mut self) {
-        self.pages.remove(&Shelf::Recent);
-        self.pages.remove(&Shelf::NewFilms);
+    /// A library is closed. The shelves have titles of all libraries, and nobody knows which of them
+    /// were in that one: they are to be read again.
+    pub(super) fn forget_shelves(&mut self) {
+        for shelf in [
+            Shelf::Resume,
+            Shelf::Recent,
+            Shelf::NewFilms,
+            Shelf::History,
+        ] {
+            self.pages.remove(&shelf);
+        }
+    }
+
+    /// The titles that were given and are hidden by now.
+    pub(super) fn hidden_rows(&self) -> Vec<Value> {
+        let rows = self.pages.values().flat_map(|page| &page.rows);
+        let hidden: HashSet<_> = rows
+            .filter(|row| self.is_hidden(row))
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        hidden.into_iter().map(Value::from).collect()
     }
 
     /// Recently Added is read, and lists enough that this set does not hide.

@@ -548,7 +548,10 @@ impl Jellyfin {
         self.libraries.issue(&policy);
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
-        self.remote.untold.extend(closed);
+        if !closed.is_empty() {
+            self.remote.untold.extend(closed);
+            self.news.grow(); // the window shows it still
+        }
         if server.stopped() {
             // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
             return Err(RemoteFailure::SignedOut);

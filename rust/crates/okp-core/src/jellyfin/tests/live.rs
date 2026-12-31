@@ -947,7 +947,7 @@ fn no_connection_while_the_viewer_is_private_and_what_was_missed_comes_afterward
     client.news().rest(true);
     until("the end of the connection", || {
         let mut peers = fake.world.peers.lock().unwrap();
-        peers.last_mut().unwrap().read().is_err()
+        hung_up(peers.last_mut().unwrap())
     });
     fake.add(2, "Berta", DISK);
     thread::sleep(Duration::from_millis(2500));
@@ -958,4 +958,100 @@ fn no_connection_while_the_viewer_is_private_and_what_was_missed_comes_afterward
     grown(&client, 0);
     let home = good(&mut client, json!({"action":"news"}))["home"].clone();
     assert_eq!(titles(&home["recent"]), ["Berta", "Anna"]);
+}
+
+/// Whether the player has closed the connection. This never waits long.
+fn hung_up(peer: &mut WebSocket<TcpStream>) -> bool {
+    let wait = Some(Duration::from_millis(20));
+    peer.get_ref().set_read_timeout(wait).unwrap();
+    match peer.read() {
+        Ok(_) => false,
+        Err(tungstenite::Error::Io(error)) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        Err(_) => true,
+    }
+}
+
+#[test]
+fn what_is_hidden_now_is_told_although_the_server_lists_nothing() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", DISK);
+    let mut client = fake.client();
+    good(
+        &mut client,
+        json!({"action":"recent","browse":true,"films":true}),
+    );
+    Shell::open(&mut client, 1);
+    for flag in [&fake.world.no_titles, &fake.world.no_films] {
+        flag.store(true, Ordering::SeqCst);
+    }
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["Tags"] = json!(["Adult"]);
+    fake.say("ItemsUpdated", &[5 + 0x1_0000]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert_eq!(titles(&reply["home"]["recent"]), ["Anna"], "{reply}");
+    assert!(reply["hiddenSet"].is_u64());
+    assert_eq!(reply["hidden"], json!([hex(5)]), "an open folder has it");
+}
+
+/// The server says that the old file is gone before it says that the new one is there.
+#[test]
+fn a_begun_film_whose_new_file_is_told_later_goes_on_from_home() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    good(&mut client, json!({"action":"recent","browse":true}));
+    fake.remove(2);
+    fake.world.resumes.store(0, Ordering::SeqCst);
+    fake.say("ItemsRemoved", &[2]);
+    grown(&client, 0);
+    let before = client.news().number();
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .push(film(9, DISK, "Berta"));
+    fake.world.resumes.store(9, Ordering::SeqCst);
+    fake.say("ItemsAdded", &[9]);
+    grown(&client, before);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(home["continuing"][0]["id"], hex(9), "{home}");
+}
+
+#[test]
+fn a_title_that_stayed_when_its_list_did_not_come_is_still_followed() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut episode = film(7, DISK, "Pilot");
+    episode["Type"] = "Episode".into();
+    fake.world.films.lock().unwrap().push(episode);
+    let mut client = fake.client();
+    let recent = json!({"action":"recent","browse":true,"films":true});
+    good(&mut client, recent.clone());
+    fake.world.no_titles.store(true, Ordering::SeqCst);
+    good(&mut client, recent);
+    fake.world.no_titles.store(false, Ordering::SeqCst);
+    fake.world.films.lock().unwrap()[1]["Name"] = "The Pilot".into();
+    fake.say("ItemsUpdated", &[7]);
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert!(home["recent"].to_string().contains("The Pilot"), "{home}");
+}
+
+#[test]
+fn a_change_that_nobody_has_taken_yet_is_not_lost_by_the_next_one() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta"), (3, "Carol")]);
+    let mut client = fake.client();
+    let mut shell = Shell::open(&mut client, 1);
+    fake.world.films.lock().unwrap()[1]["Name"] = "Bertha".into();
+    fake.say("ItemsUpdated", &[2]);
+    grown(&client, 0);
+    let before = client.news().number();
+    fake.add(4, "Dora", DISK);
+    fake.say("ItemsAdded", &[4]);
+    grown(&client, before);
+    shell.news(&mut client);
+    assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol", "Dora"]);
 }

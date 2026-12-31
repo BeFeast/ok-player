@@ -52,7 +52,32 @@ struct List {
     reading: u64,
 }
 
+/// What was found out about a list and is not taken yet. The next change is added to it.
+enum Waits {
+    Nothing,
+    Again,
+    Rows(Vec<Uuid>),
+}
+
+impl Waits {
+    fn with(&self, change: &Change) -> Change {
+        let mut change = change.clone();
+        if let Self::Rows(rows) = self {
+            change.updated.extend(rows);
+        }
+        change
+    }
+}
+
 impl List {
+    fn waits(&self) -> Waits {
+        match &self.news {
+            None => Waits::Nothing,
+            Some(News::Again) => Waits::Again,
+            Some(News::Patch(patch)) => Waits::Rows(patch.fresh.clone()),
+        }
+    }
+
     fn begin(&mut self, reading: u64) {
         *self = Self {
             reading,
@@ -92,6 +117,10 @@ struct State {
     /// Whether with details, and what is begun on the server.
     begun: Option<(bool, HashSet<Uuid>)>,
     begun_anew: Option<Tape>,
+    /// One of these went, and what came for it was not there yet.
+    begun_lost: bool,
+    /// Something is here that no shell was told of.
+    owes: bool,
     gone: HashSet<Uuid>,
     /// Other folders are hidden than the shell knows of.
     hides_others: bool,
@@ -149,9 +178,31 @@ impl Lists {
         self.0.as_deref().map(lock)
     }
 
-    pub(in crate::jellyfin) fn read_recent(&self, how: (bool, bool), rows: HashSet<Uuid>) {
+    /// Not `whole`: a part did not come, and the shell keeps what it had of that.
+    pub(in crate::jellyfin) fn read_recent(
+        &self,
+        how: (bool, bool),
+        mut rows: HashSet<Uuid>,
+        whole: bool,
+    ) {
         if let Some(mut state) = self.state() {
+            if let Some((_, before)) = state.recent.take().filter(|_| !whole) {
+                rows.extend(before);
+            }
             state.recent = Some((how, rows));
+        }
+    }
+
+    /// Whether there is anything to tell. Asked once.
+    pub(super) fn owes(&self) -> bool {
+        self.state()
+            .is_some_and(|mut state| std::mem::take(&mut state.owes))
+    }
+
+    /// A library was closed. What was read before that can name its titles.
+    pub(in crate::jellyfin) fn forget_shelves(&self) {
+        if let Some(mut state) = self.state() {
+            (state.home, state.begun_anew) = (None, None);
         }
     }
 
@@ -226,6 +277,7 @@ impl Lists {
         let Some(mut state) = self.state() else {
             return Ready::default();
         };
+        state.owes = false;
         let browse = state.begun.as_ref().is_some_and(|(browse, _)| *browse);
         let begun = state.begun_anew.take().map(|tape| (browse, tape));
         let how = state.recent.as_ref().map(|(how, _)| *how);
@@ -321,7 +373,8 @@ impl Lists {
                 return Err(Failure::FoldersUnavailable);
             }
             if folders.set() != set {
-                lock(state).hides_others = true; // also when a later question fails
+                let mut state = lock(state);
+                (state.hides_others, state.owes) = (true, true);
             }
         }
         let hides_others = lock(state).hides_others;
@@ -343,18 +396,27 @@ impl Lists {
             let newest = page?;
             let rows = newest.ids();
             let (_, _) = (newest.titles?, newest.films.transpose()?);
+            if !server::is_wanted() {
+                return Err(Failure::Unavailable); // the next connection has read it by now
+            }
             let mut state = lock(state);
             state.recent = Some(((browse, films), rows));
-            state.home = Some(tape);
+            (state.home, state.owes) = (Some(tape), true);
             told = true;
         }
         // A film whose file is replaced goes and comes back under another number, with its place.
         let begun = {
-            let state = lock(state);
-            let begun = state.begun.as_ref();
-            begun.and_then(|(browse, rows)| {
+            let mut state = lock(state);
+            state.gone.retain(|id| !change.added.contains(id));
+            let begun = state.begun.as_ref().map(|(browse, rows)| {
                 let lost = rows.iter().any(|row| change.removed.contains(row));
-                lost.then_some(*browse)
+                (*browse, lost)
+            });
+            begun.and_then(|(browse, lost)| {
+                let came = !change.added.is_empty();
+                let late = state.begun_lost && came;
+                state.begun_lost = (state.begun_lost || lost) && !came;
+                (lost || late || change.compare).then_some(browse)
             })
         };
         if let Some(browse) = begun {
@@ -364,13 +426,18 @@ impl Lists {
             });
             let (page, _) = page?;
             self.read_begun(browse, &page);
-            lock(state).begun_anew = Some(tape);
+            if !server::is_wanted() {
+                return Err(Failure::Unavailable);
+            }
+            let mut state = lock(state);
+            (state.begun_anew, state.owes) = (Some(tape), true);
             told = true;
         }
         if !change.removed.is_empty() {
             let mut state = lock(state);
             let gone = change.removed.difference(&change.added);
             state.gone.extend(gone);
+            state.owes = true;
             told |= state.recent.is_some();
         }
 
@@ -379,7 +446,8 @@ impl Lists {
         let affected: Vec<_> = {
             let state = lock(state);
             let folders = state.folders.iter().filter(|((root, parent), folder)| {
-                change.compare
+                hides_others
+                    || change.compare
                     || change.folders.contains(root)
                     || change.folders.contains(parent)
                     || change.touches(&folder.list.rows)
@@ -388,35 +456,51 @@ impl Lists {
                 .map(|(key, folder)| {
                     let (list, sort) = (&folder.list, folder.sort);
                     let rows = list.rows.clone();
-                    (*key, sort, rows, list.whole, list.reading, folder.unsure)
+                    let unsure = folder.unsure || hides_others;
+                    let waits = list.waits();
+                    (*key, sort, rows, list.whole, list.reading, unsure, waits)
                 })
                 .collect()
         };
-        for ((root, parent), sort, rows, whole, reading, unsure) in affected {
-            let news = if unsure {
+        let mut failed = None;
+        for ((root, parent), sort, rows, whole, reading, unsure, waits) in affected {
+            let news = if unsure || matches!(waits, Waits::Again) {
                 Some(News::Again)
             } else {
                 let order =
                     |start: usize, count| libraries::order(server, parent, sort, start, count);
                 let fresh =
                     |ids: &[Uuid]| libraries::warm(server, &visibility, (root, parent), sort, ids);
-                match compare(&rows, whole, change, order, fresh) {
+                match compare(&rows, whole, &waits.with(change), order, fresh) {
                     // The library is closed to the account by now, or its order cannot be told: a
                     // playlist can have an entry twice. Reading it says so, and the others go on.
                     Err(Failure::Denied | Failure::NotListed | Failure::InvalidReply) => {
                         Some(News::Again)
                     }
-                    other => other?,
+                    // The others go on, and this one is asked for again.
+                    Err(error) => {
+                        failed = Some(error);
+                        continue;
+                    }
+                    Ok(news) => news,
                 }
             };
-            let Some(news) = news else { continue };
-            if let Some(folder) = lock(state).folders.get_mut(&(root, parent)) {
-                let same = folder.list.reading == reading;
-                folder.list.news = Some(if same { news } else { News::Again });
-                told = true;
-            }
+            let mut state = lock(state);
+            let Some(folder) = state.folders.get_mut(&(root, parent)) else {
+                continue;
+            };
+            let same = folder.list.reading == reading;
+            let Some(news) = news else {
+                if same {
+                    folder.list.news = None; // what came is gone again
+                }
+                continue;
+            };
+            folder.list.news = Some(if same { news } else { News::Again });
+            state.owes = true;
+            told = true;
         }
-        Ok(told)
+        failed.map_or(Ok(told), Err)
     }
 
     fn refresh_movies(
@@ -426,12 +510,13 @@ impl Lists {
         visibility: &super::super::Visibility,
         change: &Change,
     ) -> Result<bool, Failure> {
-        let (browse, rows, whole, reading) = {
+        let (browse, rows, whole, reading, waits) = {
             let state = lock(state);
             let Some((browse, list)) = &state.movies else {
                 return Ok(false);
             };
-            (*browse, list.rows.clone(), list.whole, list.reading)
+            let waits = list.waits();
+            (*browse, list.rows.clone(), list.whole, list.reading, waits)
         };
         if !change.compare && !change.touches(&rows) {
             let added: Vec<_> = change.added.iter().copied().collect();
@@ -446,7 +531,7 @@ impl Lists {
                 return Ok(false);
             }
         }
-        let news = if whole {
+        let news = if whole && !matches!(waits, Waits::Again) {
             let order = |start: usize, count| super::super::movie_order(server, start, count);
             let fresh = |ids: &[Uuid]| {
                 let (read, tape) = server::record(|| {
@@ -459,15 +544,23 @@ impl Lists {
                 });
                 read.map(|_| Some(tape))
             };
-            compare(&rows, whole, change, order, fresh)?
+            compare(&rows, whole, &waits.with(change), order, fresh)?
         } else {
             Some(News::Again) // the next page would leave out a film, or give one twice
         };
-        let Some(news) = news else { return Ok(false) };
-        if let Some((_, list)) = &mut lock(state).movies {
-            let same = list.reading == reading;
-            list.news = Some(if same { news } else { News::Again });
-        }
+        let mut state = lock(state);
+        let Some((_, list)) = &mut state.movies else {
+            return Ok(false);
+        };
+        let same = list.reading == reading;
+        let Some(news) = news else {
+            if same {
+                list.news = None;
+            }
+            return Ok(false);
+        };
+        list.news = Some(if same { news } else { News::Again });
+        state.owes = true;
         Ok(true)
     }
 }

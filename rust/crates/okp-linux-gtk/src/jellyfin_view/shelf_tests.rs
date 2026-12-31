@@ -455,7 +455,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             "CollectionType":"movies","IsFolder":true}),
         ]
     } else if route.ends_with("/UserItems/Resume") {
-        let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
+        let closed = host.refused.lock().unwrap().contains(MOVIES);
+        let started = |item: &Value| !closed && item["UserData"]["PlaybackPositionTicks"] != 0;
         items.into_iter().filter(started).collect()
     } else if let Some(item) = items
         .iter()

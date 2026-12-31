@@ -175,7 +175,11 @@ impl LibrarySurface {
         if reply["home"].is_object() {
             self.take_shelf(self.shelf_turn.get(), reply);
         }
-        // Other folders are hidden now, so an open search is asked for again.
+        if reply["closed"].is_array() {
+            self.withdraw(reply);
+        }
+        // Other folders are hidden now, so an open search is asked for again. What it has found goes at
+        // once, and so do the rows that are known to be hidden.
         let set = reply["hiddenSet"].as_u64();
         let searches = set.is_some_and(|set| {
             std::mem::replace(&mut self.model.borrow_mut().hidden_set, set) != set
@@ -186,7 +190,14 @@ impl LibrarySurface {
         let (on_screen, renewed) = {
             let mut model = self.model.borrow_mut();
             let covers = model.covers();
-            let mut on_screen = false;
+            let mut on_screen = searches && model.drop_found().is_some();
+            let hidden = list("hidden");
+            if !hidden.is_empty() {
+                for folder in &mut model.path {
+                    folder.entries.retain(|row| !hidden.contains(&row["id"]));
+                }
+                on_screen = true;
+            }
             for folder in &mut model.path {
                 if folder.since.is_some() {
                     folder.since = number;
@@ -292,6 +303,18 @@ impl LibrarySurface {
             }
             if reply["accessDenied"] == true {
                 me.withdraw(&reply);
+                return;
+            }
+            // Closed meanwhile, or opened anew: the client goes on where that one is.
+            let mut open = me
+                .model
+                .borrow()
+                .path
+                .iter()
+                .map(|open| open.opened)
+                .collect::<Vec<_>>();
+            open.retain(|opened| *opened == behind.opened);
+            if open.is_empty() {
                 return;
             }
             let failed = reply["error"].is_string();

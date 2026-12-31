@@ -316,7 +316,12 @@ fn a_private_viewer_does_not_listen_and_sees_afterwards_what_came() {
         assert!(crate::playback::switch_private_session(&player.state));
         player.until("the end of the connection", || {
             let mut peers = server.host.peers.lock().unwrap();
-            peers.last_mut().unwrap().read().is_err()
+            let peer = peers.last_mut().unwrap();
+            let wait = Some(Duration::from_millis(20));
+            peer.get_ref().set_read_timeout(wait).unwrap();
+            // The time that is up is no end.
+            matches!(peer.read(), Err(error) if !matches!(&error, tungstenite::Error::Io(error)
+                if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)))
         });
         server.host.peers.lock().unwrap().clear();
         server
@@ -350,5 +355,97 @@ fn a_new_client_is_listened_to_as_well() {
             let model = player.library.model.borrow();
             model.home_movies.iter().any(|film| film.id == NEW)
         });
+    });
+}
+
+/// Nobody knows which library a begun film is in, so none of them is named until it is read again.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_begun_film_of_a_library_that_is_closed_leaves_home_at_once() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| *film = reported(film.clone(), 60.0));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let home = || player.library.model.borrow().home_movies.clone();
+        assert!(home().iter().any(|film| film.continues));
+        server
+            .host
+            .refused
+            .lock()
+            .unwrap()
+            .insert(MOVIES.to_owned());
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert!(home().is_empty(), "{:?}", home().len());
+        server.host.refused.lock().unwrap().clear();
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert!(home().iter().any(|film| film.continues));
+        assert_eq!(home().len(), 3);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_opened_anew_while_it_was_read_again_can_be_read_on() {
+    on_gtk_thread(|| {
+        let server = a_library(90);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.load_more();
+        player.settle();
+        assert_eq!(names(&player).len(), 72);
+        let folder = unknown(&player);
+        player.library.read_behind(&folder);
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert_eq!(names(&player).len(), 36);
+        for rows in [72, 90] {
+            player.library.load_more();
+            player.settle();
+            assert_eq!(names(&player).len(), rows);
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_frame_that_is_ready_too_late_does_not_cover_the_poster() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.settle();
+        let id = number(1);
+        {
+            let mut model = player.library.model.borrow_mut();
+            (model.making_still, model.still_of) = (true, (id.clone(), false));
+        }
+        server.library_changed("ItemsUpdated", &id, |films| {
+            let film = films.iter_mut().find(|film| film["Id"] == id.as_str());
+            film.unwrap()["ImageTags"] = json!({"Primary":"the poster"});
+        });
+        let poster = format!("/Items/{id}/Images/Primary");
+        player.until("the poster", || asked(&server, &poster) > 0);
+        player.settle();
+        let now = |player: &Player| player.library.model.borrow().textures.get(&id).cloned();
+        let before = now(&player);
+        let frame = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_static(&[1, 2, 3]),
+            3,
+        );
+        let frame = glib::base64_encode(&frame.save_to_png_bytes());
+        let reply = json!({"images":{(id.as_str()):frame.as_str()}});
+        player.library.still_done(&reply);
+        assert_eq!(now(&player), before);
+        assert!(!player.library.model.borrow().making_still);
     });
 }

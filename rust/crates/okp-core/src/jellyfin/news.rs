@@ -94,7 +94,7 @@ impl News {
         }
     }
 
-    fn grow(&self) {
+    pub(super) fn grow(&self) {
         self.0.number.fetch_add(1, Ordering::AcqRel);
         let watchers = lock(&self.0.watchers).clone();
         for watcher in watchers {
@@ -104,7 +104,7 @@ impl News {
 }
 
 /// What the server said since the last time it was read.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Change {
     pub(super) added: HashSet<Uuid>,
     pub(super) updated: HashSet<Uuid>,
@@ -127,8 +127,11 @@ impl Change {
     }
 
     /// What could not be read is read together with what came since.
-    fn also(&mut self, unread: Self) {
+    fn also(&mut self, mut unread: Self) {
         self.compare |= unread.compare;
+        // A title that came back since is not gone, and one that went since is not new.
+        unread.removed.retain(|id| !self.added.contains(id));
+        unread.added.retain(|id| !self.removed.contains(id));
         self.added.extend(unread.added);
         self.updated.extend(unread.updated);
         self.removed.extend(unread.removed);
@@ -198,6 +201,12 @@ impl Line {
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.moved.notify_all();
+    }
+
+    /// Whether the connection that there is may go on.
+    fn goes_on(&self) -> bool {
+        let position = lock(&self.position);
+        !position.over && !position.again && !position.rests
     }
 
     fn is_over(&self) -> bool {
@@ -311,7 +320,7 @@ impl Listener {
         (!self.line.is_over() && !server.stopped()).then_some(server)
     }
 
-    fn run(self) {
+    fn run(self: Arc<Self>) {
         let first = Duration::from_secs(1);
         let mut pause = first;
         // A title that came before the first connection is in the lists that are read meanwhile: the
@@ -347,17 +356,17 @@ impl Listener {
     }
 
     /// Until the connection ends. What changed is read beside it: that can take longer than either
-    /// end waits for a sign of the other.
-    fn listen(&self, socket: Socket, missed: bool) {
-        std::thread::scope(|scope| self.listen_in(scope, socket, missed));
-    }
-
-    fn listen_in<'scope>(
-        &'scope self,
-        scope: &'scope std::thread::Scope<'scope, '_>,
-        mut socket: Socket,
-        missed: bool,
-    ) {
+    /// end waits for a sign of the other. A reading that is under way at the end asks nothing more, and
+    /// nobody waits for it: the next connection compares everything.
+    fn listen(self: &Arc<Self>, mut socket: Socket, missed: bool) {
+        struct Ends(Arc<AtomicBool>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let ended = Arc::new(AtomicBool::new(false));
+        let _ends = Ends(Arc::clone(&ended));
         let mut change = match missed {
             true => Change::everything(),
             false => Change::default(),
@@ -377,7 +386,7 @@ impl Listener {
                     Ok((_, Ok(told))) => {
                         (reading, failures) = (None, 0);
                         // It may have been cut while the server was asked: then nobody hears of it.
-                        if told && self.server().is_some() {
+                        if told && self.line.goes_on() && self.server().is_some() {
                             self.news.grow();
                         }
                     }
@@ -397,10 +406,19 @@ impl Listener {
                 let asked = std::mem::take(&mut change);
                 (due, latest) = (None, None);
                 let (answers, answer) = std::sync::mpsc::channel();
-                scope.spawn(move || {
-                    let told = (self.read)(&server, &asked);
-                    let _ = answers.send((asked, told));
-                });
+                let (me, ended) = (Arc::clone(self), Arc::clone(&ended));
+                let line = Arc::clone(&self.line);
+                let wanted = Arc::new(move || !ended.load(Ordering::Acquire) && line.goes_on());
+                let begun = std::thread::Builder::new()
+                    .name("okp-jellyfin-read".to_owned())
+                    .spawn(move || {
+                        let told =
+                            super::server::while_wanted(wanted, || (me.read)(&server, &asked));
+                        let _ = answers.send((asked, told));
+                    });
+                if begun.is_err() {
+                    return;
+                }
                 reading = Some(answer);
             }
             if beat <= now {
@@ -485,13 +503,13 @@ impl News {
             lock(&line.position).rests = self.0.rests.load(Ordering::Acquire);
             *current = Arc::downgrade(&line);
         }
-        let listener = Listener {
+        let listener = Arc::new(Listener {
             line: Arc::clone(&line),
             server: Arc::downgrade(server),
             news: self.clone(),
             read,
             missed,
-        };
+        });
         let connection = Connection(line);
         std::thread::Builder::new()
             .name("okp-jellyfin-news".to_owned())
@@ -509,12 +527,17 @@ impl News {
         missed: bool,
         lists: &Lists,
     ) -> Option<Connection> {
-        let lists = lists.clone();
-        self.listen(
-            server,
-            missed,
-            Box::new(move |server, change| lists.refresh(server, change)),
-        )
+        let (lists, news) = (lists.clone(), self.clone());
+        let read = move |server: &Arc<Server>, change: &Change| {
+            let result = lists.refresh(server, change);
+            // What was found out before a question failed does not wait for its answer: above all what
+            // is hidden now.
+            if result.is_err() && super::server::is_wanted() && lists.owes() {
+                news.grow();
+            }
+            result
+        };
+        self.listen(server, missed, Box::new(read))
     }
 }
 

@@ -301,3 +301,43 @@ fn the_server_is_answered_and_heard_while_a_long_change_is_read() {
     assert!(next.added.contains(&OTHER) && !next.added.contains(&FILM));
     desk.grown.recv_timeout(SOON).unwrap();
 }
+
+#[test]
+fn a_reading_that_nobody_waits_for_asks_nothing_more() {
+    for ends in [(|desk: &Desk| desk.news.rest(true)) as fn(&Desk), |desk| {
+        desk.news.network_changed()
+    }] {
+        let mut desk = Desk::new(Vec::new());
+        desk.connection = None;
+        let (tell, told) = channel();
+        let read = move |_: &Arc<Server>, _: &Change| {
+            let _ = tell.send(true);
+            let end = Instant::now() + SOON;
+            while super::super::server::is_wanted() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = tell.send(super::super::server::is_wanted());
+            Ok(true)
+        };
+        desk.connection = desk.news.listen(&desk.server, true, Box::new(read));
+        // The first line of the desk may have connected as well: it says nothing.
+        let mut peers = vec![desk.accept().0];
+        while told.recv_timeout(Duration::from_millis(500)).is_err() {
+            peers.push(desk.accept().0);
+        }
+        ends(&desk);
+        assert_eq!(told.recv_timeout(Duration::from_secs(2)), Ok(false));
+        assert_eq!(desk.news.number(), 0, "what it read is not told");
+    }
+}
+
+#[test]
+fn a_tape_never_asks_the_server_where_a_title_is() {
+    let desk = Desk::new(Vec::new());
+    let (_peer, ..) = desk.accept();
+    let tape = super::super::server::Tape::default();
+    let asked = super::super::server::replay(tape, || desk.server.ancestors(FILM));
+    assert!(asked.is_err());
+    desk.listener.set_nonblocking(true).unwrap();
+    assert!(desk.listener.accept().is_err(), "it asked");
+}

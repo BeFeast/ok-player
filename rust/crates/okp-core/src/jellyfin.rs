@@ -1049,6 +1049,7 @@ impl Jellyfin {
                         }
                         if ready.hides_others {
                             reply["hiddenSet"] = visibility.folders().set().into();
+                            reply["hidden"] = self.catalogue.hidden_rows().into();
                         }
                         if let Some((browse, films)) = ready.movies {
                             let took = match films {
@@ -1106,6 +1107,10 @@ impl Jellyfin {
                             self.news.network_changed(); // which compares everything
                         } else if fits {
                             self.refitted = false;
+                        }
+                        // A phone has met a refusal.
+                        if !self.remote.untold.is_empty() {
+                            self.tell_refused(&mut reply);
                         }
                         return Ok(reply);
                     }
@@ -1559,7 +1564,9 @@ impl Jellyfin {
                         let rows = newest.ids();
                         let (page, identities) =
                             newest.shelve(&mut self.catalogue, &self.viewing)?;
-                        self.libraries.lists.read_recent((browse, films), rows);
+                        let whole = page["filmsMissing"] != true;
+                        let lists = &self.libraries.lists;
+                        lists.read_recent((browse, films), rows, whole);
                         self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
@@ -1975,7 +1982,8 @@ impl Jellyfin {
         titles.extend(stream.map(|stream| stream.id.clone()));
         self.catalogue.forget_folders(&closed, &titles);
         if closed.iter().any(|(root, folder)| root == folder) {
-            self.catalogue.forget_newest();
+            self.catalogue.forget_shelves();
+            self.libraries.lists.forget_shelves();
         }
         self.remote.catalogue.forget_folders(&closed, &titles);
         if let Some(stream) = &mut self.tv_stream {

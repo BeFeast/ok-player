@@ -703,6 +703,8 @@ struct Model {
     /// Videos that wait for a frame of their own. One is made at a time.
     still_queue: std::collections::VecDeque<String>,
     making_still: bool,
+    /// Of this title, and whether it has a picture of its own by now.
+    still_of: (String, bool),
     sort: LibrarySort,
     filter: String,
     found: Option<Found>,
@@ -806,11 +808,14 @@ impl Model {
     /// A title that was listed has another picture now, or its first one: it takes the place of the
     /// old one, or of a frame that was made meanwhile. Gives what is to be asked for.
     fn renew_covers(&mut self, before: &HashMap<String, HashSet<String>>) -> Vec<String> {
+        // A list that names no picture says nothing about it. All of them together do.
+        let named = |tags: &HashSet<String>| -> HashSet<String> {
+            tags.iter().filter(|tag| !tag.is_empty()).cloned().collect()
+        };
         let is_new = |(id, tags): &(String, HashSet<String>)| {
-            let known = before.get(id);
-            known.is_some_and(|known| {
-                tags.iter()
-                    .any(|tag| !tag.is_empty() && !known.contains(tag))
+            before.get(id).is_some_and(|known| {
+                let (known, now) = (named(known), named(tags));
+                !now.is_subset(&known) || now.is_empty() && !known.is_empty()
             })
         };
         let renewed: Vec<_> = self
@@ -820,6 +825,7 @@ impl Model {
             .map(|(id, _)| id)
             .collect();
         for id in &renewed {
+            self.still_of.1 |= self.still_of.0 == *id;
             self.textures.remove(id);
             self.requested_art.remove(id);
         }
@@ -2115,9 +2121,10 @@ impl LibrarySurface {
             }
             self.read_rest_of_albums();
             if !self.closed_libraries.borrow().is_empty() {
-                self.recent_owed.set(true); // one of them can be open by now
+                self.load_shelves(); // one of them can be open by now
+            } else {
+                self.ask_owed_recent();
             }
-            self.ask_owed_recent();
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 self.open_collection(&pending);
@@ -2672,6 +2679,8 @@ impl LibrarySurface {
         self.plays_asked.set(0);
         self.album_reads.borrow_mut().clear();
         self.incoming.take();
+        self.recent_owed.set(false);
+        self.closed_libraries.take();
         self.chosen_title.take();
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
         self.albums_failed.set(None);
@@ -3238,9 +3247,10 @@ impl LibrarySurface {
             me.read_stale(&id);
             if offset == 0 && reply["error"].is_null() {
                 if me.closed_libraries.borrow_mut().remove(&id) {
-                    me.recent_owed.set(true);
+                    me.load_shelves();
+                } else {
+                    me.ask_owed_recent();
                 }
-                me.ask_owed_recent();
             }
             if !on_screen {
                 return;
@@ -3349,8 +3359,7 @@ impl LibrarySurface {
             drop(closed_libraries);
             // The newest titles of the other libraries come back at once.
             self.take_shelf(self.shelf_turn.get(), reply);
-            self.recent_owed.set(true);
-            self.ask_owed_recent();
+            self.load_shelves();
         }
         self.forget_songs(okp_core::jellyfin::is_withdrawn_song);
         crate::music_lane::withdraw_songs(&self.state);
@@ -5273,6 +5282,7 @@ impl LibrarySurface {
                 return;
             };
             model.making_still = true;
+            model.still_of = (id.clone(), false);
             id
         };
         self.send(json!({"action":"still","id":id}), move |me, reply| {
@@ -5308,8 +5318,14 @@ impl LibrarySurface {
     }
 
     fn still_done(&self, reply: &Value) {
-        self.model.borrow_mut().making_still = false;
-        self.show_images(reply);
+        let outdated = {
+            let mut model = self.model.borrow_mut();
+            model.making_still = false;
+            std::mem::take(&mut model.still_of).1
+        };
+        if !outdated {
+            self.show_images(reply);
+        }
         self.make_next_still();
     }
 
