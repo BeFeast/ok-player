@@ -1775,3 +1775,94 @@ fn relaunch_passive_load_respects_dismissal_until_play_or_explicit_reopen() {
 mod mixed;
 mod network;
 mod play_next;
+
+#[test]
+fn album_handoff_survives_private_quit_and_crash_without_guest_rows() {
+    use serde_json::json;
+    let id = |n: usize| format!("{n:032x}");
+    let profile = "a".repeat(64);
+    let album = json!({"profile":profile, "path":[id(1),id(2)], "songs":[id(5),id(3),id(4)],
+        "index":1, "position":37.25, "parked":false, "canReturn":true});
+    let park = |album| json!({"op":"park","album":album}).to_string();
+    let read = json!({"op":"read","profile":profile}).to_string();
+    for quit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (session, engine) = session_at(root);
+        let files = fixture(root);
+        open_queue(&session, &engine, &files);
+        lock(&session.shared.state)
+            .relaunch
+            .closes_on_private_switch = true;
+        let mut guest = album.clone();
+        guest["songs"][0] = json!(id(99));
+        for _ in 0..2 {
+            assert_eq!(
+                session
+                    .album_handoff(park(album.clone()).as_bytes())
+                    .as_deref(),
+                Some("true")
+            );
+            session.dispatch(&private(true));
+            session.dispatch(&Command::Close {});
+            assert!(session.album_handoff(read.as_bytes()).is_none());
+            assert!(
+                session
+                    .album_handoff(park(guest.clone()).as_bytes())
+                    .is_none()
+            );
+            assert!(session.album_handoff(br#"{"op":"forget"}"#).is_none());
+            session.dispatch(&private(false));
+            let reply = session.album_handoff(read.as_bytes()).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+                album
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Opening));
+            report_loaded(&session, &engine);
+        }
+        session.dispatch(&private(true));
+        session.dispatch(&Command::Close {});
+        if quit {
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+        }
+        drop(session);
+        let (session, _) = session_at(root);
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(
+            || playlist(&session).current_index == Some(files.index)
+        ));
+        let other = json!({"op":"read","profile":"b".repeat(64)});
+        assert!(
+            session
+                .album_handoff(other.to_string().as_bytes())
+                .is_none()
+        );
+        let reply = session.album_handoff(read.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            album
+        );
+        session.dispatch(&private(true));
+        session.dispatch(&Command::History {
+            action: HistoryAction::Clear {},
+        });
+        session.dispatch(&private(false));
+        assert!(session.album_handoff(read.as_bytes()).is_none());
+        assert!(!root.join("album-resume.json").exists());
+        session.dispatch(&resume(false));
+        assert_eq!(
+            session
+                .album_handoff(park(album.clone()).as_bytes())
+                .as_deref(),
+            Some("false")
+        );
+        assert!(session.album_handoff(read.as_bytes()).is_some());
+        assert!(!root.join("album-resume.json").exists());
+        let mut bad = album.clone();
+        bad["songs"][0] = json!("okpjellyfin://expired/Music.flac");
+        assert!(session.album_handoff(park(bad).as_bytes()).is_none());
+    }
+}

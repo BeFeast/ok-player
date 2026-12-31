@@ -120,6 +120,7 @@ pub(super) struct Relaunch {
     reopen_paused: bool,
     // Only our own crash recovery document may be consumed on a normal return.
     checkpoint: Option<Unshown>,
+    album: okp_core::album_queue::handoff::AlbumHandoff,
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     pub(super) restoring: Option<(PlaylistItem, f64)>,
@@ -460,6 +461,9 @@ impl Relaunch {
     }
 
     pub(super) fn discard(&mut self) {
+        if let Some(profile) = &self.profile {
+            self.album.clear(profile);
+        }
         self.added_before = None;
         self.discard_queue();
     }
@@ -2074,6 +2078,17 @@ pub(super) struct QueueSave {
 }
 
 impl Session {
+    /// Separate audio decoder, same privacy and history boundaries as the main queue.
+    pub fn album_handoff(&self, request: &[u8]) -> Option<String> {
+        let mut state = lock(&self.shared.state);
+        let private = state.history.is_private();
+        let resume = state.history.resumes_public_media();
+        let relaunch = &mut state.relaunch;
+        relaunch
+            .album
+            .exchange(relaunch.profile.as_deref()?, private, resume, request)
+    }
+
     /// Provide fresh, profile-bound authorization for persisted Jellyfin queue
     /// entries on relaunch. Install it once the client is signed in or known
     /// to be signed out. It may arrive after `RestoreQueue`: a queue waiting

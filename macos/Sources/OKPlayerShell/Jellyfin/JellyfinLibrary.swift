@@ -1089,6 +1089,7 @@ final class JellyfinLibrary {
         applyingVisibility = false
         busy = false
         addLateRows()
+        restoreAlbum()
         guard let film = followed, !privateSession, viewingWritable else { return }
         followed = nil
         guard armed == nil, film.sample.stream != clearedStream else { return }
@@ -1489,6 +1490,82 @@ final class JellyfinLibrary {
         if let current = folders.first, current !== root { savePath() }
         savedPaths[ObjectIdentifier(root.node)] = nil
         folders = path
+    }
+
+    @ObservationIgnored private weak var musicClient: SessionClient?
+
+    func connectMusicRecovery(_ client: SessionClient) {
+        musicClient = client
+        client.beforePrivateSession = { [weak self] in _ = self?.parkMusic() }
+    }
+
+    private func albumRequest(_ request: [String: Any]) -> Data? {
+        guard let handle = musicClient?.handle,
+              let data = try? JSONSerialization.data(withJSONObject: request),
+              let reply = String(decoding: data, as: UTF8.self).withCString({ okp_session_album_handoff(handle, $0) })
+        else { return nil }
+        defer { okp_string_free(reply) }
+        return Data(bytes: reply, count: strlen(reply))
+    }
+
+    func parkMusic() -> Bool {
+        guard !privateSession, musicClient != nil, let profile = playlistProfile,
+              let root = musicSession.root, let page = musicSession.playing else { return false }
+        let path = trackLists[ObjectIdentifier(page.node)] ?? [root, page]
+        guard let album = musicSession.freeze(profile: profile, path: path.map { $0.node.id }),
+              let data = try? JSONEncoder().encode(album),
+              let payload = try? JSONSerialization.jsonObject(with: data),
+              let result = albumRequest(["op": "park", "album": payload]) else { return false }
+        return (try? JSONDecoder().decode(Bool.self, from: result)) == true
+    }
+
+    func pendingAlbum() -> AlbumReturn? {
+        guard !privateSession, let profile = playlistProfile,
+              let data = albumRequest(["op": "read", "profile": profile]) else { return nil }
+        return try? JSONDecoder().decode(AlbumReturn.self, from: data)
+    }
+
+    func forgetAlbum() {
+        _ = albumRequest(["op": "forget"])
+    }
+
+    /// Rebuild the path from this account's visible root. The old nodes, titles and
+    /// stream grants never cross a privacy switch or a launch.
+    private func restoreAlbum() {
+        guard let album = pendingAlbum(), let root = libraries.first(where: { $0.id == album.path.first }),
+              musicSession.playing == nil, !musicSession.loading else { return }
+        readAlbum(album, path: [JellyfinDirectory(root)], turn: musicSession.recoveryTurn)
+    }
+
+    private func readAlbum(_ album: AlbumReturn, path: [JellyfinDirectory], turn: Int) {
+        guard let root = path.first, let page = path.last, let offset = page.nextOffset else { return }
+        var request: [String: Any] = ["action": "children", "root": root.node.id,
+                                      "parent": page.node.id, "offset": offset]
+        if isMusic(root.node) { request["music"] = true }
+        send(request) { [weak self, epoch = account] reply in
+            guard let self, account == epoch, !privateSession, playlistProfile == album.profile,
+                  musicSession.recoveryTurn == turn, !musicSession.loading, musicSession.playing == nil else { return }
+            if reply.expired == true { expireSignIn(); return }
+            guard reply.error == nil, let entries = reply.entries,
+                  reply.nextOffset.map({ $0 > offset }) ?? true else { return }
+            page.append(entries)
+            page.nextOffset = reply.nextOffset
+            if path.count < album.path.count,
+               let child = entries.first(where: { $0.folder && $0.id == album.path[path.count] }) {
+                readAlbum(album, path: path + [JellyfinDirectory(child)], turn: turn)
+            } else if page.nextOffset != nil {
+                readAlbum(album, path: path, turn: turn)
+            } else if path.count == album.path.count {
+                let tracks = Dictionary(uniqueKeysWithValues: page.entries.filter(\.playableTrack).map { ($0.id, $0) })
+                let ordered = album.songs.compactMap { tracks[$0] }
+                guard ordered.count == album.songs.count, pendingAlbum() == album else { return }
+                let queue = JellyfinDirectory(page.node)
+                queue.entries = ordered
+                queue.nextOffset = nil
+                trackLists[ObjectIdentifier(page.node)] = path
+                musicSession.restore(album, root: root, page: queue, library: self, turn: turn)
+            }
+        }
     }
 
     func requestSong(root: JellyfinDirectory, album: JellyfinNode, track: JellyfinNode,
@@ -2399,7 +2476,10 @@ final class JellyfinLibrary {
     func signOut() {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
-        if discard { hintCache()?.clear() }
+        if discard {
+            hintCache()?.clear()
+            forgetAlbum()
+        }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
         reset()
@@ -2761,6 +2841,7 @@ extension JellyfinLibrary {
         // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
         if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
+            musicSession.stop()
             privateSession = guest
             // The snapshot still has what plays. It is not followed on the other side.
             clearedStream = snapshot.source?.location

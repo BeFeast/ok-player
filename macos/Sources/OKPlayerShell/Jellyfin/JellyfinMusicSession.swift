@@ -34,9 +34,22 @@ extension MusicDecoding {
     func discard(_ stream: String) { stream.withCString { okp_music_discard($0) } }
 }
 
+protocol MusicResuming: MusicDecoding {
+    func freeze() -> MusicSnapshot?
+    func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double)
+}
+
+struct AlbumReturn: Codable, Equatable {
+    let profile: String
+    let path, songs: [String]
+    let index: Int
+    let position: Double
+    let parked, canReturn: Bool
+}
+
 /// The decoder has its own serial worker. Artwork and album requests may take
 /// seconds on a remote server and must never delay Pause or Seek.
-private final class MusicDecoder: MusicDecoding {
+private final class MusicDecoder: MusicResuming {
     private let worker = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)
     private var handle: OpaquePointer?
 
@@ -46,6 +59,18 @@ private final class MusicDecoder: MusicDecoding {
         worker.async { [self] in
             okp_music_free(handle)
             handle = stream.withCString { okp_music_new($0, UInt(index), UInt(count), silent, volume) }
+        }
+    }
+
+    func freeze() -> MusicSnapshot? {
+        // Serialize with pending edits, seeks and automatic advancement, ahead of stop.
+        worker.sync { execute(["op": "pause", "paused": true]) }
+    }
+
+    func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
+        worker.async { [self] in
+            okp_music_free(handle)
+            handle = stream.withCString { okp_music_open_paused($0, UInt(index), UInt(count), position, volume) }
         }
     }
 
@@ -216,6 +241,41 @@ final class JellyfinMusicSession {
         }
     }
 
+    func freeze(profile: String, path: [String]) -> AlbumReturn? {
+        guard let playing, let decoder = decoder as? MusicResuming,
+              let state = decoder.freeze(), state.paused, !state.failed, !state.finished,
+              let order = state.order, let index = order.firstIndex(of: state.index),
+              order.allSatisfy({ playing.entries.indices.contains($0) }) else { return nil }
+        return AlbumReturn(profile: profile, path: path, songs: order.map { playing.entries[$0].id },
+                           index: index, position: state.position ?? 0, parked: parkedTrack != nil, canReturn: canReturn)
+    }
+
+    var recoveryTurn: Int { request }
+
+    func restore(_ album: AlbumReturn, root grid: JellyfinDirectory, page: JellyfinDirectory,
+                 library: JellyfinLibrary, turn: Int) {
+        guard let decoder = decoder as? MusicResuming, request == turn, playing == nil, !loading,
+              page.entries.indices.contains(album.index) else { return }
+        let song = page.entries[album.index]
+        library.requestSong(root: grid, album: page.node, track: song) { [weak self, weak library] reply in
+            guard let self, let stream = reply.stream else { return }
+            guard let library, request == turn, playing == nil, !loading,
+                  library.pendingAlbum() == album else { discard(reply); return }
+            newGeneration()
+            position = album.position
+            paused = true
+            root = grid
+            playing = page
+            canReturn = album.canReturn
+            level = volume()
+            decoder.openPaused(stream, index: album.index, count: page.entries.count,
+                               position: album.position, volume: level)
+            if album.parked { parkedTrack = song } else { track = song }
+            library.forgetAlbum()
+            if !album.parked { poll(library) }
+        }
+    }
+
     func start(_ page: JellyfinDirectory, from song: JellyfinNode?, in grid: JellyfinDirectory,
                library: JellyfinLibrary) {
         guard !parking else { return }
@@ -280,6 +340,7 @@ final class JellyfinMusicSession {
                 playing = queue
                 starting = nil
                 closedMessage = nil
+                if !library.privateSession { library.forgetAlbum() }
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first

@@ -4,7 +4,16 @@ import XCTest
 /// Keep authorization and directory lookup in the real library. The decoder
 /// double lets each test choose when the serial worker acknowledges a command.
 final class JellyfinMusicSwitchTests: XCTestCase {
-    private final class Decoder: MusicDecoding {
+    private final class Decoder: MusicResuming {
+        var frozen: MusicSnapshot?
+        var returns: [(Int, Int, Double)] = []
+
+        func freeze() -> MusicSnapshot? { frozen }
+
+        func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) {
+            returns.append((index, count, position))
+        }
+
         var starts: [Int] = []
         var openingLevels: [Double] = []
         var stops = 0
@@ -77,6 +86,103 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         library.playMusic(album, from: songs[0])
         try decoder.allow("one")
         return library
+    }
+
+    @MainActor
+    func testPrivateMusicRestoresTheDecodersEditedOrderAndPositionTwice() throws {
+        try musicReturn(relaunch: false)
+    }
+
+    @MainActor
+    func testMusicReturnsAfterQuittingInPrivateWithFreshLibraryGrants() throws {
+        try musicReturn(relaunch: true)
+    }
+
+    @MainActor
+    func testClearHistoryDuringAlbumAuthorizationRejectsTheLateGrant() throws {
+        try musicReturn(relaunch: false, clear: true)
+    }
+
+    @MainActor
+    private func musicReturn(relaunch: Bool, clear: Bool = false) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                   dataDir: folder.appendingPathComponent("data").path, configDir: folder.path,
+                                   cacheDir: folder.appendingPathComponent("cache").path, hwdec: "no",
+                                   mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        let decoder = Decoder()
+        let ids = (1...5).map { String(repeating: String($0), count: 32) }
+        let profile = String(repeating: "a", count: 64)
+        func signedIn(_ client: SessionClient) throws -> JellyfinLibrary {
+            let root = try node(ids[0], kind: "CollectionFolder")
+            let album = try node(ids[1], kind: "MusicAlbum")
+            let songs = try ids.dropFirst(2).map { try node($0, kind: "Audio") }
+            let library = JellyfinLibrary { request, reply in
+                switch request["action"] as? String {
+                case "login": reply(JellyfinReply(user: "Listener"))
+                case "visibility":
+                    let guest = request["private_session"] as? Bool == true
+                    reply(JellyfinReply(libraries: [root], viewing: !guest, playlistProfile: guest ? nil : profile))
+                case "children":
+                    reply(JellyfinReply(entries: request["parent"] as? String == root.id ? [album] : songs))
+                case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
+                default: reply(JellyfinReply(items: []))
+                }
+            }
+            library.musicSession.decoder = decoder
+            library.connectMusicRecovery(client)
+            library.configureHistory(directory: folder)
+            library.username = "Listener"
+            library.connect(password: "fixture")
+            return library
+        }
+        var client = try SessionClient(config: config)
+        defer { client.close() }
+        var library = try signedIn(client)
+        library.openLibrary(try XCTUnwrap(library.libraries.first))
+        let album = try XCTUnwrap(library.musicGrid?.entries.first)
+        library.playMusic(album, from: nil)
+        try decoder.allow(ids[2])
+        XCTAssertEqual(library.musicTrack?.id, ids[2])
+        for round in 0..<2 {
+            // The worker advanced and edited the queue since the last UI poll.
+            decoder.frozen = MusicSnapshot(index: round == 0 ? 2 : 1, next: nil, position: 17.25,
+                                           paused: true, failed: false, finished: false, codec: "flac",
+                                           order: round == 0 ? [1, 2, 0] : [0, 1, 2])
+            client.dispatch(.history(action: .setPrivate(enabled: true)))
+            library.observePlayback(client.store.snapshot, privateSession: true)
+            XCTAssertTrue(library.musicQueue.isEmpty)
+            XCTAssertNil(library.musicTrack)
+            XCTAssertNil(library.pendingAlbum())
+            if relaunch {
+                client.dispatch(.closeForQuit())
+                client.close()
+                client = try SessionClient(config: config)
+                library = try signedIn(client)
+            } else {
+                client.dispatch(.history(action: .setPrivate(enabled: false)))
+                library.observePlayback(client.store.snapshot, privateSession: false)
+            }
+            if clear {
+                client.dispatch(.history(action: .clear))
+                try decoder.allow(ids[4])
+                XCTAssertNil(library.musicTrack)
+                XCTAssertTrue(decoder.returns.isEmpty)
+                XCTAssertEqual(decoder.discarded.count, 1)
+                return
+            }
+            try decoder.allow(ids[4])
+            XCTAssertEqual(library.musicQueue.map(\.id), [ids[3], ids[4], ids[2]])
+            XCTAssertEqual(library.musicTrack?.id, ids[4])
+            XCTAssertTrue(library.musicPaused)
+            XCTAssertEqual(library.musicPosition, 17.25)
+            XCTAssertEqual(decoder.returns.last?.0, 1)
+            XCTAssertEqual(decoder.returns.last?.1, 3)
+            XCTAssertEqual(decoder.returns.last?.2, 17.25)
+            XCTAssertNil(library.pendingAlbum())
+        }
     }
 
     /// #1762: the connection is lost in the middle of a song.
