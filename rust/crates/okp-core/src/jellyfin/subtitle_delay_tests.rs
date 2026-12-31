@@ -313,6 +313,54 @@ fn two_players_with_one_film_keep_the_delays_of_each_other() {
     }
 }
 
+/// Whoever is the first to write is not the first to have moved it.
+#[test]
+fn a_delay_that_is_written_late_is_kept_beside_that_of_another_player() {
+    for same in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut first = Player::film_of(folder.path());
+        let mut second = Player::film_of(folder.path());
+        first.choose(Some(2));
+        second.choose(Some(if same { 2 } else { 3 }));
+        for (player, delay) in [(&mut first, -2.0), (&mut second, 0.5)] {
+            player.now.asked_delay = delay;
+            player.now.delay = delay;
+            player.memory.asked(Request::Delay, &player.now);
+        }
+        second.rests();
+        first.rests();
+        let mut player = Player::film_of(folder.path());
+        let now = player.now.delay;
+        assert_eq!(now, 0.5, "of what the second player has on");
+        player.choose(Some(2));
+        let wanted = if same { 0.5 } else { -2.0 };
+        assert_eq!(player.now.delay, wanted, "the newer one of one subtitle");
+    }
+}
+
+#[test]
+fn what_an_older_player_left_does_not_come_back_after_a_clear() {
+    let folder = tempfile::tempdir().unwrap();
+    let russian = json!({"sidecar":{"index":7,"language":"rus"}});
+    write(
+        folder.path(),
+        &json!({"used":1.5,"pick":russian,"delay":-2.0}),
+    );
+    let mut choices = SubtitleChoices::at(folder.path().join("jellyfin-subtitles.json"));
+    let read = choices.choice("film").unwrap();
+    let mut other = Player::of(folder.path(), "");
+    other.clear();
+    let placed = Delta {
+        before: None,
+        now: Some(-2.0),
+    };
+    let name = "s:7:rus:0".to_owned();
+    let placed = BTreeMap::from([(name.clone(), placed)]);
+    choices.keep_delays("film", placed, Some(On::Track(name)), read.used.unwrap());
+    assert_eq!(choices.choice("film"), None);
+    assert!(!folder.path().join("jellyfin-subtitles.json").exists());
+}
+
 /// The same text at another address is the same subtitle.
 #[test]
 fn an_added_file_is_known_by_its_text() {

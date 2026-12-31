@@ -194,6 +194,12 @@ impl TrackState {
         self.asked_secondary_id = Some(id);
     }
 
+    /// The second subtitle, from the moment that the engine was asked for it.
+    pub(crate) fn wanted_secondary(&self) -> Option<i64> {
+        self.asked_secondary_id
+            .unwrap_or(self.observed_secondary_id)
+    }
+
     pub(crate) fn observed_secondary(&self) -> Option<i64> {
         self.observed_secondary_id
     }

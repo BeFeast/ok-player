@@ -79,6 +79,8 @@ pub(crate) struct SessionHistory {
     writer: Option<Writer>,
     /// Called after each write; kept so a restarted writer calls it too.
     waker: Option<Waker>,
+    /// The session records the delay of each subtitle of the open file itself.
+    pub(crate) own_delays: bool,
     private_session: bool,
     retention: HistoryRetention,
     resume_enabled: bool,
@@ -293,6 +295,7 @@ impl SessionHistory {
             snapshot_titles: None,
             writer,
             waker: None,
+            own_delays: false,
             private_session: false,
             retention,
             resume_enabled: true,
@@ -955,7 +958,7 @@ impl SessionHistory {
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
         // save, not now: a slider or a held key sends many.
-        if forwarded {
+        if forwarded && !(self.own_delays && matches!(command, Command::SetSubtitleDelay { .. })) {
             self.record_choice(choice, now);
         }
     }

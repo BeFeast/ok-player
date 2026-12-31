@@ -1074,4 +1074,28 @@ fn each_subtitle_of_a_file_has_its_own_delay() {
     has(2, 0.25);
     choose(1);
     has(1, -0.5);
+    // Without a first one the second decides, also before the engine has told of it.
+    let second = |id| {
+        assert!(pick_track(
+            &player.state,
+            TrackSlot::SecondarySubtitle,
+            Some(id)
+        ))
+    };
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+    second(1);
+    adjust_subtitle_delay(&player.state, -0.5);
+    second(2);
+    adjust_subtitle_delay(&player.state, 0.25);
+    player.until("the second one has its own", || {
+        let shown = player.shown();
+        (shown.first, shown.second, shown.subtitle_delay) == (None, Some(2), 0.5)
+    });
+    assert!(pick_track(
+        &player.state,
+        TrackSlot::SecondarySubtitle,
+        None
+    ));
+    choose(1);
+    has(1, -1.0);
 }

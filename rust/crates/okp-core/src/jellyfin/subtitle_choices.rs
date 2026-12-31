@@ -16,6 +16,7 @@
 //! choice for the same film stays, and so does a cleared history. The lock file says when that was.
 
 use super::subtitle_memory::OpenTrack;
+use crate::subtitle_delays::Moved;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
@@ -116,6 +117,8 @@ pub struct Choice {
     pub delay_of: Option<String>,
     /// The delay of each subtitle by its name. None in an entry of such a player.
     pub delays: Option<BTreeMap<String, f64>>,
+    /// When the viewer last chose something for the film. None when that is in no file.
+    pub(super) used: Option<f64>,
 }
 
 impl Choice {
@@ -134,6 +137,7 @@ impl Choice {
             delay: entry["delay"].as_f64().unwrap_or_default(),
             delay_of: entry["delayOf"].as_str().map(str::to_owned),
             delays,
+            used: entry["used"].as_f64(),
         }
     }
 
@@ -186,7 +190,7 @@ struct Change {
     pick: Option<((Pick, u8), f64)>,
     second: Option<((Pick, u8), f64)>,
     /// By the name of the subtitle, None for one that has no delay any more.
-    delays: BTreeMap<String, (Option<f64>, f64)>,
+    delays: BTreeMap<String, (Moved, f64)>,
     on: Option<(On, f64)>,
 }
 
@@ -215,7 +219,15 @@ impl Change {
             pick: self.pick.clone().filter(|(_, at)| *at >= latest),
             second: self.second.clone().filter(|(_, at)| *at >= latest),
             delays: {
-                let delays = self.delays.iter().filter(|(_, (_, at))| *at >= latest);
+                // Another player has written for the film since, but not for this subtitle.
+                let is_as_before = |name: &str, moved: &Moved| {
+                    let entry = entry.map(|entry| entry["delays"][name].as_f64());
+                    entry.is_some_and(|it| is_same(it, moved.before))
+                };
+                let cleared = cleared.filter(|it| *it <= now).unwrap_or(f64::MIN);
+                let delays = self.delays.iter().filter(|(name, (moved, at))| {
+                    *at >= latest || *at >= cleared && is_as_before(name, moved)
+                });
                 delays.map(|(name, it)| (name.clone(), *it)).collect()
             },
             on: self.on.clone().filter(|(_, at)| *at >= latest),
@@ -244,10 +256,15 @@ impl Change {
         if !entry["delays"].is_object() {
             entry["delays"] = json!({});
         }
+        let of = entry["delayOf"].as_str().map(str::to_owned);
+        let of = of.filter(|of| {
+            let own = entry["delays"][of].as_f64().unwrap_or_default();
+            is_same(entry["delay"].as_f64(), Some(own))
+        });
         if let Some(delays) = entry["delays"].as_object_mut() {
-            for (name, (delay, _)) in &self.delays {
-                match delay {
-                    Some(delay) => delays.insert(name.clone(), (*delay).into()),
+            for (name, (moved, _)) in &self.delays {
+                match moved.now {
+                    Some(delay) => delays.insert(name.clone(), delay.into()),
                     None => delays.remove(name),
                 };
             }
@@ -271,7 +288,12 @@ impl Change {
                     entry.remove("delayOf");
                 }
             }
-            None => {}
+            // Of the one that another player has on.
+            None => {
+                if let Some(of) = of {
+                    entry["delay"] = entry["delays"][of].as_f64().unwrap_or_default().into();
+                }
+            }
         }
     }
 
@@ -281,6 +303,14 @@ impl Change {
         let delays = self.delays.values().map(|(_, at)| *at);
         let on = self.on.iter().map(|(_, at)| *at);
         times.chain(delays).chain(on).reduce(f64::max)
+    }
+}
+
+/// JSON gives a number back but for its last bit.
+fn is_same(one: Option<f64>, other: Option<f64>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => (one - other).abs() < 1e-6,
+        (one, other) => one.is_none() && other.is_none(),
     }
 }
 
@@ -355,19 +385,19 @@ impl SubtitleChoices {
         }
     }
 
-    /// `delays`: those that are not as before, None for one that is gone. `on`: what is on now, None
+    /// `delays`: those that are not as before. `on`: what is on now, None
     /// where older players are to keep what they have. `at`: when the viewer did it.
     pub(super) fn keep_delays(
         &mut self,
         film: &str,
-        mut delays: BTreeMap<String, Option<f64>>,
+        mut delays: BTreeMap<String, Moved>,
         on: Option<On>,
         at: f64,
     ) {
         let known = self.choice(film).unwrap_or_default();
         let is_empty = known.delays.as_ref().is_none_or(BTreeMap::is_empty);
         let all = known.delays.unwrap_or_default();
-        delays.retain(|name, delay| all.get(name).copied() != *delay);
+        delays.retain(|name, moved| all.get(name).copied() != moved.now);
         let on = on.filter(|on| match on {
             On::Nothing(delay) => known.delay_of.is_some() || known.delay != *delay,
             // Without any delay it says nothing whose it would be.
@@ -382,27 +412,16 @@ impl SubtitleChoices {
             return;
         }
         let change = self.unsaved.entry(film.to_owned()).or_default();
-        let delays = delays.into_iter();
-        change
-            .delays
-            .extend(delays.map(|(name, delay)| (name, (delay, at))));
+        for (name, mut moved) in delays {
+            if let Some((waiting, _)) = change.delays.get(&name) {
+                moved.before = waiting.before;
+            }
+            change.delays.insert(name, (moved, at));
+        }
         if let Some(on) = on {
             change.on = Some((on, at));
         }
         self.save();
-    }
-
-    /// The one delay of an older player got its subtitle. This is as old as the entry.
-    pub(super) fn place_delay(
-        &mut self,
-        film: &str,
-        delays: BTreeMap<String, Option<f64>>,
-        on: On,
-    ) {
-        let file = self.file.as_deref();
-        let films = file.and_then(|file| read_store(file, self.legacy.as_deref()).ok());
-        let used = films.and_then(|films| films.get(film)?["used"].as_f64());
-        self.keep_delays(film, delays, Some(on), used.unwrap_or_else(now));
     }
 
     /// The choices go only under the lock: another player that has just read the file would put its

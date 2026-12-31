@@ -1,15 +1,16 @@
 //! The delay of each subtitle of one film (#1880).
 //!
 //! A track is known by what it is. Its number in the player says nothing at the next opening, and
-//! the server counts its files anew when one is added. So a delay goes to the track of the same
-//! name. When there is none, it goes to the only one of the same language and kind, and when that
-//! is not clear either, to nobody: a delay on the wrong text is worse than none.
+//! the server counts its files anew when one is added or goes. So a number is believed only while
+//! the film has the same tracks of that language and kind as when the delay was given. For that the
+//! others are written down too, with 0. Where there was one and is one, it is the same one, whatever
+//! its number. In any other case the delay goes to nobody: one on the wrong text is worse than none.
 //!
 //! Players from before this have one delay for the film, and still read and write that one. It is
 //! kept beside the others, with the name of the subtitle it is of. When the two do not agree, such
 //! a player has written it since.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 /// So many of one film are kept.
@@ -104,6 +105,13 @@ pub enum WasOn {
     Track(Subtitle),
 }
 
+/// One delay before and after what the viewer did. None: it is not written down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moved {
+    pub before: Option<f64>,
+    pub now: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubtitleDelays {
     delays: BTreeMap<String, f64>,
@@ -120,7 +128,7 @@ impl SubtitleDelays {
         let known = stored.delay_of.as_ref();
         let known = known.map(|name| delays.get(name).copied().unwrap_or_default());
         let mut all = Self {
-            delays: delays.into_iter().filter(|it| clean(it.1) != 0.0).collect(),
+            delays: delays.into_iter().filter(|it| it.1.is_finite()).collect(),
             unplaced: None,
         };
         // JSON gives a number back but for its last bit.
@@ -151,17 +159,18 @@ impl SubtitleDelays {
         }
     }
 
-    /// What was changed since `before`, None for a delay that is gone.
+    /// What was changed since `before`.
     #[must_use]
-    pub fn since(&self, before: &BTreeMap<String, f64>) -> BTreeMap<String, Option<f64>> {
-        let gone = before
-            .keys()
-            .filter(|name| !self.delays.contains_key(*name));
-        let gone = gone.map(|name| (name.clone(), None));
-        let new = self.delays.iter();
-        let new = new.filter(|(name, delay)| before.get(*name) != Some(delay));
-        gone.chain(new.map(|(name, delay)| (name.clone(), Some(*delay))))
-            .collect()
+    pub fn since(&self, before: &BTreeMap<String, f64>) -> BTreeMap<String, Moved> {
+        let names = before.keys().chain(self.delays.keys());
+        let moved = names.map(|name| {
+            let moved = Moved {
+                before: before.get(name).copied(),
+                now: self.delays.get(name).copied(),
+            };
+            (name.clone(), moved)
+        });
+        moved.filter(|(_, it)| it.before != it.now).collect()
     }
 
     #[must_use]
@@ -205,14 +214,26 @@ impl SubtitleDelays {
     }
 
     pub fn set(&mut self, track: &Subtitle, delay: f64, present: &[Subtitle]) {
-        // It has one name from now on: that of today.
-        if let Some(before) = self.key(track, present) {
-            self.delays.remove(&before);
+        let (name, delay) = (track.name(), clean(delay));
+        let (known, now) = self.alike(&name, present);
+        // The names of before say nothing any more, unless they are those of today.
+        if known != now {
+            self.delays.retain(|it, _| !known.contains(it));
         }
-        let delay = clean(delay);
-        if delay == 0.0 {
-            return;
+        let has_twins = now.len() > 1;
+        for name in now {
+            self.make_room(present);
+            self.delays.entry(name).or_insert(0.0);
         }
+        self.delays.insert(name.clone(), delay);
+        let (alike, _) = self.alike(&name, present);
+        let is_moved = |name: &String| self.delays.get(name).is_some_and(|it| *it != 0.0);
+        if !(has_twins && alike.iter().any(is_moved)) && delay == 0.0 {
+            self.delays.retain(|it, _| !alike.contains(it));
+        }
+    }
+
+    fn make_room(&mut self, present: &[Subtitle]) {
         while self.delays.len() >= LIMIT {
             let is_gone = |name: &&String| !present.iter().any(|it| it.name() == **name);
             let mut names = self.delays.keys();
@@ -220,7 +241,16 @@ impl SubtitleDelays {
             let Some(out) = out.cloned() else { break };
             self.delays.remove(&out);
         }
-        self.delays.insert(track.name(), delay);
+    }
+
+    /// The names of the tracks like this one, itself among them: those that are written down, and
+    /// those that the film has now. A file is like no other.
+    fn alike(&self, name: &str, present: &[Subtitle]) -> (BTreeSet<String>, BTreeSet<String>) {
+        let like = likeness(name);
+        let is_like = |other: &String| other == name || like.is_some() && likeness(other) == like;
+        let known = self.delays.keys().filter(|it| is_like(it)).cloned();
+        let now = present.iter().map(Subtitle::name).filter(is_like);
+        (known.collect(), now.chain([name.to_owned()]).collect())
     }
 
     /// A subtitle is on. True when it got the delay that an older player has left for it, which is
@@ -239,15 +269,13 @@ impl SubtitleDelays {
     /// Under which name the delay of this track is kept.
     fn key(&self, track: &Subtitle, present: &[Subtitle]) -> Option<String> {
         let name = track.name();
-        if self.delays.contains_key(&name) {
+        let (known, now) = self.alike(&name, present);
+        if known == now {
             return Some(name);
         }
-        let like = likeness(&name)?;
-        let is_like = |other: &str| likeness(other) == Some(like);
-        let twins = present.iter().filter(|it| is_like(&it.name())).count();
-        let mut kept = self.delays.keys().filter(|it| is_like(it));
-        let only = kept.next().filter(|_| kept.next().is_none())?;
-        (twins <= 1).then(|| only.clone())
+        (known.len() == 1 && now.len() == 1)
+            .then(|| known.into_iter().next())
+            .flatten()
     }
 }
 
@@ -396,14 +424,44 @@ mod tests {
         let mut delays = SubtitleDelays::default();
         delays.set(&film[0], 1.0, &film);
         for at in 0..40 {
-            delays.set(
-                &inside(at, "eng"),
-                1.0,
-                &[film[0].clone(), inside(at, "eng"), inside(99, "eng")],
-            );
+            let language = format!("l{at}");
+            let track = inside(at, &language);
+            delays.set(&track, 1.0, &[film[0].clone(), track.clone()]);
         }
         assert_eq!(delays.delays.len(), LIMIT);
         assert_eq!(delays.get(&film[0], &film), 1.0);
+    }
+
+    #[test]
+    fn a_delay_of_a_twin_that_is_gone_goes_to_nobody() {
+        let film = [server(3, "eng", 0), server(4, "eng", 0)];
+        for reset in [false, true] {
+            let mut delays = SubtitleDelays::default();
+            if reset {
+                delays.set(&film[0], 1.0, &film);
+            }
+            delays.set(&film[1], 2.0, &film);
+            if reset {
+                delays.set(&film[0], 0.0, &film);
+            }
+            assert_eq!(delays.get(&film[0], &film), 0.0);
+            assert_eq!(delays.get(&film[1], &film), 2.0);
+            // Either of them can be the one that is left.
+            let stored = delays.to_stored(Some(&film[0]), &film);
+            let left = &film[..1];
+            let mut delays = SubtitleDelays::from_stored(stored, &WasOn::Unknown, left);
+            assert_eq!(delays.get(&film[0], left), 0.0, "{reset}");
+            delays.set(&film[0], 0.5, left);
+            assert_eq!(delays.get(&film[0], left), 0.5);
+            assert_eq!(delays.by_name().len(), 1);
+        }
+        // One more, and the numbers of the others are not known to be the same.
+        let mut delays = SubtitleDelays::default();
+        delays.set(&film[1], 2.0, &film);
+        let more = [film[0].clone(), film[1].clone(), server(5, "eng", 0)];
+        assert_eq!(delays.get(&film[1], &more), 0.0);
+        delays.set(&film[1], 0.0, &film);
+        assert_eq!(delays, SubtitleDelays::default(), "nothing is left of it");
     }
 
     #[test]

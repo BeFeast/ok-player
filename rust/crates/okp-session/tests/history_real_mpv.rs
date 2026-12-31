@@ -13,7 +13,7 @@ use okp_session::Session;
 use okp_session::history::HISTORY_FILE_NAME;
 use okp_session::protocol::{
     Command, DispatchResult, Event, HistoryEvent, MediaSource, SeekMode, SeekPrecision,
-    SessionSnapshot, SourceKind, Status, TrackKind,
+    SessionSnapshot, SourceKind, Status, SubtitleAction, TrackKind,
 };
 use okp_test_fixtures::unique_temp_dir;
 
@@ -265,8 +265,49 @@ fn each_subtitle_beside_a_film_keeps_its_own_delay() {
     }));
     opens(&mut store);
     is_on(&mut store, english, -2.0);
+    // The delay of an added file does not go to the one that is on the next time.
+    let added = root.path().join("elsewhere.srt");
+    fs::write(&added, "1\n00:00:00,000 --> 00:00:02,000\nAdded\n").unwrap();
+    accepted(session.dispatch(&Command::AddSubtitle {
+        path: added.to_string_lossy().into_owned(),
+    }));
+    is_on(&mut store, Some(3), 0.0);
+    accepted(session.dispatch(&Command::SetSubtitleDelay { seconds: 1.5 }));
+    is_on(&mut store, Some(3), 1.5);
+    accepted(session.dispatch(&Command::Close {}));
+    assert!(wait_for(|| {
+        store.drain(&session);
+        store.state.status == Status::Idle
+    }));
+    opens(&mut store);
+    is_on(&mut store, english, -2.0);
     choose("he", &store);
     is_on(&mut store, hebrew, 0.5);
+    // The second one alone decides, also before the engine has told of it.
+    accepted(session.dispatch(&Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: None,
+    }));
+    let second = |id| {
+        let done = session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::SelectSecondary { id },
+        });
+        assert!(matches!(done, DispatchResult::Subtitles { .. }), "{done:?}");
+    };
+    second(english);
+    accepted(session.dispatch(&Command::SetSubtitleDelay { seconds: -3.0 }));
+    second(hebrew);
+    let is_there = wait_for(|| {
+        store.drain(&session);
+        store.state.subtitle_delay == 0.5
+    });
+    assert!(is_there, "{:?}", store.state);
+    accepted(session.dispatch(&Command::SetSubtitleDelay { seconds: 0.75 }));
+    second(None);
+    choose("en", &store);
+    is_on(&mut store, english, -3.0);
+    choose("he", &store);
+    is_on(&mut store, hebrew, 0.75);
     drop(session);
     root.close().expect("fixture directory is removed");
 }

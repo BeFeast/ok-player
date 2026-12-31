@@ -58,8 +58,9 @@ struct OfFile {
     added: AddedSubtitles,
     /// The delay of each subtitle. The film of a server has rules of its own.
     delays: Option<FileSubtitleDelays>,
-    /// The first subtitle that the engine was asked for, and for how many more polls that holds.
-    delay_waits: Option<(Option<i64>, u32)>,
+    /// The first and the second subtitle that the engine was asked for, and for how many more polls
+    /// that holds.
+    delay_waits: [Option<(Option<i64>, u32)>; 2],
     /// The viewer has asked for another subtitle, and it is not seen yet.
     another_chosen: bool,
     /// What YouTube has for it. The texts that were read are among the added files, and both wait
@@ -516,9 +517,8 @@ pub(crate) fn pick_track(
         }
         if slot != TrackSlot::Audio {
             state.choices.file.another_chosen = true;
-        }
-        if slot == TrackSlot::Subtitle {
-            state.choices.file.delay_waits = Some((id, ServerFilm::ATTEMPTS));
+            let place = usize::from(slot == TrackSlot::SecondarySubtitle);
+            state.choices.file.delay_waits[place] = Some((id, ServerFilm::ATTEMPTS));
             follow_delays(&mut state);
         }
         match slot {
@@ -671,9 +671,12 @@ fn with_shown<T>(state: &mut PlayerState, then: impl FnOnce(&Shown) -> T) -> Opt
     let first = on.find(|track| track.kind == TrackKind::Subtitle && Some(track.id) != second);
     let mut first = first.map(|track| track.id);
     // The engine tells of what it was asked for a moment later.
-    match state.choices.file.delay_waits {
-        Some((asked, polls)) if asked != first && polls > 0 => first = asked,
-        _ => state.choices.file.delay_waits = None,
+    let waits = &mut state.choices.file.delay_waits;
+    for (shown, waits) in [&mut first, &mut second].into_iter().zip(waits) {
+        match waits {
+            Some((asked, polls)) if *asked != *shown && *polls > 0 => *shown = *asked,
+            _ => *waits = None,
+        }
     }
     if second == first {
         second = None;
@@ -735,7 +738,7 @@ pub(crate) fn follow_delays(state: &mut PlayerState) {
 
 /// One poll has passed since the viewer asked for another subtitle.
 pub(crate) fn delay_waited(state: &mut PlayerState) {
-    if let Some((_, polls)) = &mut state.choices.file.delay_waits {
+    for (_, polls) in state.choices.file.delay_waits.iter_mut().flatten() {
         *polls = polls.saturating_sub(1);
     }
 }

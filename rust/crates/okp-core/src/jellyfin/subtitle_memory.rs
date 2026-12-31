@@ -24,7 +24,7 @@
 //! what it gets back.
 
 use super::subtitle_choices::{Choice, LockToClear, On, Pick, Place, SubtitleChoices, now as time};
-use crate::subtitle_delays::{Stored, Subtitle, SubtitleDelays, WasOn};
+use crate::subtitle_delays::{Moved as Delta, Stored, Subtitle, SubtitleDelays, WasOn};
 use crate::subtitle_kind::SubtitleKind;
 use crate::subtitle_sidecars::Language;
 use serde::{Deserialize, Serialize};
@@ -620,7 +620,7 @@ struct Delays {
 #[derive(Debug)]
 struct Moved {
     film: String,
-    delays: BTreeMap<String, Option<f64>>,
+    delays: BTreeMap<String, Delta>,
     on: Option<On>,
     /// When the viewer moved it, which is not when it is written.
     at: f64,
@@ -966,12 +966,16 @@ impl Rules {
         // An older player has written the one delay. It is told whose that is, also for the
         // case that something else is written first.
         let placed = kept.since(&choice.delays.unwrap_or_default());
-        if !placed.is_empty() {
+        // That is as old as the entry, so a history that was cleared since stays so.
+        if !placed.is_empty()
+            && let Some(used) = choice.used
+        {
             let on = match &was_on {
                 WasOn::Track(track) => Some(track),
                 WasOn::Unknown | WasOn::Gone => None,
             };
-            choices.place_delay(film, placed, on_of(&kept, on, &subtitles));
+            let on = on_of(&kept, on, &subtitles);
+            choices.keep_delays(film, placed, Some(on), used);
         }
         playback.delays.kept = Some(kept);
     }
@@ -1048,7 +1052,12 @@ impl Rules {
         kept.moved(of.as_ref(), asked.delay, &subtitles);
         let waiting = self.moved.take();
         let mut delays = waiting.map(|it| it.delays).unwrap_or_default();
-        delays.extend(kept.since(&before));
+        for (name, mut moved) in kept.since(&before) {
+            if let Some(waiting) = delays.get(&name) {
+                moved.before = waiting.before;
+            }
+            delays.insert(name, moved);
+        }
         // An added file is not there the next time, so older players keep what they have.
         let is_added = of.as_ref().is_some_and(Subtitle::is_added);
         self.moved = Some(Moved {

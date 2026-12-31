@@ -2743,6 +2743,7 @@ impl Session {
                         .picked(TrackSlot::SecondarySubtitle, *id, private);
                     state.history.record_secondary_subtitle(*id, Instant::now());
                     state.file_delays.chosen = true;
+                    state.follow_file_delays(engine, Instant::now());
                 }
                 if let Some(cached) = &mut state.cached_playback_state {
                     let sub_track = (*id).and_then(|sec_id| {
@@ -4634,6 +4635,7 @@ impl State {
         intent: HistoryOpenIntent,
         engine: &dyn Engine,
     ) {
+        self.history.own_delays = self.has_file_delays();
         self.history.dispatched(
             command,
             forwarded,
@@ -9795,6 +9797,11 @@ impl State {
             } else {
                 first = asked;
             }
+        }
+        let wanted = self.tracks.wanted_secondary();
+        if wanted != second {
+            // The one that was the second is on no more, and is not the first one either.
+            second = wanted;
         }
         if second == first {
             second = None;
