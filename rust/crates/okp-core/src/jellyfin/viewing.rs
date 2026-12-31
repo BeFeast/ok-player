@@ -52,7 +52,7 @@ pub(super) fn uuid(row: &Value, key: &str) -> Option<Uuid> {
         .filter(|id| !id.is_nil())
 }
 
-fn timestamp(date: &Value) -> Option<u64> {
+pub(super) fn timestamp(date: &Value) -> Option<u64> {
     let value = date.as_str()?;
     let utc = value
         .strip_suffix('Z')

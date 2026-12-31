@@ -1,5 +1,9 @@
-//! Resolve the first Apple TV open requested by a phone against the file that will play.
-use super::{Failure, Server, direct, in_turn, viewing::uuid};
+//! Resolve where a film goes on that an Apple TV opens, against the file that will play. The list
+//! it was chosen from, on a phone or on the TV itself, can be old.
+use super::{
+    Failure, Server, direct, in_turn,
+    viewing::{timestamp, uuid},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -10,6 +14,17 @@ use uuid::Uuid;
 pub(super) struct PhoneResume {
     position: Option<f64>,
     edition: Option<String>,
+}
+
+/// Where the film goes on, as far as the server knows.
+#[derive(Default)]
+pub(super) struct Place {
+    pub(super) position: f64,
+    /// It is known to be of the file that will play, and not only of the title.
+    pub(super) named: bool,
+    /// What the server said just now of when it was last played, zero for never. None: it was not
+    /// asked or did not answer.
+    pub(super) when: Option<u64>,
 }
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,7 +42,7 @@ impl PhoneResume {
         item: Uuid,
         source: &Value,
         multiple: bool,
-    ) -> Result<f64, Failure> {
+    ) -> Result<Place, Failure> {
         let edition = direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
         let path = format!("/UserItems/{}/UserData", item.simple());
         let matches_phone = self.edition.as_deref() == Some(edition);
@@ -39,14 +54,22 @@ impl PhoneResume {
         #[cfg(test)]
         let timeout = LOOKUP_TIMEOUT_OVERRIDE.get();
         match in_turn(timeout, || server.get(&path, &[])) {
-            Ok(data) => Ok(server_position(&data, item, edition, unambiguous)),
+            Ok(data) => Ok(Place {
+                position: server_position(&data, item, edition, unambiguous),
+                named: data["MediaSourceId"].as_str() == Some(edition),
+                when: Some(timestamp(&data["LastPlayedDate"]).unwrap_or(0)),
+            }),
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => Err(error),
-            Err(Failure::Denied) => Ok(0.0),
-            Err(_) if matches_phone || unambiguous => Ok(self
-                .position
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .unwrap_or(0.0)),
-            Err(_) => Ok(0.0),
+            Err(Failure::Denied) => Ok(Place::default()),
+            Err(_) if matches_phone || unambiguous => Ok(Place {
+                position: self
+                    .position
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .unwrap_or(0.0),
+                named: matches_phone,
+                when: None,
+            }),
+            Err(_) => Ok(Place::default()),
         }
     }
 }

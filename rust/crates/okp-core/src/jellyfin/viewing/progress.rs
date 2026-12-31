@@ -30,6 +30,8 @@ pub(in crate::jellyfin) struct Original<'a> {
 pub(in crate::jellyfin) struct Own {
     /// What the file was called when its place was kept, if it has one.
     pub(in crate::jellyfin) edition: Option<String>,
+    /// The server has said that the place in the row is of the file that will play.
+    pub(in crate::jellyfin) named: bool,
 }
 
 fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
@@ -166,6 +168,7 @@ impl Viewing {
             length,
         } = original;
         let lists_its_own = own.is_some();
+        let named = own.as_ref().is_some_and(|own| own.named);
         let edition = own.and_then(|own| own.edition);
         let mut file = SameFile::of(source, multiple);
         if let Some(edition) = edition {
@@ -240,7 +243,8 @@ impl Viewing {
                 let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
                 let older =
                     |mark: &Mark| mark.when < raw_date && !file.was_among_others(&mark.revision);
-                main = if alone && last.is_none_or(older) {
+                let named = named && last.is_none_or(|mark| mark.when < raw_date);
+                main = if named || alone && last.is_none_or(older) {
                     row["position"].as_f64().unwrap_or(0.0)
                 } else {
                     let here = last.filter(|mark| !mark.finished && file.has(&mark.revision));

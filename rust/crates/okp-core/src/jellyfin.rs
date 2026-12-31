@@ -208,7 +208,9 @@ enum Action {
         iphone: bool,
         #[serde(default)]
         resume: bool,
-        /// First open from a phone on Apple TV. The reply then includes `start`.
+        /// The first open on an Apple TV of a film that goes on, from a phone or from its own
+        /// lists: the place there. The server is asked for a newer one, and with a directory in
+        /// `viewing` the last of that and the one kept here counts. The reply has `start`.
         #[serde(rename = "phoneResume")]
         phone_resume: Option<tv_resume::PhoneResume>,
     },
@@ -962,16 +964,24 @@ impl Jellyfin {
                         let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
                         let (source, multiple, edition) = server::tv_source(&info, edition)?;
                         let phone_resume = phone_resume.filter(|_| !iphone);
-                        let mut start = match &phone_resume {
-                            Some(_) if self.viewing.private => 0.0,
-                            Some(phone) => phone.resolve(
-                                server,
-                                item,
-                                source,
-                                multiple || row["multiple"] == true,
-                            )?,
-                            None => start,
-                        };
+                        let mut row = std::borrow::Cow::Borrowed(row);
+                        let (mut start, mut named) = (start, false);
+                        if let Some(phone) = &phone_resume {
+                            let multiple = multiple || row["multiple"] == true;
+                            let place = match self.viewing.private {
+                                true => tv_resume::Place::default(),
+                                false => phone.resolve(server, item, source, multiple)?,
+                            };
+                            (start, named) = (place.position, place.named);
+                            // A place kept here is weighed against what the server says now, and
+                            // not against the list.
+                            let row = row.to_mut();
+                            row["position"] = start.into();
+                            if let (Some(when), Some(fields)) = (place.when, row.as_object_mut()) {
+                                fields.insert("lastPlayed".into(), when.into());
+                                fields.remove("device");
+                            }
+                        }
                         let mut place = None;
                         if keeps {
                             // The loopback address is another one each time and ends with it.
@@ -981,16 +991,18 @@ impl Jellyfin {
                             let mut kept = json!({"stream":key, "canReport":false});
                             let original = viewing::Original {
                                 item,
-                                row,
+                                row: &row,
                                 source,
                                 multiple,
                                 length: 0,
                             };
-                            let own = viewing::Own { edition };
+                            let own = viewing::Own { edition, named };
                             self.viewing
                                 .open_for(Some(own), server, original, &mut kept)?;
-                            if resume && phone_resume.is_none() {
-                                start = kept["resumeAt"].as_f64().unwrap_or(0.0);
+                            if resume || phone_resume.is_some() {
+                                // Without a document there is only what the server said.
+                                let otherwise = if resume { 0.0 } else { start };
+                                start = kept["resumeAt"].as_f64().unwrap_or(otherwise);
                             }
                             place = Some(key);
                         }
