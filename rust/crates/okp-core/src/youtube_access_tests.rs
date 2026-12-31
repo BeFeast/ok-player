@@ -1178,6 +1178,105 @@ printf '{{"title":"Guest retry","duration":30,"url":"http://127.0.0.1:9/v.mp4","
     }
 
     #[test]
+    #[ignore = "experiment replay with scripted wall-clock delays"]
+    fn replay_1871_guest_open_timings() {
+        // The brief supplies intervals and counts. These representative times
+        // are fixture inputs, including the two initial starts before late 403s.
+        let clean_starts = [
+            1100, 1140, 1180, 1210, 1240, 1270, 1300, 1330, 1360, 1390, 1430, 1470, 1500,
+        ];
+        // Refusal time, initial start (if already released), and mock passes.
+        // Each pass specifies (reply delay in seconds, height), with 0 = bot wall.
+        let refusals = [
+            (1250, None, ("0.2", 360), ("2.4", 1080)),
+            (1290, None, ("0.2", 480), ("2.4", 720)),
+            (1330, None, ("0.2", 720), ("2.4", 1080)),
+            (1380, None, ("0.2", 720), ("0.8", 1080)),
+            (1430, None, ("0.2", 1080), ("2.4", 1080)),
+            (2260, Some(1220), ("0.2", 360), ("2.4", 0)),
+            (2450, Some(1480), ("0.2", 720), ("2.4", 720)),
+        ];
+        let rows = refusals.into_iter().chain([
+            (0, None, ("0.2", 0), ("0.8", 0)),
+            (1250, None, ("0.2", 0), ("0.8", 0)),
+        ]);
+
+        // A successful guest start is common input. For Base/A the original
+        // extractor carries on from t=0. B discards it at 403 and runs a fresh
+        // race. The wall at t=0 models an initial refusal by all clients.
+        std::thread::scope(|scope| {
+            let runs = ["Base", "A", "B"].map(|variant| {
+                let rows = rows.clone();
+                scope.spawn(move || {
+                    for (index, start) in clean_starts.into_iter().enumerate() {
+                        println!(
+                            "1871 {variant} clean{} {start} - 1080 2",
+                            index + 1
+                        );
+                    }
+                    for (index, (refusal, started, primary, alternate)) in rows.enumerate() {
+                        let fake = Fake::new();
+                        let (primary_delay, primary_height) = primary;
+                        let (alternate_delay, alternate_height) = alternate;
+                        fake.write_script(&format!(
+                            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+    *player_client=tv_samsung,tv*|*player_client=tv_samsung,visionos*)
+        sleep {primary_delay}
+        height={primary_height} ;;
+    *)
+        sleep {alternate_delay}
+        height={alternate_height} ;;
+esac
+if [ "$height" = 0 ]; then
+    echo "ERROR: [youtube] Sign in to confirm you're not a bot." >&2
+    exit 1
+fi
+printf '{{"title":"Offline replay","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":%s}}\n' "$height"
+"#
+                        ));
+                        let race = variant == "B" && refusal > 0;
+                        let material = AccessMaterial {
+                            recovery_first: variant == "A",
+                            parallel_guest_refusal: race,
+                            ..managed(&fake)
+                        };
+                        let begun = std::time::Instant::now();
+                        let outcome = open_managed(&fake, URL, &material);
+                        let resolve_ms = begun.elapsed().as_millis();
+                        let ready = if race {
+                            refusal + resolve_ms
+                        } else {
+                            refusal.max(resolve_ms)
+                        };
+                        let calls = 1 + usize::from(race) + fake.calls().len();
+                        let label = if index < 7 { "refusal" } else { "wall" };
+                        match outcome.result {
+                            Ok(stream) => {
+                                let start = started.unwrap_or(ready);
+                                println!(
+                                    "1871 {variant} {label}{} {start} {ready} {} {calls}",
+                                    index + 1,
+                                    stream.video_height.unwrap()
+                                );
+                            }
+                            Err(UrlResolveError::BotWall { .. }) => {
+                                println!("1871 {variant} {label}{} - - wall {calls}", index + 1);
+                                assert!(index >= 7);
+                            }
+                            Err(err) => panic!("{variant} case {}: {err:?}", index + 1),
+                        }
+                    }
+                })
+            });
+            for run in runs {
+                run.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
     fn paired_clients_open_once_and_only_skip_a_confirmed_guest_refusal() {
         let fake = Fake::new();
         fake.enable("tv-works");

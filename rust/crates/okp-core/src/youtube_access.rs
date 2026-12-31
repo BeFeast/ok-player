@@ -1831,7 +1831,7 @@ fn race_guest_refusal(
                 match &candidate.result {
                     Ok(stream) => {
                         let height = stream.video_height;
-                        if best.is_none() {
+                        if best.is_none() && height.is_some_and(|height| height >= 720) {
                             cutoff = cutoff.min(Instant::now() + Duration::from_millis(1500));
                         }
                         if best.as_ref().is_none_or(|best| {
