@@ -587,18 +587,26 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             };
 
             assert!(!install.is_visible());
-            // After a failed update the first check leaves its message to be read, the next one speaks.
+            // After a failed update the first check leaves its message to be read, and the next build is
+            // announced again.
             let toast = Rc::new(StatusToast::new());
             toast.show_notice(NOT_INSTALLED);
             updates.told.set(true);
-            for said in [
-                NOT_INSTALLED,
-                "OK Player build 185 is available in Settings → Updates.",
+            let offered = std::fs::read_to_string(&updates.helper).unwrap();
+            let newer = offered.replace("185", "186");
+            for (offer, said) in [
+                (&offered, NOT_INSTALLED),
+                (
+                    &newer,
+                    "OK Player build 186 is available in Settings → Updates.",
+                ),
             ] {
+                std::fs::write(&updates.helper, offer).unwrap();
                 updates.check(false, Some(Rc::clone(&toast)));
                 wait_for_update(&check);
                 assert_eq!(toast.label.text(), said);
             }
+            std::fs::write(&updates.helper, &offered).unwrap();
             check.emit_clicked();
             assert!(!check.is_sensitive());
             assert!(result.text().contains("Checking for updates"));

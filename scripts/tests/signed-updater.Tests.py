@@ -341,11 +341,10 @@ int main(void) {
     def test_when_the_last_build_does_not_open_the_desktop_says_what_to_download(self):
         path = self.desktop(notify_send=0, gdbus=0)
         lock = self.work / ".appimage.lock"
-        self.addCleanup(lock.chmod, 0o600)
 
         def close_lock():
-            lock.touch()
-            lock.chmod(0)
+            lock.unlink(missing_ok=True)
+            lock.symlink_to("missing/lock")  # nobody can open it, root neither
 
         record = self.work / "opened"
         self.confirmed_then_quit(self.release(), record, close_lock, PATH=path)
