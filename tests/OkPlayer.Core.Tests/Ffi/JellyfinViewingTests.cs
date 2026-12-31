@@ -296,6 +296,51 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Empty((await player.HomeAsync())!.Continuing);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Signing_out_during_sign_in_ends_only_the_late_session(bool signInAgain)
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var server = new LoopbackServer(call =>
+        {
+            if (call.Target == "/Users/AuthenticateByName" && arrived.TrySetResult())
+            {
+                release.Wait(TimeSpan.FromSeconds(60));
+                return HttpAnswer.Json("""{"User":{"Name":"Bea"},"AccessToken":"late-token"}""");
+            }
+            return Answer(call);
+        });
+        using var player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => false, _ => { });
+        var first = player.SignInAsync(server.Address, "Bea", "p", remember: false);
+        try
+        {
+            await arrived.Task.WaitAsync(Limit);
+            await player.SignOutAsync().WaitAsync(Limit);
+            if (signInAgain)
+                await player.SignInAsync(server.Address, "Ada", "p", remember: false).WaitAsync(Limit);
+            Assert.False(first.IsCompleted);
+            Assert.DoesNotContain(server.Calls, call => call.Target == "/Sessions/Logout");
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Limit));
+        await player.Retiring.WaitAsync(Limit);
+        var logout = Assert.Single(server.Calls, call => call.Target == "/Sessions/Logout");
+        Assert.Equal("POST", logout.Method);
+        Assert.Contains("Token=\"late-token\"", logout.Authorization);
+        Assert.Equal(signInAgain ? "Ada" : null, player.User);
+        if (signInAgain)
+        {
+            await player.RefreshAsync().WaitAsync(Limit);
+            Assert.Contains("Token=\"private-token\"", server.Calls.Last().Authorization);
+        }
+    }
+
     [Fact]
     public async Task Signing_out_keeps_the_place_and_clearing_deletes_it()
     {
