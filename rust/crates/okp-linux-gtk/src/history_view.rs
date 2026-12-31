@@ -115,7 +115,9 @@ fn compute_grid_columns(avail_width: i32, card_width: i32, gap: i32, max_cols: i
     ((avail_width + gap) / (card_width + gap)).clamp(1, max_cols)
 }
 
+#[cfg(test)]
 pub(crate) const RECENT_CARD_WIDTH: i32 = 194;
+#[cfg(test)]
 const RECENT_CARD_HEIGHT: i32 = 110;
 const HISTORY_WRAPPER_WIDTH: i32 = 1440;
 const HISTORY_ROW_MIN_HEIGHT: i32 = 60;
@@ -1118,7 +1120,7 @@ fn cover_thumbnail(row: &HistoryPageRow) -> gtk::Overlay {
 /// out on a grid. The thumbnail is a sized frame with its poster as a non-measured overlay
 /// child, and both labels carry a Pango bound - see the comment on the title. Layout dictates
 /// the text here; the text never dictates layout (#702).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn recent_card(
     item: &HistoryItem,
     state: Rc<RefCell<PlayerState>>,
@@ -1142,7 +1144,7 @@ pub(crate) fn recent_card(
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.set_size_request(RECENT_CARD_WIDTH, -1);
-    let thumbnail = history_thumbnail(item, RECENT_CARD_WIDTH, RECENT_CARD_HEIGHT, false);
+    let thumbnail = history_thumbnail(item);
     let progress = gtk::ProgressBar::new();
     progress.add_css_class("okp-recent-progress");
     progress.set_size_request(RECENT_CARD_WIDTH, -1);
@@ -2583,13 +2585,12 @@ pub(crate) fn history_action_button(icon_name: &str, label: &str) -> gtk::Button
     button
 }
 
-fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool) -> gtk::Overlay {
+#[cfg(test)]
+fn history_thumbnail(item: &HistoryItem) -> gtk::Overlay {
+    let (width, height) = (RECENT_CARD_WIDTH, RECENT_CARD_HEIGHT);
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-history-thumbnail");
     overlay.set_overflow(gtk::Overflow::Hidden);
-    if finished {
-        overlay.add_css_class("is-finished");
-    }
     overlay.set_size_request(width, height);
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
     frame.add_css_class("okp-history-thumbnail-placeholder");
@@ -2602,7 +2603,7 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
         "okp-video-x-generic-symbolic"
     });
     placeholder.add_css_class("okp-history-thumbnail-icon");
-    placeholder.set_pixel_size(if width <= 64 { 16 } else { 24 });
+    placeholder.set_pixel_size(24);
     placeholder.set_halign(gtk::Align::Center);
     placeholder.set_valign(gtk::Align::Center);
     placeholder.set_vexpand(true);

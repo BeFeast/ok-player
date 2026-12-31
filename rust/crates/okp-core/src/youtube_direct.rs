@@ -479,6 +479,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .filter(|height| *height > 0),
         av1,
     };
+    crate::youtube_captions::remember_player_reply(original, reply);
     // This reply never names the chapters.
     crate::page_facts::remember_stream(&resolved, false);
     Some(resolved)

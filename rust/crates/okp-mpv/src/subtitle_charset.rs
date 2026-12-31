@@ -38,6 +38,9 @@ pub(crate) fn adding<T>(reader: &RawReader, path: &Path, add: impl FnOnce() -> T
 /// The title and language of a file the viewer adds; no title leaves it to libmpv, which takes the
 /// name of the file. Reads no file.
 pub(crate) fn names(reader: &RawReader, path: &Path) -> (String, String) {
+    if let Some((title, language)) = okp_core::youtube_captions::named(path) {
+        return (title.to_owned(), language);
+    }
     let get = |name| reader.get_string(name).ok().flatten();
     let media = get("path");
     subtitle_sidecars::named(media.as_deref().map(Path::new), path).map_or_else(

@@ -402,6 +402,65 @@ fn another_waiting_title_that_the_viewer_chose_plays_instead() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_failed_batch_retries_the_waiting_title_the_viewer_chose() {
+    on_gtk_thread(|| {
+        for can_retry in [true, false] {
+            let server = Server::start(vec![film(FILM, "First"), film(OTHER, "Second")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let profile = player.library.playlist_profile.borrow().clone().unwrap();
+            let rows = [FILM, OTHER].map(|id| {
+                let reference = okp_core::queue_resume::JellyfinRef {
+                    profile: profile.clone(),
+                    item: id.parse().unwrap(),
+                    edition: "edit1".to_owned(),
+                };
+                PlaylistItem::Url(reference.unavailable_row())
+            });
+            let list =
+                okp_core::playlist::Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+            server.host.away.store(true, Ordering::SeqCst);
+            crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+            player.settle();
+            server.host.away.store(false, Ordering::SeqCst);
+            *server.host.refused_saved_ids.lock().unwrap() = if can_retry {
+                vec![FILM, OTHER]
+            } else {
+                vec![OTHER]
+            };
+            let before = server.host.lines.lock().unwrap().len();
+            player.click_the_title();
+            player.settle();
+            let lookups = server.host.lines.lock().unwrap()[before..]
+                .iter()
+                .filter(|line| line.contains("fields=MediaSources") && line.contains("ids="))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(lookups.len(), 2, "{lookups:?}");
+            assert!(lookups[0].contains(FILM) && lookups[0].contains(OTHER));
+            assert!(
+                lookups[1].contains(OTHER) && !lookups[1].contains(FILM),
+                "{lookups:?}"
+            );
+            let current = player.state.borrow().playlist.list().current_index();
+            assert_eq!(current, Some(usize::from(can_retry)));
+            assert!(player.state.borrow().title_asked.is_none());
+            if can_retry {
+                assert_eq!(
+                    player.library.playing_item(&player.stream()).as_deref(),
+                    Some(OTHER)
+                );
+            } else {
+                assert!(player.card().contains("Retry later"));
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
     on_gtk_thread(|| {
         let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Another Night")];

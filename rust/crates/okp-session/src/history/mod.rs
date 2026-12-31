@@ -932,6 +932,7 @@ impl SessionHistory {
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
             | Command::Chapters { .. }
+            | Command::SelectCaption { .. }
             | Command::ReplayCache { .. }
             | Command::SeekDetails { .. }
             | Command::Screenshot { .. }

@@ -92,6 +92,7 @@ pub(crate) fn populate_subtitle_popover(
         });
         content.append(&button);
     }
+    crate::youtube_captions::append_rows(&content, popover, &tracks, &state, &status_toast);
 
     content.append(&divider());
     let media_available = has_loaded_media(&state);
@@ -2676,6 +2677,70 @@ mod tests {
         AppStylesheet, descendants_with_class, find_descendant, on_gtk_thread, settle_main_loop,
         test_application,
     };
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn more_menu_media_info_presents_the_companion_window() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let anchor = gtk::MenuButton::new();
+            let popover = gtk::Popover::new();
+            anchor.set_popover(Some(&popover));
+            parent.set_child(Some(&anchor));
+            parent.present();
+
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                current_file: Some(root.path().join("film.mkv")),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let window = build_companion_window(
+                &parent,
+                &state,
+                CompanionWindowKind::MediaInfo,
+                "Media Information",
+            );
+            assert!(!window.is_mapped());
+
+            let reach = PlayerCommandReach {
+                play: gtk::Button::new(),
+                screenshot: gtk::Button::new(),
+                fullscreen: gtk::Button::new(),
+                chapters: gtk::Button::new(),
+                window_bounds: Rc::new(RefCell::new(None)),
+            };
+            populate_command_popover(
+                &popover,
+                &parent,
+                state,
+                toast,
+                &reach,
+                PlayerCommandSurface::More,
+            );
+            popover.popup();
+            let press = |text: &str| {
+                let row = descendants_with_class(popover.upcast_ref(), "okp-command-row")
+                    .into_iter()
+                    .find(|row| {
+                        find_descendant::<gtk::Label>(row).is_some_and(|label| label.text() == text)
+                    })
+                    .unwrap_or_else(|| panic!("missing More menu row {text}"));
+                let button = row.downcast_ref::<gtk::Button>().unwrap();
+                assert!(button.is_sensitive(), "More menu row {text} is disabled");
+                button.emit_clicked();
+            };
+            press("Tools / Advanced");
+            press("Media info...");
+            settle_main_loop(20);
+            assert!(window.is_mapped(), "Media info should present its window");
+            assert!(!popover.is_visible(), "Media info should close the menu");
+            window.destroy();
+            parent.destroy();
+        });
+    }
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]

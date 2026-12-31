@@ -8,6 +8,18 @@ struct LocalCatalogView: View {
     let play: (MediaSource, Double?) -> Void
     var enqueue: ((MediaSource) -> Void)? = nil
     let inspect: (JellyfinTitle) -> Void
+    var playlists: SavedPlaylistsModel? = nil
+
+    private var picker: PlaylistVideoSelection? {
+        guard !catalog.privateSession, let playlists, !playlists.isPrivate else { return nil }
+        return playlists.localSelection
+    }
+
+    private var picks: [PlaylistVideoPick] {
+        if catalog.browsingLink { return catalog.links.items.map(PlaylistVideoPick.init) }
+        let links = catalog.showsLinks ? catalog.links.cards.compactMap(\.playlistPick) : []
+        return links + catalog.visibleItems.map(PlaylistVideoPick.init)
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -34,6 +46,8 @@ struct LocalCatalogView: View {
         .onPreferenceChange(HistoryBoundsKey.self) { catalog.gridControls?($0) }
         .sheet(isPresented: $catalog.managingFolders) { CatalogFolders(catalog: catalog) }
         .onAppear { if !catalog.loaded { catalog.refresh() } }
+        .onChange(of: catalog.links.levels.last?.path) { _, _ in picker?.stop() }
+        .onChange(of: catalog.shelf) { _, _ in picker?.stop() }
     }
 
     private var grid: some View {
@@ -90,14 +104,22 @@ struct LocalCatalogView: View {
                     Button("Refresh", action: catalog.refresh).disabled(catalog.busy)
                 }
             }
+            if let playlists, let picker, picker.picking || !picks.isEmpty {
+                PlaylistVideoControls(selection: picker, playlists: playlists, width: 550, prefix: "catalog.videos") {
+                    playlists.addVideos(picker, picker.ordered(in: picks),
+                                        catalog.links.levels.last?.name ?? catalog.shelf.rawValue, $0)
+                }
+            }
             if catalog.browsingLink {
-                LinkedFolderView(links: catalog.links, catalog: catalog, play: { play($0, nil) }, enqueue: enqueue)
+                LinkedFolderView(links: catalog.links, catalog: catalog, play: { play($0, nil) }, enqueue: enqueue,
+                                 picker: picker)
             } else if rows.isEmpty && !catalog.showsLinks {
                 empty
             } else {
                 ScrollView {
                     if catalog.showsLinks {
-                        LinkedFoldersRow(links: catalog.links, catalog: catalog, play: { play($0, nil) })
+                        LinkedFoldersRow(links: catalog.links, catalog: catalog, play: { play($0, nil) },
+                                         picker: picker, picks: { picks })
                             .padding(.bottom, 14)
                         if let problem = catalog.links.problem {
                             Label(problem, systemImage: "exclamationmark.triangle")
@@ -166,7 +188,8 @@ struct LocalCatalogView: View {
     }
 
     private func tile(_ item: LocalCatalogItem, showVersion: Bool) -> some View {
-        Button { catalog.select(item) } label: {
+        let pick = PlaylistPickCard(selection: picker, row: PlaylistVideoPick(item), rows: { picks })
+        return pick.decorate(Button { pick.activate { catalog.select(item) } } label: {
             VStack(alignment: .leading, spacing: 6) {
                 LocalCover(item: item, catalog: catalog, iconWithoutFrame: item.path.hasPrefix("/Volumes/"))
                 Text(item.title).font(.headline).lineLimit(1)
@@ -181,16 +204,19 @@ struct LocalCatalogView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("catalog.video")
-        .historyBounds("tile:" + item.path, action: { catalog.select(item) })
-        .help(item.filename)
+        .historyBounds("tile:" + item.path, action: { pick.activate { catalog.select(item) } })
+        .help(item.filename))
         .contextMenu {
-            Button("Watch Now") { start(item) }
-            if let enqueue { Button("Play Next") { catalog.open(item, perform: enqueue) } }
-            Button("Show Details") { catalog.select(item) }
-            Button("Show in Finder") { reveal(item) }
-            Button("Copy Path") { LocalFilePath.copy(item.source) }
-            if catalog.previews[item.path]?.failed == true {
-                Button("Retry Preview") { catalog.retryPreview(item) }
+            pick.menu
+            if !pick.picking {
+                Button("Watch Now") { start(item) }
+                if let enqueue { Button("Play Next") { catalog.open(item, perform: enqueue) } }
+                Button("Show Details") { catalog.select(item) }
+                Button("Show in Finder") { reveal(item) }
+                Button("Copy Path") { LocalFilePath.copy(item.source) }
+                if catalog.previews[item.path]?.failed == true {
+                    Button("Retry Preview") { catalog.retryPreview(item) }
+                }
             }
         }
     }

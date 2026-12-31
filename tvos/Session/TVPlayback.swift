@@ -74,6 +74,7 @@ struct TVLacks: Equatable {
         if let captions, captions.tracks == 0 {
             parts.append(captions.pictures > 0
                 ? "The subtitles of this video are pictures, which this iPhone cannot show."
+                : captions.forced ?? 0 > 0 ? "This video has subtitles only for its foreign lines."
                 : "This video has no subtitles.")
         }
         if sounds { parts.append("This iPhone plays only the first audio track yet.") }

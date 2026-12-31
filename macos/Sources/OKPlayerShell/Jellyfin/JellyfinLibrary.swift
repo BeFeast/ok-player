@@ -138,12 +138,18 @@ struct JellyfinReply: Decodable {
     var queueStream: String?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
+    var playlistVersionChoices: [JellyfinPlaylistVersionChoice]?
     var playlistStreams: [String]?
     var playlistBatch: UUID?
     var ticket: String?
     var checked, total: Double?
     var identical, canReport: Bool?
     var verifiedPath: String?
+}
+
+struct JellyfinPlaylistVersionChoice: Decodable {
+    let item: UUID
+    let label: String
 }
 
 /// A single opaque value from the core. Only the core interprets its origin and expiry.
@@ -745,6 +751,7 @@ final class JellyfinLibrary {
     @ObservationIgnored private var openFilm: String?
     @ObservationIgnored private var openFilmSettles = false
     @ObservationIgnored private var lastSample: ViewingSample?
+    @ObservationIgnored var seekClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @ObservationIgnored private var lastSent: TimeInterval = 0
     @ObservationIgnored private var checkpoints = 0
     /// The checkpoints on their way. The clock waits for all of them, a pause for all but one: a server
@@ -2500,6 +2507,13 @@ private struct ViewingSample {
     var position: Double
     var duration: Double
     var playing: Bool
+    // Keep the clock target separate from every ordinary checkpoint.
+    var target: (position: Double, since: TimeInterval)?
+
+    func onLeaving(at now: TimeInterval) -> ViewingSample {
+        guard let target, okp_seek_is_place_on_leaving(now - target.since) else { return self }
+        return ViewingSample(stream: stream, position: target.position, duration: duration, playing: false)
+    }
 }
 
 extension JellyfinLibrary {
@@ -2767,7 +2781,7 @@ extension JellyfinLibrary {
             sendRounds(rounds, of: previous)
             rounds = 0
             // Its end would have come as an event above: the reason in the snapshot is of the next one.
-            sendSample(previous, stopped: true, finished: false)
+            sendSample(previous.onLeaving(at: seekClock()), stopped: true, finished: false)
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
         // follows it from its first sample, also when Retry opened it. Songs are called "Music" there.
@@ -2792,9 +2806,18 @@ extension JellyfinLibrary {
             return
         }
         // Nothing is said while a seek is under way: the server can hang, and then refuse it.
-        if snapshot.seeking && !ended { return }
+        if snapshot.seeking && !ended {
+            if let last = lastSample, let position = snapshot.timePos, position.isFinite, position >= 0 {
+                let target = min(position, last.duration)
+                // Buffering updates for the same target must not extend the wait.
+                if last.target?.position != target { lastSample?.target = (target, seekClock()) }
+            }
+            return
+        }
+        let leaving = ended && !finished && snapshot.endReason != .error && lastSample?.target != nil
+        let clock = leaving ? lastSample?.onLeaving(at: seekClock()).position : (snapshot.seeking ? nil : snapshot.timePos)
         let playing = snapshot.status == .playing && !snapshot.buffering
-        guard let position = (snapshot.seeking ? nil : snapshot.timePos) ?? lastSample?.position,
+        guard let position = clock ?? lastSample?.position,
               let duration = snapshot.duration ?? lastSample?.duration, duration > 0,
               position.isFinite, duration.isFinite, position >= 0 else { return }
         let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
@@ -2890,7 +2913,7 @@ extension JellyfinLibrary {
             lastSample = nil
             armed = nil
             verifiedFile = nil
-            sendSample(sample, stopped: true, finished: false)
+            sendSample(sample.onLeaving(at: seekClock()), stopped: true, finished: false)
         }
         return true
     }
