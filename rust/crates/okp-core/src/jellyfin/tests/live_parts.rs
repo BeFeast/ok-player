@@ -235,7 +235,7 @@ fn a_jump_right_after_the_opening_is_measured() {
     }
 }
 
-/// `OKP_CASE`: `drag` for five jumps in a second, or after how many milliseconds of a jump the film is
+/// `OKP_CASE`: `drag` for five jumps in a second, `skips` for ten short ones, or after how many milliseconds of a jump the film is
 /// closed. Whoever runs it looks at what the server still does.
 #[test]
 #[ignore = "needs a Jellyfin server"]
@@ -251,7 +251,7 @@ fn a_film_is_closed_or_dragged_right_after_a_jump() {
     let origin = &url[..url[7..].find('/').unwrap() + 7];
     let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
     let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
-    let parts: Vec<_> = main.lines().filter(|line| line.starts_with('/')).collect();
+    let (parts, starts) = listed(&main);
     let part = |index: usize| format!("{origin}{}", parts[index]);
     load(&part(0));
     let ask = |uri: String| {
@@ -265,18 +265,27 @@ fn a_film_is_closed_or_dragged_right_after_a_jump() {
             (came, asked.elapsed().as_millis())
         })
     };
-    if case == "drag" {
-        let asked: Vec<_> = [5, 9, 13, 17, 21]
+    if case == "drag" || case == "skips" {
+        let (places, pause) = if case == "drag" {
+            (vec![5, 9, 13, 17, 21], 200)
+        } else {
+            // Ten seconds ahead, ten times.
+            let at = |press: usize| starts.iter().rposition(|at| *at <= press as f64 * 10.0);
+            ((1..=10).map(|press| at(press).unwrap()).collect(), 100)
+        };
+        let asked: Vec<_> = places
+            .iter()
             .map(|index| {
-                let asked = ask(part(index));
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                let asked = ask(part(*index));
+                std::thread::sleep(std::time::Duration::from_millis(pause));
                 asked
             })
+            .collect::<Vec<_>>()
             .into_iter()
             .map(|asked| asked.join().unwrap())
             .collect();
-        println!("CASE drag: {asked:?}");
-        assert!(asked[4].0);
+        println!("CASE {case} {places:?}: {asked:?}");
+        assert!(asked.last().unwrap().0);
     } else {
         let asked = ask(part(14));
         std::thread::sleep(std::time::Duration::from_millis(case.parse().unwrap()));
@@ -289,6 +298,64 @@ fn a_film_is_closed_or_dragged_right_after_a_jump() {
     request(&mut client, json!({"action":"tvstop"}));
     // The player lives on, and what is still to be ended needs it.
     std::thread::sleep(std::time::Duration::from_secs(3));
+}
+
+/// `OKP_START`: seconds from which the film goes on. How long until its first part has begun to come,
+/// and is it the one that the list names?
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_film_that_goes_on_from_its_middle_is_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let start: f64 = std::env::var("OKP_START").unwrap().parse().unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let asked = std::time::Instant::now();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":start}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let header = main.split("URI=\"").nth(1).unwrap();
+    let header = load(&format!("{origin}{}", header.split('"').next().unwrap()));
+    let (parts, starts) = listed(&main);
+    // The player begins earlier by the longest part.
+    let longest = main.split("#EXT-X-TARGETDURATION:").nth(1).unwrap();
+    let longest: f64 = longest.lines().next().unwrap().parse().unwrap();
+    let first = starts.iter().rposition(|at| *at <= start - longest);
+    let first = first.unwrap();
+    let mut wrong = Vec::new();
+    let mut came = 0;
+    for index in first..first + 6 {
+        let bytes = load(&format!("{origin}{}", parts[index]));
+        if index == first {
+            came = asked.elapsed().as_millis();
+        }
+        let real = begins(&bytes, picture(&header));
+        if (real - starts[index]).abs() > 0.3 {
+            wrong.push(format!("{index}: {:.2} is {real:.2}", starts[index]));
+        }
+    }
+    println!("RESUME {start}: part {first} whole after {came} ms, wrong {wrong:?}");
+    request(&mut client, json!({"action":"tvstop"}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+}
+
+/// The addresses of the parts, and where they begin.
+fn listed(main: &str) -> (Vec<&str>, Vec<f64>) {
+    let (mut parts, mut starts, mut end) = (Vec::new(), Vec::new(), 0.0);
+    for line in main.lines() {
+        if let Some(length) = line.strip_prefix("#EXTINF:") {
+            starts.push(end);
+            end += length.split(',').next().unwrap().parse::<f64>().unwrap();
+        } else if line.starts_with('/') {
+            parts.push(line);
+        }
+    }
+    (parts, starts)
 }
 
 fn signed_in() -> Jellyfin {
