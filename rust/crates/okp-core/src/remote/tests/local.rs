@@ -20,6 +20,8 @@ struct Server {
     files: Arc<Mutex<Vec<Value>>>,
     /// The libraries it lists to nobody.
     refused: Arc<Mutex<Vec<String>>>,
+    /// The questions it is too busy for.
+    busy: Arc<Mutex<Vec<String>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -51,6 +53,7 @@ impl Server {
             titles: Arc::new(Mutex::new(titles)),
             files: Arc::new(Mutex::new(vec![file("file")])),
             refused: Arc::default(),
+            busy: Arc::default(),
         };
         let image_delay = server.image_delay.clone();
         let image_peak = server.image_peak.clone();
@@ -60,6 +63,7 @@ impl Server {
         let titles = Arc::clone(&server.titles);
         let files = Arc::clone(&server.files);
         let refused = Arc::clone(&server.refused);
+        let busy = Arc::clone(&server.busy);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -106,10 +110,16 @@ impl Server {
                 } else {
                     Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap())
                 };
-                let refused = refused.lock().unwrap();
-                let (status, body) = match refused.iter().any(|id| line.contains(id.as_str())) {
-                    true => ("401 Unauthorized", not_permitted()),
-                    false => ("200 OK", reply.to_string()),
+                let among = |list: &Mutex<Vec<String>>| {
+                    let list = list.lock().unwrap();
+                    list.iter().any(|id| line.contains(id.as_str()))
+                };
+                let (status, body) = if among(&refused) {
+                    ("401 Unauthorized", not_permitted())
+                } else if among(&busy) {
+                    ("503 Service Unavailable", String::new())
+                } else {
+                    ("200 OK", reply.to_string())
                 };
                 let _ = write!(
                     stream,
@@ -142,8 +152,17 @@ impl Server {
         if let Some(item) = line.split("/UserItems/").nth(1)
             && line.contains("/UserData")
         {
-            return json!({"ItemId":&item[..32],"PlaybackPositionTicks":0,"Played":false,
+            let mut data = json!({"ItemId":&item[..32],"PlaybackPositionTicks":0,"Played":false,
                 "PlayCount":0,"LastPlayedDate":null});
+            let title = titles.iter().find(|title| title["Id"] == item[..32]);
+            for (key, value) in title
+                .iter()
+                .filter_map(|it| it["UserData"].as_object())
+                .flatten()
+            {
+                data[key] = value.clone();
+            }
+            return data;
         }
         if line.contains("/Ancestors") {
             let title = titles
@@ -257,6 +276,15 @@ impl Phone {
             self.answer(&json!({"choose":{"item":format!("jellyfin.video.{}", hex(item))}}));
         assert_eq!(chosen["item"], hex(item), "{chosen}");
         self.ask(json!({"action":"tvplay","id":hex(item),"iphone":true,"resume":true}))
+    }
+
+    /// As an Apple TV opens a film that goes on, from the place in a list.
+    fn goes_on(&self, item: u128, listed: f64) -> Value {
+        let chosen =
+            self.answer(&json!({"choose":{"item":format!("jellyfin.video.{}", hex(item))}}));
+        assert_eq!(chosen["item"], hex(item), "{chosen}");
+        self.ask(json!({"action":"tvplay","id":hex(item),"start":listed,
+            "phoneResume":{"position":listed}}))
     }
 
     /// It plays at this position. When it is `stopped` there, that is a second sample: a film
@@ -1555,4 +1583,97 @@ fn first_24_posters() {
             );
         }
     }
+}
+
+const LATER: &str = "2099-01-01T00:00:00Z";
+
+#[test]
+fn an_apple_tv_goes_on_at_the_last_place_of_its_own_and_the_servers() {
+    let folder = tempfile::tempdir().unwrap();
+    let film = |seconds, date| begun(row(1, FILM, "Low Tide", "Movie"), seconds, date);
+    let server = Server::start(films(), vec![film(1200, "2020-01-01T00:00:00Z")]);
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.continue");
+    // Nothing was watched here yet.
+    let opened = tv.goes_on(FILM, 1200.0);
+    assert_eq!(opened["start"], 1200.0);
+    tv.watches(&opened["place"], 1800.0, true, false);
+    // The list on the screen is from before that.
+    assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 1800.0);
+    // The server does not answer for this one: what is kept here is known all the same.
+    server.busy.lock().unwrap().push("/UserData".into());
+    assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 1800.0);
+    server.busy.lock().unwrap().clear();
+    // Another device went on with it, and no list was read since.
+    *server.titles.lock().unwrap() = vec![film(2400, LATER)];
+    assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 2400.0);
+    // It was seen to its end there.
+    let mut seen = film(0, LATER);
+    seen["UserData"]["Played"] = true.into();
+    *server.titles.lock().unwrap() = vec![seen];
+    assert_eq!(tv.goes_on(FILM, 1200.0)["start"], 0.0);
+    assert_eq!(server.told(), Vec::<String>::new());
+}
+
+#[test]
+fn an_apple_tv_goes_on_after_a_new_launch_and_not_after_the_end() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.movies");
+    let opened = tv.goes_on(FILM, 0.0);
+    tv.watches(&opened["place"], 1500.0, true, false);
+    drop(tv);
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    assert_eq!(titles(&tv.browse("jellyfin.continue")), ["Low Tide"]);
+    let opened = tv.goes_on(FILM, 1500.0);
+    assert_eq!(opened["start"], 1500.0);
+    tv.watches(&opened["place"], 6000.0, true, true);
+    assert!(titles(&tv.browse("jellyfin.continue")).is_empty());
+    assert_eq!(tv.goes_on(FILM, 1500.0)["start"], 0.0);
+
+    // What is watched in a private session leaves nothing, and shows nothing from before.
+    tv.browse("jellyfin.movies");
+    let other = tv.goes_on(OTHER_FILM, 0.0);
+    tv.watches(&other["place"], 600.0, true, false);
+    let files = || std::fs::read_dir(folder.path()).unwrap().count();
+    let before = files();
+    tv.shows(folder.path(), &[1, 3], true);
+    tv.browse("jellyfin.movies");
+    let hidden = tv.goes_on(OTHER_FILM, 600.0);
+    assert_eq!(
+        (&hidden["start"], &hidden["place"]),
+        (&json!(0.0), &Value::Null)
+    );
+    assert_eq!(files(), before);
+}
+
+#[test]
+fn an_apple_tv_takes_a_place_only_for_the_file_it_belongs_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut film = begun(
+        row(1, FILM, "Low Tide", "Movie"),
+        2400,
+        "2020-01-01T00:00:00Z",
+    );
+    film["MediaSourceCount"] = 2.into();
+    let server = Server::start(films(), vec![film.clone()]);
+    *server.files.lock().unwrap() = vec![file("theatrical"), file("extended")];
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.movies");
+    // The server does not say of which file its place is.
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
+    film["UserData"]["MediaSourceId"] = "extended".into();
+    *server.titles.lock().unwrap() = vec![film.clone()];
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
+    film["UserData"]["MediaSourceId"] = "theatrical".into();
+    *server.titles.lock().unwrap() = vec![film];
+    let opened = tv.goes_on(FILM, 2400.0);
+    assert_eq!(opened["start"], 2400.0);
+    tv.watches(&opened["place"], 3000.0, true, false);
+    // The server lists its files in another order, and then has lost the one that was watched.
+    *server.files.lock().unwrap() = vec![file("extended"), file("theatrical")];
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 3000.0);
+    *server.files.lock().unwrap() = vec![file("extended"), file("third")];
+    assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
 }

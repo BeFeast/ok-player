@@ -80,6 +80,8 @@ struct PhonePlay: Decodable, Equatable {
         var item: String?
         /// The resume point its list showed. Only the Apple TV still reads it.
         var position: Double?
+        /// The file that `position` is a place in, if the list knew it. For the Apple TV too.
+        var edition: String?
         /// The YouTube watch page.
         var url: String?
     }

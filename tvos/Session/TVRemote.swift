@@ -59,9 +59,11 @@ final class TVRemotePlayer: RemotePlayer {
             failed("Apple TV cannot play this.")
             return
         }
-        let start = request.resume ? request.media.position ?? 0 : 0
+        let resumes = request.resume
+        let start = resumes ? request.media.position ?? 0 : 0
+        let edition = resumes ? request.media.edition : nil
         Task { @MainActor [session] in
-            await session.playChosen(item, from: start, wanted: wanted, failed: failed)
+            await session.playChosen(item, from: start, resumes: resumes, edition: edition, wanted: wanted, failed: failed)
         }
     }
 }

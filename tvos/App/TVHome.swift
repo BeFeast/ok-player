@@ -47,7 +47,7 @@ struct TVHome: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: revision) {
-            if revision > 0 { await session.settled() }
+            if revision > 0 { await session.placeIsKept() }
             guard !Task.isCancelled else { return }
             await load()
         }

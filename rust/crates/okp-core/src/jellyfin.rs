@@ -46,6 +46,7 @@ mod trickplay;
 mod tv_format;
 mod tv_parts;
 mod tv_proxy;
+mod tv_resume;
 mod tv_subtitles;
 mod viewers;
 mod viewing;
@@ -212,6 +213,11 @@ enum Action {
         iphone: bool,
         #[serde(default)]
         resume: bool,
+        /// The first open on an Apple TV of a film that goes on, from a phone or from its own
+        /// lists: the place there. The server is asked for a newer one, and with a directory in
+        /// `viewing` the last of that and the one kept here counts. The reply has `start`.
+        #[serde(rename = "phoneResume")]
+        phone_resume: Option<tv_resume::PhoneResume>,
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
@@ -957,8 +963,10 @@ impl Jellyfin {
                         tv,
                         iphone,
                         resume,
+                        phone_resume,
                     } => {
                         self.catalogue.title(&id)?;
+                        let row = self.catalogue.row(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
@@ -967,7 +975,25 @@ impl Jellyfin {
                         let keeps = self.viewing.settled();
                         let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
                         let (source, multiple, edition) = server::tv_source(&info, edition)?;
-                        let mut start = start;
+                        let phone_resume = phone_resume.filter(|_| !iphone);
+                        let mut row = std::borrow::Cow::Borrowed(row);
+                        let (mut start, mut named) = (start, false);
+                        if let Some(phone) = &phone_resume {
+                            let multiple = multiple || row["multiple"] == true;
+                            let place = match self.viewing.private {
+                                true => tv_resume::Place::default(),
+                                false => phone.resolve(server, item, source, multiple)?,
+                            };
+                            (start, named) = (place.position, place.named);
+                            // A place kept here is weighed against what the server says now, and
+                            // not against the list.
+                            let row = row.to_mut();
+                            row["position"] = start.into();
+                            if let (Some(when), Some(fields)) = (place.when, row.as_object_mut()) {
+                                fields.insert("lastPlayed".into(), when.into());
+                                fields.remove("device");
+                            }
+                        }
                         let mut place = None;
                         if keeps {
                             // The loopback address is another one each time and ends with it.
@@ -977,16 +1003,18 @@ impl Jellyfin {
                             let mut kept = json!({"stream":key, "canReport":false});
                             let original = viewing::Original {
                                 item,
-                                row: self.catalogue.row(&id)?,
+                                row: &row,
                                 source,
                                 multiple,
                                 length: 0,
                             };
-                            let own = viewing::Own { edition };
+                            let own = viewing::Own { edition, named };
                             self.viewing
                                 .open_for(Some(own), server, original, &mut kept)?;
-                            if resume {
-                                start = kept["resumeAt"].as_f64().unwrap_or(0.0);
+                            if resume || phone_resume.is_some() {
+                                // Without a document there is only what the server said.
+                                let otherwise = if resume { 0.0 } else { start };
+                                start = kept["resumeAt"].as_f64().unwrap_or(otherwise);
                             }
                             place = Some(key);
                         }
@@ -1002,6 +1030,8 @@ impl Jellyfin {
                         let mut reply = json!({"stream":stream.url(),"copied":copied});
                         if let Some(place) = &place {
                             reply["place"] = place.as_str().into();
+                        }
+                        if place.is_some() || phone_resume.is_some() {
                             reply["start"] = start.into();
                         }
                         if iphone {

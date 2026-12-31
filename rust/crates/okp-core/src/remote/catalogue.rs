@@ -309,6 +309,7 @@ impl RemoteCatalogue {
                 media: PlayMedia::Jellyfin {
                     item,
                     position: row["position"].as_f64().unwrap_or(0.0),
+                    edition: row["positionEdition"].as_str().map(str::to_owned),
                 },
             });
         }
