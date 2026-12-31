@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::OnceCell;
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt, symlink};
@@ -10,6 +11,7 @@ const MANAGED_IMAGE: &str = "OK-Player.AppImage";
 /// What the viewer reads. It says what to do.
 const FOREIGN: &str = "OK Player on this computer was replaced by a file that is not its own, so it \
      cannot update itself. Download OK Player again and install it once.";
+const NOTHING_OPENS: &str = "OK Player could not open again after the update. Download OK Player again and install it once.";
 const MEANWHILE: &str =
     "Another update was installed just now. Close OK Player and open it again to use it.";
 
@@ -69,6 +71,8 @@ pub struct Installation {
     /// The build the open player came from. The link can name another one: a second
     /// window updated it, or a build was installed while the player stayed open.
     running: String,
+    /// The build that this updater started and that did not open.
+    failed: OnceCell<PathBuf>,
 }
 
 pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Result<Installation> {
@@ -95,6 +99,7 @@ pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Resul
         previous,
         inode,
         running: build.to_owned(),
+        failed: OnceCell::new(),
     })
 }
 
@@ -130,55 +135,82 @@ impl Installation {
     /// Nothing is left to download: a restart opens it.
     pub fn only_needs_restart(&self, release: &Release) -> Result<bool> {
         let (installed, _) = self.installed()?;
+        self.is_enough(&installed, release)
+    }
+
+    fn is_enough(&self, installed: &str, release: &Release) -> Result<bool> {
         Ok(installed != self.running
-            && PLATFORM.build(&installed)? >= PLATFORM.build(&release.build.to_string())?)
+            && PLATFORM.build(installed)? >= PLATFORM.build(&release.build.to_string())?)
     }
 
     /// Open the build that was installed while the player was open. It did not come from
     /// this updater, so when it does not start, the build that was open comes back.
     pub fn open_installed(&self, release: &Release, stage: &Path) -> Result<()> {
-        if !self.only_needs_restart(release)? {
-            let error = MEANWHILE;
-            self.reopen_after_failure(error)?;
-            return Err(error.into());
+        let opened = self.start_installed(release, &stage.join("started"));
+        if let Err(error) = &opened {
+            self.reopen_after_failure(&error.to_string())?;
         }
-        let receipt = stage.join("started");
-        let opened = self.installed().and_then(|(build, image)| {
-            let child = self.launch(&image, Some(&receipt), None)?;
-            await_receipt(child, &receipt, |text| {
+        opened
+    }
+
+    fn start_installed(&self, release: &Release, receipt: &Path) -> Result<()> {
+        // What is opened is what was compared with the offer: the link is read once.
+        let (build, image) = self.installed()?;
+        if !self.is_enough(&build, release)? {
+            return Err(MEANWHILE.into());
+        }
+        let started = self.launch(&image, Some(receipt), None).and_then(|child| {
+            await_receipt(child, receipt, |text| {
                 text.ends_with('\n') && text.lines().next() == Some(build.as_str())
             })
         });
-        if let Err(error) = opened {
-            self.go_back_to_running(stage)?;
-            self.reopen_running(&error.to_string())?;
-            return Err(error);
+        if started.is_err() {
+            let _ = self.failed.set(image_link(&build));
         }
-        Ok(())
+        started
     }
 
-    /// The build that the open player came from, when its image is as it was installed.
-    fn running(&self) -> Result<PathBuf> {
-        let link = image_link(&self.running);
-        managed_build(&self.directory, &link)?;
-        image_identity(&self.directory.join(&link))?;
-        require_as_installed(&self.directory.join(&link))?;
-        Ok(link)
+    /// The link names a build of this player, and its image is as it was installed.
+    fn whole(&self, link: &Path) -> Result<PathBuf> {
+        managed_build(&self.directory, link)?;
+        let image = self.directory.join(link);
+        image_identity(&image)?;
+        require_as_installed(&image)?;
+        Ok(image)
     }
 
-    /// The next click on the launcher must not open the build that did not start.
-    fn go_back_to_running(&self, stage: &Path) -> Result<()> {
-        let link = self.running()?;
+    /// The build that was open, or else the newest one, that is whole and is not known to fail.
+    fn another(&self, installed: Option<&Path>) -> Option<PathBuf> {
+        let mut builds: Vec<_> = fs::read_dir(self.directory.join("builds"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter_map(|name| Some((PLATFORM.build(&name).ok()?, name)))
+            .collect();
+        builds.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+        std::iter::once(self.running.clone())
+            .chain(builds.into_iter().map(|(_, name)| name))
+            .map(|build| image_link(&build))
+            .find(|link| {
+                Some(link.as_path()) != installed
+                    && Some(link) != self.failed.get()
+                    && self.whole(link).is_ok()
+            })
+    }
+
+    /// Point the launcher at `link`, unless it was moved from `installed` meanwhile.
+    fn point_to(&self, link: &Path, installed: Option<&Path>) -> Result<bool> {
         let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
-        self.set_current(&link, stage)?;
+        if fs::read_link(&self.target).ok().as_deref() != installed {
+            return Ok(false);
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".okp-update-")
+            .tempdir_in(&self.directory)?;
+        self.set_current(link, stage.path())?;
         File::open(&self.directory)?.sync_all()?;
-        Ok(())
-    }
-
-    fn reopen_running(&self, error: &str) -> Result<()> {
-        let image = self.directory.join(self.running()?);
-        self.launch(&image, None, Some(error))?;
-        Ok(())
+        Ok(true)
     }
 
     /// The build the managed link names now, and its image.
@@ -249,6 +281,7 @@ impl Installation {
             .and_then(|()| self.launch(&image, Some(&receipt), None))
             .and_then(|child| await_startup(child, &receipt, release));
         if let Err(error) = entered {
+            let _ = self.failed.set(relative.to_owned());
             let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
             if fs::read_link(&self.target)? == relative
                 && image_identity(&image)? == next_inode
@@ -269,17 +302,33 @@ impl Installation {
         Ok(())
     }
 
-    /// The player has quit, so whatever build is installed now has to open again. When that is not to
-    /// be used, the build that was open does.
+    /// The player has quit, so a player has to open again: the installed build, or when that one is
+    /// not to be used another one, which the launcher then opens too.
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
-        match self.installed() {
-            Ok((_, image)) => self.launch(&image, None, Some(error)).map(drop)?,
-            Err(reason) => {
-                eprintln!("{reason}");
-                self.reopen_running(error)?;
+        for _ in 0..3 {
+            let installed = fs::read_link(&self.target).ok();
+            if let Some(link) = installed
+                .as_ref()
+                .filter(|link| Some(*link) != self.failed.get())
+            {
+                match self.whole(link) {
+                    Ok(image) => return self.launch(&image, None, Some(error)).map(drop),
+                    Err(reason) => note(&reason.to_string()),
+                }
             }
+            let Some(other) = self.another(installed.as_deref()) else {
+                break;
+            };
+            match self.point_to(&other, installed.as_deref()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(reason) => note(&reason.to_string()),
+            }
+            let image = self.directory.join(other);
+            return self.launch(&image, None, Some(error)).map(drop);
         }
-        Ok(())
+        tell(NOTHING_OPENS);
+        Err(NOTHING_OPENS.into())
     }
 
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
@@ -319,6 +368,28 @@ impl Installation {
         }
         Ok(command.spawn()?)
     }
+}
+
+/// The player that started the updater is gone, and with it the reader of these words. That must not
+/// end the updater before a player is open again.
+fn note(reason: &str) {
+    let _ = writeln!(io::stderr(), "{reason}");
+}
+
+/// No player is left to say it, so the desktop does.
+fn tell(message: &str) {
+    note(message);
+    let _ = Command::new("notify-send")
+        .args([
+            "--app-name=OK Player",
+            "--urgency=critical",
+            "OK Player",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// The note beside an image has the sum of the bytes that were installed there. An image without one

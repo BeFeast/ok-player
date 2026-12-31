@@ -100,7 +100,7 @@ impl AppImageUpdates {
             glib::ControlFlow::Continue
         });
         if let Ok(message) = env::var("OKP_UPDATE_RESTART_ERROR") {
-            toast.show(&plain(&message, UPDATE_UNDONE));
+            toast.show(&plain(&message, NOT_INSTALLED));
         }
         if state.borrow().settings.auto_check_updates() {
             self.check(true, Some(Rc::clone(toast)));
@@ -397,7 +397,7 @@ impl AppImageUpdates {
 
 const CHECK_FAILED: &str = "Could not check for updates. Try again later.";
 const NOT_INSTALLED: &str = "The update was not installed. Press Install & Relaunch to try again.";
-const UPDATE_UNDONE: &str = "The new version did not open, so the one before is back. Press Install & Relaunch to try again.";
+const NOT_CONFIRMED: &str = "Could not confirm the update. Try again later.";
 
 /// What the viewer reads of a refusal of the updater (#1927): what to do, and nothing of how it works
 /// inside. The reason goes to the log.
@@ -454,7 +454,7 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
         "superseded" => "A newer build replaced this update. Check for updates again.".to_owned(),
         "withdrawn" => "This update was withdrawn. OK Player stays on this version.".to_owned(),
         other => match other.strip_prefix("retry ") {
-            Some(detail) => format!("Could not confirm the update. {detail}"),
+            Some(detail) => plain(detail, NOT_CONFIRMED),
             None => "The updater stopped unexpectedly.".to_owned(),
         },
     };
@@ -525,7 +525,7 @@ mod tests {
                 "superseded",
                 "A newer build replaced this update. Check for updates again.",
             ),
-            ("retry Offline", "Could not confirm the update. Offline"),
+            ("retry Update manifest has a bad signature.", NOT_CONFIRMED),
         ] {
             // A refused install leaves the player open and lets the updater exit.
             let script = format!(
@@ -540,7 +540,7 @@ mod tests {
             stage_and_confirm(fake_updater("echo 'bad signature' >&2; exit 1"))
                 .err()
                 .as_deref(),
-            Some("bad signature")
+            Some(NOT_INSTALLED)
         );
     }
 
