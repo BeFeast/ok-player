@@ -5,6 +5,7 @@ struct TVHome: View {
     let session: TVSession
     let connection: TVConnection
     @Binding var libraries: Bool
+    let mayFocusFirstCard: () -> Bool
     let focusLibraries: () -> Void
     @State private var artwork: TVArtwork
     @State private var continuing: [TVCard] = []
@@ -18,9 +19,10 @@ struct TVHome: View {
     @State private var origin: String?
     @FocusState private var focus: String?
     @Namespace private var homeScope
-    @Environment(\.resetFocus) private var resetFocus
 
-    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>, focusLibraries: @escaping () -> Void) {
+    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>,
+         mayFocusFirstCard: @escaping () -> Bool, focusLibraries: @escaping () -> Void) {
+        self.mayFocusFirstCard = mayFocusFirstCard
         self.focusLibraries = focusLibraries
         self.session = session
         self.connection = connection
@@ -265,6 +267,7 @@ struct TVHome: View {
         guard !Task.isCancelled else { return }
         if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
             continuing = page.cards
+            if first { focusFirstCard() }
         } else { problem = "Could not load Continue Watching." }
         let latest = await connection.requestData(["action": "recent", "browse": true, "films": true], as: TVCard.Latest.self)
         guard !Task.isCancelled else { return }
@@ -281,13 +284,25 @@ struct TVHome: View {
             details = card.refreshed(with: all.first { $0.id == card.id }, finished: leftShelf)
         }
         selected = all.first { $0.id == selected?.id } ?? all.first
+        if first {
+            if continuing.isEmpty { focusFirstCard() }
+            return
+        }
         if let selected, !libraries {
             let key = (continuing.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
-            if first || origin != nil {
+            if origin != nil {
                 origin = key
                 if details == nil { focus = key }
             }
         }
-        if first && !libraries && details == nil { resetFocus(in: homeScope) }
+    }
+
+    private func focusFirstCard() {
+        guard !libraries, details == nil, mayFocusFirstCard(),
+              let first = continuing.first ?? recent.first else { return }
+        let key = (continuing.isEmpty ? "recent:" : "continue:") + first.id
+        selected = first
+        origin = key
+        focus = key
     }
 }

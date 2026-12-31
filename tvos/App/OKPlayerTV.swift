@@ -16,6 +16,7 @@ struct OKPlayerTV: App {
     @State private var confirmingSignOut = false
     @State private var libraries = false
     @FocusState private var libraryButtonFocused: Bool
+    @State private var waitingForFirstCard = false
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -55,7 +56,8 @@ struct OKPlayerTV: App {
                         }
                         Spacer()
                     } else {
-                        TVHome(session: session, connection: connection, libraries: $libraries) {
+                        TVHome(session: session, connection: connection, libraries: $libraries,
+                               mayFocusFirstCard: { waitingForFirstCard && libraryButtonFocused }) {
                             libraryButtonFocused = true
                         }
                             .id(session.policies)
@@ -71,7 +73,14 @@ struct OKPlayerTV: App {
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .pairingCode(remote)
-            .onChange(of: session.user) { _, _ in libraries = false }
+            .onChange(of: session.user) { _, user in
+                libraries = false
+                waitingForFirstCard = user != nil
+                libraryButtonFocused = user != nil
+            }
+            .onChange(of: libraryButtonFocused) { _, focused in
+                if !focused { waitingForFirstCard = false }
+            }
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
@@ -121,7 +130,10 @@ struct OKPlayerTV: App {
                 .accessibilityHidden(true)
             Text("OK Player").font(.headline)
             if !showingRemote, session.user != nil {
-                Button(libraries ? "Home" : "Libraries") { libraries.toggle() }
+                Button(libraries ? "Home" : "Libraries") {
+                    waitingForFirstCard = false
+                    libraries.toggle()
+                }
                     .systemLabel().focused($libraryButtonFocused)
             }
             Spacer()
@@ -241,10 +253,10 @@ struct LibraryScreen: View {
                                 .focused($focus, equals: .library(library.id))
                             }
                         }
-                        .padding(12)
+                        .padding(.horizontal, 30).padding(.vertical, 24)
                     }
                 }
-                .frame(width: 475)
+                .frame(width: 511)
             }
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
