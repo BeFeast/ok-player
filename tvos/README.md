@@ -83,6 +83,10 @@ has loaded: Load More, an opened and an empty folder, the way back, a failed pag
 viewer who goes elsewhere meanwhile. It starts its own server on loopback and takes about
 four minutes. CI does not run it, nor any other test of `tvos/`.
 
+`tvos/UITests/verify-lines.py DEVICE` chooses a track, lets the app sleep once and measures in a
+picture of the screen that the line stands at the bottom again. Its film is black, so the line is
+the only thing to see. It needs ffmpeg and takes about a minute and a half.
+
 ## Build
 
 Use Xcode with tvOS 17 or newer, XcodeGen, Python 3 and the workspace Rust

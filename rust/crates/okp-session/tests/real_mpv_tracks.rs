@@ -705,3 +705,39 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
     drop(session);
     root.close().expect("fixture directory is removed");
 }
+
+#[test]
+fn an_untitled_subtitle_keeps_its_file_label_in_the_menu_and_media_information() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-subtitle-label");
+    let mut config = headless_config(root.path());
+    config.app.platform = okp_core::app::Platform::MacOs;
+    let session = Session::new(&config).unwrap();
+    open(&session, &write_media_fixture(root.path()));
+    let file = root.path().join("my subtitles.srt");
+    fs::write(&file, CUE).unwrap();
+    accepted(session.dispatch(&Command::AddSubtitle {
+        path: file.to_string_lossy().into_owned(),
+    }));
+    assert!(wait_for(|| tracks(&session).subtitles.iter().any(|row| {
+        row.selected && row.label == "my subtitles.srt · SRT · External"
+    })));
+    assert!(wait_for(|| {
+        let QueryResult::MediaInformation {
+            information: Some(sheet),
+            ..
+        } = session.query(&Query::MediaInformation {
+            app_build: "test".into(),
+            platform: "macOS / libmpv".into(),
+        })
+        else {
+            return false;
+        };
+        sheet
+            .track_groups
+            .iter()
+            .flat_map(|group| &group.tracks)
+            .any(|row| row.selected && row.title == "my subtitles.srt")
+            && !sheet.clipboard_text.contains("okp-sub:")
+    }));
+}

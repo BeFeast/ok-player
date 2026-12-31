@@ -6,6 +6,8 @@ struct TVCaptions: Decodable, Equatable {
     var tracks = 0
     /// Tracks that are pictures. AVPlayer cannot show them.
     var pictures = 0
+    /// Those of them that the server can draw into the film.
+    var pictureTracks: [TVPictureTrack]?
     var loading = false
     var failed = false
     /// Goes up when a text came after the player had been answered without it. The player keeps
@@ -14,6 +16,14 @@ struct TVCaptions: Decodable, Equatable {
     /// Tracks with only the foreign lines of a film.
     var forced: Int?
 
+    /// Not offered yet. On an Apple TV the film with a drawn track had grey blacks and was softer than
+    /// the film itself, and the menu does not say so.
+    static let offersPictures = false
+
+    /// What the menu offers when the film has no text at all. A drawn track costs the server an
+    /// encoder and the film its 4K and HDR, so a film with text keeps to that.
+    var drawable: [TVPictureTrack] { Self.offersPictures && tracks == 0 ? pictureTracks ?? [] : [] }
+
     /// What the menu says when there is nothing to choose.
     var absence: String? {
         guard tracks == 0 else { return nil }
@@ -21,11 +31,19 @@ struct TVCaptions: Decodable, Equatable {
     }
 }
 
+/// Subtitles that are pictures, by the number that the server has for them.
+struct TVPictureTrack: Decodable, Equatable {
+    let index: Int
+    let name: String
+}
+
 /// What the viewer chose for a film.
 enum TVSubtitleChoice: Equatable {
     case off
     /// By the name of the core.
     case track(String)
+    /// The server draws it into the film.
+    case picture(Int)
 }
 
 /// The menu of AVKit has one row for each language and shows the first track of it. The others,

@@ -2,6 +2,7 @@
 //! session. Only an explicit credential request can return a secure-store
 //! grant. Secrets stay out of normal replies, history and persistent settings.
 
+mod copies;
 mod credential;
 mod direct;
 mod discover;
@@ -42,6 +43,7 @@ pub(crate) mod tests;
 mod transport;
 mod trickplay;
 mod tv_format;
+mod tv_parts;
 mod tv_proxy;
 mod tv_subtitles;
 mod viewers;
@@ -189,7 +191,8 @@ enum Action {
     /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
     /// A shell that named a directory in `viewing` gets a `place` in the reply, to be given
     /// as the `stream` of `observe`. With `resume` its video opens where that place was kept,
-    /// and `start` in the reply says where.
+    /// and `start` in the reply says where. `picture`: the number of a track from
+    /// `pictureTracks`, for the server to draw into the film.
     TvPlay {
         id: String,
         #[serde(default)]
@@ -198,6 +201,7 @@ enum Action {
         hdr: bool,
         #[serde(default)]
         safe: bool,
+        picture: Option<u32>,
         tv: Option<tv_format::Tv>,
         #[serde(default)]
         iphone: bool,
@@ -494,6 +498,15 @@ struct TvStream {
     source: discover::Source,
 }
 
+/// Nobody waits for the server here. `tvtimes` tells when it is done.
+fn close_stream(stream: &mut Option<TvStream>, ending: &mut Vec<tv_proxy::Proxy>) {
+    ending.retain(|proxy| !proxy.is_over());
+    if let Some(TvStream { proxy, .. }) = stream.take() {
+        proxy.end();
+        ending.push(proxy);
+    }
+}
+
 /// Dispatch requests serially on a worker thread. Logout revokes the remote
 /// session when reachable. Dropping this client only discards local state.
 #[derive(Default)]
@@ -501,6 +514,8 @@ pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
     tv_stream: Option<TvStream>,
+    /// Films that were closed and that the server may still copy.
+    tv_ending: Vec<tv_proxy::Proxy>,
     /// What the place of the last one is kept under, on a device that keeps places. A new content
     /// policy or a refused folder ends the stream, but the player has its last word after that.
     tv_place: Option<String>,
@@ -830,7 +845,7 @@ impl Jellyfin {
                         self.page_focus = None;
                         self.scout = None;
                         self.handoff = None;
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
                             self.scope = Scope::Closed;
@@ -926,13 +941,14 @@ impl Jellyfin {
                         start,
                         hdr,
                         safe,
+                        picture,
                         tv,
                         iphone,
                         resume,
                     } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
                         let info = server.playback_info(item)?;
                         // A TV names no directory for places, and a private session has none.
@@ -966,7 +982,7 @@ impl Jellyfin {
                             true => tv_format::Tv::iphone(hdr),
                             false => tv_format::Tv::apple(hdr),
                         });
-                        let opened = server.tv_stream(item, source, start, &tv, safe);
+                        let opened = server.tv_stream(item, source, start, &tv, safe, picture);
                         if opened.is_err() {
                             self.viewing.forget_streams(place.take());
                         }
@@ -996,6 +1012,8 @@ impl Jellyfin {
                         return Ok(json!({
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
                             "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
+                            // An app that goes to sleep before cuts off the word to the server.
+                            "ending":self.tv_ending.iter().any(|proxy| !proxy.is_over()),
                         }));
                     }
                     Action::TvText => {
@@ -1005,7 +1023,7 @@ impl Jellyfin {
                         return Ok(json!({}));
                     }
                     Action::TvStop => {
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
                         return Ok(json!({}));
                     }
@@ -1739,7 +1757,7 @@ impl Jellyfin {
         self.page_focus = None;
         self.scout = None;
         self.handoff = None;
-        self.tv_stream = None;
+        close_stream(&mut self.tv_stream, &mut self.tv_ending);
         self.tv_place = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
@@ -1776,7 +1794,7 @@ impl Jellyfin {
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
             if titles.contains(id) && !source.survives(&closed, &self.catalogue, id) {
-                self.tv_stream = None;
+                close_stream(&mut self.tv_stream, &mut self.tv_ending);
             }
         }
         self.music.close(&self.libraries.gone(&closed));
