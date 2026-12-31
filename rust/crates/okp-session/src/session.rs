@@ -197,6 +197,8 @@ struct State {
     hand_picked: HandPickedTracks,
     /// The generation of the source that was given a subtitle, or Off, of those.
     subtitle_carried: Option<u64>,
+    subtitle_second_carried: Option<(u64, Option<i64>)>,
+    subtitle_again: bool,
     /// See `QueryResult::SceneSelection`.
     subtitle_run: u64,
     /// Selected external track, latest search hits and one-step sync undo.
@@ -964,6 +966,8 @@ impl Session {
                 tracks: initial_tracks,
                 hand_picked,
                 subtitle_carried: None,
+                subtitle_second_carried: None,
+                subtitle_again: false,
                 subtitle_run: 0,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
@@ -1946,6 +1950,20 @@ impl Session {
             Query::SubtitleNow {} => QueryResult::SubtitleNow {
                 answer: self.subtitle_now(),
             },
+            Query::JellyfinSubtitlePlayback { at_engine } => {
+                let actual = if *at_engine {
+                    let opening = lock(&self.shared.state).source_generation;
+                    self.shared
+                        .engine
+                        .subtitles_and_delay_now()
+                        .map(|(slots, delay)| (opening, slots, delay))
+                } else {
+                    None
+                };
+                self.with_refreshed_state(|state, snapshot| QueryResult::JellyfinSubtitlePlayback {
+                    playback: state.jellyfin_subtitle_playback(snapshot, actual.as_ref()),
+                })
+            }
             Query::SubtitleSearch { query, limit } => {
                 self.with_refreshed_state_mut(|state| QueryResult::SubtitleSearch {
                     search: subtitles::search_cues(
@@ -2612,7 +2630,8 @@ impl Session {
             SubtitleAction::UndoCueSync { context } => DispatchResult::Subtitles {
                 result: self.sync_subtitle_cue(*context, None),
             },
-            SubtitleAction::SelectSecondary { id } => {
+            SubtitleAction::SelectSecondary { id } | SubtitleAction::RestoreSecondary { id } => {
+                let remembered = matches!(action, SubtitleAction::RestoreSecondary { .. });
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
                 let snapshot = state.queue.published().clone();
@@ -2650,6 +2669,10 @@ impl Session {
                     }
                 }
                 if current_secondary == *id {
+                    if remembered {
+                        let private = state.history.is_private() || state.playlist.is_guest();
+                        state.hand_picked.remembered_second(*id, private);
+                    }
                     let view = subtitles::project_settings_view(
                         lock(&self.settings).as_ref(),
                         &state.tracks,
@@ -2683,10 +2706,14 @@ impl Session {
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
                 let private = state.history.is_private() || state.playlist.is_guest();
-                state
-                    .hand_picked
-                    .picked(TrackSlot::SecondarySubtitle, *id, private);
-                state.history.record_secondary_subtitle(*id, Instant::now());
+                if remembered {
+                    state.hand_picked.remembered_second(*id, private);
+                } else {
+                    state
+                        .hand_picked
+                        .picked(TrackSlot::SecondarySubtitle, *id, private);
+                    state.history.record_secondary_subtitle(*id, Instant::now());
+                }
                 if let Some(cached) = &mut state.cached_playback_state {
                     let sub_track = (*id).and_then(|sec_id| {
                         snapshot
@@ -8465,6 +8492,10 @@ impl State {
             Some(open) => !open.opens_new_queue(),
             None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
         };
+        let retries_server_film = self.end_failed
+            && matches!(&*command, Command::Open { source, .. } if
+                okp_core::jellyfin::is_direct_play(&source.location)
+                && self.machine.machine().snapshot().source.as_ref() == Some(&source.to_item()));
         let opens = if load_options.same_page || load_options.replaces_copy {
             Opens::Again
         } else if in_queue {
@@ -8937,6 +8968,7 @@ impl State {
             engine.abort_staged_handoff();
             engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
+            self.subtitle_again = opens == Opens::Again || retries_server_film;
             self.round.opened();
             self.end_failure = None;
             engine.started_again();
@@ -9622,6 +9654,63 @@ impl State {
         }
     }
 
+    fn jellyfin_subtitle_playback(
+        &self,
+        snapshot: &SessionSnapshot,
+        actual: Option<&(u64, [Option<i64>; 2], f64)>,
+    ) -> Option<okp_core::jellyfin::SubtitlePlayback> {
+        let source = snapshot.source.as_ref()?;
+        if !okp_core::jellyfin::is_direct_play(&source.location) {
+            return None;
+        }
+        let other = self.tracks.observed_secondary();
+        let subtitles = || {
+            snapshot
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Subtitle)
+        };
+        let selected = subtitles()
+            .find(|track| track.selected && Some(track.id) != other)
+            .map(|track| track.id);
+        let actual = actual.filter(|(opening, _, _)| *opening == self.source_generation);
+        let carried_second = self
+            .subtitle_second_carried
+            .filter(|(generation, _)| *generation == self.source_generation);
+        Some(okp_core::jellyfin::SubtitlePlayback {
+            location: source.location.clone(),
+            opening: self.source_generation,
+            again: self.subtitle_again,
+            active: matches!(snapshot.status, Status::Playing | Status::Paused),
+            run: self.subtitle_run,
+            private_session: self.history.is_private() || self.playlist.is_guest(),
+            tracks: subtitles()
+                .map(|track| okp_core::jellyfin::OpenTrack {
+                    id: track.id,
+                    language: track.lang.clone(),
+                    rank: okp_core::subtitle_kind::SubtitleKind {
+                        forced: track.forced,
+                        hearing_impaired: track.hearing_impaired,
+                    }
+                    .rank(),
+                    file: track.external.then(|| {
+                        self.tracks
+                            .external_filename(track.id)
+                            .unwrap_or_default()
+                            .to_owned()
+                    }),
+                })
+                .collect(),
+            selected: actual.map_or(selected, |(_, [first, _], _)| *first),
+            other: actual.map_or(other, |(_, [_, second], _)| *second),
+            carried: self.subtitle_carried == Some(self.source_generation),
+            carried_second: carried_second.is_some(),
+            carried_second_id: carried_second.and_then(|(_, id)| id),
+            delay: actual.map_or(snapshot.subtitle_delay, |(_, _, delay)| *delay),
+            asked_delay: self.tracks.delay(snapshot.subtitle_delay),
+        })
+    }
+
     /// The next entry of the queue has loaded: it gets the tracks the viewer picked by hand in an
     /// earlier one, see `okp_core::hand_picked_tracks`. They are its own choices from then on.
     /// What its own open named still wins.
@@ -9690,6 +9779,7 @@ impl State {
         if let Some(id) = picked.secondary_subtitle {
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
+                    self.subtitle_second_carried = Some((self.source_generation, id));
                     self.tracks.set_asked_secondary(id);
                     self.history.record_secondary_subtitle(id, now);
                 }
@@ -11384,6 +11474,14 @@ mod tests {
                 meanwhile();
             }
             *lock(&self.0.subtitle_now)
+        }
+
+        fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
+            let (first, delay) = self.subtitle_and_delay_now()?;
+            Some((
+                [first, lock(&self.0.observation).secondary_subtitle_id],
+                delay,
+            ))
         }
 
         fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {

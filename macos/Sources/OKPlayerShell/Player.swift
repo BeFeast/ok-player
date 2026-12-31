@@ -1188,6 +1188,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if usesQueueResume {
             MusicAtQuit.note(playing: jellyfinLibrary.musicIsOpen, privateSession: client?.store.privateSession ?? true)
             client?.dispatch(.closeForQuit())
+        } else {
+            MainActor.assumeIsolated { jellyfinSubtitleMemory.settle { jellyfinPlaying(asksPlayer: true) } }
         }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()

@@ -1,0 +1,435 @@
+//! Stateful bridge for shells that deliver subtitle observations as events.
+
+use okp_core::jellyfin::{
+    Playing, SubtitleAction, SubtitleChoices, SubtitleFilm, SubtitleListing, SubtitleLoads,
+    SubtitleMemory, SubtitlePlayback, SubtitleRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
+use std::ptr;
+
+pub struct OkpJellyfinSubtitleMemory {
+    memory: SubtitleMemory,
+    last: Option<Playing>,
+    declined: Vec<BridgeAction>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BridgeAction {
+    Select { id: Option<i64> },
+    Restore { id: Option<i64> },
+    Second { id: Option<i64> },
+    Delay { seconds: f64 },
+}
+
+impl From<SubtitleAction> for BridgeAction {
+    fn from(action: SubtitleAction) -> Self {
+        match action {
+            SubtitleAction::Select(id) => Self::Select { id },
+            SubtitleAction::Restore(id) => Self::Restore { id },
+            SubtitleAction::Second(id) => Self::Second { id },
+            SubtitleAction::Delay(seconds) => Self::Delay { seconds },
+        }
+    }
+}
+
+impl BridgeAction {
+    fn slot(&self) -> u8 {
+        match self {
+            Self::Select { .. } | Self::Restore { .. } => 0,
+            Self::Second { .. } => 1,
+            Self::Delay { .. } => 2,
+        }
+    }
+
+    fn still_fits(&self, before: &Playing, now: &Playing) -> bool {
+        let (id, other) = match self {
+            Self::Select { id } | Self::Restore { id } => (*id, now.other),
+            Self::Second { id } => (*id, now.selected),
+            Self::Delay { .. } => return true,
+        };
+        id.is_none_or(|id| {
+            Some(id) != other
+                && now
+                    .tracks
+                    .iter()
+                    .any(|track| track.id == id && before.tracks.contains(track))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Observation {
+    playback: SubtitlePlayback,
+    film: SubtitleFilm,
+    preferred: Option<String>,
+    loads: SubtitleLoads,
+    served: Vec<(i32, String)>,
+    waiting: Vec<i32>,
+    failed: Vec<i32>,
+    listing: Option<Value>,
+}
+
+impl Observation {
+    fn playing(self) -> (u64, Playing) {
+        let engine = self.playback;
+        (
+            engine.run,
+            Playing {
+                location: engine.location,
+                opening: engine.opening,
+                again: engine.again,
+                tracks: engine.tracks,
+                selected: engine.selected,
+                other: engine.other,
+                served: self.served,
+                waiting: self.waiting,
+                listing: self.listing.as_ref().map(SubtitleListing::from_reply),
+                loads: self.loads,
+                failed: self.failed,
+                carried: engine.carried,
+                carried_second: engine.carried_second.then_some(engine.carried_second_id),
+                delay: engine.delay,
+                asked_delay: engine.asked_delay,
+                film: if engine.private_session {
+                    SubtitleFilm::Nobody
+                } else {
+                    self.film
+                },
+                preferred: self.preferred,
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum Request {
+    Observe {
+        now: Observation,
+        request: Option<SubtitleRequest>,
+        #[serde(default)]
+        timed: bool,
+    },
+    Settle {
+        now: Option<Observation>,
+    },
+    AskedAway {
+        location: String,
+        opening: u64,
+        again: bool,
+        private_session: bool,
+        request: SubtitleRequest,
+    },
+    Declined {
+        action: BridgeAction,
+    },
+    Follow {
+        location: String,
+    },
+    Clear,
+    Choice {
+        key: String,
+    },
+    FilmKey {
+        account: String,
+        item: String,
+        edition: String,
+    },
+}
+
+impl OkpJellyfinSubtitleMemory {
+    fn request(&mut self, request: Request) -> Value {
+        let memory = &mut self.memory;
+        match request {
+            Request::Observe {
+                now,
+                request,
+                timed,
+            } => {
+                let (run, now) = now.playing();
+                memory.enters_run(run, &now);
+                let still_current = self.last.as_ref().filter(|last| {
+                    last.location == now.location
+                        && last.opening == now.opening
+                        && last.film == now.film
+                });
+                let retry = std::mem::take(&mut self.declined);
+                let allows_retry = request.is_none();
+                let actions = match request {
+                    Some(request) => memory.asked_event(request, &now),
+                    None if timed => memory.observe(&now),
+                    None => memory.observe_event(&now),
+                };
+                let actions: Vec<_> = actions.into_iter().map(BridgeAction::from).collect();
+                let mut commands: Vec<_> = actions.iter().map(|action| json!(action)).collect();
+                if let Some(before) = still_current.filter(|_| allows_retry) {
+                    commands.extend(
+                        retry
+                            .into_iter()
+                            .filter(|action| {
+                                actions.iter().all(|next| next.slot() != action.slot())
+                                    && action.still_fits(before, &now)
+                            })
+                            .map(|action| {
+                                let mut action = json!(action);
+                                action["retry"] = json!(true);
+                                action
+                            }),
+                    );
+                }
+                self.last = Some(now);
+                json!({"actions": commands, "delay_pending": memory.delay_pending(), "waits": memory.waits()})
+            }
+            Request::Settle { now } => {
+                if memory.waits() {
+                    memory.settle(now.map(|now| now.playing().1).as_ref());
+                }
+                json!(true)
+            }
+            Request::Follow { location } => {
+                memory.follow(&location);
+                json!(true)
+            }
+            Request::AskedAway {
+                location,
+                opening,
+                again,
+                private_session,
+                request,
+            } => {
+                if let Some(last) = self
+                    .last
+                    .as_mut()
+                    .filter(|last| last.location == location && (again || last.opening == opening))
+                {
+                    if private_session {
+                        last.film = SubtitleFilm::Nobody;
+                    }
+                    memory.asked_away(&request, last);
+                }
+                json!(memory.waits())
+            }
+            Request::Declined { action } => {
+                self.declined
+                    .retain(|before| before.slot() != action.slot());
+                self.declined.push(action);
+                json!(true)
+            }
+            Request::Clear => {
+                self.declined.clear();
+                json!(memory.clear_now().is_ok())
+            }
+            Request::Choice { key } => memory
+                .remembered(&SubtitleFilm::Known(key))
+                .map_or(Value::Null, |choice| choice.to_json()),
+            Request::FilmKey {
+                account,
+                item,
+                edition,
+            } => match SubtitleFilm::of(&account, &item, &edition) {
+                SubtitleFilm::Known(key) => json!(key),
+                _ => Value::Null,
+            },
+        }
+    }
+}
+
+/// Create a memory handle. A null path keeps choices in memory only. With `legacy`, read
+/// the old macOS file as the seed for a separate store protected from the old writer.
+///
+/// # Safety
+/// A non-null `path` must be a valid NUL-terminated UTF-8 string for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_new(
+    path: *const c_char,
+    legacy: bool,
+) -> *mut OkpJellyfinSubtitleMemory {
+    let choices = if path.is_null() {
+        SubtitleChoices::default()
+    } else {
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return ptr::null_mut();
+        };
+        let path = PathBuf::from(path);
+        if legacy {
+            SubtitleChoices::isolated_from_legacy(path)
+        } else {
+            SubtitleChoices::at(path)
+        }
+    };
+    Box::into_raw(Box::new(OkpJellyfinSubtitleMemory {
+        memory: SubtitleMemory::new(choices),
+        last: None,
+        declined: Vec::new(),
+    }))
+}
+
+/// Release the memory handle.
+///
+/// # Safety
+/// A non-null handle must be live and no other call may be using it. Free it only once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_free(handle: *mut OkpJellyfinSubtitleMemory) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Return an owned JSON response. Null means the request could not be decoded. Release any
+/// returned string with `okp_string_free`.
+///
+/// # Safety
+/// `handle` must be null or live and exclusively held for this call. `request` must be null
+/// or a valid NUL-terminated string for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_request(
+    handle: *mut OkpJellyfinSubtitleMemory,
+    request: *const c_char,
+) -> *mut c_char {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    if request.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(request) = serde_json::from_slice(unsafe { CStr::from_ptr(request) }.to_bytes()) else {
+        return ptr::null_mut();
+    };
+    CString::new(handle.request(request).to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Memory(*mut OkpJellyfinSubtitleMemory);
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            unsafe { okp_jellyfin_subtitle_memory_free(self.0) };
+        }
+    }
+
+    impl Memory {
+        fn ask(&self, request: &Value) -> Value {
+            let request = CString::new(request.to_string()).unwrap();
+            unsafe {
+                let reply = okp_jellyfin_subtitle_memory_request(self.0, request.as_ptr());
+                assert!(!reply.is_null());
+                let value = serde_json::from_slice(CStr::from_ptr(reply).to_bytes());
+                crate::okp_string_free(reply);
+                value.unwrap()
+            }
+        }
+    }
+
+    fn observe() -> Value {
+        json!({
+            "operation": "observe",
+            "now": {
+                "playback": {
+                    "location": "okpjellyfin://fixture/movie.mkv", "opening": 1, "again": false, "active": true,
+                    "run": 1, "private_session": false, "tracks": [], "selected": null, "other": null,
+                    "carried": false, "carried_second": false, "carried_second_id": null,
+                    "delay": 0.0, "asked_delay": 0.0,
+                },
+                "film": {"known": "film"}, "preferred": "ru,rus", "loads": "yes",
+                "served": [], "waiting": [], "failed": [],
+                "listing": {"tracks":[{"index":7,"language":"rus"}]},
+            }
+        })
+    }
+
+    #[test]
+    fn the_bridge_selects_an_unselected_server_file_and_confirms_a_viewer_pick() {
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
+        let mut wire = observe();
+        assert_eq!(memory.ask(&wire)["actions"], json!([]));
+        wire["now"]["served"] = json!([[7, "/movie.rus.srt"]]);
+        assert_eq!(
+            memory.ask(&wire)["actions"],
+            json!([]),
+            "the engine still has to load it"
+        );
+        wire["now"]["playback"]["tracks"] = json!([
+            {"id": 4, "language": "rus", "rank": 0, "file": "/movie.rus.srt"}
+        ]);
+        assert_eq!(
+            memory.ask(&wire)["actions"],
+            json!([{"kind":"select","id":4}])
+        );
+        memory.ask(&json!({"operation":"declined","action":{"kind":"select","id":4}}));
+        assert_eq!(
+            memory.ask(&wire)["actions"],
+            json!([{"kind":"select","id":4,"retry":true}])
+        );
+        assert_eq!(memory.ask(&wire)["actions"], json!([]));
+        wire["request"] = json!({"track": 4});
+        assert_eq!(memory.ask(&wire)["waits"], true);
+        let choice = json!({"operation":"choice","key":"film"});
+        assert!(
+            memory.ask(&choice).is_null(),
+            "the viewer's request has not been confirmed"
+        );
+        wire.as_object_mut().unwrap().remove("request");
+        wire["now"]["playback"]["selected"] = json!(4);
+        memory.ask(&wire);
+        assert_eq!(
+            memory.ask(&choice)["pick"],
+            json!({"sidecar":{"index":7,"language":"rus"}})
+        );
+    }
+
+    #[test]
+    fn the_delay_timer_can_persist_a_paused_film_without_new_events() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("choices.json");
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(path.as_ptr(), false) });
+        let mut wire = observe();
+        wire["now"]["playback"]["delay"] = json!(-2.0);
+        wire["now"]["playback"]["asked_delay"] = json!(-2.0);
+        wire["request"] = json!("delay");
+        assert_eq!(memory.ask(&wire)["delay_pending"], true);
+        wire.as_object_mut().unwrap().remove("request");
+        for _ in 0..5 {
+            memory.ask(&wire);
+        }
+        assert!(!file.exists());
+        wire["timed"] = json!(true);
+        for _ in 0..3 {
+            memory.ask(&wire);
+        }
+        assert_eq!(
+            memory.ask(&json!({"operation":"choice","key":"film"}))["delay"],
+            -2.0
+        );
+        assert_eq!(memory.ask(&json!({"operation":"clear"})), true);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_ended_film_can_keep_a_manual_second_choice_without_an_engine_reply() {
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
+        let mut wire = observe();
+        wire["now"]["playback"]["tracks"] = json!([
+            {"id": 4, "language": "rus", "rank": 0, "file": null}
+        ]);
+        memory.ask(&wire);
+        memory.ask(&json!({
+            "operation": "asked_away", "location": "okpjellyfin://fixture/movie.mkv",
+            "opening": 1, "again": false, "private_session": false,
+            "request": {"second": 4},
+        }));
+        let choice = memory.ask(&json!({"operation":"choice","key":"film"}));
+        assert_eq!(
+            choice["second"],
+            json!({"embedded":{"id":4,"language":"rus"}})
+        );
+        assert!(choice["pick"].is_null());
+    }
+}
