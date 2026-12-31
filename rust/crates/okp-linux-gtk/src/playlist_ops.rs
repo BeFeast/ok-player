@@ -340,7 +340,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
-    advance_source_generation(&mut state, None);
+    advance_source_generation(&mut state, None, None);
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
     state.chapters_snapshot.clear();
@@ -1224,7 +1224,7 @@ fn remember_opened_media_source(
     let mut state = state.borrow_mut();
     let source = PlaylistItem::Local(path.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
-    advance_source_generation(&mut state, None);
+    advance_source_generation(&mut state, Some(&source), None);
     replaces_saved_queue(&mut state, private);
     let told = history_intent(&state, intent, private);
     state
@@ -1855,7 +1855,7 @@ fn remember_url_source(
     let mut state = state.borrow_mut();
     let source = PlaylistItem::Url(url.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
-    advance_source_generation(&mut state, resolves.then_some(url.as_str()));
+    advance_source_generation(&mut state, Some(&source), resolves.then_some(url.as_str()));
     replaces_saved_queue(&mut state, private);
     let told = history_intent(&state, intent, private);
     state
@@ -2894,7 +2894,11 @@ fn replaces_saved_queue(state: &mut PlayerState, private: bool) {
 
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
-fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+fn advance_source_generation(
+    state: &mut PlayerState,
+    next: Option<&PlaylistItem>,
+    resolving: Option<&str>,
+) {
     // Whatever opens or closes wins over a queue that is still coming back. One that nobody has seen
     // stays on disk: see `replaces_saved_queue`.
     state.queue_resume.leaves();
@@ -2910,7 +2914,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     reset_storyboard_state(state);
     state.presented_generation = None;
     if let Some(cover) = &state.picture_cover {
-        cover.put();
+        cover.opens(state, next);
     }
     state.replay_engine_path = None;
     state.replay_cache_pin = None;

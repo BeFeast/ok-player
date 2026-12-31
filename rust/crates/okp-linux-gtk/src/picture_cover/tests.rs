@@ -238,6 +238,30 @@ fn a_film_that_is_closed_leaves_no_picture() {
     });
 }
 
+/// A repeat, a retry, the way back after the end: black would only flash.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_opens_again_right_after_itself_keeps_its_picture() {
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        let film = window.film("film.mkv");
+        window.until("the window", |window| window.layers.width() > 0);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        for _ in 0..5 {
+            window.open(&film);
+            window.next_frame();
+            window.for_a_while(|window| assert_eq!(window.pixel(), RED));
+        }
+        // What a private session has shown is not kept after it, and the other way round.
+        crate::playback::set_private_session(&mut window.state.borrow_mut(), true);
+        window.open(&film);
+        assert_eq!(window.pixel(), BLACK);
+    });
+}
+
 /// What the two tests above are worth: without the cover the picture is there.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]

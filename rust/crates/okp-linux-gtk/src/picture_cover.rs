@@ -13,6 +13,8 @@ pub(crate) struct PictureCover {
     state: std::rc::Weak<RefCell<PlayerState>>,
     /// It looks at every frame of the window whether it may go.
     looking: Rc<Cell<bool>>,
+    /// How often the private session had been switched when the last source was opened.
+    switches: Rc<Cell<u64>>,
 }
 
 /// The engine shows the source that is open, and that has a picture.
@@ -51,6 +53,7 @@ impl PictureCover {
             widget,
             state: Rc::downgrade(state),
             looking: Rc::default(),
+            switches: Rc::default(),
         }
     }
 
@@ -58,10 +61,22 @@ impl PictureCover {
         &self.widget
     }
 
-    /// Something else is opened, or nothing any more. The next frame of the window has the cover.
-    pub(crate) fn put(&self) {
-        self.widget.set_visible(true);
-        self.look();
+    /// `next` is opened, or nothing any more. The next frame of the window has the cover. The same source
+    /// right after itself, as a repeat or a retry, keeps its picture: black would only flash.
+    pub(crate) fn opens(&self, state: &PlayerState, next: Option<&PlaylistItem>) {
+        let switches = state.private_switches;
+        let again = switches == self.switches.replace(switches)
+            && match next {
+                Some(PlaylistItem::Local(path)) => state.current_file.as_ref() == Some(path),
+                Some(PlaylistItem::Url(url)) => state.current_url.as_ref() == Some(url),
+                None => false,
+            };
+        if !again {
+            self.widget.set_visible(true);
+        }
+        if self.widget.is_visible() {
+            self.look();
+        }
     }
 
     /// A song that played may have a picture after all: the viewer turned one on.
