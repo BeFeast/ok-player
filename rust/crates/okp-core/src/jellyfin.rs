@@ -752,7 +752,7 @@ impl Jellyfin {
                         self.page_focus = None;
                         self.scout = None;
                         self.handoff = None;
-                        self.tv_stream = None;
+                        close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
                             self.scope = Scope::Closed;
@@ -1599,7 +1599,7 @@ impl Jellyfin {
         self.page_focus = None;
         self.scout = None;
         self.handoff = None;
-        self.tv_stream = None;
+        close_stream(&mut self.tv_stream, &mut self.tv_ending);
         self.tv_place = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
@@ -1636,7 +1636,7 @@ impl Jellyfin {
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
             if titles.contains(id) && !source.survives(&closed, &self.catalogue, id) {
-                self.tv_stream = None;
+                close_stream(&mut self.tv_stream, &mut self.tv_ending);
             }
         }
         self.music.close(&self.libraries.gone(&closed));
