@@ -566,8 +566,8 @@ pub(in crate::jellyfin) fn capture(
                 .handoff
                 .as_ref()
                 .filter(|active| active.0 == location)
-                .map(|(_, pin)| {
-                    let mut pin = pin.clone();
+                .and_then(|active| active.1.clone())
+                .map(|mut pin| {
                     if hidden_id(&pin.item.simple().to_string()) {
                         pin.title.clear();
                     }
