@@ -187,6 +187,18 @@ fn is_one_of(source: &serde_json::Value, containers: &[&str]) -> bool {
     })
 }
 
+/// What ffmpeg does, begun at the key frame `from`: the starts of its parts.
+#[cfg(test)]
+pub(super) fn cuts(keys: &[f64], from: usize) -> Vec<f64> {
+    let mut parts = vec![keys[from]];
+    for key in &keys[from + 1..] {
+        if key - keys[from] >= parts.len() as f64 - 1e-6 {
+            parts.push(*key);
+        }
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,17 +208,6 @@ mod tests {
         #EXTINF:6.000000, nodesc\nhls1/main/0.mp4?a=1&runtimeTicks=0&actualSegmentLengthTicks=60000000\n\
         #EXTINF:6.000000, nodesc\nhls1/main/1.mp4?a=1&runtimeTicks=60000000&actualSegmentLengthTicks=60000000\n\
         #EXT-X-ENDLIST\n";
-
-    /// What ffmpeg does, begun at the key frame `from`: the starts of its parts.
-    fn cuts(keys: &[f64], from: usize) -> Vec<f64> {
-        let mut parts = vec![keys[from]];
-        for key in &keys[from + 1..] {
-            if key - keys[from] >= parts.len() as f64 - 1e-6 {
-                parts.push(*key);
-            }
-        }
-        parts
-    }
 
     #[test]
     fn the_list_has_the_parts_that_the_server_can_cut() {

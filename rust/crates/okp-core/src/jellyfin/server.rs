@@ -776,7 +776,14 @@ impl Server {
             }
         };
         // Without the index the clock of the whole film is wrong, so one lost answer is asked for again.
-        let read = |from, to| once(from, to).or_else(|_| once(from, to));
+        // Not one that took long: the viewer waits.
+        let read = |from, to| {
+            let asked = Instant::now();
+            once(from, to).or_else(|lost| {
+                let is_quick = asked.elapsed() < Duration::from_secs(3);
+                if is_quick { once(from, to) } else { Err(lost) }
+            })
+        };
         super::mp4::keyframes(length, read)
             .ok()
             .and_then(|keys| super::tv_parts::Parts::of(keys, seconds))
