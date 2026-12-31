@@ -411,6 +411,7 @@ def exercise_loopback(name, video, port):
                 request(f"Items?ids={film}&fields=People&enableUserData=false")
                 request(f"Items/{film}/Similar?limit=16&fields=Tags&enableUserData=true")
                 request(views)
+                page(lib.cinema)
                 page(lib.vinyl, private=True)
                 request(ancestry)
             request("Sessions/Logout", b"")
