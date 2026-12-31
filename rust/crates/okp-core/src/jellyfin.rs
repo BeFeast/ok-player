@@ -60,9 +60,9 @@ use visibility::Visibility;
 
 pub use direct::saved::{
     RowTracks, add_row, added_film, added_row_lives, choose_row_tracks, hold_added_rows,
-    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, release_added_row,
-    row_changes, row_tracks, saved_account_closed, saved_open_failure, server_unavailable,
-    unavailable_reason, unavailable_title, watch_rows,
+    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, needs_track_retry,
+    release_added_row, row_changes, row_tracks, saved_account_closed, saved_open_failure,
+    server_unavailable, unavailable_reason, unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -72,7 +72,8 @@ pub use direct::{
     cached_load_options, chosen_in_private, direct_play_title, discard_music_stream, goes_on,
     hold_break, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
     is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
-    private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
+    private_session_over, queued_music_album, queued_music_track, resume_pin, retry_load_options,
+    starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};

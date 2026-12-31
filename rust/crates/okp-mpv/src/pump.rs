@@ -29,12 +29,14 @@ use okp_core::web_stream::{LastSeen, WebEnd, is_lost_connection, is_web_address}
 
 use crate::ffi;
 use crate::ffmpeg_log;
+use crate::player::jellyfin::{LOAD_HOOK, LoadHook};
 use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
     MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
     audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
+use crate::sidecar_subtitles::Held;
 use crate::subtitle_layout::LayoutRecord;
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
@@ -1021,7 +1023,7 @@ impl EventPump {
             ffi::mpv_set_wakeup_callback(self.handle.as_ptr(), None, ptr::null_mut());
         }
         self.shared.running.store(false, Ordering::Release);
-        self.shared.condvar.notify_all();
+        self.shared.wake();
         let blocked = self
             .join
             .take()
@@ -1100,11 +1102,16 @@ fn pump_loop(shared: &Arc<PumpShared>) {
     let mut started = None;
     let mut loaded = None;
     let mut renderer = RendererSize::default();
+    let mut load_hook: Option<LoadHook> = None;
     while shared.running.load(Ordering::Acquire) {
         {
             let mut pending = lock(&shared.wake);
             while !*pending && shared.running.load(Ordering::Acquire) {
-                let Some(wait) = held_for(shared) else {
+                let wait = match (held_for(shared), load_hook.as_ref().map(LoadHook::wait)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let Some(wait) = wait else {
                     pending = shared
                         .condvar
                         .wait(pending)
@@ -1127,7 +1134,12 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         }
 
         let_go_at_last(shared);
-        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer);
+        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer, &mut load_hook);
+        if !shared.running.load(Ordering::Acquire)
+            || load_hook.as_ref().is_some_and(LoadHook::finished)
+        {
+            load_hook = None;
+        }
         started = lifecycle.started;
         loaded = lifecycle.loaded;
         renderer = lifecycle.renderer;
@@ -1423,6 +1435,7 @@ fn drain_events(
     started: Option<i64>,
     loaded: Option<i64>,
     renderer: RendererSize,
+    load_hook: &mut Option<LoadHook>,
 ) -> (Lifecycle, RecomputeFlags) {
     let mut lifecycle = Lifecycle {
         events: Vec::new(),
@@ -1443,6 +1456,14 @@ fn drain_events(
             ffi::MPV_EVENT_NONE => {
                 read_ffmpeg(shared, &mut lifecycle);
                 break;
+            }
+            ffi::MPV_EVENT_HOOK if event.reply_userdata == LOAD_HOOK => {
+                if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
+                    let held = Held(shared.reader, hook.id);
+                    if shared.running.load(Ordering::Acquire) {
+                        *load_hook = LoadHook::start(held, lifecycle.started);
+                    }
+                }
             }
             ffi::MPV_EVENT_HOOK => crate::sidecar_subtitles::handle_hook(
                 &shared.reader,

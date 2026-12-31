@@ -2,10 +2,17 @@
 
 use super::{MpvError, RawReader, check};
 use crate::ffi;
+use crate::sidecar_subtitles::Held;
 use ffi::mpv_handle;
+use okp_core::jellyfin;
 use okp_core::jellyfin::mpv_stream::{self, OpenReadOnly};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
@@ -33,19 +40,104 @@ pub(super) fn register_load_hook(handle: NonNull<mpv_handle>) {
     }
 }
 
-pub(crate) fn prepare_load(reader: &RawReader) {
-    let Some(path) = reader.path() else {
-        return;
-    };
-    if !okp_core::jellyfin::is_saved_playlist_stream(&path) {
-        return;
+const TRACK_WAIT: Duration = Duration::from_millis(2500);
+const TRACK_POLL: Duration = Duration::from_millis(20);
+type Options = Vec<(&'static str, String)>;
+
+/// Lives on the event pump, which owns both the hook and every mpv operation.
+/// The network worker can outlive this value and has no mpv handle.
+pub(crate) struct LoadHook {
+    held: Held,
+    entry: i64,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    options: Receiver<Options>,
+}
+
+impl LoadHook {
+    pub(crate) fn start(held: Held, entry: Option<i64>) -> Option<Self> {
+        let entry = entry?;
+        let reader = held.0;
+        if !is_current(&reader, entry) {
+            return None;
+        }
+        let path = reader.path()?;
+        if !jellyfin::is_saved_playlist_stream(&path) {
+            return None;
+        }
+        if !jellyfin::needs_track_retry(&path) {
+            let options = jellyfin::cached_load_options(&path, None);
+            if is_current(&reader, entry) {
+                apply_tracks(&reader, options);
+            }
+            return None;
+        }
+
+        let deadline = Instant::now() + TRACK_WAIT;
+        let (send, options) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        thread::Builder::new()
+            .name("okp-jellyfin-load".into())
+            .spawn(move || {
+                let result = jellyfin::retry_load_options(&path, deadline, || {
+                    worker_cancelled.load(Ordering::Acquire)
+                });
+                let _ = send.send(result);
+            })
+            .ok()?;
+        Some(Self {
+            held,
+            entry,
+            deadline,
+            cancelled,
+            options,
+        })
     }
-    let options = okp_core::jellyfin::load_options(&path, None);
-    // The hook holds this load. A result for an entry that was replaced
-    // must never write its options onto the replacement.
-    if reader.path().as_deref() != Some(&path) {
-        return;
+
+    pub(crate) fn wait(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .min(TRACK_POLL)
     }
+
+    /// Reports completion for an answer, error, worker panic or a superseded load.
+    pub(crate) fn finished(&self) -> bool {
+        let reader = &self.held.0;
+        if Instant::now() >= self.deadline || !is_current(reader, self.entry) {
+            return true;
+        }
+        match self.options.try_recv() {
+            Ok(options) => {
+                apply_tracks(reader, options);
+                true
+            }
+            Err(TryRecvError::Disconnected) => true,
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+}
+
+impl Drop for LoadHook {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Held continues the hook even if the pump unwinds.
+    }
+}
+
+fn is_current(reader: &RawReader, entry: i64) -> bool {
+    // A replace/stop changes the current playlist entry while mpv is still
+    // waiting in the old entry's on_load, before another StartFile can arrive.
+    reader
+        .get_i64("playlist-pos")
+        .ok()
+        .flatten()
+        .is_some_and(|pos| {
+            pos >= 0 && reader.get_i64(&format!("playlist/{pos}/id")).ok().flatten() == Some(entry)
+        })
+}
+
+fn apply_tracks(reader: &RawReader, options: Options) {
     for (name, value) in options {
         let result = match name {
             "aid" => reader.set_string_property("file-local-options/aid", &value),

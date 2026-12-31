@@ -793,15 +793,19 @@ pub fn choose_row_tracks(location: &str, tracks: &RowTracks) -> bool {
     };
     !before.held
         && before.state == State::Ready
-        && resolve_row_tracks(location, before, &tracks.0, false)
+        && resolve_row_tracks(location, before, &tracks.0, false, || false)
 }
 
-pub(super) fn retry_row_tracks(location: &str) {
+pub fn needs_track_retry(location: &str) -> bool {
+    ticket(location).is_some_and(|entry| entry.wanted.is_some())
+}
+
+pub(super) fn retry_row_tracks(location: &str, cancelled: impl Fn() -> bool) {
     let Some(before) = ticket(location) else {
         return;
     };
     if let Some(selection) = before.wanted.clone() {
-        resolve_row_tracks(location, before, &selection, true);
+        resolve_row_tracks(location, before, &selection, true, cancelled);
     }
 }
 
@@ -810,12 +814,16 @@ fn resolve_row_tracks(
     before: Ticket,
     selection: &options::Selection,
     recheck: bool,
+    cancelled: impl Fn() -> bool,
 ) -> bool {
     let Some(server) = before.server.upgrade() else {
         return false;
     };
     let pin = &before.pin;
-    if recheck && !matches!(visible_row_fresh(&server, pin.item), Ok(Some(_))) {
+    if cancelled() || (recheck && !matches!(visible_row_fresh(&server, pin.item), Ok(Some(_)))) {
+        return false;
+    }
+    if cancelled() {
         return false;
     }
     let Ok((initial, audio)) = options::chosen(&server, pin.item, &pin.edition, selection) else {
@@ -823,7 +831,8 @@ fn resolve_row_tracks(
     };
     let mut map = registry();
     let Some(entry) = map.get_mut(location).filter(|entry| {
-        !entry.held
+        !cancelled()
+            && !entry.held
             && entry.policies == before.policies
             && entry.wanted.as_ref() == Some(selection)
             && entry.lives()

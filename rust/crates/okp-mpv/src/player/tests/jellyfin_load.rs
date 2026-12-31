@@ -18,7 +18,11 @@ const SUBTITLE: &str = "1\n00:00:00,000 --> 00:00:01,000\nTest subtitle\n";
 
 enum PlaybackInfo {
     Fail,
-    Hold(Sender<()>, Receiver<()>),
+    Hold {
+        entered: Sender<()>,
+        release: Receiver<()>,
+        answered: Sender<()>,
+    },
 }
 
 fn movie(root: &Path) -> Vec<u8> {
@@ -27,14 +31,39 @@ fn movie(root: &Path) -> Vec<u8> {
     let file = root.join("movie.mkv");
     let status = Command::new("ffmpeg")
         .args([
-            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-            "color=size=32x32:rate=5:duration=2", "-f", "lavfi", "-i",
-            "anullsrc=channel_layout=mono:sample_rate=8000:d=2", "-i",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=32x32:rate=5:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=mono:sample_rate=8000:d=2",
+            "-i",
         ])
         .arg(text)
         .args([
-            "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "2:s", "-map",
-            "2:s", "-c:v", "ffv1", "-c:a", "pcm_s16le", "-c:s", "srt", "-threads", "1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-map",
+            "2:s",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+            "-c:s",
+            "srt",
+            "-threads",
+            "1",
         ])
         .arg(&file)
         .status()
@@ -43,13 +72,10 @@ fn movie(root: &Path) -> Vec<u8> {
     fs::read(file).unwrap()
 }
 
-fn respond(
-    mut socket: TcpStream,
-    media: &[u8],
-    row: &Value,
-    next: &Mutex<Option<PlaybackInfo>>,
-) {
-    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+fn respond(mut socket: TcpStream, media: &[u8], row: &Value, next: &Mutex<Option<PlaybackInfo>>) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut reader = BufReader::new(&socket);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -81,6 +107,7 @@ fn respond(
         return;
     }
 
+    let mut sent = None;
     let (mut status, mut body) = (200, json!({"Items":[row],"TotalRecordCount":1}));
     if path == "/Users/AuthenticateByName" {
         body = json!({"User":{"Name":"Tester","Id":"00000000000000000000000000000011"},
@@ -89,9 +116,14 @@ fn respond(
         let response = next.lock().unwrap().take();
         match response {
             Some(PlaybackInfo::Fail) => status = 503,
-            Some(PlaybackInfo::Hold(entered, release)) => {
+            Some(PlaybackInfo::Hold {
+                entered,
+                release,
+                answered,
+            }) => {
                 let _ = entered.send(());
                 let _ = release.recv_timeout(Duration::from_secs(10));
+                sent = Some(answered);
             }
             None => {}
         }
@@ -105,6 +137,10 @@ fn respond(
         "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    drop(socket);
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
 }
 
 fn pending_row(root: &Path) -> (Jellyfin, String, Arc<Mutex<Option<PlaybackInfo>>>) {
@@ -140,8 +176,10 @@ fn pending_row(root: &Path) -> (Jellyfin, String, Arc<Mutex<Option<PlaybackInfo>
         reply
     };
     request(json!({"action":"login","server":url,"username":"Tester","password":"fixture"}));
-    request(json!({"action":"visibility","show_adult":true,"private_libraries":[],
-        "viewing":{"directory":root},"private_session":false}));
+    request(
+        json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":root},"private_session":false}),
+    );
     request(json!({"action":"lookup","query":"Test"}));
     let details = request(json!({"action":"details","id":ITEM}));
     let revision = &details["versions"][0]["revision"];
@@ -173,13 +211,20 @@ fn load(mpv: &Mpv, row: &str) -> i64 {
 
 fn loaded(mpv: &Mpv, entry: i64, deadline: Instant) {
     loop {
-        if mpv.take_lifecycle_events_with_entries().into_iter().any(|event| {
-            matches!(event.event, MpvEvent::FileLoaded { .. })
-                && event.playlist_entry_id == Some(entry)
-        }) {
+        if mpv
+            .take_lifecycle_events_with_entries()
+            .into_iter()
+            .any(|event| {
+                matches!(event.event, MpvEvent::FileLoaded { .. })
+                    && event.playlist_entry_id == Some(entry)
+            })
+        {
             return;
         }
-        assert!(Instant::now() < deadline, "entry {entry} did not load in time");
+        assert!(
+            Instant::now() < deadline,
+            "entry {entry} did not load in time"
+        );
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -187,21 +232,41 @@ fn loaded(mpv: &Mpv, entry: i64, deadline: Instant) {
 fn assert_tracks(mpv: &Mpv, expected: i64) {
     let tracks = mpv.observed_tracks();
     for kind in [TrackKind::Audio, TrackKind::Subtitle] {
-        let track = tracks.iter().find(|track| track.kind == kind && track.selected);
-        assert_eq!(track.map(|track| track.id), Some(expected), "{kind:?}: {tracks:?}");
+        let track = tracks
+            .iter()
+            .find(|track| track.kind == kind && track.selected);
+        assert_eq!(
+            track.map(|track| track.id),
+            Some(expected),
+            "{kind:?}: {tracks:?}"
+        );
     }
 }
 
-fn hold(next: &Mutex<Option<PlaybackInfo>>) -> (Receiver<()>, Sender<()>) {
+fn hold(next: &Mutex<Option<PlaybackInfo>>) -> (Receiver<()>, Sender<()>, Receiver<()>) {
     let (entered, waiting) = mpsc::channel();
     let (release, released) = mpsc::channel();
-    *next.lock().unwrap() = Some(PlaybackInfo::Hold(entered, released));
-    (waiting, release)
+    let (answered, sent) = mpsc::channel();
+    *next.lock().unwrap() = Some(PlaybackInfo::Hold {
+        entered,
+        release: released,
+        answered,
+    });
+    (waiting, release, sent)
 }
 
 #[test]
 fn on_load_applies_recovered_audio_and_subtitle_choices() {
-    if !enter_real_mpv_case("jellyfin-hook-choices", concat!(module_path!(), "::on_load_applies_recovered_audio_and_subtitle_choices").split_once("::").unwrap().1) {
+    if !enter_real_mpv_case(
+        "jellyfin-hook-choices",
+        concat!(
+            module_path!(),
+            "::on_load_applies_recovered_audio_and_subtitle_choices"
+        )
+        .split_once("::")
+        .unwrap()
+        .1,
+    ) {
         return;
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
@@ -214,26 +279,45 @@ fn on_load_applies_recovered_audio_and_subtitle_choices() {
 
 #[test]
 fn on_load_keeps_delivering_events_and_times_out() {
-    if !enter_real_mpv_case("jellyfin-hook-timeout", concat!(module_path!(), "::on_load_keeps_delivering_events_and_times_out").split_once("::").unwrap().1) {
+    if !enter_real_mpv_case(
+        "jellyfin-hook-timeout",
+        concat!(
+            module_path!(),
+            "::on_load_keeps_delivering_events_and_times_out"
+        )
+        .split_once("::")
+        .unwrap()
+        .1,
+    ) {
         return;
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
     let (_client, row, next) = pending_row(root.path());
     let mpv = player();
-    let (waiting, _release) = hold(&next);
+    let (waiting, _release, _answered) = hold(&next);
     let began = Instant::now();
     let entry = load(&mpv, &row);
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
 
     let reply_deadline = Instant::now() + Duration::from_secs(1);
-    mpv.command_async_with_userdata(&["set", "pause", "yes"], 42).unwrap();
+    mpv.command_async_with_userdata(&["set", "pause", "yes"], 42)
+        .unwrap();
     loop {
         if mpv.take_lifecycle_events().into_iter().any(|event| {
-            matches!(event, MpvEvent::CommandReply { request_id: 42, error: 0 })
+            matches!(
+                event,
+                MpvEvent::CommandReply {
+                    request_id: 42,
+                    error: 0
+                }
+            )
         }) {
             break;
         }
-        assert!(Instant::now() < reply_deadline, "event pump stalled during PlaybackInfo");
+        assert!(
+            Instant::now() < reply_deadline,
+            "event pump stalled during PlaybackInfo"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     loaded(&mpv, entry, began + Duration::from_secs(3));
@@ -242,13 +326,22 @@ fn on_load_keeps_delivering_events_and_times_out() {
 
 #[test]
 fn on_load_releases_a_replaced_entry_before_jellyfin_replies() {
-    if !enter_real_mpv_case("jellyfin-hook-replacement", concat!(module_path!(), "::on_load_releases_a_replaced_entry_before_jellyfin_replies").split_once("::").unwrap().1) {
+    if !enter_real_mpv_case(
+        "jellyfin-hook-replacement",
+        concat!(
+            module_path!(),
+            "::on_load_releases_a_replaced_entry_before_jellyfin_replies"
+        )
+        .split_once("::")
+        .unwrap()
+        .1,
+    ) {
         return;
     }
     let root = unique_temp_dir("okp-jellyfin-hook");
     let (_client, row, next) = pending_row(root.path());
     let mpv = player();
-    let (waiting, release) = hold(&next);
+    let (waiting, release, answered) = hold(&next);
     let old = load(&mpv, &row);
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
 
@@ -257,7 +350,14 @@ fn on_load_releases_a_replaced_entry_before_jellyfin_replies() {
     assert!(new > old);
     loaded(&mpv, new, replaced + Duration::from_secs(1));
     release.send(()).unwrap();
+    answered.recv_timeout(Duration::from_secs(1)).unwrap();
 
-    // The reply, had it been accepted, specifies both second tracks.
-    assert_tracks(&mpv, 1);
+    // The late answer specifies both second tracks. Give the pump several passes
+    // to surface any selection change after the origin has sent that answer.
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < deadline {
+        assert_tracks(&mpv, 1);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(jellyfin::names_tracks(&row), (false, false));
 }
