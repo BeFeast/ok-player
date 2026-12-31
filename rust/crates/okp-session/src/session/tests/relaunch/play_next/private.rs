@@ -242,7 +242,7 @@ fn asked_to_play() -> (Player, Session, Arc<FakeState>) {
 fn the_shell_is_told_that_play_was_asked_for_and_when_that_is_over() {
     let (_player, session, _) = asked_to_play();
     let told = |asked: bool| {
-        session.drain_events().events.iter().any(|event| {
+        session.drain_events().iter().any(|event| {
             matches!(event, Event::PlaylistChanged { playlist }
                 if playlist.play_asked == asked && playlist.waiting_at == Some(77))
         })
