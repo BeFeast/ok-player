@@ -683,7 +683,8 @@ fn only_the_last_subtitle_choice_returns_with_a_local_film() {
         assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
         player.has_loaded(&player.films[0]);
         if off {
-            assert_eq!(player.shown().first, None);
+            // The engine tells of its tracks after the size that `has_loaded` waits for.
+            player.until("Off is back", || player.shown().first.is_none());
         } else {
             player.wait_for_imports(1);
             let chosen = player
