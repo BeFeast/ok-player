@@ -9543,7 +9543,7 @@ impl State {
         new_queue: bool,
     ) -> DispatchResult {
         if !new_queue && !open.is_automatic() && self.keeps_waiting(open.item()) {
-            return DispatchResult::NoOp {};
+            return self.goes_on_waiting();
         }
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
