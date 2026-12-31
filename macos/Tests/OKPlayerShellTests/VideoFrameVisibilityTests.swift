@@ -25,6 +25,28 @@ final class VideoFrameVisibilityTests: XCTestCase {
         }
     }
 
+    /// Repeat opens a short file again and again. The layer that shows it stays, a hidden one waits.
+    func testTheNextRoundOfTheSameSourceKeepsTheLayer() {
+        for status in [Status.opening, .playing, .paused] {
+            var round = snapshot(status)
+            round.presented = false
+            XCTAssertFalse(round.showsVideoLayer(shownNow: true), "the picture of another source")
+            round.pictureKept = true
+            XCTAssertTrue(round.showsVideoLayer(shownNow: true))
+            XCTAssertFalse(round.showsVideoLayer(shownNow: false))
+            round.source = nil
+            XCTAssertFalse(round.showsVideoLayer(shownNow: true))
+        }
+    }
+
+    func testAnOpenThatFailsTakesTheOldFrameAway() {
+        for status in [Status.ended, .idle] {
+            var failed = snapshot(status)
+            (failed.presented, failed.pictureKept) = (false, true)
+            XCTAssertFalse(failed.showsVideoLayer(shownNow: true))
+        }
+    }
+
     func testPlayingAndPausedSourcesShowTheirFrames() {
         XCTAssertTrue(snapshot(.playing).presentsVideoFrame)
         XCTAssertTrue(snapshot(.paused).presentsVideoFrame)

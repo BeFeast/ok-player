@@ -340,6 +340,7 @@ fn the_snapshot_query_and_its_replies_match_their_fixtures() {
                     cache_ahead: Some(20.0),
                     seeking: true,
                     presented: true,
+                    picture_kept: false,
                 },
             },
         },
@@ -578,6 +579,7 @@ fn change_name(change: &SnapshotChange) -> &'static str {
         SnapshotChange::CacheAhead { .. } => "cache_ahead",
         SnapshotChange::Seeking { .. } => "seeking",
         SnapshotChange::Presented { .. } => "presented",
+        SnapshotChange::PictureKept { .. } => "picture_kept",
     }
 }
 
@@ -625,9 +627,10 @@ fn every_event_and_snapshot_change_matches_the_batch_fixture() {
         SnapshotChange::CacheAhead { value: Some(3.5) },
         SnapshotChange::Seeking { value: true },
         SnapshotChange::Presented { value: true },
+        SnapshotChange::PictureKept { value: true },
     ];
     let names: BTreeSet<_> = changes.iter().map(change_name).collect();
-    assert_eq!(names.len(), 17, "the batch fixture lists every change once");
+    assert_eq!(names.len(), 18, "the batch fixture lists every change once");
 
     golden(
         "events-batch.json",

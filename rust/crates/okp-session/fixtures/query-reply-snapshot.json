@@ -45,7 +45,8 @@
         "buffering": false,
         "cache_ahead": 20.0,
         "seeking": true,
-        "presented": true
+        "presented": true,
+        "picture_kept": false
       }
     }
   }

@@ -218,6 +218,9 @@ struct State {
     /// The source generation whose own picture the engine shows. `FileLoaded` can
     /// come before that and still leave the previous video's frame to capture.
     presented_generation: Option<u64>,
+    /// The source whose picture is the last one the engine has shown. Another source, Close and a
+    /// switch of Private Session end it, so what is left is of the source that is open.
+    last_picture: Option<PlaylistItem>,
     chapter_frames: crate::chapter_frames::ChapterFrames,
     /// The subtitles that YouTube has for the open video, and what a shell was last told of them.
     captions: crate::youtube_captions::YoutubeCaptions,
@@ -998,6 +1001,7 @@ impl Session {
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
                 presented_generation: None,
+                last_picture: None,
                 public_chapter_replay: None,
                 chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
                     frames_signal.notify()
@@ -1546,6 +1550,7 @@ impl Session {
                     state.chapter_frames.discard_images();
                 }
                 if was_private != private {
+                    state.last_picture = None;
                     state.queue.push_once(Event::ChapterFramesChanged {});
                 }
                 state.sync_url_privacy_with_engine(engine);
@@ -9010,6 +9015,9 @@ impl State {
             engine.abort_staged_handoff();
             engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
+            if self.last_picture != self.machine.machine().snapshot().source {
+                self.last_picture = None;
+            }
             self.subtitle_again = opens == Opens::Again || retries_server_film;
             self.round.opened();
             self.end_failure = None;
@@ -10576,6 +10584,7 @@ impl State {
                 okp_core::open_trace::mark("mpv playback-restart");
                 if self.is_current_load(entry) {
                     self.presented_generation = Some(self.source_generation);
+                    self.last_picture = self.machine.machine().snapshot().source.clone();
                 }
                 if self.last_seek_at.is_some() {
                     self.last_seek_completed_at = Some(Instant::now());
@@ -10936,6 +10945,7 @@ impl State {
         };
         let idle = core.status == PlaybackStatus::Idle;
         let loaded = is_loaded(core.status);
+        let presented = self.presented_generation == Some(self.source_generation);
         SessionSnapshot {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
@@ -11000,7 +11010,13 @@ impl State {
                             .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
             seeking: loaded && observation.seeking,
-            presented: loaded && self.presented_generation == Some(self.source_generation),
+            presented: loaded && presented,
+            picture_kept: !presented
+                && matches!(
+                    core.status,
+                    PlaybackStatus::Opening | PlaybackStatus::Playing | PlaybackStatus::Paused
+                )
+                && self.last_picture.is_some(),
         }
     }
 }

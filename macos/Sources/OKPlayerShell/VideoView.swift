@@ -417,6 +417,13 @@ extension SessionSnapshot {
     var presentsVideoFrame: Bool {
         source != nil && video != nil && presented && status != .ended && status != .opening
     }
+
+    /// Whether the layer is seen. One that shows this same source goes on through the next round of
+    /// Repeat. One that is hidden waits for the first frame.
+    func showsVideoLayer(shownNow: Bool) -> Bool {
+        if presentsVideoFrame { return true }
+        return shownNow && pictureKept && source != nil && [.opening, .playing, .paused].contains(status)
+    }
 }
 
 /// The video surface: a layer-hosting view over a `VideoLayer`, with the display
@@ -445,6 +452,7 @@ final class VideoView: NSView {
         }
     }
     private var frameIsDrawn = false
+    var showsFrame: Bool { hasVideo && frameIsDrawn }
     /// Counts the changes of `hasVideo`. Only the last `reveal` shows the layer.
     private var reveals = 0
     var hidesInactiveVideo = true {

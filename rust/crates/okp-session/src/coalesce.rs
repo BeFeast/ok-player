@@ -37,10 +37,11 @@ enum Field {
     CacheAhead,
     Seeking,
     Presented,
+    PictureKept,
 }
 
 impl Field {
-    const ALL: [Field; 17] = [
+    const ALL: [Field; 18] = [
         Field::Status,
         Field::Source,
         Field::TimePos,
@@ -58,6 +59,7 @@ impl Field {
         Field::CacheAhead,
         Field::Seeking,
         Field::Presented,
+        Field::PictureKept,
     ];
 
     fn is_timeline(self) -> bool {
@@ -83,6 +85,7 @@ impl Field {
             Field::CacheAhead => a.cache_ahead != b.cache_ahead,
             Field::Seeking => a.seeking != b.seeking,
             Field::Presented => a.presented != b.presented,
+            Field::PictureKept => a.picture_kept != b.picture_kept,
         }
     }
 
@@ -105,6 +108,7 @@ impl Field {
             Field::CacheAhead => to.cache_ahead = from.cache_ahead,
             Field::Seeking => to.seeking = from.seeking,
             Field::Presented => to.presented = from.presented,
+            Field::PictureKept => to.picture_kept = from.picture_kept,
         }
     }
 
@@ -160,6 +164,9 @@ impl Field {
             },
             Field::Presented => SnapshotChange::Presented {
                 value: snapshot.presented,
+            },
+            Field::PictureKept => SnapshotChange::PictureKept {
+                value: snapshot.picture_kept,
             },
         }
     }

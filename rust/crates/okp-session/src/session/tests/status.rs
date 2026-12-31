@@ -299,3 +299,90 @@ fn a_source_is_presented_from_its_own_first_frame_to_its_end() {
     let _ = session.dispatch(&Command::Close {});
     assert!(!session.snapshot().presented);
 }
+
+fn picture_loads(session: &Session, engine: &FakeState, load: i64) {
+    engine.publish_for_loads(
+        |observation| {
+            observation.video = Some(VideoDimensions {
+                width: 1920,
+                height: 1080,
+            });
+            observation.playback.duration = Some(60.0);
+        },
+        vec![(file_loaded(), Some(load))],
+    );
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    let first = MpvEvent::PlaybackRestart { path: None };
+    engine.publish_for_loads(|_| {}, vec![(first, Some(load))]);
+    assert!(wait_for(|| session.snapshot().presented));
+}
+
+const RED: &str = "/media/red.mkv";
+
+/// A film that has been on the screen, as load 1.
+fn shows_red() -> (Session, Arc<FakeState>) {
+    let (session, engine) = fake_session();
+    engine.report_loads.store(true, Ordering::SeqCst);
+    let _ = session.dispatch(&open(RED));
+    picture_loads(&session, &engine, 1);
+    session.drain_events();
+    (session, engine)
+}
+
+#[test]
+fn repeat_keeps_the_picture_of_the_same_file_from_round_to_round() {
+    let (session, engine) = shows_red();
+    let action = crate::playlist::PlaylistAction::SetRepeat {
+        mode: crate::playlist::RepeatMode::One,
+    };
+    let _ = session.dispatch(&Command::Playlist { action });
+    session.drain_events();
+    for round in 1..=2 {
+        engine.publish_for_loads(|_| {}, vec![(ended(EndFileReason::Eof), Some(round))]);
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        let next = session.snapshot();
+        assert!(next.picture_kept && !next.presented, "round {round}");
+        let told = statuses_of(&session.drain_events());
+        assert!(!told.contains(&Status::Ended), "round {round}: {told:?}");
+        picture_loads(&session, &engine, round + 1);
+        assert!(
+            !session.snapshot().picture_kept,
+            "it has a picture of its own"
+        );
+        session.drain_events();
+    }
+}
+
+#[test]
+fn a_picture_is_not_kept_past_another_film_a_close_or_a_private_switch() {
+    let private = |enabled| Command::History {
+        action: HistoryAction::SetPrivate { enabled },
+    };
+    let ways: [(&str, Vec<Command>); 5] = [
+        ("another film", vec![open("/media/blue.mkv")]),
+        ("close", vec![Command::Close {}]),
+        ("private", vec![private(true)]),
+        ("private and back", vec![private(true), private(false)]),
+        ("nothing", vec![]),
+    ];
+    for (way, commands) in ways {
+        let (session, _engine) = shows_red();
+        for command in &commands {
+            let _ = session.dispatch(command);
+        }
+        let _ = session.dispatch(&open(RED));
+        let next = session.snapshot();
+        assert_eq!(next.status, Status::Opening, "{way}");
+        assert_eq!(next.picture_kept, commands.is_empty(), "{way}");
+    }
+}
+
+#[test]
+fn a_file_that_does_not_open_again_keeps_no_picture() {
+    let (session, engine) = shows_red();
+    let _ = session.dispatch(&open(RED));
+    assert!(session.snapshot().picture_kept);
+    engine.publish_for_loads(|_| {}, vec![(ended(EndFileReason::Error(-13)), Some(2))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert!(!session.snapshot().picture_kept);
+}

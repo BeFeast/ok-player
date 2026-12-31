@@ -483,6 +483,7 @@ final class SessionProtocolTests: XCTestCase {
         XCTAssertEqual(snapshot.cacheAhead, 3.5)
         XCTAssertTrue(snapshot.seeking)
         XCTAssertTrue(snapshot.presented)
+        XCTAssertTrue(snapshot.pictureKept)
         XCTAssertEqual(store.lastError, "property unavailable", "the latest error wins")
         XCTAssertTrue(store.shutDown)
     }
