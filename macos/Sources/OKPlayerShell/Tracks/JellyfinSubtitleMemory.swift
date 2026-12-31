@@ -24,6 +24,7 @@ struct JellyfinSubtitlePlayback: Codable, Equatable {
     let carriedSecondId: Int64?
     let delay: Double
     let askedDelay: Double
+    let preferred: String?
 }
 
 /// Transport only. Rust owns the choices, their lifetime and what to select.
@@ -78,7 +79,6 @@ final class JellyfinSubtitleMemory {
         let loads: String
         let failed: Set<Int32>
         let film: Film
-        let preferred: String?
 
         func json() -> [String: Any]? {
             guard let bytes = try? SessionJSON.makeEncoder().encode(playback),
@@ -88,7 +88,6 @@ final class JellyfinSubtitleMemory {
                 "served": sidecars.map { [$0.index as Any, $0.url.path] },
                 "waiting": [Int32](), "failed": failed.sorted(),
             ]
-            now["preferred"] = preferred
             if let listing, let data = try? JSONEncoder().encode(listing) {
                 now["listing"] = try? JSONSerialization.jsonObject(with: data)
             }
@@ -333,8 +332,7 @@ extension PlayerApp {
             listing: listing,
             loads: settings.autoLoadExternal ? (playback.privateSession ? "not_now" : "yes") : "no",
             failed: jellyfinSubtitlePreloader.failed,
-            film: playback.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing),
-            preferred: settings.defaultLanguage
+            film: playback.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing)
         )
     }
 }

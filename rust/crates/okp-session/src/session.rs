@@ -9708,6 +9708,7 @@ impl State {
             carried_second_id: carried_second.and_then(|(_, id)| id),
             delay: actual.map_or(snapshot.subtitle_delay, |(_, _, delay)| *delay),
             asked_delay: self.tracks.delay(snapshot.subtitle_delay),
+            preferred: self.hand_picked.languages(),
         })
     }
 

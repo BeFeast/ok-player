@@ -116,7 +116,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(try answer(#"{"schema_version":1,"result":{"subtitle_now":{"answer":\#(now)}}}"#),
                        .subtitleNow(answer: SubtitleNow(sourceGeneration: 4, trackId: 2, path: "/a.srt", delay: -0.5)))
         XCTAssertEqual(try answer(#"{"schema_version":1,"result":{"subtitle_now":{"answer":null}}}"#), .subtitleNow(answer: nil))
-        let report = #"{"location":"okpjellyfin://fixture/film.mkv","opening":4,"again":true,"active":true,"run":2,"private_session":false,"tracks":[{"id":2,"language":"rus","rank":0,"file":"/a.srt"}],"selected":null,"other":null,"carried":false,"carried_second":true,"carried_second_id":2,"delay":0.0,"asked_delay":-0.5}"#
+        let report = #"{"location":"okpjellyfin://fixture/film.mkv","opening":4,"again":true,"active":true,"run":2,"private_session":false,"tracks":[{"id":2,"language":"rus","rank":0,"file":"/a.srt"}],"selected":null,"other":null,"carried":false,"carried_second":true,"carried_second_id":2,"delay":0.0,"asked_delay":-0.5,"preferred":"heb,rus"}"#
         guard case .jellyfinSubtitlePlayback(let playback?) =
                 try answer(#"{"schema_version":1,"result":{"jellyfin_subtitle_playback":{"playback":\#(report)}}}"#) else {
             return XCTFail("missing server subtitle playback")
@@ -125,6 +125,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(playback.tracks.first?.file, "/a.srt")
         XCTAssertEqual(playback.carriedSecondId, 2)
         XCTAssertEqual(playback.askedDelay, -0.5)
+        XCTAssertEqual(playback.preferred, "heb,rus")
     }
 
     func testEveryCommandForSubtitlesOrTheirDelayIsKnown() {
@@ -157,18 +158,18 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
             location: source, opening: 3, again: false, active: true, run: 1, privateSession: false,
             tracks: [.init(id: 9, language: "rus", rank: 0, file: track.url.path)],
             selected: nil, other: nil, carried: false, carriedSecond: false, carriedSecondId: nil,
-            delay: 0, askedDelay: 0
+            delay: 0, askedDelay: 0, preferred: "ru,rus"
         )
         let empty = JellyfinSubtitleMemory.Playing(
             playback: playback, sidecars: [], listing: .init(tracks: [.init(index: 7, language: "rus")]),
-            loads: "yes", failed: [], film: .film("fixture"), preferred: "ru,rus"
+            loads: "yes", failed: [], film: .film("fixture")
         )
         var commands: [Command] = []
         memory.observe(empty) { commands.append($0); return true }
         XCTAssertTrue(commands.isEmpty)
         let ready = JellyfinSubtitleMemory.Playing(
             playback: playback, sidecars: [track], listing: empty.listing,
-            loads: "yes", failed: [], film: .film("fixture"), preferred: "ru,rus"
+            loads: "yes", failed: [], film: .film("fixture")
         )
         memory.observe(ready) { commands.append($0); return true }
         XCTAssertEqual(commands, [.subtitles(action: .restore(id: 9))])
@@ -179,10 +180,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         let playback = JellyfinSubtitlePlayback(
             location: "okpjellyfin://fixture/film.mkv", opening: 1, again: false, active: true, run: 1, privateSession: false,
             tracks: [], selected: nil, other: nil, carried: false, carriedSecond: false, carriedSecondId: nil,
-            delay: -1.5, askedDelay: -1.5
+            delay: -1.5, askedDelay: -1.5, preferred: nil
         )
         let now = JellyfinSubtitleMemory.Playing(playback: playback, sidecars: [], listing: .init(tracks: []),
-                                                loads: "yes", failed: [], film: .film("fixture"), preferred: nil)
+                                                loads: "yes", failed: [], film: .film("fixture"))
         XCTAssertTrue(memory.observe(now, after: .delay) { XCTFail("unexpected command \($0)"); return false })
         XCTAssertNil(memory.choice(for: "fixture"))
         let saved = expectation(description: "paused delay was saved")
@@ -210,10 +211,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
                 location: "okpjellyfin://\(opening)/film.mkv", opening: opening, again: false,
                 active: true, run: 7, privateSession: false, tracks: tracks, selected: selected,
                 other: nil, carried: false, carriedSecond: false, carriedSecondId: nil,
-                delay: delay, askedDelay: delay
+                delay: delay, askedDelay: delay, preferred: "ru,rus"
             )
             return .init(playback: playback, sidecars: [russian, hebrew], listing: listing,
-                         loads: "yes", failed: [], film: .film("film-\(opening)"), preferred: "ru,rus")
+                         loads: "yes", failed: [], film: .film("film-\(opening)"))
         }
         let choices: [Int64?] = [3, nil]
         for choice in choices {
@@ -238,10 +239,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
                 location: "okpjellyfin://fixture/film.mkv", opening: 1, again: false, active: true, run: 1, privateSession: false,
                 tracks: [.init(id: 2, language: "rus", rank: 0, file: nil)],
                 selected: selected, other: nil, carried: false, carriedSecond: false, carriedSecondId: nil,
-                delay: 0, askedDelay: 0
+                delay: 0, askedDelay: 0, preferred: nil
             )
             return .init(playback: playback, sidecars: [], listing: .init(tracks: []),
-                         loads: "yes", failed: [], film: .film("fixture"), preferred: nil)
+                         loads: "yes", failed: [], film: .film("fixture"))
         }
         memory.observe(playing(nil)) { XCTFail("unexpected command \($0)"); return false }
         memory.settle(before: .close) { XCTFail("no choice to settle"); return nil }

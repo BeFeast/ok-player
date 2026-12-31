@@ -208,6 +208,7 @@ pub struct SubtitlePlayback {
     pub carried_second_id: Option<i64>,
     pub delay: f64,
     pub asked_delay: f64,
+    pub preferred: Option<String>,
 }
 
 /// What plays now. The film has loaded.

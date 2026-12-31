@@ -1241,6 +1241,17 @@ fn server_subtitle_observation_includes_unselected_files_and_identifies_a_retry(
     let first = play();
     assert_eq!(first.selected, Some(1));
     assert_eq!(first.tracks[1].file.as_deref(), Some("/media/movie.ru.srt"));
+    for (last, settings, expected) in [
+        (Some("off"), Some("rus"), None),
+        (Some("heb"), Some("rus"), Some("heb,rus")),
+        (Some("rus"), None, Some("rus")),
+    ] {
+        lock(&session.shared.state).hand_picked.set_wish(
+            okp_core::hand_picked_tracks::SubtitleWish::new(last, settings),
+        );
+        assert_eq!(playback().unwrap().preferred.as_deref(), expected);
+    }
+
     assert!(!first.again);
     assert!(matches!(
         subtitle_action(&session, SubtitleAction::RestoreSecondary { id: Some(2) }),

@@ -65,7 +65,6 @@ impl BridgeAction {
 struct Observation {
     playback: SubtitlePlayback,
     film: SubtitleFilm,
-    preferred: Option<String>,
     loads: SubtitleLoads,
     served: Vec<(i32, String)>,
     waiting: Vec<i32>,
@@ -99,7 +98,7 @@ impl Observation {
                 } else {
                     self.film
                 },
-                preferred: self.preferred,
+                preferred: engine.preferred,
             },
         )
     }
@@ -335,9 +334,9 @@ mod tests {
                     "location": "okpjellyfin://fixture/movie.mkv", "opening": 1, "again": false, "active": true,
                     "run": 1, "private_session": false, "tracks": [], "selected": null, "other": null,
                     "carried": false, "carried_second": false, "carried_second_id": null,
-                    "delay": 0.0, "asked_delay": 0.0,
+                    "delay": 0.0, "asked_delay": 0.0, "preferred": "ru,rus",
                 },
-                "film": {"known": "film"}, "preferred": "ru,rus", "loads": "yes",
+                "film": {"known": "film"}, "loads": "yes",
                 "served": [], "waiting": [], "failed": [],
                 "listing": {"tracks":[{"index":7,"language":"rus"}]},
             }
@@ -522,6 +521,44 @@ mod tests {
             memory.ask(&choice)["pick"],
             json!({"sidecar":{"index":7,"language":"rus"}})
         );
+    }
+
+    #[test]
+    fn the_bridge_uses_the_session_wish_for_off_and_for_the_last_language() {
+        use okp_core::hand_picked_tracks::{HandPickedTracks, SubtitleWish};
+
+        let cases = [
+            (Some("off"), Some("rus"), None, None),
+            (Some("heb"), Some("rus"), None, Some(4)),
+            (Some("heb"), Some("rus"), Some(4), None),
+            (Some("rus"), None, None, Some(7)),
+        ];
+        for (last, settings, selected, wanted) in cases {
+            let mut picks = HandPickedTracks::default();
+            picks.set_wish(SubtitleWish::new(last, settings));
+            let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
+            let mut wire = observe();
+            wire["now"]["playback"]["preferred"] = json!(picks.languages());
+            wire["now"]["playback"]["selected"] = json!(selected);
+            wire["now"]["listing"]["tracks"] = json!([
+                {"index":4,"language":"heb"}, {"index":7,"language":"rus"}
+            ]);
+            wire["now"]["served"] = json!([[4, "/movie.heb.srt"], [7, "/movie.rus.srt"]]);
+            wire["now"]["playback"]["tracks"] = json!([
+                {"id":4,"language":"heb","rank":0,"file":"/movie.heb.srt"},
+                {"id":7,"language":"rus","rank":0,"file":"/movie.rus.srt"}
+            ]);
+            if selected == Some(4) {
+                wire["now"]["playback"]["tracks"][0]["file"] = Value::Null;
+                wire["now"]["served"] = json!([[7, "/movie.rus.srt"]]);
+            }
+            let expected = wanted.map_or(json!([]), |id| json!([{"kind":"select","id":id}]));
+            assert_eq!(
+                memory.ask(&wire)["actions"],
+                expected,
+                "{last:?}, {settings:?}, {selected:?}"
+            );
+        }
     }
 
     #[test]
