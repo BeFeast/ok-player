@@ -16,6 +16,9 @@ pub(crate) struct AppImageUpdates {
     rows: RefCell<Vec<Rows>>,
     about: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
     player: RefCell<std::rc::Weak<RefCell<PlayerState>>>,
+    /// The viewer is reading that the update was not installed. The first check finds the same build
+    /// again, and its message would take the place of that one.
+    told: Cell<bool>,
 }
 
 struct Rows {
@@ -66,6 +69,7 @@ impl AppImageUpdates {
             rows: RefCell::new(Vec::new()),
             about: RefCell::new(Vec::new()),
             player: RefCell::new(std::rc::Weak::new()),
+            told: Cell::new(false),
         }))
     }
 
@@ -100,7 +104,8 @@ impl AppImageUpdates {
             glib::ControlFlow::Continue
         });
         if let Ok(message) = env::var("OKP_UPDATE_RESTART_ERROR") {
-            toast.show(&plain(&message, NOT_INSTALLED));
+            toast.show_notice(&plain(&message, NOT_INSTALLED));
+            self.told.set(true);
         }
         if state.borrow().settings.auto_check_updates() {
             self.check(true, Some(Rc::clone(toast)));
@@ -261,7 +266,8 @@ impl AppImageUpdates {
                     skipped.as_deref(),
                     SystemTime::now(),
                 );
-                if let (Some(toast), Some(build)) = (toast, build) {
+                let told = updates.told.take();
+                if let (Some(toast), Some(build), false) = (toast, build, told) {
                     toast.show(&format!(
                         "OK Player build {build} is available in Settings → Updates."
                     ));
@@ -565,6 +571,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                 rows: RefCell::new(Vec::new()),
                 about: RefCell::new(Vec::new()),
                 player: RefCell::new(std::rc::Weak::new()),
+                told: Cell::new(false),
             });
             let player = Rc::new(RefCell::new(PlayerState::default()));
             let _section = updates.section(&player);
@@ -580,6 +587,18 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             };
 
             assert!(!install.is_visible());
+            // After a failed update the first check leaves its message to be read, the next one speaks.
+            let toast = Rc::new(StatusToast::new());
+            toast.show_notice(NOT_INSTALLED);
+            updates.told.set(true);
+            for said in [
+                NOT_INSTALLED,
+                "OK Player build 185 is available in Settings → Updates.",
+            ] {
+                updates.check(false, Some(Rc::clone(&toast)));
+                wait_for_update(&check);
+                assert_eq!(toast.label.text(), said);
+            }
             check.emit_clicked();
             assert!(!check.is_sensitive());
             assert!(result.text().contains("Checking for updates"));
@@ -628,6 +647,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                 rows: RefCell::new(Vec::new()),
                 about: RefCell::new(Vec::new()),
                 player: RefCell::new(Rc::downgrade(&player.state)),
+                told: Cell::new(false),
             });
             updates.install();
             assert!(open_question(QUESTION).is_some(), "no question");
