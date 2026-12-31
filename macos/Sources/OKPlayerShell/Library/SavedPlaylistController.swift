@@ -16,8 +16,15 @@ final class SavedPlaylistController {
     /// The profile is gone only until the server answers the new content policy.
     private var awaitsPolicy = false
     private var preview: Task<Void, Never>?
+    private enum Action {
+        case load, edit, add(PlaylistVideoSelection)
+    }
+
     private var action: Task<Void, Never>?
+    private var actionKind: Action?
     weak var saveSheet: NSWindow?
+    private var pickSheet: (selection: PlaylistVideoSelection, usesJellyfin: Bool)?
+    private var versionNotice: String?
 
     func connect(_ app: PlayerApp, directory: URL) {
         self.app = app
@@ -55,7 +62,9 @@ final class SavedPlaylistController {
                 try await self?.refresh(store)
             }
         }
-        model.add = { [weak self] page, playlist in self?.add(page, to: playlist) }
+        model.addVideos = { [weak self] selection, picks, name, playlist in
+            self?.add(selection, picks: picks, suggestedName: name, to: playlist)
+        }
         app.upNext.panel.onSaveToLibrary = chrome.saveQueue
         syncScope()
     }
@@ -87,17 +96,43 @@ final class SavedPlaylistController {
         awaitsPolicy = stays && active == nil && (awaitsPolicy || profile != nil)
         guard guest != model.isPrivate || active != profile else { return }
         profile = active
+        let needsList = presented || model.localSelection.picking || model.youTubeSelection.picking
         if isBack {
             // The same account, and nobody touched the player: only what is listed changes.
-            if presented { load() }
+            if needsList { load() }
             return
         }
-        action?.cancel()
+        cancelAction()
         preview?.cancel()
-        if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+        if guest || pickSheet?.usesJellyfin != false { closeSaveSheet() }
+        if let versionNotice, app.statusLayer.toast.text == versionNotice { app.statusLayer.toast.dismiss() }
+        versionNotice = nil
         model.clear()
         model.isPrivate = guest
-        if presented && !guest { load() }
+        if needsList && !guest { load() }
+    }
+
+    func youTubeAccountReplaced(_ selection: PlaylistVideoSelection) {
+        if pickSheet?.selection === selection { closeSaveSheet() }
+        if case .add(let current)? = actionKind, current === selection {
+            cancelAction()
+            if presented { load() }
+        }
+    }
+
+    private func closeSaveSheet() {
+        if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+    }
+
+    private func cancelAction() {
+        action?.cancel()
+        action = nil
+        if case .add? = actionKind {
+            app?.statusLayer.show(toast: "Adding videos was interrupted. Check the playlist before trying again.",
+                                  dwell: Toast.sentenceDwell)
+        }
+        actionKind = nil
+        model?.busy = false
     }
 
     func present() {
@@ -141,16 +176,27 @@ final class SavedPlaylistController {
     }
 
     private func load() {
-        run { [weak self] store in try await self?.refresh(store) }
+        run(.load) { [weak self] store in try await self?.refresh(store) }
     }
 
-    private func run(_ operation: @escaping @MainActor (SavedPlaylistStore) async throws -> Void) {
-        guard let store, let model, !model.busy, !model.isPrivate,
+    private func run(_ kind: Action = .edit, _ operation: @escaping @MainActor (SavedPlaylistStore) async throws -> Void) {
+        guard let store, let model, !model.isPrivate,
               app?.client?.store.privateSession == false else { return }
+        // A name sheet kept across a Jellyfin change can finish while the
+        // menu's refreshed list is still loading.
+        if case .add = kind, case .load? = actionKind { cancelAction() }
+        guard !model.busy else { return }
         model.problem = nil
         model.busy = true
+        actionKind = kind
         action = Task { [weak self, weak model] in
-            defer { if !Task.isCancelled { model?.busy = false } }
+            defer {
+                if !Task.isCancelled {
+                    self?.action = nil
+                    self?.actionKind = nil
+                    model?.busy = false
+                }
+            }
             do {
                 try Task.checkCancellation()
                 try await operation(store)
@@ -182,52 +228,135 @@ final class SavedPlaylistController {
         }
     }
 
-    private func add(_ page: JellyfinDirectory, to playlist: SavedPlaylist?) {
-        guard !page.picked.isEmpty, model?.busy == false else { return }
-        if let playlist { return add(page, name: playlist.label) { try await $0.append(id: playlist.id, entries: $1) } }
+    private func add(_ selection: PlaylistVideoSelection, picks: [PlaylistVideoPick],
+                     suggestedName: String, to playlist: SavedPlaylist?) {
+        guard !picks.isEmpty, let model, !model.busy, !model.isPrivate else { return }
+        let jellyfin = picks.contains(where: \.isJellyfin)
+        guard !jellyfin || profile != nil else { return }
+        let revision = selection.revision
+        if let playlist {
+            guard model.copies.contains(playlist) else { return }
+            return savePicks(selection, revision: revision, picks: picks, name: playlist.label) {
+                try await $0.append(id: playlist.id, entries: $1)
+            }
+        }
         guard let window = app?.window, window.attachedSheet == nil,
               app?.client?.store.privateSession == false else { return }
         let alert = NSAlert()
         alert.messageText = "New Playlist"
-        alert.informativeText = page.picked.count == 1 ? "Add 1 video. The file stays where it is."
-            : "Add \(page.picked.count) videos. The files stay where they are."
-        let field = Self.nameField(page.node.title)
+        let count = picks.count
+        let summary = count == 1 ? "Add 1 video." : "Add \(count) videos."
+        let warning = jellyfin ? SavedPlaylist.jellyfinAdditionWarning(to: nil) : nil
+        alert.informativeText = [summary, warning].compactMap { $0 }.joined(separator: "\n\n")
+        let field = Self.nameField(SavedPlaylistEntry.validLabel(suggestedName) ? suggestedName : "New Playlist")
         alert.accessoryView = field
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = field
         saveSheet = alert.window
+        pickSheet = (selection, jellyfin)
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             saveSheet = nil
-            guard response == .alertFirstButtonReturn else { return }
+            pickSheet = nil
+            guard response == .alertFirstButtonReturn, selection.revision == revision else { return }
             let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            add(page, name: label) { _ = try await $0.saveSnapshot(label: label, entries: $1) }
+            savePicks(selection, revision: revision, picks: picks, name: label) {
+                _ = try await $0.saveSnapshot(label: label, entries: $1)
+            }
         }
     }
 
-    private func add(_ page: JellyfinDirectory, name: String,
-                     save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
-        let videos = page.pickedVideos
-        let picked = Set(page.picked.keys)
-        run { [weak self] store in
+    private func savePicks(_ selection: PlaylistVideoSelection, revision: Int,
+                           picks: [PlaylistVideoPick], name: String,
+                           save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
+        run(.add(selection)) { [weak self] store in
             guard let self, let app else { return }
-            guard !videos.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
-            let reply = try await app.jellyfinLibrary.playlistRequest([
-                "action": "captureplaylist", "streams": [String](), "videos": videos.map(\.id),
-            ])
+            let videos = picks.filter(\.isJellyfin).map(\.id)
+            var captures: [String: SavedPlaylistEntry] = [:]
+            var choices: [String: String] = [:]
+            if !videos.isEmpty {
+                let reply = try await app.jellyfinLibrary.playlistRequest([
+                    "action": "captureplaylist", "streams": [String](), "videos": videos,
+                ])
+                try Task.checkCancellation()
+                guard let captured = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
+                for entry in captured {
+                    guard case .jellyfin(_, let id, _) = entry.source else { throw SavedPlaylistQueue.Failure.jellyfin }
+                    captures[Self.itemKey(id.uuidString)] = entry
+                }
+                for choice in reply.playlistVersionChoices ?? [] {
+                    choices[Self.itemKey(choice.item.uuidString)] = choice.label
+                }
+            }
+            // A card may group separate server items. Use only current labels
+            // that the core returned, even for a group already known to the view.
+            var versions: [String] = []
+            let entries = picks.compactMap { row -> SavedPlaylistEntry? in
+                switch row.source {
+                case .saved(let source): return SavedPlaylistEntry(label: row.title, source: source)
+                case .jellyfin:
+                    let id = Self.itemKey(row.id)
+                    if let choice = choices[id] ?? (row.severalVersions ? captures[id]?.label : nil) {
+                        versions.append(choice)
+                        return nil
+                    }
+                    return row.severalVersions ? nil : captures[id]
+                }
+            }
+            if entries.isEmpty {
+                guard !versions.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
+                reportVersions(versions, summary: "No videos added.", otherSkipped: picks.count - versions.count)
+                return
+            }
+            try await save(store, entries.enumerated().map { $0.element.withSafeLabel(at: $0.offset) })
             try Task.checkCancellation()
-            guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
-            guard !entries.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
-            try await save(store, entries)
-            // The account or Private Session may have changed during the write.
-            try Task.checkCancellation()
+            actionKind = .edit
             // A choice made meanwhile is the viewer's next one.
-            if Set(page.picked.keys) == picked { page.stopPicking() }
-            let left = picked.count - entries.count
-            app.statusLayer.show(toast: "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
-                + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
+            if selection.revision == revision { selection.stop() }
+            let summary = "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
+            let left = picks.count - entries.count
+            if versions.isEmpty {
+                app.statusLayer.show(toast: summary + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
+            } else {
+                reportVersions(versions, summary: summary, otherSkipped: left - versions.count)
+            }
             try await refresh(store)
+        }
+    }
+
+    private static func itemKey(_ id: String) -> String {
+        id.lowercased().replacingOccurrences(of: "-", with: "")
+    }
+
+    private func reportVersions(_ titles: [String], summary: String, otherSkipped: Int) {
+        guard let app else { return }
+        let detail = "Skipped videos with more than one version."
+            + (otherSkipped > 0 ? " Other unavailable videos skipped: \(otherSkipped)." : "")
+        guard let window = app.window, window.attachedSheet == nil else {
+            let message = Toast.oneLine(([summary, detail] + titles).joined(separator: " "))
+            versionNotice = message
+            app.statusLayer.show(toast: message, dwell: Toast.sentenceDwell)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = summary
+        alert.informativeText = detail
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 360, height: min(200, max(64, CGFloat(titles.count) * 24)))
+        if let list = scroll.documentView as? NSTextView {
+            list.isEditable = false
+            list.font = .systemFont(ofSize: NSFont.systemFontSize)
+            list.string = titles.map(Toast.oneLine).joined(separator: "\n")
+            list.setAccessibilityLabel("Skipped videos")
+        }
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "OK")
+        let sheet = alert.window
+        saveSheet = sheet
+        alert.beginSheetModal(for: window) { [weak self, weak sheet] _ in
+            if self?.saveSheet === sheet { self?.saveSheet = nil }
         }
     }
 

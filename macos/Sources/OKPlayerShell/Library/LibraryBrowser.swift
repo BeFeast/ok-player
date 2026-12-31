@@ -26,7 +26,7 @@ struct LibraryBrowser: View {
             }
             if let youTube = chrome.youTube, chrome.librarySource == .youtube || youTube.page != nil {
                 let active = chrome.librarySource == .youtube
-                YouTubePageView(model: youTube)
+                YouTubePageView(model: youTube, playlists: chrome.saved)
                     .opacity(active ? 1 : 0).disabled(!active).accessibilityHidden(!active)
                     .allowsHitTesting(active)
             }
@@ -35,10 +35,20 @@ struct LibraryBrowser: View {
                                  inspect: { item in
                                      library.selectViewing(item)
                                      if library.selection == item { chrome.local = false }
-                                 })
+                                 }, playlists: chrome.saved)
                 .opacity(chrome.local ? 1 : 0).disabled(!chrome.local).accessibilityHidden(!chrome.local)
                 .allowsHitTesting(chrome.local)
                 .onChange(of: chrome.local) { _, active in if active { catalog.refreshHistory() } }
+            }
+        }
+        .onChange(of: chrome.librarySource) { old, _ in
+            switch old {
+            case .jellyfin:
+                library.directory?.stopPicking()
+                chrome.saved.jellyfinSelection.stop()
+            case .local: chrome.saved.localSelection.stop()
+            case .youtube: chrome.saved.youTubeSelection.stop()
+            default: break
             }
         }
         .environment(\.browserFindRequests, chrome.findRequests.eraseToAnyPublisher())

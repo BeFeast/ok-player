@@ -1,11 +1,20 @@
 import AppKit
 import SwiftUI
 
+extension LinkCard {
+    var playlistPick: PlaylistVideoPick? {
+        guard state == .ready, isVideo, let target else { return nil }
+        return PlaylistVideoPick(id: id, title: link.name, source: .saved(.local(path: target)))
+    }
+}
+
 /// Links stand in their own row above the videos.
 struct LinkedFoldersRow: View {
     let links: LinkedFolders
     let catalog: LocalCatalog
     let play: (MediaSource) -> Void
+    var picker: PlaylistVideoSelection? = nil
+    var picks: () -> [PlaylistVideoPick] = { [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -13,7 +22,10 @@ struct LinkedFoldersRow: View {
                 .accessibilityAddTraits(.isHeader)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12)],
                       alignment: .leading, spacing: 10) {
-                ForEach(links.cards) { card in LinkCardView(card: card, links: links, catalog: catalog, play: play) }
+                ForEach(links.cards) { card in
+                    LinkCardView(card: card, links: links, catalog: catalog, play: play,
+                                 pick: PlaylistPickCard(selection: picker, row: card.playlistPick, rows: picks))
+                }
             }
         }
     }
@@ -24,10 +36,11 @@ private struct LinkCardView: View {
     let links: LinkedFolders
     let catalog: LocalCatalog
     let play: (MediaSource) -> Void
+    let pick: PlaylistPickCard
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: activate) {
+            pick.decorate(Button { pick.activate(or: activate) } label: {
                 HStack(spacing: 10) {
                     Image(systemName: card.isVideo ? "film" : "folder").font(.title2)
                         .foregroundStyle(card.state == .ready ? PaletteRole.accent.swiftUI : PaletteRole.textMuted.swiftUI)
@@ -45,8 +58,8 @@ private struct LinkCardView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(card.link.name), link, \(card.caption)")
-            .accessibilityIdentifier("catalog.link")
-            if card.state == .offline {
+            .accessibilityIdentifier("catalog.link"))
+            if card.state == .offline && !pick.picking {
                 Button("Retry") { links.check(card.link, asked: true) }.buttonStyle(.link)
                     .accessibilityIdentifier("catalog.link-retry")
             }
@@ -56,12 +69,15 @@ private struct LinkCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(PaletteRole.borderSubtle.swiftUI))
         .help([card.link.path, card.target ?? card.link.target].compactMap { $0 }.joined(separator: "\n→ "))
         .contextMenu {
-            Button(card.isVideo ? "Watch Now" : "Open", action: activate).disabled(card.state != .ready)
-            if !card.isVideo, !card.inLibrary, !catalog.privateSession {
-                Button("Add to Library…") { catalog.addLinked(card.target, name: card.link.name) }
-                    .disabled(card.state != .ready || catalog.busy)
+            pick.menu
+            if !pick.picking {
+                Button(card.isVideo ? "Watch Now" : "Open", action: activate).disabled(card.state != .ready)
+                if !card.isVideo, !card.inLibrary, !catalog.privateSession {
+                    Button("Add to Library…") { catalog.addLinked(card.target, name: card.link.name) }
+                        .disabled(card.state != .ready || catalog.busy)
+                }
+                Button("Show Link in Finder") { LocalFilePath.reveal(card.link.path) }
             }
-            Button("Show Link in Finder") { LocalFilePath.reveal(card.link.path) }
         }
     }
 
@@ -77,6 +93,7 @@ struct LinkedFolderView: View {
     let catalog: LocalCatalog
     let play: (MediaSource) -> Void
     let enqueue: ((MediaSource) -> Void)?
+    var picker: PlaylistVideoSelection? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -122,6 +139,7 @@ struct LinkedFolderView: View {
                                     .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 9))
                                     .contentShape(Rectangle())
                                 }.buttonStyle(.plain).help(folder.name).accessibilityIdentifier("catalog.link-folder")
+                                    .disabled(picker?.picking == true)
                             }
                         }
                     }
@@ -147,7 +165,9 @@ struct LinkedFolderView: View {
     }
 
     private func tile(_ item: LocalCatalogItem) -> some View {
-        Button { links.confirm(item.path, perform: play) } label: {
+        let pick = PlaylistPickCard(selection: picker, row: PlaylistVideoPick(item),
+                                   rows: { links.items.map(PlaylistVideoPick.init) })
+        return pick.decorate(Button { pick.activate { links.confirm(item.path, perform: play) } } label: {
             VStack(alignment: .leading, spacing: 6) {
                 LocalCover(item: item, catalog: catalog, iconWithoutFrame: true)
                 Text(item.title).font(.headline).lineLimit(1)
@@ -160,12 +180,15 @@ struct LinkedFolderView: View {
                     .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
             }.contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help(item.filename).accessibilityIdentifier("catalog.link-video")
+        .buttonStyle(.plain).help(item.filename).accessibilityIdentifier("catalog.link-video"))
         .contextMenu {
-            Button("Watch Now") { links.confirm(item.path, perform: play) }
-            if let enqueue { Button("Play Next") { links.confirm(item.path, perform: enqueue) } }
-            Button("Show in Finder") { links.confirm(item.path) { LocalFilePath.reveal($0.location) } }
-            Button("Copy Path") { LocalFilePath.copy(item.source) }
+            pick.menu
+            if !pick.picking {
+                Button("Watch Now") { links.confirm(item.path, perform: play) }
+                if let enqueue { Button("Play Next") { links.confirm(item.path, perform: enqueue) } }
+                Button("Show in Finder") { links.confirm(item.path) { LocalFilePath.reveal($0.location) } }
+                Button("Copy Path") { LocalFilePath.copy(item.source) }
+            }
         }
     }
 }

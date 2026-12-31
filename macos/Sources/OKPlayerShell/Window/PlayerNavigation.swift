@@ -629,10 +629,15 @@ extension PlayerApp {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
                 jellyfinLibrary.closeSelection()
-            } else if browser.chrome.destination == .jellyfin, let page = jellyfinLibrary.directory,
-                      page.picking, jellyfinLibrary.playlistProfile != nil {
-                // The first Escape only ends the choice of videos, the next one leaves the folder.
-                page.stopPicking()
+            } else if browser.chrome.destination == .jellyfin,
+                      jellyfinLibrary.directory?.playlistSelection.stop() == true {
+                return
+            } else if browser.chrome.destination == .jellyfin, browser.chrome.saved.jellyfinSelection.stop() {
+                return
+            } else if browser.chrome.destination == .local, browser.chrome.saved.localSelection.stop() {
+                return
+            } else if browser.chrome.destination == .youtube, browser.chrome.saved.youTubeSelection.stop() {
+                return
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
             } else { closeJellyfinLibrary(keepingSelection: true) }
