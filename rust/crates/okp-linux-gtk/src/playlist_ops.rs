@@ -3821,6 +3821,7 @@ pub(crate) struct PendingSubtitleCommand {
     private_switches: u64,
     select: bool,
     selecting: bool,
+    submitted: Option<Instant>,
 }
 
 /// A later track, Off or another file wins even when the disk has not answered yet.
@@ -3876,14 +3877,31 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool) -> bool
         private_switches: state.private_switches,
         select,
         selecting: false,
+        submitted: None,
     });
-    state.subtitle_commands.len() > 1 || start_next_subtitle(state)
+    start_next_subtitle(state)
 }
 
-/// libmpv opens external tracks concurrently. Submit only the head and use auto
-/// so a disk that wakes up cannot change the track behind the viewer's back.
+/// A superseded read can finish in the background: auto adds its track without
+/// selecting it. Keep its command ID until the reply, even if later files finish first.
 fn start_next_subtitle(state: &mut PlayerState) -> bool {
-    while let Some(next) = state.subtitle_commands.front_mut() {
+    while let Some(index) = state
+        .subtitle_commands
+        .iter()
+        .position(|item| item.submitted.is_none())
+    {
+        if index > 0 {
+            let previous = &mut state.subtitle_commands[index - 1];
+            if previous.select
+                && previous
+                    .submitted
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+            {
+                return true;
+            }
+            previous.select = false;
+        }
+        let next = &mut state.subtitle_commands[index];
         let Some(mpv) = state.mpv.as_ref() else {
             state.subtitle_commands.clear();
             return false;
@@ -3901,7 +3919,7 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
         });
         if known && !next.select {
             // A repeated request for a track already in the menu lost to another choice.
-            state.subtitle_commands.pop_front();
+            state.subtitle_commands.remove(index);
             continue;
         }
         let result = if known {
@@ -3911,10 +3929,13 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
             mpv.command_async_with_userdata(&args, next.id)
         };
         match result {
-            Ok(()) => return true,
+            Ok(()) => {
+                next.submitted = Some(Instant::now());
+                return true;
+            }
             Err(error) => eprintln!("Could not submit subtitles: {error}"),
         }
-        state.subtitle_commands.pop_front();
+        state.subtitle_commands.remove(index);
     }
     false
 }
@@ -3924,10 +3945,11 @@ pub(crate) fn complete_subtitle_import(
     request_id: u64,
     error: i32,
 ) -> Option<bool> {
-    let pending = state.subtitle_commands.front_mut()?;
-    if pending.id != request_id {
-        return None;
-    }
+    let index = state
+        .subtitle_commands
+        .iter()
+        .position(|item| item.id == request_id)?;
+    let pending = &mut state.subtitle_commands[index];
     let mut success = error >= 0;
     if success && pending.select && !pending.selecting {
         // The track is already loaded. Selecting it through cached also preserves
@@ -3947,7 +3969,7 @@ pub(crate) fn complete_subtitle_import(
         }
         success = false;
     }
-    let pending = state.subtitle_commands.pop_front()?;
+    let pending = state.subtitle_commands.remove(index)?;
     if success {
         let private = pending.private || pending.private_switches != state.private_switches;
         crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
@@ -3960,6 +3982,13 @@ pub(crate) fn complete_subtitle_import(
 
 pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
+    if state
+        .subtitle_commands
+        .back()
+        .is_some_and(|item| item.submitted.is_none())
+    {
+        start_next_subtitle(&mut state);
+    }
     if !has_loaded_media_state(&state) || state.pending_subtitles.is_empty() {
         return;
     }

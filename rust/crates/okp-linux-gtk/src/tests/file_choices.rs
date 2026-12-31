@@ -622,6 +622,7 @@ impl Player {
         let deadline = Instant::now() + Duration::from_secs(10);
         while done < count {
             poll_playlist(&self.state);
+            try_pending_subtitles(&self.state);
             for event in self.mpv(Mpv::take_lifecycle_events) {
                 if let MpvEvent::CommandReply { request_id, error } = event
                     && let Some(ok) =
@@ -684,6 +685,23 @@ fn a_missing_playlist_still_adds_subtitles_to_the_open_film() {
 }
 
 #[test]
+fn an_unanswered_subtitle_does_not_block_a_later_file() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let writer = player.delayed_subtitle();
+    let fast = player.root.path().join("fast.srt");
+    fs::write(&fast, "1\n00:00:00,000 --> 00:00:50,000\nFast\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, fast));
+    // The first file is still held when the second one comes on.
+    player.wait_for_imports(1);
+    assert_eq!(player.number_of("fast.srt"), Some(3));
+    assert_eq!(player.shown().first, Some(3));
+    player.finish_subtitles(writer, 1);
+    assert_eq!(player.number_of("slow.srt"), Some(4));
+    assert_eq!(player.shown().first, Some(3));
+}
+
+#[test]
 fn delayed_subtitle_files_follow_request_order() {
     let player = Player::new();
     player.queue(&[0]);
@@ -694,9 +712,11 @@ fn delayed_subtitle_files_follow_request_order() {
     player.engine_has_answered();
     thread::sleep(Duration::from_millis(100));
     player.finish_subtitles(writer, 2);
-    assert_eq!(player.number_of("slow.srt"), Some(3));
-    assert_eq!(player.number_of("fast.srt"), Some(4));
-    assert_eq!(player.shown().first, Some(4));
+    // libmpv numbers tracks in completion order. The viewer chose fast.srt last.
+    let slow = player.number_of("slow.srt").unwrap();
+    let fast = player.number_of("fast.srt").unwrap();
+    assert_ne!(slow, fast);
+    assert_eq!(player.shown().first, Some(fast));
 }
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
