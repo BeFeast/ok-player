@@ -512,7 +512,7 @@ pub(crate) fn load_saved_copy(
 ) -> bool {
     let url = &split.url;
     // The copy is of the track that yt-dlp takes by itself.
-    if crate::av1_choice::is_chosen(&state.borrow(), url) {
+    if crate::av1_choice::saved_for_open(&state.borrow(), url) == Some(true) {
         return false;
     }
     let cached = {

@@ -114,13 +114,22 @@ pub(crate) fn is_chosen(state: &PlayerState, page: &str) -> bool {
 
 /// What the viewer has chosen for `page`, now or when it was open before.
 fn chosen(state: &PlayerState, page: &str) -> Option<bool> {
-    // Replay Cache asks before the open. By the time yt-dlp replies, the
-    // temporary flag is gone and the source itself carries the private mark.
-    let current = state.current_url.as_deref() == Some(page);
-    if current && let Some(choice) = state.choices.av1() {
-        return Some(choice);
+    if state.current_url.as_deref() == Some(page) {
+        // By the time yt-dlp replies, the source carries its own private mark.
+        if let Some(choice) = state.choices.av1() {
+            return Some(choice);
+        }
+        if names_nothing(state) {
+            return None;
+        }
     }
-    if state.opening_from_private || state.private_session || current && names_nothing(state) {
+    saved_for_open(state, page)
+}
+
+/// Replay Cache asks before the new open replaces the previous source.
+/// Its private mark and temporary track choices belong to that source alone.
+pub(crate) fn saved_for_open(state: &PlayerState, page: &str) -> Option<bool> {
+    if state.opening_from_private || state.private_session {
         return None;
     }
     let source = PlaylistItem::Url(page.to_owned());
@@ -301,7 +310,12 @@ mod tests {
             assert_eq!(is_chosen(&state.borrow(), page), saved);
 
             open_from_private(&state, || {
-                assert!(!is_chosen(&state.borrow(), page), "before Replay Cache");
+                assert_eq!(
+                    saved_for_open(&state.borrow(), page),
+                    None,
+                    "before Replay Cache"
+                );
+                assert!(!is_chosen(&state.borrow(), page));
                 assert_eq!(wanted(&state.borrow(), page), !saved);
                 remember_loaded_url_source(&state, page.to_owned());
             });
