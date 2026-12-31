@@ -1062,7 +1062,8 @@ fn the_wait_for_an_added_file_ends_with_what_comes_between() {
                 tracks.push(mpv_sub(3, "und", "subrip", true, Some(&extra), false));
                 handle.publish(|obs| obs.tracks = tracks, vec![]);
                 gives(3, 0.0);
-                gives(1, 1.0);
+                // One that was moved while nothing was on waits for the next one of the film.
+                gives(1, 0.25);
             }
             "another film" | "closed" => {
                 if case == "closed" {

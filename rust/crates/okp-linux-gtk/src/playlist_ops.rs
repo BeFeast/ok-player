@@ -4051,6 +4051,11 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
     false
 }
 
+#[cfg(test)]
+pub(crate) fn last_subtitle_request(state: &PlayerState) -> u64 {
+    state.subtitle_commands.back().unwrap().id
+}
+
 fn imported_track(mpv: &Mpv, path: &str) -> Option<i64> {
     mpv.observed_tracks()
         .iter()

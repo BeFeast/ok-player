@@ -9947,6 +9947,7 @@ impl State {
                 kind: TrackKind::Subtitle,
                 id,
             } => {
+                self.look_for_added_file(Instant::now()); // it may be over already
                 self.file_delays.asked = Some((*id, Instant::now()));
                 self.file_delays.added = None;
                 self.file_delays.chosen = true;

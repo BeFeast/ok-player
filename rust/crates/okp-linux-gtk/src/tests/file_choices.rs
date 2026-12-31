@@ -695,7 +695,7 @@ fn a_delay_while_a_file_is_read_is_of_that_file_unless_it_does_not_come_on() {
         let is_on = crate::file_choices::subtitle_delay(&player.state.borrow());
         adjust_subtitle_delay(&player.state, 0.25 - is_on);
         if case == "fails" {
-            let request = player.state.borrow().subtitle_commands.back().unwrap().id;
+            let request = crate::playlist_ops::last_subtitle_request(&player.state.borrow());
             assert_eq!(
                 complete_subtitle_import(&mut player.state.borrow_mut(), request, -13),
                 Some(false)

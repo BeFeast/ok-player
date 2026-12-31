@@ -997,15 +997,16 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
         let on = |snapshot: &SessionSnapshot| {
             let mut tracks = snapshot.tracks.iter();
             let on = tracks.find(|it| it.kind == TrackKind::Subtitle && it.selected);
-            on.map(|it| it.id)
+            on.map(|it| it.title.clone().unwrap_or_default())
         };
-        let has = |what: &str, id: Option<i64>, delay: f64| {
+        // A file by its name: the numbers of the tracks are new ones after the handoff.
+        let has = |what: &str, file: Option<&str>, delay: f64| {
             let now = wait_snapshot(&session, Duration::from_secs(8), |it| {
-                on(it) == id && (it.subtitle_delay - delay).abs() < 0.01
+                on(it).as_deref() == file && (it.subtitle_delay - delay).abs() < 0.01
             });
             assert!(
-                on(&now) == id && (now.subtitle_delay - delay).abs() < 0.01,
-                "{case}, {what}: subtitle {:?} with {}, not {id:?} with {delay}",
+                on(&now).as_deref() == file && (now.subtitle_delay - delay).abs() < 0.01,
+                "{case}, {what}: subtitle {:?} with {}, not {file:?} with {delay}",
                 on(&now),
                 now.subtitle_delay
             );
@@ -1013,7 +1014,15 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
         let moves = |seconds| {
             let _ = session.dispatch(&Command::SetSubtitleDelay { seconds });
         };
-        let picks = |id| {
+        let picks = |file: Option<&str>| {
+            let tracks = session.snapshot().tracks;
+            let id = file.map(|file| {
+                let mut tracks = tracks.iter();
+                let track = tracks.find(|it| it.title.as_deref() == Some(file));
+                track
+                    .unwrap_or_else(|| panic!("{case}: no {file} in {tracks:?}"))
+                    .id
+            });
             let _ = session.dispatch(&Command::SelectTrack {
                 kind: TrackKind::Subtitle,
                 id,
@@ -1027,21 +1036,21 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
             let now = wait_snapshot(&session, Duration::from_secs(8), |it| {
                 on(it).is_some() && on(it) != before
             });
-            on(&now).expect("the added file is on")
+            assert_ne!(on(&now), before, "{case}: the added file is on");
         };
         let other = root.path().join("other.srt");
         fs::write(&other, "1\n00:00:00,000 --> 00:00:30,000\nAnother text\n").unwrap();
-        let first = adds(&fx.srt_path);
+        let (first, second) = (Some("test_subs.srt"), Some("other.srt"));
+        adds(&fx.srt_path);
         moves(0.25);
-        let mut expected = (Some(first), 0.25);
-        let mut second = None;
+        let mut expected = (first, 0.25);
         match case {
             "off" => {
                 picks(None);
                 expected = (None, 0.0);
             }
             "two" => {
-                second = Some(adds(&other));
+                adds(&other);
                 has("the second has its own", second, 0.0);
                 moves(-0.5);
                 expected = (second, -0.5);
@@ -1069,16 +1078,15 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
             replay_query(&session)
         );
         thread::sleep(Duration::from_millis(700));
-        // The numbers of the tracks stay: the same files are added in the same order.
         has("after", expected.0, expected.1);
         match case {
             "off" => {
-                picks(Some(first));
-                has("on again", Some(first), 0.25);
+                picks(first);
+                has("on again", first, 0.25);
             }
             "two" => {
-                picks(Some(first));
-                has("the first again", Some(first), 0.25);
+                picks(first);
+                has("the first again", first, 0.25);
                 picks(second);
                 has("the second again", second, -0.5);
             }
