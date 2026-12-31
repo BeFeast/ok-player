@@ -669,7 +669,7 @@ fn a_failed_first_list_keeps_shelves_private_until_retry() {
             (1..=31).contains(&reply["again"].as_u64().unwrap()),
             "{reply}"
         );
-        assert_eq!(on_home(&shelves(&mut client)), [OPEN_FILM]);
+        assert_eq!(on_home(&shelves(&mut client)), THE_REST);
         assert!(!plays(&mut client, HIDDEN_FILM) && !has_cover(&mut client, HIDDEN_FILM));
         let asked = fake.asked(FOLDERS);
         settled(&mut client);
@@ -947,13 +947,13 @@ fn a_search_in_an_open_folder_follows_the_marks_of_the_folders_in_it() {
         assert!(found["error"].is_null(), "{found}");
         ids(&found["items"])
     };
-    // Browsing hides the folder X, and so does a search.
-    let everything = [OPEN_FILM, HIDDEN_FILM];
+    // A folder named X is not itself listed, but a title under it is.
+    let everything = EVERYTHING;
     assert_eq!(find(&mut client), everything);
     let asked = fake.asked("/Ancestors");
     assert_eq!(find(&mut client), everything);
     assert_eq!(fake.asked("/Ancestors"), asked, "it is known");
-    for (hidden, expected) in [(true, &everything[..1]), (false, &everything)] {
+    for (hidden, expected) in [(true, &THE_REST[..]), (false, &everything)] {
         fake.mark(BEACH, hidden);
         time_passes(&client);
         settled(&mut client);
@@ -1144,8 +1144,20 @@ fn a_late_folder_failure_proves_cached_home_without_another_shelf_request() {
     fake.lists(List::Fails);
     let reply = settled(&mut client);
     assert_eq!(reply["folders"], "later");
-    assert_eq!(on_home(&reply["home"]), [OPEN_FILM]);
+    assert_eq!(on_home(&reply["home"]), THE_REST);
     assert_eq!(fake.asked("sortBy=DateCreated"), recent);
     assert!(plays(&mut client, OPEN_FILM));
     assert!(!plays(&mut client, HIDDEN_FILM));
+}
+
+#[test]
+fn lookup_in_x_uses_the_same_rule_as_home() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":hex(LETTER_FILM),"lookup":true}),
+    );
+    assert!(play["stream"].is_string(), "{play}");
 }

@@ -325,13 +325,22 @@ impl Visibility {
     }
 
     pub(super) fn eligible(&self, row: &Value) -> bool {
+        self.eligible_in(row, false)
+    }
+
+    fn eligible_in(&self, row: &Value, ancestor: bool) -> bool {
         let folder = row["IsFolder"] == true
             || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
+        let hidden_name = if ancestor {
+            row["Name"].as_str().is_some_and(names_hidden)
+        } else {
+            folder && row["Name"].as_str().is_some_and(explicit)
+        };
         !self.closed
             && id(row).is_ok_and(|item| !self.forbidden.contains(&item))
             && (self.show_adult
                 || !(labelled(row)
-                    || folder && row["Name"].as_str().is_some_and(explicit)
+                    || hidden_name
                     || row["ParentId"]
                         .as_str()
                         .and_then(|raw| Uuid::parse_str(raw).ok())
@@ -500,9 +509,8 @@ impl Visibility {
         };
         let mut seen = HashSet::from([item]);
         chain.iter().all(|row| {
-            id(row).is_ok_and(|above| seen.insert(above))
-                && self.permits_child(row)
-                && !row["Name"].as_str().is_some_and(explicit)
+            id(row).is_ok_and(|above| seen.insert(above) && self.not_denied(above))
+                && self.eligible_in(row, true)
         }) && chain.iter().any(|row| row["Type"] == "CollectionFolder")
     }
 
@@ -710,10 +718,7 @@ impl Visibility {
         let mut root = None;
         for row in chain {
             let parent = id(row).ok()?;
-            if !seen.insert(parent)
-                || !self.permits_child(row)
-                || row["Name"].as_str().is_some_and(explicit)
-            {
+            if !seen.insert(parent) || !self.not_denied(parent) || !self.eligible_in(row, true) {
                 return None;
             }
             if row["Type"] == "CollectionFolder" {
