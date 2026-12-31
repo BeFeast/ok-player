@@ -3,6 +3,7 @@
 use super::private::{act, begins, ends, switches, waits};
 use super::*;
 use crate::playlist::tests::LABELLED;
+use crate::session::relaunch::Read;
 
 /// The last launch stopped in "Film", which is hidden now. Its queue is on the disk, and not to be seen.
 fn hidden(player: &Player) -> (Session, Arc<FakeState>) {
@@ -148,4 +149,80 @@ fn a_film_without_its_account_follows_nothing_in_a_private_session() {
     quits(session);
     let (session, _) = player.starts(true);
     assert!(wait_for(|| titles(&session) == ["Film"]));
+}
+
+/// The queue that waits for Play is still being read, from a slow disk, when a film is added. It is not
+/// shown over that film, and it is not lost either, whether the read has answered or not.
+#[test]
+fn a_film_that_is_added_during_the_read_leaves_the_queue_that_waits() {
+    use okp_core::queue_resume::{Slot, waiting};
+    for answered in [false, true] {
+        for end in ["quit", "taken out", "played", "opened"] {
+            let said = format!("answered: {answered}, {end}");
+            let player = Player::new();
+            let (session, _) = player.starts(true);
+            player.adds(&session, FILM);
+            quits(session);
+            let root = player.root.path();
+            assert!(video_document(root).exists(), "{said}");
+
+            let (session, engine) = player.starts_without_a_queue(true);
+            let read = lock(&session.shared.state).relaunch.start_reading_page();
+            let stored = waiting(root, Slot::YouTube).unwrap().unwrap();
+            let queue = stored.read().unwrap().unwrap();
+            player.adds(&session, SECOND);
+            if answered {
+                assert!(read.send(Read::Queue(queue.clone())).is_ok());
+                session.shared.signal.notify();
+                assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+            }
+            assert_eq!(titles(&session), ["Second"], "{said}");
+            assert!(waits(&session) && !opened(&engine), "{said}");
+            if end == "played" || end == "opened" {
+                // That is a new queue, and what waits after it is kept as ever.
+                if end == "opened" {
+                    player.opens_a_file(&session, &engine);
+                } else {
+                    session.dispatch(&Command::TogglePause {});
+                    report_loaded(&session, &engine);
+                }
+                assert!(wait_for(|| !video_document(root).exists()), "{said}");
+                if end == "opened" {
+                    let file = playlist(&session).items[0].source.clone();
+                    trash(&session, file);
+                } else {
+                    session.dispatch(&Command::Close {});
+                }
+                let left = if end == "opened" {
+                    "Second"
+                } else {
+                    "Labelled"
+                };
+                if end == "played" {
+                    player.adds(&session, LABELLED);
+                }
+                assert_eq!(titles(&session), [left], "{said}");
+                quits(session);
+                let (session, _) = player.starts(true);
+                assert!(wait_for(|| titles(&session) == [left]), "{said}");
+                continue;
+            }
+            if end == "taken out" {
+                act(&session, PlaylistAction::Remove { index: 0 });
+                assert_eq!(titles(&session), [] as [&str; 0], "{said}");
+                assert!(video_document(root).exists(), "{said}");
+                if !answered {
+                    // Nothing is in its way any more.
+                    assert!(read.send(Read::Queue(queue)).is_ok());
+                    session.shared.signal.notify();
+                    assert!(wait_for(|| playlist(&session).items.len() == 1), "{said}");
+                    assert!(waits(&session), "{said}");
+                }
+            }
+            quits(session);
+            let (session, engine) = player.starts(true);
+            assert!(wait_for(|| titles(&session) == ["Film"]), "{said}");
+            assert!(waits(&session) && !opened(&engine), "{said}");
+        }
+    }
 }
