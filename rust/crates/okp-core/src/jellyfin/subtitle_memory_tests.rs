@@ -628,6 +628,37 @@ fn the_next_episode_takes_over_the_language_or_off_and_never_the_delay() {
 }
 
 #[test]
+fn an_event_driven_queue_carries_a_choice_but_not_its_delay() {
+    for selected in [Some(1), None] {
+        let mut player = Player::new("rus");
+        player.open(&[]);
+        player.memory.enters_run(1, &player.now);
+        player.arrive(HEBREW);
+        player.choose(selected);
+        player.now.asked_delay = -2.0;
+        player.now.delay = -2.0;
+        player.memory.asked(Request::Delay, &player.now);
+        player.memory.settle(Some(&player.now));
+
+        player.film("next");
+        player.now.location = "okpjellyfin://next/movie.mkv".to_owned();
+        player.now.opening += 1;
+        player.now.tracks.clear();
+        player.now.served.clear();
+        player.now.selected = None;
+        player.now.delay = 0.0;
+        player.now.asked_delay = 0.0;
+        player.memory.enters_run(1, &player.now);
+        player.look();
+        player.arrive(RUSSIAN);
+        player.arrive(HEBREW);
+        assert_eq!(player.now.selected, selected.map(|_| 2));
+        assert_eq!(player.now.delay, 0.0);
+        assert_eq!(player.kept_delay("film"), Some(-2.0));
+    }
+}
+
+#[test]
 fn an_episode_without_the_language_goes_back_to_settings_and_another_film_takes_nothing() {
     let mut player = Player::new("ru,rus");
     player.server = vec![listed(RUSSIAN, 0)];

@@ -195,6 +195,42 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(memory.choice(for: "fixture")?.delay, -1.5)
     }
 
+    func testAStepAlongTheQueueTakesOverTheLanguageOrOffAndNeverTheDelay() {
+        let listing = JellyfinSubtitleReply(tracks: [
+            .init(index: hebrew.index, language: hebrew.language),
+            .init(index: russian.index, language: russian.language),
+        ])
+        let tracks: [JellyfinSubtitlePlayback.OpenTrack] = [
+            .init(id: 1, language: "eng", rank: 0, file: nil),
+            .init(id: 2, language: "rus", rank: 0, file: russian.url.path),
+            .init(id: 3, language: "heb", rank: 0, file: hebrew.url.path),
+        ]
+        func playing(_ opening: UInt64, selected: Int64?, delay: Double) -> JellyfinSubtitleMemory.Playing {
+            let playback = JellyfinSubtitlePlayback(
+                location: "okpjellyfin://\(opening)/film.mkv", opening: opening, again: false,
+                active: true, run: 7, privateSession: false, tracks: tracks, selected: selected,
+                other: nil, carried: false, carriedSecond: false, carriedSecondId: nil,
+                delay: delay, askedDelay: delay
+            )
+            return .init(playback: playback, sidecars: [russian, hebrew], listing: listing,
+                         loads: "yes", failed: [], film: .film("film-\(opening)"), preferred: "ru,rus")
+        }
+        let choices: [Int64?] = [3, nil]
+        for choice in choices {
+            let memory = JellyfinSubtitleMemory()
+            let before = playing(1, selected: choice, delay: -2)
+            var commands: [Command] = []
+            memory.observe(before, after: .track(choice)) { commands.append($0); return true }
+            memory.observe(before, after: .delay) { commands.append($0); return true }
+            memory.settle { before }
+            XCTAssertEqual(memory.choice(for: "film-1")?.delay, -2)
+            XCTAssertTrue(commands.isEmpty)
+            memory.observe(playing(2, selected: 1, delay: 0)) { commands.append($0); return true }
+            XCTAssertEqual(commands, [.subtitles(action: .restore(id: choice, remembered: choice == nil))])
+            XCTAssertNil(memory.choice(for: "film-2"))
+        }
+    }
+
     func testLeavingAsksTheEngineOnlyToSettleAnOutstandingPick() {
         let memory = JellyfinSubtitleMemory()
         func playing(_ selected: Int64?) -> JellyfinSubtitleMemory.Playing {

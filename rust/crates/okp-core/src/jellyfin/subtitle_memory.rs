@@ -570,13 +570,25 @@ impl SubtitleMemory {
     /// On event-driven shells, carry choices along the same queue or to an explicitly
     /// requested next episode. Other new queues start with a clean slate.
     pub fn enters_run(&mut self, run: u64, now: &Playing) {
-        let changed = self.run.replace(run).is_some_and(|before| before != run);
+        let previous = self.run.replace(run);
         let follows = self
             .first
             .following
             .as_ref()
             .is_some_and(|(next, _)| next == &now.location);
-        if changed && !now.again && !follows {
+        if follows || now.again {
+            return;
+        }
+        if previous == Some(run) {
+            if self
+                .first
+                .playback
+                .as_ref()
+                .is_some_and(|before| !before.is_of(now))
+            {
+                self.follow(&now.location);
+            }
+        } else if previous.is_some() {
             self.breaks_off();
         }
     }

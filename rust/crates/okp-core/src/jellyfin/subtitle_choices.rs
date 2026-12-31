@@ -346,7 +346,10 @@ fn read_store(file: &Path, legacy: Option<&Path>) -> std::io::Result<Map<String,
         && !file.try_exists()?
         && cleared(file).is_none()
     {
-        return read(legacy);
+        return match read(legacy) {
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(Map::new()),
+            result => result,
+        };
     }
     read(file)
 }
@@ -526,15 +529,23 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_legacy_store_remains_intact() {
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("jellyfin-subtitles.json");
-        std::fs::write(&legacy, "{broken").unwrap();
-        let mut choices = SubtitleChoices::isolated_from_legacy(legacy.clone());
-        choices.keep_pick(Place::First, "a", Pick::Off, 0);
-        assert!(choices.has_unsaved());
-        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "{broken");
-        assert!(!root.path().join("jellyfin-subtitles-v2.json").exists());
+    fn an_unusable_legacy_store_does_not_prevent_saving_new_choices() {
+        let bad_files = [
+            b"{broken".to_vec(),
+            vec![b' '; LARGEST_FILE as usize + 1],
+            br#"{"a":{"used":1}}"#.to_vec(),
+        ];
+        for original in bad_files {
+            let root = tempfile::tempdir().unwrap();
+            let legacy = root.path().join("jellyfin-subtitles.json");
+            std::fs::write(&legacy, &original).unwrap();
+            let mut choices = SubtitleChoices::isolated_from_legacy(legacy.clone());
+            choices.keep_pick(Place::First, "a", Pick::Off, 0);
+            assert!(!choices.has_unsaved());
+            assert_eq!(std::fs::read(&legacy).unwrap(), original);
+            let restarted = SubtitleChoices::isolated_from_legacy(legacy);
+            assert_eq!(restarted.choice("a").unwrap().pick, Some(Pick::Off));
+        }
     }
 
     #[test]

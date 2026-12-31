@@ -413,6 +413,118 @@ mod tests {
     }
 
     #[test]
+    fn a_step_along_the_queue_takes_over_the_language_or_off_and_never_the_delay() {
+        for first in [Some(4), None] {
+            let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
+            let mut wire = observe();
+            wire["now"]["listing"]["tracks"] = json!([
+                {"index":4,"language":"heb"}, {"index":7,"language":"rus"}
+            ]);
+            wire["now"]["served"] = json!([[4, "/first.heb.srt"]]);
+            wire["now"]["playback"]["tracks"] = json!([
+                {"id":4,"language":"heb","rank":0,"file":"/first.heb.srt"}
+            ]);
+            wire["now"]["playback"]["selected"] = json!(first);
+            wire["request"] = json!({"track":first});
+            memory.ask(&wire);
+            wire["now"]["playback"]["delay"] = json!(-2.0);
+            wire["now"]["playback"]["asked_delay"] = json!(-2.0);
+            wire["request"] = json!("delay");
+            memory.ask(&wire);
+            memory.ask(&json!({"operation":"settle","now":wire["now"]}));
+
+            wire.as_object_mut().unwrap().remove("request");
+            wire["now"]["film"] = json!({"known":"next"});
+            wire["now"]["playback"]["opening"] = json!(2);
+            wire["now"]["playback"]["location"] = json!("okpjellyfin://next/movie.mkv");
+            wire["now"]["playback"]["delay"] = json!(0.0);
+            wire["now"]["playback"]["asked_delay"] = json!(0.0);
+            wire["now"]["playback"]["selected"] = json!(1);
+            wire["now"]["served"] = json!([[7, "/next.rus.srt"]]);
+            wire["now"]["playback"]["tracks"] = json!([
+                {"id":1,"language":"eng","rank":0},
+                {"id":7,"language":"rus","rank":0,"file":"/next.rus.srt"}
+            ]);
+            let before = memory.ask(&wire);
+            if first.is_none() {
+                assert_eq!(before["actions"], json!([{"kind":"restore","id":null}]));
+                wire["now"]["playback"]["selected"] = Value::Null;
+            } else {
+                assert_eq!(before["actions"], json!([]), "wait for Hebrew");
+            }
+            wire["now"]["served"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([4, "/next.heb.srt"]));
+            wire["now"]["playback"]["tracks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":9,"language":"heb","rank":0,"file":"/next.heb.srt"}));
+            let actions = memory.ask(&wire);
+            assert_eq!(
+                actions["actions"],
+                if first.is_some() {
+                    json!([{"kind":"select","id":9}])
+                } else {
+                    json!([])
+                }
+            );
+            assert!(
+                memory
+                    .ask(&json!({"operation":"choice","key":"next"}))
+                    .is_null()
+            );
+
+            if first.is_some() {
+                wire["now"]["film"] = json!({"known":"film"});
+                wire["now"]["playback"]["opening"] = json!(3);
+                wire["now"]["playback"]["location"] = json!("okpjellyfin://return/movie.mkv");
+                wire["now"]["playback"]["carried"] = json!(true);
+                wire["now"]["playback"]["selected"] = Value::Null;
+                assert_eq!(
+                    memory.ask(&wire)["actions"],
+                    json!([
+                        {"kind":"delay","seconds":-2.0}, {"kind":"select","id":9}
+                    ]),
+                    "the film's own remembered subtitle takes precedence over carried Off"
+                );
+            }
+
+            // A newly opened queue uses the language of Settings again.
+            wire["now"]["film"] = json!({"known":"fresh"});
+            wire["now"]["playback"]["opening"] = json!(4);
+            wire["now"]["playback"]["run"] = json!(2);
+            wire["now"]["playback"]["carried"] = json!(false);
+            wire["now"]["playback"]["selected"] = json!(1);
+            assert_eq!(
+                memory.ask(&wire)["actions"],
+                json!([{"kind":"select","id":7}])
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_file_added_from_get_subtitles_is_kept_after_the_engine_selects_it() {
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
+        let mut wire = observe();
+        let choice = json!({"operation":"choice","key":"film"});
+        wire["now"]["served"] = json!([[7, "/chosen.rus.srt"]]);
+        wire["request"] = json!({"file":"/chosen.rus.srt"});
+        memory.ask(&wire);
+        assert!(memory.ask(&choice).is_null());
+        wire.as_object_mut().unwrap().remove("request");
+        wire["now"]["playback"]["tracks"] = json!([
+            {"id":14,"language":"rus","rank":0,"file":"/chosen.rus.srt"}
+        ]);
+        wire["now"]["playback"]["selected"] = json!(14);
+        memory.ask(&wire);
+        assert_eq!(
+            memory.ask(&choice)["pick"],
+            json!({"sidecar":{"index":7,"language":"rus"}})
+        );
+    }
+
+    #[test]
     fn an_ended_film_can_keep_a_manual_second_choice_without_an_engine_reply() {
         let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(ptr::null(), false) });
         let mut wire = observe();
