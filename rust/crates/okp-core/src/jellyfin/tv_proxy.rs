@@ -583,10 +583,11 @@ impl Asking {
         (part..=part + NEAR).contains(&self.last)
     }
 
-    /// Whether to ask for `part` again when its copy was ended. The player may have asked for it just
+    /// Whether to ask for `part` again when it failed or its copy was ended. It can be the first one
+    /// of a row that the player asked for at once. Or the player may have asked for it just
     /// before the one that it plays first, and it is near that one.
     fn wants_again(&self, part: usize) -> bool {
-        self.wants(part) || (self.last..=self.last + NEAR).contains(&part)
+        (part..part + ROW).contains(&self.last) || (self.last..=self.last + NEAR).contains(&part)
     }
 
     /// How long to wait for `part`. None if the copy that runs is about to get there.
@@ -2769,19 +2770,34 @@ mod tests {
     /// Each part takes longer than the timer of a jump, and the player asks for three at once.
     #[test]
     fn a_slow_server_that_keeps_up_is_left_alone() {
-        for order in [vec!["1", "2", "3", "4"], vec!["1", "3", "2"]] {
+        let orders: [(&[usize], bool, &[&str]); 3] = [
+            (&[1, 2, 3, 4], false, &["1", "2", "3", "4"]),
+            (&[1, 3, 2], false, &["1", "3", "2"]),
+            // The first one fails once, and the player hears nothing of it.
+            (&[1, 2, 3, 4], true, &["1", "1", "2", "3", "4"]),
+        ];
+        for (order, fails, asked) in orders {
             let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
             assert!(film.plays(0));
             film.asked();
-            film.odd.lock().unwrap().slow = Some((1, JUMP_WAITS + Duration::from_millis(500)));
+            *film.odd.lock().unwrap() = Odd {
+                slow: Some((1, JUMP_WAITS + Duration::from_millis(500))),
+                fails: fails.then_some(1),
+            };
             thread::scope(|scope| {
-                for part in &order {
-                    let (film, part) = (&film, part.parse::<usize>().unwrap());
-                    scope.spawn(move || assert!(film.plays(part)));
-                    thread::sleep(Duration::from_millis(20));
+                for part in order {
+                    let film = &film;
+                    scope.spawn(move || assert!(film.plays(*part)));
+                    // The next one only when this one is in line.
+                    let since = Instant::now();
+                    let asking = &film._proxy.session.asking;
+                    while !asking.lock().unwrap().open.contains(part) {
+                        assert!(since.elapsed() < Duration::from_secs(1), "{part}");
+                        thread::sleep(Duration::from_millis(2));
+                    }
                 }
             });
-            assert_eq!(film.asked(), order);
+            assert_eq!(film.asked(), asked);
         }
     }
 
@@ -2930,7 +2946,8 @@ mod tests {
         asking.ask(19, 19, 24);
         assert!(asking.wants_again(19) && asking.wants_again(20) && asking.wants_again(18));
         assert!(!asking.wants(20), "but it begins no copy of its own");
-        assert!(asking.wants_again(21) && !asking.wants_again(22) && !asking.wants_again(5));
+        assert!(asking.wants_again(21) && !asking.wants_again(22));
+        assert!(asking.wants_again(16) && !asking.wants_again(15));
     }
 
     /// No copy runs yet that the first part would have to wait for.
