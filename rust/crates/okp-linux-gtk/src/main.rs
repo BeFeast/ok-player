@@ -1235,6 +1235,8 @@ struct PlayerWindowChrome {
     scribe_button: gtk::Button,
     /// Opens the Feedback dialog during playback.
     feedback_button: gtk::Button,
+    /// There while a new build waits for the player to close.
+    update_button: gtk::Button,
     title_box: gtk::Box,
     title_label: gtk::Label,
     detail_label: gtk::Label,
@@ -2834,6 +2836,12 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::from(
             u8::try_from(appimage_install::install_from_command_line()).unwrap_or(1),
         );
+    }
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--self-check")])
+    {
+        return signed_appimage::self_check();
     }
     await_replaced_instance_shutdown(APP_APPLICATION_ID);
     configure_linux_renderer_environment();

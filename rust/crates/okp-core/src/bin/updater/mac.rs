@@ -620,6 +620,11 @@ fn test_value<T: std::str::FromStr>(name: &str, fixture: bool) -> Option<T> {
     env::var(name).ok().filter(|_| fixture)?.parse().ok()
 }
 
+/// The Mac keeps a download in the updater that waits for the quit, and not on the disk.
+pub fn kept(_: &Path, _: &Release, _: &Path) -> Result<Option<PathBuf>> {
+    Ok(None)
+}
+
 /// How long the updater may live after the word `quit`.
 pub fn quit_limit(fixture: bool) -> Duration {
     test_value("OKP_TEST_QUIT_LIMIT_MS", fixture)

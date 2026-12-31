@@ -337,6 +337,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     );
     let control_bar = controls_bar(&controls);
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
+    let update_button = window_chrome.update_button.clone();
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
     {
@@ -1197,7 +1198,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         auto_check_updates && state.borrow().signed_appimage.is_none(),
     );
     if let Some(updates) = state.borrow().signed_appimage.as_ref() {
-        updates.attach(&window, &state, &status_toast);
+        updates.attach(&window, &state, &status_toast, &update_button);
         updates.confirm_startup();
     }
     AppRuntime {
@@ -2350,6 +2351,15 @@ pub(crate) fn build_player_window_chrome(
     feedback_button.set_tooltip_text(Some("Send Feedback (Ctrl+Shift+B)"));
     bar.append(&feedback_button);
 
+    let update_button = gtk::Button::with_label("Close to update");
+    update_button.add_css_class("okp-player-feedback-button");
+    update_button.add_css_class("okp-top-chrome-motion");
+    update_button.set_has_frame(false);
+    update_button.set_valign(gtk::Align::Center);
+    update_button.set_margin_end(6);
+    update_button.set_visible(false);
+    bar.append(&update_button);
+
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls.add_css_class("okp-player-window-controls");
     controls.set_halign(gtk::Align::End);
@@ -2417,6 +2427,7 @@ pub(crate) fn build_player_window_chrome(
             xray_button.clone().upcast(),
             scribe_button.clone().upcast(),
             feedback_button.clone().upcast(),
+            update_button.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
         bar,
@@ -2426,6 +2437,7 @@ pub(crate) fn build_player_window_chrome(
         xray_button,
         scribe_button,
         feedback_button,
+        update_button,
         title_box,
         title_label,
         detail_label,

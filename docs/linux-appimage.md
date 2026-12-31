@@ -14,7 +14,27 @@ registers the application and `ok-player://` desktop handler for the user.
 
 **Settings → Updates** shows the selected channel, running build, last check, and
 available build. Automatic checks run at launch, every 28 minutes, and on activation
-with a five-minute throttle. **Install & Relaunch** verifies and stages the package
+with a five-minute throttle. **New builds** says what follows:
+
+- **In the background** (the default) downloads and verifies the build and starts it once with
+  `--self-check`: no window, an empty profile, at most a minute. Its libraries have to load, libmpv has
+  to open, and it has to name its build and source. One that falls or names another build is not
+  installed, **Settings → Updates** says so, and it is not downloaded again. One that does not answer
+  in time, is ended by somebody or finds the disk full is tried again after the next start of the
+  player, without a download, and is refused after the third time. `update-check` has the digest and
+  the result. Closing the player ends the check, and that does not count.
+  One that passes waits in `waiting/<number>/` beside the installed ones, and the title bar says
+  **Close to update**. When the last open player closes, a helper asks the signed channel once more,
+  moves the build to `builds/<number>/` and advances the current link. The next start is the new
+  build, and the one before stays in `builds/`. Nothing is installed while another player is open,
+  when the channel cannot be reached or no longer names this build, or when the player ends by a
+  signal.
+- **Ask first** only says that there is a build.
+- **Off** makes no automatic checks.
+
+The choice is in `update-mode`. A profile that had automatic checks switched off begins with **Off**.
+
+**Install & Relaunch** verifies and stages the package
 beside the managed AppImage. It waits for the player to exit, advances the current
 link, then checks that the expected build reports startup. An unconfirmed startup
 restores and reopens the previous build.

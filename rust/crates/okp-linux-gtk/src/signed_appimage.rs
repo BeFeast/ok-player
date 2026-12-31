@@ -1,12 +1,30 @@
 use super::*;
-use okp_core::signed_update_state::AppImageUpdateLifecycle;
+use okp_core::signed_update_state::{AppImageUpdateLifecycle, Mode};
 use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 const UPDATE_SOURCE: &str = env!("OKP_UPDATE_SOURCE_SHA");
+
+/// `--self-check`: the updater starts a downloaded build with this once, before it may take the
+/// place of the installed one. Whoever gets here has all the libraries of the player.
+pub(crate) fn self_check() -> glib::ExitCode {
+    match Mpv::new_headless_with_options(&[]) {
+        Ok(_) => {
+            let build = APP_BUILD_VERSION;
+            let build = build.strip_prefix("0.11.0-beta.0.").unwrap_or(build);
+            println!("{build}\n{UPDATE_SOURCE}");
+            glib::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("libmpv does not open: {error}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
 
 pub(crate) struct AppImageUpdates {
     root: PathBuf,
@@ -15,6 +33,8 @@ pub(crate) struct AppImageUpdates {
     lifecycle: RefCell<AppImageUpdateLifecycle>,
     rows: RefCell<Vec<Rows>>,
     about: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
+    /// In the title bar, while a build waits for the player to close.
+    close_hint: RefCell<glib::WeakRef<gtk::Button>>,
     player: RefCell<std::rc::Weak<RefCell<PlayerState>>>,
 }
 
@@ -58,15 +78,33 @@ impl AppImageUpdates {
                     .then_some(installed.channel)
             })
             .unwrap_or(Channel::Beta);
-        Some(Rc::new(Self {
+        Some(Rc::new(Self::new(root, helper, build, channel)))
+    }
+
+    fn new(root: PathBuf, helper: PathBuf, build: &str, channel: Channel) -> Self {
+        let mode = std::fs::read_to_string(root.join("update-mode"))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or_default();
+        Self {
             root,
             helper,
             build: build.to_owned(),
-            lifecycle: RefCell::new(AppImageUpdateLifecycle::new(channel)),
+            lifecycle: RefCell::new(AppImageUpdateLifecycle::new(channel, mode)),
             rows: RefCell::new(Vec::new()),
             about: RefCell::new(Vec::new()),
+            close_hint: RefCell::new(glib::WeakRef::new()),
             player: RefCell::new(std::rc::Weak::new()),
-        }))
+        }
+    }
+
+    /// Before there was a mode, there was a switch for the automatic checks.
+    fn follow_earlier_switch(&self, checks: bool) {
+        if !checks && !self.root.join("update-mode").exists() {
+            self.lifecycle
+                .borrow_mut()
+                .choose_mode(Mode::Off, |_| Ok(()));
+        }
     }
 
     pub(crate) fn attach(
@@ -74,37 +112,40 @@ impl AppImageUpdates {
         window: &gtk::ApplicationWindow,
         state: &Rc<RefCell<PlayerState>>,
         toast: &Rc<StatusToast>,
+        close_hint: &gtk::Button,
     ) {
         *self.player.borrow_mut() = Rc::downgrade(state);
+        *self.close_hint.borrow_mut() = close_hint.downgrade();
+        let hinted = Rc::downgrade(self);
+        let hints = Rc::clone(toast);
+        close_hint.connect_clicked(move |_| {
+            if let Some(updates) = hinted.upgrade() {
+                hints.show(&updates.status());
+            }
+        });
+        self.follow_earlier_switch(state.borrow().settings.auto_check_updates());
         let weak = Rc::downgrade(self);
-        let settings = Rc::downgrade(state);
-        let focus_settings = settings.clone();
         let notices = Rc::clone(toast);
         let focus_notices = Rc::clone(toast);
         let focus = weak.clone();
         window.connect_is_active_notify(move |window| {
             if window.is_active()
-                && let (Some(updates), Some(state)) = (focus.upgrade(), focus_settings.upgrade())
-                && state.borrow().settings.auto_check_updates()
+                && let Some(updates) = focus.upgrade()
             {
                 updates.check(true, Some(Rc::clone(&focus_notices)));
             }
         });
         glib::timeout_add_local(CHECK_INTERVAL, move || {
-            let (Some(updates), Some(state)) = (weak.upgrade(), settings.upgrade()) else {
+            let Some(updates) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if state.borrow().settings.auto_check_updates() {
-                updates.check(true, Some(Rc::clone(&notices)));
-            }
+            updates.check(true, Some(Rc::clone(&notices)));
             glib::ControlFlow::Continue
         });
         if let Ok(message) = env::var("OKP_UPDATE_RESTART_ERROR") {
             toast.show(&message);
         }
-        if state.borrow().settings.auto_check_updates() {
-            self.check(true, Some(Rc::clone(toast)));
-        }
+        self.check(true, Some(Rc::clone(toast)));
     }
 
     pub(crate) fn section(self: &Rc<Self>, state: &Rc<RefCell<PlayerState>>) -> gtk::Box {
@@ -134,31 +175,43 @@ impl AppImageUpdates {
         channel_row.append(&channel);
         section.append(&channel_row);
 
-        let automatic_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        automatic_row.add_css_class("okp-settings-switch-row");
-        let automatic_label = gtk::Label::new(Some("Automatic checks"));
-        automatic_label.add_css_class("okp-settings-row-title");
-        automatic_label.set_hexpand(true);
-        automatic_label.set_xalign(0.0);
-        automatic_row.append(&automatic_label);
-        let automatic = settings_switch_button(
-            state.borrow().settings.auto_check_updates(),
-            "Automatic checks",
-        );
-        let settings = Rc::downgrade(state);
-        automatic.connect_clicked(move |button| {
-            let enabled = !button.has_css_class("is-active");
-            set_settings_switch_active(button, enabled);
-            if let Some(state) = settings.upgrade() {
-                let mut state = state.borrow_mut();
-                state.settings.set_auto_check_updates(enabled);
-                if let Err(error) = state.settings.save() {
-                    eprintln!("Could not save automatic update checks: {error}");
-                }
-            }
+        self.follow_earlier_switch(state.borrow().settings.auto_check_updates());
+        let mode = gtk::DropDown::from_strings(&["In the background", "Ask first", "Off"]);
+        mode.add_css_class("okp-settings-dropdown");
+        mode.update_property(&[gtk::accessible::Property::Label("New builds")]);
+        let chosen = self.lifecycle.borrow().mode();
+        let place = MODES.iter().position(|mode| *mode == chosen);
+        mode.set_selected(place.unwrap_or_default() as u32);
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        mode_row.add_css_class("okp-settings-row");
+        let mode_label = gtk::Label::new(Some("New builds"));
+        mode_label.add_css_class("okp-info-label");
+        mode_label.set_hexpand(true);
+        mode_label.set_xalign(0.0);
+        mode_row.append(&mode_label);
+        mode_row.append(&mode);
+        section.append(&mode_row);
+        let explained = gtk::Label::new(Some(chosen.description(true)));
+        explained.set_xalign(0.0);
+        explained.set_wrap(true);
+        explained.set_width_chars(1);
+        explained.add_css_class("okp-update-status");
+        section.append(&explained);
+        let updates = Rc::clone(self);
+        mode.connect_selected_notify(move |choice| {
+            let Some(mode) = MODES.get(choice.selected() as usize).copied() else {
+                return;
+            };
+            updates.lifecycle.borrow_mut().choose_mode(mode, |mode| {
+                updates
+                    .save_preference("update-mode", mode.name())
+                    .map_err(|error| error.to_string())
+            });
+            let mode = updates.lifecycle.borrow().mode();
+            explained.set_text(mode.description(true));
+            updates.refresh();
+            updates.download();
         });
-        automatic_row.append(&automatic);
-        section.append(&automatic_row);
         section.append(&result);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -264,8 +317,68 @@ impl AppImageUpdates {
                         "OK Player build {build} is available in Settings → Updates."
                     ));
                 }
+                updates.download();
             },
         );
+    }
+
+    /// Get the build that was found, when nobody has to be asked.
+    fn download(self: &Rc<Self>) {
+        let Some((channel, sha256)) = self.lifecycle.borrow_mut().start_download() else {
+            return;
+        };
+        let mut command = self.command("keep", channel);
+        command
+            .arg(sha256)
+            .arg(std::process::id().to_string())
+            // It ends when this closes, which it does with the player at the latest.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.work(
+            move || {
+                let mut child = okp_core::process_spawn::spawn(&mut command)
+                    .map_err(|error| error.to_string())?;
+                // `wait_with_output` would close it at once.
+                let input = child.stdin.take();
+                let output = child
+                    .wait_with_output()
+                    .map_err(|error| error.to_string())?;
+                drop(input);
+                let problem = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                match output.stdout.as_slice() {
+                    b"ready\n" if output.status.success() => Ok(None),
+                    b"later\n" => Ok(Some(problem)),
+                    _ => Err(problem),
+                }
+            },
+            |updates, result| {
+                let mut lifecycle = updates.lifecycle.borrow_mut();
+                match result {
+                    Ok(Some(problem)) => lifecycle.finish_start(problem),
+                    Ok(None) => lifecycle.finish_download(Ok(())),
+                    Err(problem) => lifecycle.finish_download(Err(problem)),
+                }
+            },
+        );
+    }
+
+    /// Leave a helper behind that puts the waiting build in place when this player has ended and
+    /// no other one is open. The thread ends as soon as the helper watches this process.
+    pub(crate) fn install_after_close(&self) -> Option<std::thread::JoinHandle<()>> {
+        let (channel, sha256) = self.lifecycle.borrow().at_close()?;
+        let mut command = self.command("switch", channel);
+        command.arg(sha256).arg(std::process::id().to_string());
+        let root = self.root.clone();
+        Some(std::thread::spawn(move || {
+            let started = spawn_detached(&command, &root).and_then(|mut child| {
+                let mut line = String::new();
+                BufReader::new(child.stdout.take().expect("piped stdout")).read_line(&mut line)
+            });
+            if let Err(error) = started {
+                eprintln!("Could not install the update at the close: {error}");
+            }
+        }))
     }
 
     fn install(self: &Rc<Self>) {
@@ -311,7 +424,7 @@ impl AppImageUpdates {
     fn work<T: Send + 'static>(
         self: &Rc<Self>,
         run: impl FnOnce() -> Result<T, String> + Send + 'static,
-        finish: impl FnOnce(&Self, Result<T, String>) + 'static,
+        finish: impl FnOnce(&Rc<Self>, Result<T, String>) + 'static,
     ) {
         self.refresh();
         let updates = Rc::downgrade(self);
@@ -348,6 +461,10 @@ impl AppImageUpdates {
     fn refresh(&self) {
         let view = self.lifecycle.borrow().view();
         let status = &view.status;
+        if let Some(hint) = self.close_hint.borrow().upgrade() {
+            hint.set_visible(view.at_close.is_some());
+            hint.set_tooltip_text(Some(status));
+        }
         self.about.borrow_mut().retain(|label| {
             let Some(label) = label.upgrade() else {
                 return false;
@@ -392,6 +509,9 @@ impl AppImageUpdates {
         }
     }
 }
+
+/// In the order of the menu.
+const MODES: [Mode; 3] = [Mode::Background, Mode::Ask, Mode::Off];
 
 /// Wait for the updater to stage the verified download, then ask it to check
 /// the signed channel again. Only `confirmed` lets the caller go on to `commit`
@@ -453,6 +573,8 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
     let mut child_command = Command::new(executable);
     child_command
         .args(command.get_args())
+        // A Ctrl+C in the terminal of the player is not for the helper that outlives it.
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -528,15 +650,13 @@ mod tests {
 printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","filename":"fixture","sha256":"expected-digest","size":1,"schema":1,"channel":"beta","platform":"linux-appimage","fingerprint":"fixture","key":"fixture","provenance_sha256":"fixture"}'
 "#,
             );
-            let updates = Rc::new(AppImageUpdates {
-                root: root.path().to_owned(),
+            std::fs::write(root.path().join("update-mode"), "ask\n").unwrap();
+            let updates = Rc::new(AppImageUpdates::new(
+                root.path().to_owned(),
                 helper,
-                build: "184".to_owned(),
-                lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
-                rows: RefCell::new(Vec::new()),
-                about: RefCell::new(Vec::new()),
-                player: RefCell::new(std::rc::Weak::new()),
-            });
+                "184",
+                Channel::Beta,
+            ));
             let player = Rc::new(RefCell::new(PlayerState::default()));
             let _section = updates.section(&player);
             let (result, check, install, skip) = {
@@ -584,6 +704,145 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         });
     }
 
+    /// The updater of the test writes down what it is asked for. It is a program like the real one: the
+    /// copy that outlives the player is deleted as soon as it runs, and a script would not be read by then.
+    fn recording_updater(root: &Path) -> Rc<AppImageUpdates> {
+        const UPDATER: &str = r##"
+#include <stdio.h>
+#include <string.h>
+static void note(const char *what) {
+    FILE *asked = fopen(ASKED, "a");
+    fprintf(asked, "%s\n", what);
+    fclose(asked);
+}
+int main(int count, char **arguments) {
+    const char *what = count > 1 ? arguments[1] : "";
+    note(what);
+    if (!strcmp(what, "check")) puts(RELEASE);
+    if (!strcmp(what, "keep")) puts("ready");
+    if (!strcmp(what, "switch")) {
+        puts("watching");
+        fflush(stdout);
+        note("done");
+    }
+    return 0;
+}
+"##;
+        const RELEASE: &str = r#"{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","filename":"fixture","sha256":"expected-digest","size":1,"schema":1,"channel":"beta","platform":"linux-appimage","fingerprint":"fixture","key":"fixture","provenance_sha256":"fixture"}"#;
+        let (source, helper) = (root.join("updater.c"), root.join("okp-updater"));
+        std::fs::write(&source, UPDATER).unwrap();
+        let asked = root.join("asked");
+        let built = Command::new("cc")
+            .arg(format!("-DASKED={:?}", asked.to_str().unwrap()))
+            .arg(format!("-DRELEASE={RELEASE:?}"))
+            .arg(&source)
+            .arg("-o")
+            .arg(&helper)
+            .status();
+        assert!(built.unwrap().success());
+        Rc::new(AppImageUpdates::new(
+            root.to_owned(),
+            helper,
+            "184",
+            Channel::Beta,
+        ))
+    }
+
+    fn asked(root: &Path) -> Vec<String> {
+        let all = std::fs::read_to_string(root.join("asked")).unwrap_or_default();
+        all.lines()
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn a_found_build_is_downloaded_and_goes_in_when_the_player_closes() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let updates = recording_updater(root.path());
+            let hint = gtk::Button::new();
+            hint.set_visible(false);
+            *updates.close_hint.borrow_mut() = hint.downgrade();
+            assert!(updates.install_after_close().is_none());
+
+            updates.check(true, None);
+            settle(|| updates.lifecycle.borrow().at_close().is_some());
+            assert!(hint.is_visible());
+            assert_eq!(
+                hint.tooltip_text().as_deref(),
+                Some("Build 185 is ready. It is installed when you close OK Player.")
+            );
+            assert_eq!(asked(root.path()), ["check", "keep"]);
+
+            updates.install_after_close().unwrap().join().unwrap();
+            settle(|| asked(root.path()).len() == 4);
+            assert_eq!(asked(root.path()), ["check", "keep", "switch", "done"]);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn the_mode_in_settings_is_what_happens_and_the_earlier_switch_counts() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let updates = recording_updater(root.path());
+            let player = Rc::new(RefCell::new(PlayerState::default()));
+            player.borrow_mut().settings.set_auto_check_updates(false);
+            let section = updates.section(&player);
+            updates.check(true, None);
+            assert!(asked(root.path()).is_empty());
+
+            let mode = mode_menu(section.upcast_ref()).unwrap();
+            assert_eq!(mode.selected(), 2);
+            mode.set_selected(1);
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("update-mode")).unwrap(),
+                "ask\n"
+            );
+            updates.check(false, None);
+            settle(|| updates.lifecycle.borrow().view().can_check);
+            assert_eq!(asked(root.path()), ["check"]);
+            assert!(updates.install_after_close().is_none());
+
+            mode.set_selected(0);
+            settle(|| updates.lifecycle.borrow().at_close().is_some());
+            assert_eq!(asked(root.path()), ["check", "keep"]);
+            // The switch from before does not count any more.
+            updates.follow_earlier_switch(false);
+            assert_eq!(updates.lifecycle.borrow().mode(), Mode::Background);
+        });
+    }
+
+    /// The second menu of the page; the first is the channel.
+    fn mode_menu(root: &gtk::Widget) -> Option<gtk::DropDown> {
+        fn all(widget: &gtk::Widget, found: &mut Vec<gtk::DropDown>) {
+            if let Some(menu) = widget.downcast_ref::<gtk::DropDown>() {
+                found.push(menu.clone());
+                return;
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                all(&widget, found);
+                child = widget.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        all(root, &mut found);
+        found.into_iter().nth(1)
+    }
+
+    #[track_caller]
+    fn settle(done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() && Instant::now() < deadline {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done(), "it did not happen");
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn an_install_that_restarts_the_player_asks_about_an_edited_mpv_conf() {
@@ -591,15 +850,13 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         crate::tests::on_gtk_thread(|| {
             let player = Player::new();
             let root = tempfile::tempdir().unwrap();
-            let updates = Rc::new(AppImageUpdates {
-                root: root.path().to_owned(),
-                helper: root.path().join("okp-updater"),
-                build: "184".to_owned(),
-                lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
-                rows: RefCell::new(Vec::new()),
-                about: RefCell::new(Vec::new()),
-                player: RefCell::new(Rc::downgrade(&player.state)),
-            });
+            let updates = Rc::new(AppImageUpdates::new(
+                root.path().to_owned(),
+                root.path().join("okp-updater"),
+                "184",
+                Channel::Beta,
+            ));
+            *updates.player.borrow_mut() = Rc::downgrade(&player.state);
             updates.install();
             assert!(open_question(QUESTION).is_some(), "no question");
             player.answer("Cancel");

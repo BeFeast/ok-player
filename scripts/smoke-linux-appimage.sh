@@ -80,6 +80,14 @@ if [[ "$quality" == hardware ]]; then
   export WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="${OKP_SMOKE_RENDER_NODE:?}"
 fi
 install -d -m700 "$XDG_RUNTIME_DIR"
+# The updater of an installed player starts a new build like this once and refuses one that fails, so
+# a build that does not pass here would reach nobody.
+if ! timeout 60 "$image" --self-check >"$evidence/self-check.txt" 2>"$evidence/self-check.err" ||
+  ! sed -n 2p "$evidence/self-check.txt" | grep -Eqx '[0-9a-f]{40}'; then
+  echo "The AppImage does not pass its own --self-check" >&2
+  cat "$evidence/self-check.txt" "$evidence/self-check.err" >&2
+  exit 1
+fi
 # The player fills the output. llvmpipe's work grows with it, and at 1280x800 it starved the sound
 # on two cores; the software quality clip gets an output of about its own size.
 output=1280x800

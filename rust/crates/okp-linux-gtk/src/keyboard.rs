@@ -623,6 +623,11 @@ pub(crate) fn connect_progress_persistence(
         // The place in a Jellyfin film is saved within the same grace period (#1584).
         let library = close_state.borrow().library.upgrade();
         let viewing_worker = library.and_then(|library| library.finish_viewing());
+        // The computer may be on its way down after a signal, so nothing is installed then.
+        let updates = close_state.borrow().signed_appimage.clone();
+        let update_worker = updates
+            .filter(|_| !terminated)
+            .and_then(|updates| updates.install_after_close());
         // All of them finish within the one grace period below.
         let workers: Vec<_> = [
             queue_worker,
@@ -632,6 +637,7 @@ pub(crate) fn connect_progress_persistence(
             trash_worker,
             default_worker,
             viewing_worker,
+            update_worker,
         ]
         .into_iter()
         .flatten()

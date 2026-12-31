@@ -58,6 +58,16 @@ pub enum Build {
     Mac(String),
 }
 
+impl Build {
+    /// The number of a Linux build.
+    pub fn number(&self) -> Option<u64> {
+        match self {
+            Self::Linux(number) => Some(*number),
+            Self::Mac(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for Build {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

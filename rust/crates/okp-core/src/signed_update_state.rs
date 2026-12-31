@@ -73,6 +73,17 @@ impl std::str::FromStr for Channel {
     }
 }
 
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [Self::Background, Self::Ask, Self::Off]
+            .into_iter()
+            .find(|mode| mode.name() == value)
+            .ok_or_else(|| "Unknown update mode.".into())
+    }
+}
+
 /// One app-wide update mode.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +99,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Ask => "ask",
+            Self::Off => "off",
+        }
+    }
+
     /// `at_quit`: whether closing the app installs what was downloaded.
     pub const fn description(self, at_quit: bool) -> &'static str {
         match self {

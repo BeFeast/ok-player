@@ -38,6 +38,14 @@ pub fn run() -> Result<()> {
         "install" => ("install", false),
         "fixture-check" => ("check", true),
         "fixture-install" => ("install", true),
+        #[cfg(target_os = "linux")]
+        "keep" => ("keep", false),
+        #[cfg(target_os = "linux")]
+        "fixture-keep" => ("keep", true),
+        #[cfg(target_os = "linux")]
+        "switch" => ("switch", false),
+        #[cfg(target_os = "linux")]
+        "fixture-switch" => ("switch", true),
         #[cfg(target_os = "macos")]
         "clean" => ("clean", false),
         #[cfg(target_os = "macos")]
@@ -95,12 +103,26 @@ pub fn run() -> Result<()> {
         return Err("Invalid restart request.".into());
     }
     let player = adapter::watch_process(parent)?;
+    #[cfg(target_os = "linux")]
+    if operation == "switch" {
+        // The player may end now: its end is seen from here.
+        say("watching");
+        let release = feed
+            .check(adapter::PLATFORM, channel, &build, &source)?
+            .filter(|release| release.sha256 == expected)
+            .ok_or("The channel changed. Nothing was installed.")?;
+        return adapter::switch(&release, &target, fixture, &player);
+    }
     let (commands, staging_guard) = watch_input(adapter::quit_limit(fixture));
     let release = feed
         .check(adapter::PLATFORM, channel, &build, &source)?
         .ok_or("This build is already current.")?;
     if release.sha256 != expected {
         return Err("The channel changed. Check for updates again.".into());
+    }
+    #[cfg(target_os = "linux")]
+    if operation == "keep" {
+        return adapter::keep(&feed, &release, &target, fixture, &staging_guard);
     }
     let old = adapter::installation(&target, &build, &source, fixture)?;
     // Create and register the staging directory under one lock, so the player's
@@ -117,7 +139,10 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     let _claim = adapter::claim(staging.path())?;
     drop(preparing);
-    let payload = feed.stage(&release, staging.path())?;
+    let payload = match adapter::kept(old.directory(), &release, staging.path())? {
+        Some(payload) => payload,
+        None => feed.stage(&release, staging.path())?,
+    };
     let prepared = old.prepare(&payload, &release)?;
     // From here the player's commands decide; closing stdin no longer aborts at once.
     *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -290,6 +315,8 @@ enum Stage {
 
 /// Stop any tool still writing into the stage, remove it and end this process.
 fn abandon(path: Option<&Path>, status: i32) -> ! {
+    #[cfg(target_os = "linux")]
+    adapter::end_first_start();
     let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
     for &pid in children.iter() {
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
@@ -423,18 +450,7 @@ fn say(line: &str) {
 }
 
 fn install_lock(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() || info.nlink() != 1 || info.uid() != unsafe { libc::geteuid() } {
-        return Err("The update lock has an unexpected owner or type.".into());
-    }
+    let file = lock_file(path)?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -447,6 +463,22 @@ fn install_lock(path: &Path) -> Result<File> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("Another OK Player process is using the installation.".into())
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 1 || info.uid() != unsafe { libc::geteuid() } {
+        return Err("The update lock has an unexpected owner or type.".into());
+    }
+    Ok(file)
 }
 
 fn await_startup(mut child: Child, receipt: &Path, release: &Release) -> Result<()> {
