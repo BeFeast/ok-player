@@ -244,6 +244,11 @@ fn remove_waiting(waiting: &Path) -> Result<()> {
     )
 }
 
+/// An updater makes no folder with the name of one of its files.
+fn is_file(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|it| it.is_file())
+}
+
 /// The name alone can be that of a file of somebody else.
 fn is_mark(claim: &Path) -> bool {
     claim.symlink_metadata().is_ok_and(|info| info.is_file())
@@ -661,6 +666,10 @@ pub fn switch(
 /// Nobody runs any of the others: the new one has opened with no other player beside it.
 fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let builds = directory.join("builds");
+    // Whatever the numbers say, the build that the next start opens stays.
+    let Ok(next) = directory.join(MANAGED_IMAGE).canonicalize() else {
+        return;
+    };
     let ours: Vec<u64> = fs::read_dir(&builds)
         .into_iter()
         .flatten()
@@ -672,8 +681,9 @@ fn remove_old_builds(directory: &Path, new: u64, before: u64) {
         .filter(|it| (before + 1..new).contains(it));
     let left = left.max();
     for build in ours {
-        if build != new && build != before && Some(build) != left {
-            let _ = discard(directory, &builds.join(build.to_string()));
+        let folder = builds.join(build.to_string());
+        if build != new && build != before && Some(build) != left && !next.starts_with(&folder) {
+            let _ = discard(directory, &folder);
         }
     }
 }
@@ -694,7 +704,9 @@ fn is_our_build(folder: &Path) -> Option<u64> {
     let image = link_of(name);
     let image = image.file_name()?;
     let nothing_else = fs::read_dir(folder).ok()?.all(|entry| {
-        entry.is_ok_and(|it| it.file_name() == "release.json" || it.file_name() == image)
+        entry.is_ok_and(|it| {
+            is_file(&it) && (it.file_name() == "release.json" || it.file_name() == image)
+        })
     });
     (known["build"] == build && nothing_else && !is_local).then_some(build)
 }

@@ -143,8 +143,8 @@ fn forget(directory: &Path) -> Result<()> {
     const OURS: [&str; 4] = [UPDATER, CLAIM, STARTED, "started.new"];
     remove_ours(
         &directory.join(FOLDER),
-        |entry| entry.file_name() == NOTE && Candidate::read(directory).is_some(),
-        |entry| OURS.contains(&entry.file_name().to_str().unwrap_or_default()),
+        |entry| entry.file_name() == NOTE && is_file(entry) && Candidate::read(directory).is_some(),
+        |entry| OURS.contains(&entry.file_name().to_str().unwrap_or_default()) && is_file(entry),
     )
 }
 
@@ -169,9 +169,10 @@ pub fn drop_candidate(directory: &Path) -> Result<()> {
 }
 
 fn remove_candidate(directory: &Path, candidate: &Candidate) -> Result<()> {
-    let is_linked = fs::read_link(directory.join(MANAGED_IMAGE))? == candidate.image();
     let place = directory.join("builds").join(candidate.build.to_string());
-    if !is_linked && is_our_build(&place) == Some(candidate.build) {
+    if fs::read_link(directory.join(MANAGED_IMAGE))? == candidate.image() {
+        candidate.was_installed_by_hand(directory)?;
+    } else if is_our_build(&place) == Some(candidate.build) {
         discard(directory, &place)?;
     }
     forget(directory)
@@ -235,10 +236,15 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
         return Ok(AS_ALWAYS); // that is decided
     };
     let has_opened = candidate.has_opened(&directory);
-    if fs::read_link(directory.join(MANAGED_IMAGE))? != link_of(&candidate.previous) {
+    let link = fs::read_link(directory.join(MANAGED_IMAGE))?;
+    if link != link_of(&candidate.previous) {
         // Another build was installed since, or this was cut off after the link had moved.
-        if has_opened {
-            candidate.has_become_the_next_start(&directory);
+        match (link == candidate.image(), has_opened) {
+            (true, true) => candidate.has_become_the_next_start(&directory),
+            (true, false) => candidate.was_installed_by_hand(&directory)?,
+            // The old builds are not for this one to remove.
+            (false, true) => Verdict::Opened.write(&directory, &candidate.sha256)?,
+            (false, false) => {}
         }
         forget(&directory)?;
         return Ok(AS_ALWAYS);
@@ -264,7 +270,7 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
             .channel
             .parse()
             .is_ok_and(|channel| is_wanted(&directory, channel, candidate.build));
-    if !is_wanted || !candidate.is_whole(&directory) {
+    if !is_wanted {
         remove_candidate(&directory, &candidate)?;
         return Ok(AS_ALWAYS);
     }
@@ -385,6 +391,12 @@ impl Candidate {
         let (claim, players) = (claim.as_raw_fd(), players.as_raw_fd());
         // SAFETY: `begin` makes system calls only.
         unsafe { command.pre_exec(move || begin(claim, players)) };
+        // The last thing before it runs, whoever has started this.
+        if !self.is_whole(directory) {
+            does_not_count();
+            remove_candidate(directory, self)?;
+            return Ok(Outcome::NotThisTime("Its file has changed."));
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOEXEC | libc::ENOENT)) => {
@@ -449,6 +461,15 @@ impl Candidate {
             "Build {} {how}. You still have {}.",
             self.build, self.previous
         ))
+    }
+
+    /// The link names its place, and this updater has not moved it there: `ok-player --update` has. When the
+    /// owner goes back from it, it is not to go in again. A build of somebody else with its number is not it.
+    fn was_installed_by_hand(&self, directory: &Path) -> Result<()> {
+        if self.is_whole(directory) {
+            Verdict::Opened.write(directory, &self.sha256)?;
+        }
+        Ok(())
     }
 
     /// The link names it. None of this is needed for a start.

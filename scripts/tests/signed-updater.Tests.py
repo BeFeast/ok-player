@@ -216,7 +216,7 @@ int main(int count, char **arguments) {
         return [UPDATER, f"fixture-{action}", "beta", str(running), SOURCE, self.target,
                 str(self.server.server_port), self.pubkey, *extra]
 
-    def apply(self, release, meanwhile=None, **more):
+    def apply(self, release, meanwhile=None, staged=None, **more):
         with subprocess.Popen(["sleep", "60"]) as player:
             try:
                 with subprocess.Popen(self.command("install", release["sha256"], str(player.pid)),
@@ -228,6 +228,8 @@ int main(int count, char **arguments) {
                         stages = list(self.work.glob(".okp-update-*"))
                         self.assertEqual(len(stages), 1)
                         self.assertEqual(stages[0].stat().st_mode & 0o777, 0o700)
+                        if staged:
+                            staged(stages[0])
                         helper.stdin.write("relaunch\n")
                         helper.stdin.flush()
                         player.terminate()
@@ -720,6 +722,58 @@ class SignedAppImage(Fixture):
         self.release(build=OLD_BUILD)
         subprocess.run(self.command("check"), check=True, capture_output=True)
         self.assertEqual(mine.read_text(), "mine")
+
+    def test_folder_with_the_name_of_a_file_of_an_updater_stays(self):
+        # In the folder of a build,
+        mine = []
+        for build, file in ((OLD_BUILD - 1, name(OLD_BUILD - 1)), (OLD_BUILD - 2, "release.json")):
+            folder = self.work / f"builds/{build}"
+            folder.mkdir(mode=0o700)
+            (folder / name(build)).touch()
+            (folder / "release.json").write_text(json.dumps({"build": build}))
+            (folder / file).unlink()
+            (folder / file).mkdir()
+            mine.append(folder / file / "notes.txt")
+            mine[-1].write_text("mine")
+        self.goes_in(self.release())
+        self.assertEqual(self.launch(), 0)
+        self.assertEqual(self.target.readlink().parent.name, str(NEW_BUILD))
+        # and beside the note.
+        self.running, self.previous = NEW_BUILD, self.target.readlink()
+        release = self.release(build=NEW_BUILD + 1)
+        self.assertEqual(self.keep(release), (0, "ready\n", ""))
+        player = self.open_player()
+        helper = self.close(release, player)
+        self.quit(player)
+        self.assertEqual(helper.wait(timeout=30), 0, helper.stderr.read())
+        started = self.work / "first-start/started"
+        started.mkdir()
+        mine.append(started / "notes.txt")
+        mine[-1].write_text("mine")
+        (self.work / "update-mode").write_text("off\n")
+        self.assertEqual(self.launch("film.mkv"), 0)
+        self.assertEqual(self.opened()[-1], f"{NEW_BUILD}|film.mkv")
+        self.assertEqual([path.read_text() for path in mine if path.exists()], ["mine"] * 3)
+
+    def test_install_and_relaunch_never_starts_bytes_that_have_changed(self):
+        release = self.release()
+
+        def change(stage):
+            with (stage / name(NEW_BUILD)).open("ab") as file:
+                file.write(b"x")
+
+        status, line, error = self.apply(release, staged=change)
+        self.assertEqual(line, "ready\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("has changed", error)
+        self.until(self.opened, "the player before")
+        self.assertEqual(self.opened(), [str(OLD_BUILD)])
+        self.assertEqual(self.target.readlink(), self.previous)
+        self.assertFalse((self.work / f"builds/{NEW_BUILD}").exists())
+        self.assert_settled()
+        # That says nothing of the build.
+        self.assertEqual(self.apply(release)[0], 0)
+        self.assertEqual(self.target.readlink().parent.name, str(NEW_BUILD))
 
     def test_old_builds_go_when_a_new_one_goes_in(self):
         builds = self.work / "builds"
@@ -1360,6 +1414,39 @@ class FirstStart:
                 self.assertFalse((self.work / f"builds/{NEW_BUILD}").exists())
                 (self.work / file).unlink()
                 self.assert_settled()
+
+    def set_link(self, build):
+        """What `ok-player --update` does with a build that is there, and an owner by hand."""
+        link = self.work / "set-by-hand"
+        link.symlink_to(f"builds/{build}/{name(build)}")
+        link.rename(self.target)
+
+    def test_build_that_was_installed_after_a_cut_off_start_stays(self):
+        self.goes_in(self.release())
+        self.launch("cut.mkv", OKP_TEST_DIES_AFTER="opened")
+        self.assertEqual(self.target.readlink(), self.previous)
+        newer = NEW_BUILD + 1
+        place = self.work / f"builds/{newer}"
+        self.image(newer, place / name(newer))
+        place.chmod(0o700)
+        (place / "release.json").write_text(json.dumps({"build": newer}))
+        self.set_link(newer)
+        self.assertEqual(self.launch("film.mkv"), 0)
+        self.assertEqual(self.opened(), [f"{NEW_BUILD}|cut.mkv", f"{newer}|film.mkv"])
+        self.assertEqual(self.target.readlink().parent.name, str(newer))
+        self.assert_settled()
+
+    def test_owner_who_went_back_from_a_candidate_that_was_installed_by_hand(self):
+        release = self.release()
+        self.goes_in(release)
+        self.set_link(NEW_BUILD)
+        self.assertEqual(self.launch("film.mkv"), 0)
+        self.assertEqual(self.opened(), [f"{NEW_BUILD}|film.mkv"])
+        self.assert_settled()
+        self.set_link(OLD_BUILD)
+        status, line, error = self.keep(release)
+        self.assertEqual(line, "later\n")
+        self.assertIn("you went back", error)
 
     def test_owner_who_went_back_is_not_sent_forward_again(self):
         release = self.release()
