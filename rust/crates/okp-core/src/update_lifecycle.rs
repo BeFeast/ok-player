@@ -416,14 +416,6 @@ pub enum UpdateCapability {
     Unmanaged,
 }
 
-impl UpdateCapability {
-    /// Whether a packaging tool owns this install's updates, reachable or not.
-    /// The lanes that never apply an update in the app.
-    pub const fn is_system_owned(self) -> bool {
-        matches!(self, Self::SystemManaged | Self::SystemUnreachable)
-    }
-}
-
 /// The shell's answer to "does a package manager own the running executable?".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PackageOwnership {
@@ -1510,12 +1502,6 @@ impl UpdateLifecycle {
     /// unrestarted update would run.
     pub fn running_version(&self) -> &str {
         self.running_version.text()
-    }
-
-    /// The running version together with how completely the shell could state
-    /// it, for a caller that needs the ordering contract rather than the text.
-    pub const fn reported_running_version(&self) -> &ReportedVersion {
-        &self.running_version
     }
 
     /// Begins a check. Allowed from every settled state; refused outright for
