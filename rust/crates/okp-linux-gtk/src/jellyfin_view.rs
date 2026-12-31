@@ -4837,21 +4837,6 @@ impl LibrarySurface {
         })
     }
 
-    pub(crate) fn remove_stored_subtitles(
-        &self,
-        state: &mut PlayerState,
-        item: &str,
-    ) -> std::io::Result<()> {
-        if let Some(account) = self.account.borrow().as_deref() {
-            state
-                .server_film
-                .memory
-                .choices
-                .remove_subtitle_editions(account, Some(item))?;
-        }
-        Ok(())
-    }
-
     fn note_playing(&self, stream: &str, id: &str, version: Option<String>, private: bool) {
         let (credit, artwork) = {
             let model = self.model.borrow();

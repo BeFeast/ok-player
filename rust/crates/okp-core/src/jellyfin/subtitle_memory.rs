@@ -242,6 +242,8 @@ pub struct Playing {
     pub served: Vec<(i32, String)>,
     /// The numbers of those that are here and are handed over next.
     pub waiting: Vec<i32>,
+    /// The shell is still reading or adding the stored files for this opening.
+    pub stored_pending: bool,
     /// None until the film has told.
     pub listing: Option<Listing>,
     pub loads: Loads,
@@ -1420,17 +1422,18 @@ impl Rules {
                 return;
             }
             Some(Pick::Kept { id }) => {
-                if let Some(film) = now.film.key() {
-                    if choices.has_stored_subtitle(film, &id) {
-                        if let Some(track) = now.tracks.iter().find(|track| {
-                            track.file.as_deref().is_some_and(|path| {
-                                super::stored_subtitles::matches_stored_path(path, film, &id)
-                            })
-                        }) {
-                            wish.select(track.id, now, actions);
-                        }
-                        return; // the shell adds saved files without selecting them
-                    }
+                if let Some(film) = now.film.key()
+                    && let Some(track) = now.tracks.iter().find(|track| {
+                        track.file.as_deref().is_some_and(|path| {
+                            super::stored_subtitles::matches_stored_path(path, film, &id)
+                        })
+                    })
+                {
+                    wish.select(track.id, now, actions);
+                    return;
+                }
+                if now.stored_pending {
+                    return;
                 }
                 wish.pick = None;
             }

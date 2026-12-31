@@ -1278,3 +1278,122 @@ fn utf16_import_preserves_the_first_letter_and_the_file_label() {
     }
     assert_eq!(results, [text; 4]);
 }
+
+#[test]
+fn reopening_stored_utf16_preserves_the_first_letter() {
+    use okp_core::jellyfin::{SubtitleChoices, SubtitleEdition, SubtitleOrigin};
+    use std::sync::atomic::AtomicBool;
+
+    for big_endian in [false, true] {
+        let player = Player::new();
+        let socket = player.root.path().join("mpv.sock");
+        player
+            .mpv(|mpv| {
+                mpv.apply_options(&[("input-ipc-server".into(), socket.display().to_string())])
+            })
+            .unwrap();
+        let source = player.root.path().join("chosen.srt");
+        let text = "Вы здесь?\nВы видите?";
+        let bytes: Vec<_> = format!("\u{feff}1\n00:00:00,000 --> 00:00:50,000\n{text}\n\n")
+            .encode_utf16()
+            .flat_map(|unit| {
+                if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                }
+            })
+            .collect();
+        fs::write(&source, bytes).unwrap();
+        let choices = SubtitleChoices::at(player.root.path().join("subtitles.json"));
+        let edition = SubtitleEdition {
+            account: "profile".into(),
+            item: "film".into(),
+            edition: "cut".into(),
+        };
+        {
+            let (opening, _) = choices
+                .open_subtitle_edition(&edition, false)
+                .unwrap()
+                .unwrap();
+            choices
+                .store_subtitle(&opening, &source, SubtitleOrigin::Added, "rus", false)
+                .unwrap()
+                .unwrap();
+        }
+        fs::remove_file(source).unwrap();
+
+        player.queue(&[1]);
+        player.queue(&[0]);
+        let (_opening, mut files) = choices
+            .open_subtitle_edition(&edition, false)
+            .unwrap()
+            .unwrap();
+        let file = files.pop().unwrap();
+        let name = file.path.file_name().unwrap().to_str().unwrap().to_owned();
+        crate::playlist_ops::restore_stored_subtitle(
+            &mut player.state.borrow_mut(),
+            file,
+            Arc::new(AtomicBool::new(false)),
+        );
+        player.until("the stored subtitle", || player.number_of(&name).is_some());
+        let track = player.number_of(&name).unwrap();
+        assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(track)));
+        player.engine_has_answered();
+        assert_eq!(
+            subtitle_on_screen(&socket),
+            text,
+            "big endian: {big_endian}"
+        );
+    }
+}
+
+#[test]
+fn a_stored_subtitle_still_reading_after_a_lane_switch_does_not_land_on_the_song() {
+    use okp_core::jellyfin::StoredSubtitle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let player = Player::new();
+    player.queue(&[0, 1]);
+    let path = player.root.path().join("kept.srt");
+    fs::write(&path, "1\n00:00:00,000 --> 00:00:50,000\nOld film\n\n").unwrap();
+    let film_opening = Arc::new(AtomicBool::new(false));
+    let file = StoredSubtitle {
+        id: "saved".into(),
+        path,
+        label: "Kept".into(),
+        language: "rus".into(),
+    };
+
+    // The storage read belongs to the film. Hold its result until the replacement
+    // has loaded, regardless of how quickly this version of libmpv cancels reads.
+    assert!(start_lane(
+        &player.state,
+        MediaLane::Music,
+        vec![player.song.clone()],
+        0,
+        0.0,
+    ));
+    film_opening.store(true, Ordering::Release);
+    player.has_loaded(&player.song);
+    crate::playlist_ops::restore_stored_subtitle(
+        &mut player.state.borrow_mut(),
+        file,
+        film_opening,
+    );
+    player.engine_has_answered();
+    player.until("the delayed result was resolved", || {
+        for event in player.mpv(Mpv::take_lifecycle_events) {
+            if let MpvEvent::CommandReply { request_id, error } = event {
+                complete_subtitle_import(&mut player.state.borrow_mut(), request_id, error);
+            }
+        }
+        !crate::playlist_ops::stored_subtitles_pending(&player.state.borrow())
+    });
+    assert!(
+        player
+            .mpv(Mpv::observed_tracks)
+            .iter()
+            .all(|track| track.kind != TrackKind::Subtitle)
+    );
+}

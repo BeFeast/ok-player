@@ -17,13 +17,17 @@ use okp_core::hand_picked_tracks::{
 };
 use okp_core::history::{HistoryOpenIntent, Preferences};
 use okp_core::jellyfin::{
-    OpenSubtitleEdition, OpenTrack, Playing, SubtitleAction, SubtitleFilm, SubtitleListing,
-    SubtitleLoader, SubtitleLoads, SubtitleMemory, SubtitleOrigin, SubtitleRequest,
+    OpenTrack, Playing, StoredSubtitle, SubtitleAction, SubtitleEdition, SubtitleFilm,
+    SubtitleListing, SubtitleLoader, SubtitleLoads, SubtitleMemory, SubtitleOrigin,
+    SubtitleRequest,
 };
 use okp_core::media_lanes::MediaLane;
 use okp_core::subtitle_kind::SubtitleKind;
 use okp_session::text_direction::{Choice, TextDirection};
 use okp_session::youtube_captions::YoutubeCaptions;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Debug, Default)]
 pub(crate) struct ViewerChoices {
@@ -173,8 +177,8 @@ pub(crate) struct ServerFilm {
     last: Option<Playing>,
     /// So often it was asked and did not answer.
     asked: u32,
-    stored: Option<OpenSubtitleEdition>,
-    stored_opening: Option<u64>,
+    stored: Option<StoredOpening>,
+    known_items: VecDeque<(String, SubtitleEdition)>,
     stored_suppressed: Option<u64>,
 }
 
@@ -185,6 +189,24 @@ impl ServerFilm {
 
     pub(crate) fn close_stored(&mut self) {
         self.stored = None;
+    }
+
+    pub(crate) fn subtitle_identity(&self, location: &str) -> Option<&SubtitleEdition> {
+        self.known_items
+            .iter()
+            .rev()
+            .find_map(|(url, edition)| (url == location).then_some(edition))
+    }
+
+    pub(crate) fn remember_identity(&mut self, location: &str, edition: &SubtitleEdition) {
+        if self.subtitle_identity(location) != Some(edition) {
+            self.known_items.retain(|(url, _)| url != location);
+            if self.known_items.len() >= 1_000 {
+                self.known_items.pop_front();
+            }
+            self.known_items
+                .push_back((location.to_owned(), edition.clone()));
+        }
     }
 
     pub(crate) fn suppress_stored(&mut self, source_generation: u64) {
@@ -790,44 +812,185 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     if state.server_subtitles.is_busy() {
         hand_over(state);
     }
-    if let Some(now) = playing(state) {
-        restore_stored(state, &now);
+    if let Some(mut now) = playing(state) {
+        restore_stored(state, &mut now);
+        now.stored_pending = stored_pending(state);
         let actions = state.server_film.memory.observe(&now);
         state.server_film.last = Some(now);
         carry_out(state, actions);
     }
 }
 
-fn restore_stored(state: &mut PlayerState, now: &Playing) {
-    let film = &mut state.server_film;
-    if film.stored_opening == Some(now.opening)
-        || film.stored_suppressed == Some(state.source_generation)
-    {
-        return;
+#[derive(Debug)]
+struct StoredOpening {
+    opening: u64,
+    location: String,
+    edition: SubtitleEdition,
+    private_switches: u64,
+    reading: bool,
+    cancelled: Arc<AtomicBool>,
+    imports: Sender<StoreImport>,
+    results: Receiver<StoredResult>,
+    saved_paths: std::collections::HashMap<PathBuf, PathBuf>,
+}
+
+#[derive(Debug)]
+struct StoreImport {
+    path: PathBuf,
+    origin: SubtitleOrigin,
+    language: String,
+}
+
+#[derive(Debug)]
+enum StoredResult {
+    Restored(Vec<StoredSubtitle>),
+    Saved { source: PathBuf, stored: PathBuf },
+}
+
+impl Drop for StoredOpening {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
     }
-    let (SubtitleFilm::Known(_), Some(listing), Some(library), Some(mpv)) =
-        (&now.film, &now.listing, state.library.upgrade(), &state.mpv)
-    else {
-        return;
-    };
-    let Some(edition) = library.subtitle_edition(listing) else {
-        return;
-    };
-    match film.memory.choices.open_subtitle_edition(&edition, false) {
-        Ok(Some((open, files))) => {
-            film.stored = Some(open);
-            for file in files {
-                if let Some(path) = file.path.to_str()
-                    && let Err(error) = mpv.add_server_subtitle(path, &file.label, &file.language)
-                {
-                    eprintln!("Could not restore a stored subtitle: {error}");
+}
+
+impl StoredOpening {
+    fn start(
+        choices: &okp_core::jellyfin::SubtitleChoices,
+        now: &Playing,
+        edition: SubtitleEdition,
+        private_switches: u64,
+    ) -> Self {
+        let choices = choices.storage_handle();
+        let (imports, work) = mpsc::channel::<StoreImport>();
+        let (answer, results) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let wanted = edition.clone();
+        std::thread::spawn(move || {
+            let current = || !stop.load(Ordering::Acquire);
+            if !current() {
+                return;
+            }
+            let (open, files) = match choices.open_subtitle_edition(&wanted, false) {
+                Ok(Some(open)) => open,
+                Ok(None) => return,
+                Err(error) => {
+                    eprintln!("Could not open stored subtitles: {error}");
+                    return;
+                }
+            };
+            if answer.send(StoredResult::Restored(files)).is_err() {
+                return;
+            }
+            for StoreImport {
+                path,
+                origin,
+                language,
+            } in work
+            {
+                if !current() {
+                    break;
+                }
+                match choices.store_subtitle_while(&open, &path, origin, &language, current) {
+                    Ok(Some(file)) => {
+                        if answer
+                            .send(StoredResult::Saved {
+                                source: path,
+                                stored: file.path,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Could not store external subtitles: {error}"),
                 }
             }
+        });
+        Self {
+            opening: now.opening,
+            location: now.location.clone(),
+            edition,
+            private_switches,
+            reading: true,
+            cancelled,
+            imports,
+            results,
+            saved_paths: Default::default(),
         }
-        Ok(None) => {}
-        Err(error) => eprintln!("Could not open stored subtitles: {error}"),
     }
-    film.stored_opening = Some(now.opening);
+}
+
+fn stored_edition(state: &PlayerState, now: &Playing) -> Option<SubtitleEdition> {
+    if in_private(state) || state.server_film.stored_suppressed == Some(state.source_generation) {
+        return None;
+    }
+    let SubtitleFilm::Known(key) = &now.film else {
+        return None;
+    };
+    let edition = state
+        .library
+        .upgrade()?
+        .subtitle_edition(now.listing.as_ref()?)?;
+    (edition.key() == *key).then_some(edition)
+}
+
+fn start_stored(state: &mut PlayerState, now: &Playing) {
+    let Some(edition) = stored_edition(state, now) else {
+        state.server_film.close_stored();
+        return;
+    };
+    let film = &mut state.server_film;
+    film.remember_identity(&now.location, &edition);
+    if film.stored.as_ref().is_some_and(|open| {
+        open.opening == now.opening
+            && open.location == now.location
+            && open.edition == edition
+            && open.private_switches == state.private_switches
+    }) {
+        return;
+    }
+    film.stored = Some(StoredOpening::start(
+        &film.memory.choices,
+        now,
+        edition,
+        state.private_switches,
+    ));
+}
+
+fn restore_stored(state: &mut PlayerState, now: &mut Playing) {
+    start_stored(state, now);
+    while let Some(open) = state.server_film.stored.as_mut() {
+        match open.results.try_recv() {
+            Ok(StoredResult::Restored(files)) => {
+                open.reading = false;
+                let cancelled = open.cancelled.clone();
+                for file in files {
+                    crate::playlist_ops::restore_stored_subtitle(state, file, cancelled.clone());
+                }
+            }
+            Ok(StoredResult::Saved { source, stored }) => {
+                open.saved_paths.insert(source.clone(), stored.clone());
+                // The import reply recorded the viewer's choice. The track list can
+                // still show the previous selection while the engine publishes its update.
+                if crate::playlist_ops::pending_subtitle_choice(state).is_none()
+                    && state.choices.file.added.first.as_ref() == Some(&source)
+                {
+                    subtitle_restored(state, &stored);
+                    if let Some(updated) = playing(state) {
+                        *now = updated;
+                    }
+                }
+            }
+            Err(error) => {
+                if error == mpsc::TryRecvError::Disconnected {
+                    open.reading = false;
+                }
+                break;
+            }
+        }
+    }
 }
 
 pub(crate) fn keep_external_subtitle(
@@ -842,16 +1005,14 @@ pub(crate) fn keep_external_subtitle(
     }
     // An import can finish on the same poll as the engine's FileLoaded reply.
     if let Some(now) = playing(state) {
-        restore_stored(state, &now);
-    }
-    let film = &state.server_film;
-    if let Some(open) = &film.stored
-        && let Err(error) = film
-            .memory
-            .choices
-            .store_subtitle(open, path, origin, language, false)
-    {
-        eprintln!("Could not store external subtitles: {error}");
+        start_stored(state, &now);
+        if let Some(open) = &state.server_film.stored {
+            let _ = open.imports.send(StoreImport {
+                path: path.to_owned(),
+                origin,
+                language: language.to_owned(),
+            });
+        }
     }
 }
 
@@ -969,6 +1130,15 @@ fn first_now(state: &mut PlayerState) -> Option<i64> {
     }
 }
 
+fn stored_pending(state: &PlayerState) -> bool {
+    state
+        .server_film
+        .stored
+        .as_ref()
+        .is_some_and(|open| open.reading)
+        || crate::playlist_ops::stored_subtitles_pending(state)
+}
+
 /// The film of a server that is on, as the rules for its subtitles see it.
 fn playing(state: &mut PlayerState) -> Option<Playing> {
     if state.lanes.active() != MediaLane::Video
@@ -1011,6 +1181,7 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         other: second,
         served: served.collect(),
         waiting: state.server_subtitles.waiting().collect(),
+        stored_pending: stored_pending(state),
         listing,
         loads: loads(state),
         failed: state.server_subtitles.failed().to_vec(),
@@ -1020,7 +1191,22 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         asked_delay: subtitle_delay(state),
         film,
         preferred: state.choices.hand_picked.languages(),
-        tracks: tracks.into_iter().map(open_track).collect(),
+        tracks: tracks
+            .into_iter()
+            .map(|track| {
+                let mut track = open_track(track);
+                if let Some(open) = &state.server_film.stored
+                    && let Some(source) = track.file.as_deref()
+                    && let Some(stored) = open
+                        .saved_paths
+                        .get(Path::new(source))
+                        .and_then(|it| it.to_str())
+                {
+                    track.file = Some(stored.to_owned());
+                }
+                track
+            })
+            .collect(),
     })
 }
 

@@ -3905,6 +3905,7 @@ pub(crate) fn defer_subtitle(
 enum Import {
     New(okp_core::jellyfin::SubtitleOrigin, bool),
     Restore,
+    Stored,
 }
 
 pub(crate) struct PendingSubtitleCommand {
@@ -3918,6 +3919,7 @@ pub(crate) struct PendingSubtitleCommand {
     select: bool,
     selecting: bool,
     submitted: Option<Instant>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PendingSubtitleCommand {
@@ -3998,15 +4000,30 @@ fn submit_external_subtitle(
     )
 }
 
-fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import: Import) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) fn restore_stored_subtitle(
+    state: &mut PlayerState,
+    file: okp_core::jellyfin::StoredSubtitle,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) {
+    submit_named_subtitle(
+        state,
+        file.path,
+        file.label,
+        file.language,
+        false,
+        Import::Stored,
+        Some(cancelled),
+    );
+}
 
-    // Screenshots and poster captures have their own ranges of libmpv command IDs.
-    static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
-    if state.mpv.is_none() {
-        return false;
-    }
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+pub(crate) fn stored_subtitles_pending(state: &PlayerState) -> bool {
+    state
+        .subtitle_commands
+        .iter()
+        .any(|item| matches!(item.import, Import::Stored))
+}
+
+fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import: Import) -> bool {
     let media = state
         .replay_engine_path
         .as_deref()
@@ -4027,6 +4044,26 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import:
                 .map(|(title, language)| (title, language.code(&preferred).to_owned()))
         })
         .unwrap_or_default();
+    submit_named_subtitle(state, path, title, language, select, import, None)
+}
+
+fn submit_named_subtitle(
+    state: &mut PlayerState,
+    path: PathBuf,
+    title: String,
+    language: String,
+    select: bool,
+    import: Import,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Screenshots and poster captures have their own ranges of libmpv command IDs.
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
+    if state.mpv.is_none() {
+        return false;
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let private = crate::file_choices::in_private(state);
     if select {
         supersede_subtitle_import(state);
@@ -4043,6 +4080,7 @@ fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import:
         select,
         selecting: false,
         submitted: None,
+        cancelled,
     });
     start_next_subtitle(state)
 }
@@ -4066,6 +4104,12 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
             }
             previous.select = false;
         }
+        if matches!(state.subtitle_commands[index].import, Import::Stored)
+            && (state.subtitle_commands[index].is_private(state) || state.private_session)
+        {
+            state.subtitle_commands.remove(index);
+            continue;
+        }
         let next = &mut state.subtitle_commands[index];
         let Some(mpv) = state.mpv.as_ref() else {
             state.subtitle_commands.clear();
@@ -4081,7 +4125,13 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
             next.selecting = true;
             mpv.command_async_with_userdata(&["set", "sid", &id.to_string()], next.id)
         } else {
-            mpv.import_subtitle_async(&path, &next.title, &next.language, next.id)
+            mpv.import_subtitle_while(
+                &path,
+                &next.title,
+                &next.language,
+                next.id,
+                next.cancelled.clone(),
+            )
         };
         match result {
             Ok(()) => {
@@ -4131,6 +4181,13 @@ pub(crate) fn complete_subtitle_import(
         success = false;
     }
     let pending = state.subtitle_commands.remove(index)?;
+    if matches!(pending.import, Import::Stored) {
+        if !success {
+            eprintln!("Could not restore a stored subtitle: libmpv error {error}");
+        }
+        start_next_subtitle(state);
+        return None;
+    }
     if success {
         match pending.import {
             Import::New(origin, was_private) => {
@@ -4147,7 +4204,7 @@ pub(crate) fn complete_subtitle_import(
             Import::Restore if pending.select => {
                 crate::file_choices::subtitle_restored(state, &pending.path);
             }
-            Import::Restore => {}
+            Import::Restore | Import::Stored => {}
         }
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");
@@ -4249,6 +4306,7 @@ mod queue_tests {
             select: true,
             selecting: false,
             submitted: None,
+            cancelled: None,
         });
         assert_eq!(pending_subtitle_choice(&state), Some((file, false)));
         state.private_switches += 1;
@@ -4445,7 +4503,7 @@ mod queue_tests {
         let path = root.path().join("movie.mkv");
         let source = PlaylistItem::Local(path.clone());
         let choices = history::PlaybackPreferences {
-            subtitle_delay: Some(0.25),
+            audio_delay: Some(0.25),
             ..history::PlaybackPreferences::default()
         };
         let mut store = history::HistoryStore::open_test(root.path().join("history.json"));

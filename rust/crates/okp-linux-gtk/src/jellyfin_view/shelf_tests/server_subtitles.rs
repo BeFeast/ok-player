@@ -1044,12 +1044,10 @@ fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() 
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .and_then(|index| {
-                    Some(
-                        index
-                            .as_object()?
-                            .values()
-                            .any(|entry| entry["files"][0]["id"].is_string()),
-                    )
+                    Some(index.as_object()?.values().any(|entry| {
+                        entry["files"][0]["id"].is_string()
+                            && entry["pick"]["kept"]["id"].is_string()
+                    }))
                 })
                 == Some(true)
         });
@@ -1069,11 +1067,95 @@ fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() 
                 .filter(|path| path.starts_with(folder.path().join("jellyfin-subtitle-files")))
         };
         after_polls(&player, "the stored file is selected again", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
             stored().is_some()
         });
         let path = stored().unwrap();
         assert!(path.is_file());
         player.library.sign_out();
         assert!(!path.exists());
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_slow_subtitle_and_a_held_index_do_not_stall_the_window() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(folder.path().join("jellyfin-subtitles.json.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let before = Instant::now();
+        crate::playlist_ops::refresh_history(&player.state);
+        assert!(
+            before.elapsed() < Duration::from_millis(90),
+            "the window waited for the subtitle index"
+        );
+        drop(lock);
+
+        let fifo = folder.path().join("waiting.srt");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            fifo.clone()
+        ));
+        let mut writer = None;
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.is_none() {
+            writer = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .ok();
+            assert!(
+                Instant::now() < deadline,
+                "subtitle reader did not open the pipe"
+            );
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let responsive = Rc::new(std::cell::Cell::new(false));
+        let still_responsive = responsive.clone();
+        glib::idle_add_local_once(move || still_responsive.set(true));
+        player.until(
+            "window dispatches an idle callback before the pipe closes",
+            || {
+                crate::playlist_ops::refresh_history(&player.state);
+                responsive.get()
+            },
+        );
+        assert!(files(&player).is_empty());
+        use std::io::Write;
+        writer
+            .unwrap()
+            .write_all(b"1\n00:00:00,000 --> 00:00:50,000\nDelayed\n\n")
+            .unwrap();
+        let toast = crate::StatusToast::new();
+        after_polls(
+            &player,
+            "the file arrives after the window responded",
+            || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                !files(&player).is_empty()
+            },
+        );
     });
 }

@@ -180,7 +180,7 @@ fn global_budget_evicts_the_oldest_closed_film_across_players() {
                 &profile.source,
                 SubtitleOrigin::Scribe,
                 "eng",
-                false,
+                || true,
                 30,
             )
             .unwrap()
@@ -267,4 +267,62 @@ fn files_round_trip_with_legacy_choices_and_an_unlocked_legacy_mac_writer() {
         new[&editions[1].key()]["pick"],
         old[&editions[1].key()]["pick"]
     );
+}
+
+fn overflowing_index_evicts_the_oldest_closed_edition(by_bytes: bool) {
+    let mut profile = Profile::new();
+    let store = profile.choices.file.clone().unwrap();
+    let held_edition = film("held", "cut");
+    let (held, _) = profile.open(&held_edition);
+    let kept = profile.save(&held);
+    let closed_edition = film("closed", "cut");
+    let removed = profile.save(&profile.open(&closed_edition).0);
+    let key = closed_edition.key();
+
+    let mut entries = read_store(&store, None).unwrap();
+    entries.get_mut(&held_edition.key()).unwrap()["used"] = 0.into();
+    entries.get_mut(&key).unwrap()["used"] = 1.into();
+    if by_bytes {
+        let overhead = serde_json::to_vec(&entries).unwrap().len();
+        let provision = (1 << 20) - overhead - 20;
+        entries.get_mut(&key).unwrap()["unknown"] = "a".repeat(provision).into();
+    } else {
+        let template = entries[&key].clone();
+        for n in 0..998 {
+            let mut entry = template.clone();
+            entry["used"] = 2.into();
+            entries.insert(format!("{n}"), entry);
+        }
+    }
+    persist_films(&store, &entries).unwrap();
+    let current = film("current", "cut");
+    let (open, _) = profile.open(&current);
+    profile.choices.keep_pick(
+        super::super::subtitle_choices::Place::First,
+        &current.key(),
+        super::super::subtitle_choices::Pick::Off,
+        0,
+    );
+    let entries = read_store(&store, None).unwrap();
+    assert!(
+        entries.contains_key(&current.key()),
+        "the new choice is on disk"
+    );
+    assert!(
+        !entries.contains_key(&key),
+        "the oldest closed edition was evicted"
+    );
+    assert!(!removed.path.exists());
+    assert!(kept.path.is_file());
+    assert!(profile.save(&open).path.is_file());
+}
+
+#[test]
+fn a_1001st_subtitle_edition_evicts_the_oldest_closed_edition() {
+    overflowing_index_evicts_the_oldest_closed_edition(false);
+}
+
+#[test]
+fn crossing_one_mib_evicts_the_oldest_closed_edition() {
+    overflowing_index_evicts_the_oldest_closed_edition(true);
 }

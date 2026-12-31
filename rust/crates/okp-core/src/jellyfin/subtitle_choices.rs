@@ -306,6 +306,7 @@ pub struct SubtitleChoices {
     unsaved: BTreeMap<String, Change>,
     /// The time that each film has in the file since it was last written from here.
     written: BTreeMap<String, f64>,
+    try_write: bool,
 }
 
 /// No other player writes while this is held.
@@ -330,6 +331,21 @@ impl SubtitleChoices {
             legacy: Some(legacy),
             ..Self::default()
         }
+    }
+
+    /// A handle to the same disk store without pending player choices.
+    #[must_use]
+    pub fn storage_handle(&self) -> Self {
+        Self {
+            file: self.file.clone(),
+            legacy: self.legacy.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Keep contended choices in memory for the next write or settlement.
+    pub fn avoid_waiting_for_index(&mut self) {
+        self.try_write = true;
     }
 
     #[must_use]
@@ -465,6 +481,7 @@ impl SubtitleChoices {
             self.legacy.as_deref(),
             &self.unsaved,
             &mut self.written,
+            if self.try_write { 1 } else { LOCK_TRIES },
         ) {
             Ok(()) => self.unsaved.clear(),
             // They hold until the player quits, and the next write tries again.
@@ -543,10 +560,11 @@ pub(super) fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
         .truncate(false)
         .write(true)
         .open(lock_file(file))?;
-    for _ in 0..tries {
+    for attempt in 1..=tries {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
+            Err(TryLockError::WouldBlock) if attempt < tries => std::thread::sleep(LOCK_PAUSE),
+            Err(TryLockError::WouldBlock) => break,
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -558,8 +576,9 @@ fn write(
     legacy: Option<&Path>,
     changes: &BTreeMap<String, Change>,
     written: &mut BTreeMap<String, f64>,
+    tries: u32,
 ) -> std::io::Result<()> {
-    let _lock = lock(file, LOCK_TRIES)?;
+    let _lock = lock(file, tries)?;
     let mut films = read_store(file, legacy)?;
     let cleared = cleared(file);
     let mut times = Vec::new();
@@ -584,22 +603,40 @@ fn write(
     if times.is_empty() {
         return Ok(());
     }
-    let used = |entry: &Value| entry["used"].as_f64().unwrap_or(f64::MIN);
-    let mut text = serde_json::to_vec(&films)?;
+    persist_bounded(file, &mut films, |key| {
+        times.iter().any(|(film, _)| film == key)
+    })?;
+    written.extend(times);
+    Ok(())
+}
+
+/// Keep open editions and entries being updated. The index is committed before removing
+/// payloads so an interrupted eviction leaves only orphans for reconciliation.
+pub(super) fn persist_bounded(
+    file: &Path,
+    films: &mut Map<String, Value>,
+    protected: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    use super::stored_subtitles::{edition_is_open, remove_evicted_edition};
+
+    let mut text = serde_json::to_vec(films)?;
+    let mut evicted = Vec::new();
     while films.len() > LIMIT || text.len() as u64 > LARGEST_FILE {
+        let used = |entry: &Value| entry["used"].as_f64().unwrap_or(f64::MIN);
         let oldest = films
             .iter()
-            .filter(|(_, entry)| entry["files"].as_array().is_none_or(Vec::is_empty))
+            .filter(|(key, _)| !protected(key) && !edition_is_open(file, key))
             .min_by(|a, b| used(a.1).total_cmp(&used(b.1)))
-            .map(|(film, _)| film.clone());
-        let Some(oldest) = oldest else {
-            return Err(unfamiliar("the subtitle store is full"));
-        };
+            .map(|(key, _)| key.clone())
+            .ok_or_else(|| unfamiliar("the subtitle store is full"))?;
         films.remove(&oldest);
-        text = serde_json::to_vec(&films)?;
+        evicted.push(oldest);
+        text = serde_json::to_vec(films)?;
     }
     persist(file, &text)?;
-    written.extend(times);
+    for key in evicted {
+        remove_evicted_edition(file, &key)?;
+    }
     Ok(())
 }
 
