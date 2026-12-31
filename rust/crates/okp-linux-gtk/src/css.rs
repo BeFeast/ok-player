@@ -264,6 +264,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         /* Playback-state overlays stay in-canvas and never replace the player with
          * a modal. Loading/paused do not capture input; the error card enables only
          * its own recovery actions. */
+        .okp-picture-cover { background: black; }
         .okp-media-state-overlay {
             background: transparent;
         }
