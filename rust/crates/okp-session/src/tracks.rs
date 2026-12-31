@@ -227,17 +227,22 @@ impl TrackState {
     pub(crate) fn takes_from_second(&self, first: Option<i64>, second: &mut SelectedTrackIntent) {
         let kind = okp_mpv::TrackKind::Subtitle;
         let tracks = crate::local_handoff::track_descriptors(&self.details, kind);
-        // One of the same language can look like it, so the track itself comes before one that is alike.
+        let Some(first) = first else { return };
         let itself = match &*second {
             SelectedTrackIntent::Match(it) => tracks.iter().find(|track| *track == it),
             _ => None,
         };
-        let alike = || {
-            okp_core::replay_handoff::match_preserved_track_excluding(second, &tracks, &[])
+        // A copy can give it another number. One of the same language can look like it, so the place is only empty
+        // when no other track is left for it.
+        let alike = |without: &[i64]| {
+            okp_core::replay_handoff::match_preserved_track_excluding(second, &tracks, without)
                 .flatten()
         };
-        let second_is = itself.map(|track| track.id).or_else(alike);
-        if first.is_some() && second_is == first {
+        let is_taken = match itself {
+            Some(track) => track.id == first,
+            None => alike(&[]) == Some(first) && alike(&[first]).is_none(),
+        };
+        if is_taken {
             *second = SelectedTrackIntent::Off;
         }
     }

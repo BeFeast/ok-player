@@ -1352,7 +1352,8 @@ fn a_twin_of_the_second_subtitle_does_not_take_its_place_during_a_handoff() {
     use crate::local_handoff::PendingHandoffSubtitles;
     use okp_core::replay_handoff::SelectedTrackIntent;
 
-    for (chosen, stays) in [(2, true), (3, false)] {
+    // With another number: the copy counts its tracks in its own way.
+    for (chosen, number, stays) in [(2, 3, true), (3, 3, false), (2, 7, true)] {
         let dir = unique_temp_dir("okp-session-twin-handoff");
         let (session, handle) = session_with_profile(dir.path());
         let mut tracks = vec![
@@ -1365,7 +1366,10 @@ fn a_twin_of_the_second_subtitle_does_not_take_its_place_during_a_handoff() {
         let kept = {
             let mut state = lock(&session.shared.state);
             let intent = |id| state.tracks.subtitle_intent(Some(id));
-            let (first, second) = (intent(1), intent(3));
+            let (first, mut second) = (intent(1), intent(3));
+            if let SelectedTrackIntent::Match(track) = &mut second {
+                track.id = number;
+            }
             state.handoff_waits_for(Some(PendingHandoffSubtitles {
                 expected_external_paths: vec!["/media/late.srt".to_owned()],
                 subtitle_intent: first,
@@ -1384,7 +1388,10 @@ fn a_twin_of_the_second_subtitle_does_not_take_its_place_during_a_handoff() {
         } else {
             SelectedTrackIntent::Off
         };
-        assert_eq!(files.secondary_subtitle_intent, expected, "{chosen}");
+        assert_eq!(
+            files.secondary_subtitle_intent, expected,
+            "{chosen} {number}"
+        );
     }
 }
 
