@@ -156,7 +156,7 @@ extension VerifyRun {
             self.swaps > before + 4 && (self.snapshot.timePos ?? 0) > start + 0.5
         }
         guard app.jellyfinHost?.window === window, app.video === video, video.window === window,
-              !video.isHiddenOrHasHiddenAncestor, !video.videoLayer.isHidden, app.navigation.inCorner,
+              !video.isHiddenOrHasHiddenAncestor, video.isSeen, app.navigation.inCorner,
               app.navigation.openCount == opens, snapshot.source == source, snapshot.status == .playing,
               snapshot.tracks.first(where: { $0.kind == .audio && $0.selected })?.id == audio,
               app.osc.seekDetails?.sourceGeneration == generation
