@@ -473,3 +473,61 @@ fn a_film_that_was_opened_again_keeps_what_its_place_needs() {
     assert!(!direct::again::can_follow(&server, stream));
     assert_eq!(logouts(&calls.join().unwrap()), 1);
 }
+
+/// A row that a Retry has opened is proved anew at each opening. The viewer signs out while the server is
+/// silent to that question: the row opens nothing, and its last place is saved.
+#[test]
+fn a_row_that_is_asked_for_again_during_the_sign_out_keeps_its_last_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = sources["MediaSources"].clone();
+    let listed = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let listed = (200, listed, "");
+    let mut replies = vec![(200, account(1), ""), (200, page(), "")];
+    replies.extend(film());
+    replies.extend([listed.clone(), (200, original(&["other"]), "")]);
+    replies.push(listed.clone());
+    replies.extend(film());
+    // The third opening, and then what the first report of the place asks.
+    replies.extend([listed, (200, original(&["edit"]), ""), (204, vec![], "")]);
+    let server = silent(replies, "/Items?", 4);
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let pin = direct::resume_pin(play["stream"].as_str().unwrap()).unwrap();
+    let film = crate::queue_resume::JellyfinRef {
+        profile: pin.0,
+        item: pin.1,
+        edition: pin.2,
+    };
+    let rows = client
+        .authorize_resume_pins(std::slice::from_ref(&film))
+        .unwrap();
+    let row = json!(rows[0]);
+    assert!(!opens(&row), "its edition is gone");
+    assert!(opens(&row), "Retry");
+    let again = {
+        let row = row.clone();
+        thread::spawn(move || opens(&row))
+    };
+    server.asked.recv_timeout(SERVER_WAIT).unwrap();
+    let Session::Ready(account) = &client.session else {
+        panic!("signed out");
+    };
+    let account = Arc::clone(account);
+    assert!(!direct::saved::can_follow(&account, &rows[0]));
+    client.sign_out().now();
+    assert!(direct::saved::can_follow(&account, &rows[0]));
+    server.go.send(()).unwrap();
+    assert!(!again.join().unwrap());
+    request(&mut client, observe(&row, 3190.0, false));
+    let said = request(&mut client, observe(&row, 3200.0, true));
+    assert_eq!(said, json!({"saved":true}));
+    assert!(is_kept(&dir, "3200"));
+    request(&mut client, json!({"action":"logout"}));
+    assert!(!direct::saved::can_follow(&account, &rows[0]));
+    assert_eq!(logouts(&server.calls.join().unwrap()), 1);
+}

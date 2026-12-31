@@ -25,6 +25,13 @@ pub(super) struct Song {
     pub(super) album: Uuid,
 }
 
+impl Song {
+    /// The viewer has signed out. The row keeps its title until `logout` has its turn.
+    pub(super) fn is_left(&self) -> bool {
+        self.server.upgrade().is_none_or(|it| it.stopped())
+    }
+}
+
 static SONGS: LazyLock<Mutex<HashMap<String, Song>>> = LazyLock::new(Default::default);
 
 pub(super) fn song(location: &str) -> Option<Song> {
@@ -42,7 +49,7 @@ impl Drop for Music {
 
 pub(super) fn open(location: &str) -> Option<Pending> {
     let song = song(location)?;
-    let server = song.server.upgrade()?;
+    let server = song.server.upgrade().filter(|_| !song.is_left())?;
     let result = original(&server, song.item, None, song.scope);
     let closed = matches!(result, Err(Failure::AccountClosed));
     SONGS.lock().ok()?.get_mut(location)?.account_closed = closed;

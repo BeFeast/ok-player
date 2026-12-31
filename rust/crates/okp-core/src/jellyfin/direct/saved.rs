@@ -327,6 +327,9 @@ struct Ticket {
     artwork: Option<Arc<Value>>,
     music: bool,
     state: State,
+    /// The film had opened, and the decoder asks for it again. When the viewer signs out before the server
+    /// answers, its last place is still to be saved.
+    asked_again: bool,
     open_error: Option<OpenError>,
     /// Who has the place in this film, as the list of the server described its file.
     place: Option<PlaceOf>,
@@ -734,6 +737,7 @@ impl Batch {
                 },
                 music,
                 state,
+                asked_again: false,
                 open_error: None,
                 place: if state == State::Ready && !music {
                     rows.get(&item)
@@ -1167,6 +1171,7 @@ impl Ticket {
     /// proves membership and the edition again.
     fn withdraw(&mut self) {
         self.state = State::Unavailable;
+        self.asked_again = false;
         self.artwork = None;
         self.music = false;
     }
@@ -1179,7 +1184,7 @@ fn film(server: &Arc<Server>, stream: &str) -> Option<Ticket> {
     Some(entry).filter(|entry| {
         known
             && !entry.music
-            && entry.state != State::Unavailable
+            && (entry.state != State::Unavailable || entry.asked_again && server.stopped())
             && entry.server.ptr_eq(&Arc::downgrade(server))
     })
 }
@@ -1290,10 +1295,10 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         // The placeholder grants no access. Even after a successful retry,
         // prove membership and the exact edition again on the next open.
         if ticket.state == State::Restored {
-            registry()
-                .get_mut(location)
-                .ok_or(Failure::InvalidRequest)?
-                .withdraw();
+            let mut map = registry();
+            let entry = map.get_mut(location).ok_or(Failure::InvalidRequest)?;
+            entry.withdraw();
+            entry.asked_again = !ticket.music;
         }
         let item = ticket.pin.item;
         let rows = visible_rows(&server, &[item])?;

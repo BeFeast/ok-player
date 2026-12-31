@@ -644,3 +644,24 @@ fn queued_album_reports_closed_hours_and_clears_them_on_retry() {
     assert!(saved_open_failure(stream).is_none());
     calls.join().unwrap();
 }
+
+/// `logout` waits for its turn (#1875). The server is not asked for the next song before that either.
+#[test]
+fn a_queued_song_asks_for_nothing_after_the_sign_out() {
+    let mut replies = catalogue();
+    let before = replies.len();
+    replies.push((204, vec![], ""));
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let queue = json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(3)]});
+    let reply = request(&mut client, queue);
+    let stream = reply["streams"][0].as_str().unwrap();
+    assert!(!is_withdrawn_song(stream));
+    client.sign_out().now();
+    assert!(is_withdrawn_song(stream));
+    assert!(DirectStream::open(stream).is_none());
+    assert_eq!(direct_play_title(stream).as_deref(), Some("Overture"));
+    request(&mut client, json!({"action":"logout"}));
+    let calls = calls.join().unwrap();
+    assert!(calls[before].line.contains("/Sessions/Logout"));
+}
