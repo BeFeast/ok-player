@@ -745,6 +745,7 @@ impl Session {
                 // a local file. Guest playback remains available on demand.
                 state.url_resolver.configure_guest_start(prewarm);
                 state.defer_server_secondary_subtitle = true;
+                state.relaunch.closes_on_private_switch = true;
             }
         }
         session.commands = Mutex::new(commands);
@@ -1453,6 +1454,7 @@ impl Session {
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
+        let mut checkpoint = None;
         let page = state.page_to_play(command);
         let result = match command.route() {
             _ if page.is_some() => {
@@ -1535,6 +1537,8 @@ impl Session {
                 let private = state.history.is_private();
                 if was_private && !private {
                     state.page_waits_again();
+                } else if !was_private && private {
+                    checkpoint = state.private_checkpoint();
                 }
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
@@ -1779,6 +1783,9 @@ impl Session {
         };
         let last = state.hand_picked.take_unsaved();
         drop(state);
+        if let Some(checkpoint) = checkpoint {
+            self.save_private_checkpoint(checkpoint);
+        }
         save_last_choice(&self.settings, last);
         self.shared.signal.notify();
         result

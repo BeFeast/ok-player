@@ -28,6 +28,28 @@ pub unsafe extern "C" fn okp_music_new(
         .map_or(ptr::null_mut(), |p| Box::into_raw(Box::new(OkpMusic(p))))
 }
 
+/// Open a freshly authorized recording paused at the public queue's position.
+///
+/// # Safety
+/// Stream must be null or a valid NUL-terminated one-use music grant.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_music_open_paused(
+    stream: *const c_char,
+    start: usize,
+    count: usize,
+    position: f64,
+    volume: f64,
+) -> *mut OkpMusic {
+    if stream.is_null() || !volume.is_finite() {
+        return ptr::null_mut();
+    }
+    let Ok(url) = unsafe { CStr::from_ptr(stream) }.to_str() else {
+        return ptr::null_mut();
+    };
+    AlbumPlayer::open_at(url, start, count, false, volume, Some(position))
+        .map_or(ptr::null_mut(), |p| Box::into_raw(Box::new(OkpMusic(p))))
+}
+
 fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
     let op = req["op"].as_str()?;
     match op {
@@ -120,4 +142,25 @@ pub unsafe extern "C" fn okp_music_free(player: *mut OkpMusic) {
     if !player.is_null() {
         drop(unsafe { Box::from_raw(player) });
     }
+}
+
+/// Exchange an album checkpoint with the main session. No decoder URL is stored.
+///
+/// # Safety
+/// The live session must outlast the call. Request is NUL-terminated JSON.
+/// Free a non-null reply with okp_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_session_album_handoff(
+    session: *const crate::session::OkpSession,
+    request: *const c_char,
+) -> *mut c_char {
+    if session.is_null() || request.is_null() {
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
+    unsafe { &*session }
+        .session()
+        .album_handoff(bytes)
+        .and_then(|s| CString::new(s).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
 }

@@ -66,6 +66,7 @@ extension PlayerApp {
             self?.client?.query(.history(query: .libraryMarks(paths: paths)))
         }
         connectYouTubePage(config)
+        if let client { jellyfinLibrary.connectMusicRecovery(client) }
         jellyfinLibrary.configureHistory(directory: directory,
                                          dataDirectory: URL(fileURLWithPath: config.dataDir, isDirectory: true),
                                          cacheDirectory: cache)
@@ -119,7 +120,17 @@ extension PlayerApp {
         history.posters.setPrivate(guest)
         navigation.clear()
         jellyfinLibrary.selection = nil
-        if store.snapshot.source != nil { closeMedia() }
+        // Snapshot and playlist changes can drain separately. A guest video holds the
+        // public queue back until Close. Once the core has returned it, never close it.
+        if case .snapshot(let live)? = client?.query(.snapshot), live.source != nil {
+            // observePlayback already retired the previous album. Leave any new
+            // album restoration in flight when closing the previous video.
+            if guest {
+                client?.dispatch(.close)
+            } else if case .playlist(let queue)? = client?.query(.playlist), queue.guest == true {
+                client?.dispatch(.close)
+            }
+        }
         MainActor.assumeIsolated { browse(.home) }
     }
 

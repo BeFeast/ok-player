@@ -292,6 +292,26 @@ fn grant(client: &mut Jellyfin, song: usize) -> Option<String> {
 }
 
 #[test]
+fn a_restored_album_opens_the_selected_song_paused_at_its_place() {
+    let _lock = engine_lock();
+    let dir = unique_temp_dir("okp-music-return");
+    let server = Server::start(&[(5, None), (8, None)]);
+    let mut client = server.client(dir.path());
+    let stream = grant(&mut client, 1).unwrap();
+    let mut player = AlbumPlayer::open_at(&stream, 1, 2, true, 50.0, Some(2.25)).unwrap();
+    for _ in 0..100 {
+        let state = player.state().unwrap();
+        assert!(state.paused, "no audio before Play");
+        assert_eq!(state.index, 1);
+        if state.codec.is_some() && state.position.is_some_and(|time| (time - 2.25).abs() < 0.1) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("did not reach the parked place");
+}
+
+#[test]
 fn a_song_of_an_album_waits_where_it_broke_off() {
     let _lock = engine_lock();
     let mut album = Album::plays(&[(9, Some(4.0)), (2, None)]);

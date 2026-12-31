@@ -932,6 +932,7 @@ struct PlaylistState: Codable, Equatable {
 struct WaitingVideo: Equatable {
     let title: String
     let place: Int
+    let heading: String
 
     var clock: String { LocalEditionText.clock(Double(place)) ?? "0:00" }
 }
@@ -941,8 +942,20 @@ extension PlaylistState {
         guard let waitingAt, let currentIndex, items.indices.contains(currentIndex) else { return nil }
         let entry = items[currentIndex]
         let title = entry.source.playbackTitle(entry.title)
-        let unnamed = entry.source.isJellyfinStream ? "Jellyfin title" : "YouTube video"
-        return WaitingVideo(title: title == "OK Player" ? unnamed : title, place: waitingAt)
+        let unnamed: String
+        let resume: String
+        if entry.source.isYouTubeVideoPage {
+            unnamed = "YouTube video"
+            resume = "You stopped in a YouTube video"
+        } else if entry.source.isJellyfinStream {
+            unnamed = "Jellyfin title"
+            resume = "Resume a Jellyfin title"
+        } else {
+            unnamed = "Video"
+            resume = "Resume playback"
+        }
+        return WaitingVideo(title: title == "OK Player" || title.isEmpty ? unnamed : title,
+                            place: waitingAt, heading: waitingAt > 0 ? resume : "Up next")
     }
 
     /// The entry that plays next: the one that waits, or else the one after what plays.

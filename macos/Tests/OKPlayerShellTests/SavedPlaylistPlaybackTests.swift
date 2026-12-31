@@ -165,6 +165,73 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testPrivateSwitchReturnsToTheSameOccurrencePaused() async throws {
+        try await privateSwitch(throughBrowser: false)
+    }
+
+    @MainActor
+    func testLibraryBrowserLeavesTheReopenedVideoPausedWithAStaleGuestPlaylist() async throws {
+        try await privateSwitch(throughBrowser: true)
+    }
+
+    @MainActor
+    private func privateSwitch(throughBrowser: Bool) async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let config = SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path, configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path, hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null"),
+                         MpvOption(name: "pause", value: "yes")])
+        let client = try SessionClient(config: config)
+        defer { client.close() }
+        let a = try makeTrack("A", seconds: 120, in: root)
+        let b = try makeTrack("B", seconds: 90, in: root)
+        guard case .accepted = client.dispatch(.playlist(action: .openSaved(sources: [a, b, a, b], index: 2))) else {
+            return XCTFail("Could not open the second occurrence")
+        }
+        await expectPause(client, at: 0)
+        client.dispatch(.seek(seconds: 37, mode: .absolute, precision: .exact))
+        await expectPause(client, at: 37)
+        let before = try currentQueue(client)
+        XCTAssertEqual(before.currentIndex, 2)
+        let app = PlayerApp()
+        app.client = client
+        func applySwitch(_ enabled: Bool) {
+            let event = Event.history(event: .privateSession(enabled: enabled))
+            app.updateViewing(client.store, batch: EventBatch(schemaVersion: 1, events: [event]))
+        }
+        XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: true))), .history(result: .done))
+        if throughBrowser {
+            applySwitch(true)
+        } else {
+            client.dispatch(.close)
+        }
+        guard case .snapshot(let closed)? = client.query(.snapshot) else { return XCTFail("No snapshot") }
+        XCTAssertNil(closed.source)
+        XCTAssertTrue(try currentQueue(client).items.isEmpty)
+        XCTAssertTrue(client.store.playlist.items.isEmpty)
+        XCTAssertEqual(client.dispatch(.history(action: .setPrivate(enabled: false))), .history(result: .done))
+        if client.store.snapshot.status != .paused || client.store.snapshot.source != a
+            || abs((client.store.snapshot.timePos ?? 0) - 37) >= 0.1 {
+            await expectPause(client, at: 37)
+        }
+        if throughBrowser {
+            // The public snapshot has arrived, but the playlist event is still behind it.
+            client.store.replace(playlist: PlaylistState(guest: true))
+            applySwitch(false)
+        }
+        guard case .snapshot(let live)? = client.query(.snapshot) else { return XCTFail("No snapshot") }
+        XCTAssertEqual(live.status, .paused)
+        XCTAssertEqual(try XCTUnwrap(live.timePos), 37, accuracy: 0.1)
+        XCTAssertEqual(client.store.snapshot.source, a)
+        XCTAssertEqual(try currentQueue(client), before)
+    }
+
+    @MainActor
     func testLeavingPrivateDoesNotSaveTheGuestQueueForRelaunch() async throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

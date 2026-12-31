@@ -1,6 +1,8 @@
 //! Album streams are single-use grants. The public queue identifies songs
 //! by their original album slot, while the decoder sees only the current
 //! recording and at most one successor. Queue edits never modify the album.
+pub mod handoff;
+
 #[derive(Debug, Clone, Copy)]
 pub enum AlbumEdit {
     PlayNext,
