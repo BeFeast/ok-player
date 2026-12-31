@@ -166,8 +166,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
     if let Some(folder) = crate::history::viewing_directory() {
-        let choices =
+        let mut choices =
             okp_core::jellyfin::SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        choices.avoid_waiting_for_index();
         state.borrow_mut().server_film.memory = okp_core::jellyfin::SubtitleMemory::new(choices);
     }
     {
@@ -202,16 +203,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
     }
-    {
-        let state = state.borrow();
-        if let Err(error) = state
-            .server_film
-            .memory
-            .choices
-            .reconcile_stored_subtitles(state.private_session)
-        {
-            eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
-        }
+    if !state.borrow().private_session {
+        let store = state.borrow().server_film.memory.choices.storage_handle();
+        std::thread::spawn(move || {
+            if let Err(error) = store.reconcile_stored_subtitles(false) {
+                eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
+            }
+        });
     }
     let explicit_launch = match &launch {
         CommandLineLaunch::Args(launch_args) => launch_args.explicit,

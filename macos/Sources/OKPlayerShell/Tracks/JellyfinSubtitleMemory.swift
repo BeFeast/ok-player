@@ -32,6 +32,7 @@ struct JellyfinSubtitlePlayback: Codable, Equatable {
 final class JellyfinSubtitleMemory {
     enum Pick: Decodable, Equatable {
         case off
+        case kept(id: String)
         case sidecar(index: Int32, language: String)
         case embedded(id: Int64, language: String?)
     }
@@ -79,6 +80,7 @@ final class JellyfinSubtitleMemory {
         let loads: String
         let failed: Set<Int32>
         let film: Film
+        var storedPending = false
 
         func json() -> [String: Any]? {
             guard let bytes = try? SessionJSON.makeEncoder().encode(playback),
@@ -87,6 +89,7 @@ final class JellyfinSubtitleMemory {
                 "playback": engine, "film": film.json, "loads": loads,
                 "served": sidecars.map { [$0.index as Any, $0.url.path] },
                 "waiting": [Int32](), "failed": failed.sorted(),
+                "stored_pending": storedPending,
             ]
             if let listing, let data = try? JSONEncoder().encode(listing) {
                 now["listing"] = try? JSONSerialization.jsonObject(with: data)
@@ -95,7 +98,10 @@ final class JellyfinSubtitleMemory {
         }
     }
 
-    private final class Handle {
+    /// `open_stored` and `store_external` wait for disk I/O and must run off the main
+    /// thread. Rust releases its opening lock before I/O, so `observe` on this
+    /// same handle can proceed. Keep the handle alive through both calls.
+    private final class Handle: @unchecked Sendable {
         let raw: OpaquePointer?
 
         init(file: URL? = nil, legacy: Bool = false) {

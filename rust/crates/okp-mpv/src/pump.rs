@@ -525,11 +525,13 @@ struct SubtitleImport {
     title: String,
     language: String,
     copy: std::io::Result<Option<(String, std::fs::File)>>,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 struct SubmittedSubtitle {
     owner: i64,
     source: String,
+    cancelled: Option<Arc<AtomicBool>>,
     // A converted file must stay open even across a source change until mpv
     // answers. Otherwise the descriptor number could refer to another file.
     copy: Option<(String, std::fs::File)>,
@@ -994,6 +996,7 @@ impl EventPump {
         path: &str,
         title: String,
         language: &str,
+        cancelled: Option<Arc<AtomicBool>>,
     ) -> impl FnOnce() + Send + use<> {
         let shared = Arc::downgrade(&self.shared);
         let owner = self.shared.entry_floor.load(Ordering::Acquire);
@@ -1011,6 +1014,7 @@ impl EventPump {
                     title,
                     language,
                     copy,
+                    cancelled,
                 });
                 shared.wake();
             }
@@ -1514,9 +1518,13 @@ fn submit_subtitles(shared: &PumpShared, lifecycle: &mut Lifecycle, imports: &mu
         title,
         language,
         copy,
+        cancelled,
     } in ready
     {
         if lifecycle.loaded == Some(owner)
+            && !cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
             && let Ok(copy) = copy
         {
             let source = copy
@@ -1532,6 +1540,7 @@ fn submit_subtitles(shared: &PumpShared, lifecycle: &mut Lifecycle, imports: &mu
                     SubmittedSubtitle {
                         owner,
                         source: source.to_owned(),
+                        cancelled,
                         copy: copy.map(|(_, file)| (path, file)),
                     },
                 );
@@ -1852,7 +1861,12 @@ fn drain_events(
                 if let Some(import) = imports.pending.remove(&event.reply_userdata)
                     && event.error >= 0
                 {
-                    if lifecycle.loaded != Some(import.owner) {
+                    if lifecycle.loaded != Some(import.owner)
+                        || import
+                            .cancelled
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
                         remove_late_subtitle(&shared.reader, event.reply_userdata, &import.source);
                     } else if let Some(copy) = import.copy {
                         imports.copies.insert(event.reply_userdata, copy);
