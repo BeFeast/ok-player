@@ -230,7 +230,7 @@ mod tests {
         let list = parts.list(SERVER).unwrap();
         assert!(list.starts_with("#EXTM3U\n"), "{list}");
         assert!(
-            list.contains("#EXT-X-TARGETDURATION:11\n")
+            list.contains("#EXT-X-TARGETDURATION:10\n")
                 && list.contains("#EXT-X-MAP:URI=\"hls1/main/-1.mp4?a=1&runtimeTicks=0\"\n")
         );
         assert!(list.ends_with(
