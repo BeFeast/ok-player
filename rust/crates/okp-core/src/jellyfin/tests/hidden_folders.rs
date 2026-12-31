@@ -325,6 +325,14 @@ impl World {
             let all = films().into_iter().chain(episodes());
             all.filter(|row| ids.contains(row["Id"].as_str().unwrap()))
                 .collect()
+        } else if query("includeItemTypes").as_deref() == Some("MusicAlbum") {
+            self.folders
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|row| row["Type"] == "MusicAlbum")
+                .cloned()
+                .collect()
         } else if query("includeItemTypes").as_deref() == Some("Series") {
             let folders = self.folders.lock().unwrap();
             folders
