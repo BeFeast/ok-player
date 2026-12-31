@@ -1069,7 +1069,16 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     }
     let segment = main.lines().find(|line| line.ends_with(".ts")).unwrap();
     assert_eq!(get(&format!("{base}{segment}")), "media");
+    assert_eq!(
+        request(&mut client, json!({"action":"tvtimes"}))["ending"],
+        false
+    );
     assert_eq!(request(&mut client, json!({"action":"tvstop"})), json!({}));
+    let asked = std::time::Instant::now();
+    while request(&mut client, json!({"action":"tvtimes"}))["ending"] == true {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let requests = calls.join().unwrap();
     let start = &requests[4].line;
     assert!(start.starts_with(&format!(

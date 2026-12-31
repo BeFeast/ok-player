@@ -57,6 +57,8 @@ struct TVReply: Decodable {
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
+    /// The server may still copy a film that was closed.
+    var ending: Bool?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -811,10 +813,16 @@ extension TVSession {
         }
     }
 
-    /// The last place and the end of the stream have reached the core.
+    /// The last place and the end of the stream have reached the core, and the server has heard of the
+    /// end too. For an app that is about to sleep. A server that does not answer is given three
+    /// seconds, and nothing else waits for it.
     func settled() async {
         await samples?.value
         await stopping?.value
+        for _ in 0..<60 {
+            guard await send(["action": "tvtimes"]).ending == true else { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {

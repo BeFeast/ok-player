@@ -718,7 +718,7 @@ impl Server {
             let before = std::mem::replace(&mut *current.lock().unwrap(), next);
             let ended = ended.clone();
             // The part that is waited for does not wait for this as well.
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("tv-hls-end".into())
                 .spawn(move || {
                     ended(&before);
@@ -729,7 +729,8 @@ impl Server {
                         std::thread::sleep(Duration::from_millis(300));
                         ended(&before);
                     }
-                });
+                })
+                .ok()
         });
         super::tv_proxy::Proxy::start(
             self.origin(),

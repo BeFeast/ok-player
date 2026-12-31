@@ -67,6 +67,7 @@ struct OKPlayerTV: App {
             }
             .onChange(of: phase) { _, phase in
                 session.setAsleep(phase == .background)
+                if phase == .background { TVLastErrand.run { [session] in await session.settled() } }
                 remote.setAsleep(phase == .background)
             }
             // A question left open would keep the video off the screen.
