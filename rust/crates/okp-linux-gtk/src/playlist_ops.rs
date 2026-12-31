@@ -3921,6 +3921,13 @@ pub(crate) struct PendingSubtitleCommand {
 }
 
 impl PendingSubtitleCommand {
+    fn engine_path(&self) -> String {
+        self.path.to_str().map_or_else(
+            || gtk::gio::File::for_path(&self.path).uri().to_string(),
+            str::to_owned,
+        )
+    }
+
     fn is_private(&self, state: &PlayerState) -> bool {
         self.private || self.private_switches != state.private_switches
     }
@@ -4064,27 +4071,17 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
             state.subtitle_commands.clear();
             return false;
         };
-        let path = next.path.to_str().map_or_else(
-            || gtk::gio::File::for_path(&next.path).uri().to_string(),
-            str::to_owned,
-        );
-        let mut args = vec!["sub-add", &path, "auto"];
-        if !next.title.is_empty() {
-            args.extend([next.title.as_str(), next.language.as_str()]);
-        }
-        let known = mpv.observed_tracks().iter().any(|track| {
-            track.kind == TrackKind::Subtitle && track.external_filename.as_deref() == Some(&path)
-        });
-        if known && !next.select {
-            // A repeated request for a track already in the menu lost to another choice.
-            state.subtitle_commands.remove(index);
-            continue;
-        }
-        let result = if known {
+        let path = next.engine_path();
+        let result = if let Some(id) = imported_track(mpv, &path) {
+            if !next.select {
+                // A repeated request for a track already in the menu lost to another choice.
+                state.subtitle_commands.remove(index);
+                continue;
+            }
             next.selecting = true;
-            mpv.add_named_subtitle_path_async(&next.path, &next.title, &next.language, next.id)
+            mpv.command_async_with_userdata(&["set", "sid", &id.to_string()], next.id)
         } else {
-            mpv.command_async_with_userdata(&args, next.id)
+            mpv.import_subtitle_async(&path, &next.title, &next.language, next.id)
         };
         match result {
             Ok(()) => {
@@ -4096,6 +4093,15 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
         state.subtitle_commands.remove(index);
     }
     false
+}
+
+fn imported_track(mpv: &Mpv, path: &str) -> Option<i64> {
+    mpv.observed_tracks()
+        .iter()
+        .find(|track| {
+            track.kind == TrackKind::Subtitle && track.external_filename.as_deref() == Some(path)
+        })
+        .map(|track| track.id)
 }
 
 pub(crate) fn complete_subtitle_import(
@@ -4110,17 +4116,14 @@ pub(crate) fn complete_subtitle_import(
     let pending = &mut state.subtitle_commands[index];
     let mut success = error >= 0;
     if success && pending.select && !pending.selecting {
-        // The track is already loaded. Selecting it through cached also preserves
-        // the engine's UTF-16 handling, without a synchronous file read.
+        // The pump publishes the imported track before the reply. Select
+        // by ID: a cached sub-add can start another read if the file changes.
         pending.selecting = true;
+        let path = pending.engine_path();
         if let Some(mpv) = &state.mpv
+            && let Some(id) = imported_track(mpv, &path)
             && mpv
-                .add_named_subtitle_path_async(
-                    &pending.path,
-                    &pending.title,
-                    &pending.language,
-                    pending.id,
-                )
+                .command_async_with_userdata(&["set", "sid", &id.to_string()], pending.id)
                 .is_ok()
         {
             return None;
