@@ -2625,6 +2625,21 @@ impl LibrarySurface {
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
         let account = self.account.take();
+        if !expired
+            && let Some(account) = account
+                .as_ref()
+                .cloned()
+                .or_else(|| self.parked_account.take())
+            && let Err(error) = self
+                .state
+                .borrow_mut()
+                .server_film
+                .memory
+                .choices
+                .remove_subtitle_editions(&account, None)
+        {
+            eprintln!("Could not remove stored Jellyfin subtitles: {error}");
+        }
         if expired && account.is_some() {
             crate::music_lane::retire_jellyfin_but_parked_film(&self.state);
             if self.show_adult.get() {
@@ -4809,6 +4824,32 @@ impl LibrarySurface {
             None if self.is_signed_in() => SubtitleFilm::Nobody,
             None => SubtitleFilm::Unknown,
         }
+    }
+
+    pub(crate) fn subtitle_edition(
+        &self,
+        listing: &SubtitleListing,
+    ) -> Option<okp_core::jellyfin::SubtitleEdition> {
+        Some(okp_core::jellyfin::SubtitleEdition {
+            account: self.account.borrow().clone()?,
+            item: listing.item.clone()?,
+            edition: listing.edition.clone()?,
+        })
+    }
+
+    pub(crate) fn remove_stored_subtitles(
+        &self,
+        state: &mut PlayerState,
+        item: &str,
+    ) -> std::io::Result<()> {
+        if let Some(account) = self.account.borrow().as_deref() {
+            state
+                .server_film
+                .memory
+                .choices
+                .remove_subtitle_editions(account, Some(item))?;
+        }
+        Ok(())
     }
 
     fn note_playing(&self, stream: &str, id: &str, version: Option<String>, private: bool) {

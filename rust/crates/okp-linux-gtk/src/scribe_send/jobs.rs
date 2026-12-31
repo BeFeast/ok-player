@@ -159,7 +159,10 @@ pub(super) fn denied(state: &Rc<RefCell<PlayerState>>, server: &str) -> Option<S
 
 /// Add a text to the video that is open.
 pub(super) fn add(state: &Rc<RefCell<PlayerState>>, text: PathBuf) -> bool {
-    let added = load_subtitle_path(state, text.clone());
+    let added = load_subtitle_import(
+        state,
+        subtitle_import::ExternalSubtitleImport::scribe(text.clone()),
+    );
     let mut state = state.borrow_mut();
     let open = opening(&state);
     let jobs = &mut state.scribe_send.jobs;

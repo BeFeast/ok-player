@@ -336,6 +336,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.current_file = None;
     state.current_url = None;
     state.server_subtitles.clear();
+    state.server_film.close_stored();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -3858,8 +3859,7 @@ pub(crate) fn load_subtitle_import(
     state: &Rc<RefCell<PlayerState>>,
     import: subtitle_import::ExternalSubtitleImport,
 ) -> bool {
-    let path = import.into_path();
-    if !is_subtitle_path(&path) || !has_loaded_media(state) {
+    if !is_subtitle_path(import.path()) || !has_loaded_media(state) {
         return false;
     }
 
@@ -3872,16 +3872,39 @@ pub(crate) fn load_subtitle_import(
         let mut state = state.borrow_mut();
         state.choices.youtube_captions_mut().forget();
         state.pending_subtitles_overruled = false;
-        state.pending_subtitles.push(path);
+        defer_subtitle(&mut state, import);
         return true;
     }
 
-    submit_subtitle(&mut state.borrow_mut(), path, true, Import::New)
+    submit_external_subtitle(&mut state.borrow_mut(), import, true, false)
+}
+
+pub(crate) struct DeferredSubtitle {
+    file: subtitle_import::ExternalSubtitleImport,
+    private: bool,
+    private_switches: u64,
+}
+
+impl DeferredSubtitle {
+    pub(crate) fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+pub(crate) fn defer_subtitle(
+    state: &mut PlayerState,
+    file: subtitle_import::ExternalSubtitleImport,
+) {
+    state.pending_subtitles.push(DeferredSubtitle {
+        file,
+        private: crate::file_choices::in_private(state),
+        private_switches: state.private_switches,
+    });
 }
 
 #[derive(Clone, Copy)]
 enum Import {
-    New,
+    New(okp_core::jellyfin::SubtitleOrigin, bool),
     Restore,
 }
 
@@ -3914,9 +3937,12 @@ impl PendingSubtitleCommand {
 /// Only the latest choice can still turn a subtitle on. An older read may finish after it.
 pub(crate) fn pending_subtitle_choice(state: &PlayerState) -> Option<(&Path, bool)> {
     let pending = state.subtitle_commands.back()?;
-    pending
-        .select
-        .then(|| (pending.path.as_path(), pending.is_private(state)))
+    pending.select.then(|| {
+        (
+            pending.path.as_path(),
+            pending.is_private(state) || matches!(pending.import, Import::New(_, true)),
+        )
+    })
 }
 
 /// A later track, Off or another file wins even when the disk has not answered yet.
@@ -3952,6 +3978,25 @@ pub(crate) fn restore_subtitles(
                 .is_none_or(|tracks| tracks.subtitle.is_none());
         submit_subtitle(state, file, select, Import::Restore);
     }
+}
+
+fn submit_external_subtitle(
+    state: &mut PlayerState,
+    file: subtitle_import::ExternalSubtitleImport,
+    select: bool,
+    private: bool,
+) -> bool {
+    use okp_core::jellyfin::SubtitleOrigin;
+    let origin = match file.origin() {
+        subtitle_import::ExternalSubtitleOrigin::LocalFile => SubtitleOrigin::Added,
+        subtitle_import::ExternalSubtitleOrigin::Scribe => SubtitleOrigin::Scribe,
+    };
+    submit_subtitle(
+        state,
+        file.into_path(),
+        select,
+        Import::New(origin, private),
+    )
 }
 
 fn submit_subtitle(state: &mut PlayerState, path: PathBuf, select: bool, import: Import) -> bool {
@@ -4089,8 +4134,15 @@ pub(crate) fn complete_subtitle_import(
     let pending = state.subtitle_commands.remove(index)?;
     if success {
         match pending.import {
-            Import::New => {
-                let private = pending.is_private(state);
+            Import::New(origin, was_private) => {
+                let private = was_private || pending.is_private(state);
+                crate::file_choices::keep_external_subtitle(
+                    state,
+                    &pending.path,
+                    origin,
+                    &pending.language,
+                    private,
+                );
                 crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
             }
             Import::Restore if pending.select => {
@@ -4127,8 +4179,9 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
         _ => {}
     }
     let select = !std::mem::take(&mut state.pending_subtitles_overruled);
-    for path in std::mem::take(&mut state.pending_subtitles) {
-        submit_subtitle(&mut state, path, select, Import::New);
+    for pending in std::mem::take(&mut state.pending_subtitles) {
+        let private = pending.private || pending.private_switches != state.private_switches;
+        submit_external_subtitle(&mut state, pending.file, select, private);
     }
 }
 
@@ -4187,7 +4240,7 @@ mod queue_tests {
         let mut state = PlayerState::default();
         let file = Path::new("second.srt");
         state.subtitle_commands.push_back(PendingSubtitleCommand {
-            import: Import::New,
+            import: Import::New(okp_core::jellyfin::SubtitleOrigin::Added, false),
             id: 2,
             path: file.to_owned(),
             title: String::new(),
@@ -4546,7 +4599,14 @@ mod folder_up_next_tests {
             poll_playlist(&state);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(state.borrow().pending_subtitles, launch.subtitles);
+        assert!(
+            state
+                .borrow()
+                .pending_subtitles
+                .iter()
+                .map(|file| file.path())
+                .eq(launch.subtitles.iter())
+        );
     }
 
     #[test]
