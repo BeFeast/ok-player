@@ -90,6 +90,9 @@ pub(super) enum Failure {
     /// the content policy hides it. Which one is not said.
     NotListed,
     Hidden,
+    /// A 500 for one title's ancestry. That title is not shown now, and is
+    /// asked again on the next request; it is never cached as hidden.
+    AncestryRefused,
     FoldersUnavailable,
     FoldersLoading,
     CollectionsUnavailable,
@@ -144,6 +147,7 @@ impl Failure {
                 "Jellyfin could not list the folders. Try again to load all movies."
             }
             Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
+            Self::AncestryRefused => "Jellyfin could not check this title. Try again.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
@@ -464,9 +468,13 @@ impl Server {
             .as_ref()
             .is_ok_and(|reply| reply.status().as_u16() == 500)
         {
-            return Err(Failure::InvalidReply);
+            return Err(Failure::AncestryRefused);
         }
-        let body = Self::read(&path, response)?;
+        // As in `get`: a 403 here is the hours of the account, or a gateway.
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
         serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 

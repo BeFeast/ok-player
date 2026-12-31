@@ -25,6 +25,9 @@ impl Queue {
     pub(super) fn recheck(&mut self, server: &Server) -> Result<(), Failure> {
         let policy = server.visibility()?;
         let mut allowed = HashSet::new();
+        // A row that could not be checked keeps its slot, in its place. It
+        // opens on a later recheck, and the rows behind it are still checked.
+        let mut unchecked = HashSet::new();
         for entry in &self.0 {
             let Ok(id) = Uuid::parse_str(&entry.id) else {
                 continue;
@@ -38,11 +41,17 @@ impl Queue {
                 }
                 Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
                 Err(Failure::Unavailable | Failure::RateLimited) => break,
-                Err(_) => {}
+                Err(_) => {
+                    if policy.ancestry_unchecked(id) {
+                        unchecked.insert(id);
+                    }
+                }
             }
         }
-        self.0
-            .retain(|entry| Uuid::parse_str(&entry.id).is_ok_and(|id| allowed.contains(&id)));
+        self.0.retain(|entry| {
+            Uuid::parse_str(&entry.id)
+                .is_ok_and(|id| allowed.contains(&id) || unchecked.contains(&id))
+        });
         Ok(())
     }
 

@@ -33,6 +33,9 @@ pub(super) struct Visibility {
     // Unlike invalid ancestry, a server 404 may change when a library reopens.
     absent: RwLock<HashSet<Uuid>>,
     confirmed: RwLock<Confirmed>,
+    /// Titles whose last ancestry check got a 500. They are not shown now,
+    /// but nothing about them is cached as hidden: the next request asks again.
+    unchecked: RwLock<HashSet<Uuid>>,
     /// Whether browsing would get to what is in this place, when no whole library is hidden.
     places: RwLock<Places>,
     /// The same for what a shelf lists, which is asked about once and without waiting.
@@ -373,7 +376,18 @@ impl Visibility {
         }
     }
 
+    /// Whether the last ancestry check of this title was refused with a 500,
+    /// so a caller that must tell "not checked" from "hidden" can do so.
+    pub(super) fn ancestry_unchecked(&self, item: Uuid) -> bool {
+        self.unchecked
+            .read()
+            .is_ok_and(|unchecked| unchecked.contains(&item))
+    }
+
     fn remember(&self, item: Uuid, root: Option<Uuid>) {
+        if let Ok(mut unchecked) = self.unchecked.write() {
+            unchecked.remove(&item);
+        }
         if let Ok(mut membership) = self.membership.write() {
             if let Some(previous) = membership.get_mut(&item) {
                 // A concurrent In Focus lookup can finish after this listing.
@@ -505,6 +519,14 @@ impl Visibility {
                     Ok(reply) => self.open_ancestry(item, &reply),
                     // Nobody knows where it is, so it is not shown. The next search asks again.
                     Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => {
+                        return Ok(());
+                    }
+                    Err(Failure::AncestryRefused) => {
+                        if let Ok(mut unchecked) = self.unchecked.write()
+                            && unchecked.len() < MAX_ENTRIES
+                        {
+                            unchecked.insert(item);
+                        }
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -742,6 +764,14 @@ impl Visibility {
                 }
             }
             Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
+            // Not shown now, but never cached as hidden: the next request asks again.
+            Err(Failure::AncestryRefused) => {
+                if let Ok(mut unchecked) = self.unchecked.write()
+                    && unchecked.len() < MAX_ENTRIES
+                {
+                    unchecked.insert(item);
+                }
+            }
             Err(error) => return Err(error),
         }
         Ok(())

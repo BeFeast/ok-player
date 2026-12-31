@@ -541,6 +541,144 @@ fn a_500_for_one_ancestry_does_not_hold_up_the_others() {
     calls.join().unwrap();
 }
 
+/// #1864 review: a 500 ancestry is not cached as hidden. The next request
+/// asks again, and a later 200 makes the film visible.
+#[test]
+fn a_500_ancestry_is_asked_again_on_the_next_request() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (500, vec![]),
+        ancestry(vec![root(800)]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1), film(2)];
+    policy.prepare(server, &rows).unwrap();
+    assert!(!policy.permits(&film(1)));
+    assert!(policy.permits(&film(2)));
+    policy.prepare(server, &rows).unwrap();
+    assert!(
+        policy.permits(&film(1)),
+        "a transient 500 must not hide the film for good"
+    );
+    calls.join().unwrap();
+}
+
+/// #1864 review: a 403 for an ancestry is the account being closed, as
+/// `Server::get` already said, and does not hide the film either.
+#[test]
+fn a_403_ancestry_is_account_closed_and_not_cached_hidden() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        (403, vec![]),
+        ancestry(vec![root(800)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = vec![film(1)];
+    assert!(matches!(
+        policy.prepare(server, &rows),
+        Err(Failure::AccountClosed)
+    ));
+    policy.prepare(server, &rows).unwrap();
+    assert!(policy.permits(&film(1)));
+    calls.join().unwrap();
+}
+
+/// #1864 review: in a held queue a row whose ancestry got a 500 stays in its
+/// slot as unchecked, the row behind it is still checked, and the first row
+/// opens once the server answers 200 again.
+#[test]
+fn a_500_in_a_held_queue_keeps_its_slot_and_opens_later() {
+    let film_row = |n: u32| body(&film(n).to_string());
+    let t = |(status, body): (u16, Vec<u8>)| (status, body, "");
+    let (address, calls) = serve_with_headers(vec![
+        t(body(LOGIN)),
+        t(page(vec![root(800)])),
+        t(page(vec![film(1), film(2)])),
+        t(ancestry(vec![root(800)])),
+        t(ancestry(vec![root(800)])),
+        t(page(vec![root(800)])),
+        t(film_row(1)),
+        (500, vec![], ""),
+        t(film_row(2)),
+        t(ancestry(vec![root(800)])),
+        t(film_row(1)),
+        t(ancestry(vec![root(800)])),
+        t(film_row(2)),
+        (200, playback_info("cut"), ""),
+        (206, vec![7], PROBE),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = scope(false);
+    settings["viewing"] = json!({"directory":dir.path()});
+    request(&mut client, settings);
+    request(&mut client, json!({"action":"movies","browse":true}));
+    for n in [2, 1] {
+        let queued = request(
+            &mut client,
+            json!({"action":"enqueue","id":film(n)["Id"],"version":"first",
+                   "selection":{"revision":"pin"}}),
+        );
+        assert!(queued["queued"].is_array(), "{queued}");
+    }
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let server = Arc::clone(server);
+    let queued_ids = |client: &Jellyfin| {
+        client
+            .queue
+            .entries()
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let want = vec![
+        film(1)["Id"].as_str().unwrap().to_owned(),
+        film(2)["Id"].as_str().unwrap().to_owned(),
+    ];
+    // A new policy has no cached proofs, so the held queue is checked anew.
+    let policy = Visibility::load(
+        &server,
+        false,
+        vec![Uuid::from_u128(801).to_string()],
+        None,
+        false,
+    )
+    .unwrap();
+    server.set_visibility(policy).unwrap();
+    client.queue.recheck(&server).unwrap();
+    assert_eq!(
+        queued_ids(&client),
+        want,
+        "the refused row keeps its slot and the row behind it is checked"
+    );
+    client.queue.recheck(&server).unwrap();
+    assert_eq!(queued_ids(&client), want);
+    let played = request(
+        &mut client,
+        json!({"action":"play","lookup":true,"id":film(1)["Id"]}),
+    );
+    assert!(played["stream"].is_string(), "{played}");
+    calls.join().unwrap();
+}
+
 /// #1864: a 503 is a server that is away, and ends the round.
 #[test]
 fn a_503_for_an_ancestry_ends_the_round() {
