@@ -170,7 +170,7 @@ fn fetch_image_with_timeout(url: &str, redirects: u32, timeout: Duration) -> io:
     if is_loopback(url) {
         config = config.proxy(None);
     }
-    let agent = ureq::Agent::new_with_config(config.build());
+    let agent = crate::web_agent::agent(config.build());
     let response = agent
         .get(url)
         .header("Accept", "image/jpeg,image/png,image/webp")

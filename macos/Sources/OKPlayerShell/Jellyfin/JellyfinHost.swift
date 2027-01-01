@@ -55,7 +55,11 @@ extension PlayerApp {
         jellyfinLibrary.musicSession.suspendPlayer = { [weak self] in
             guard let client = self?.client else { return .unavailable }
             let snapshot = client.store.snapshot
-            guard let source = snapshot.source else { return .idle }
+            guard let source = snapshot.source else {
+                // The album is what the viewer wants now, not the film that waits for its server.
+                if client.store.playlist.playAsked == true { client.dispatch(.setPaused(paused: true)) }
+                return .idle
+            }
             switch snapshot.status {
             case .idle, .ended: return .idle
             case .opening: return .unavailable
@@ -96,6 +100,11 @@ extension PlayerApp {
         }
         jellyfinLibrary.lanRoute = { JellyfinLANRoute.load(from: directory) }
         jellyfinLibrary.useConfiguredServerIfEmpty()
+        jellyfinLibrary.listsVisible = { [weak self] in
+            guard let self else { return false }
+            return navigation.section == .home || jellyfinLibrary.libraryVisible()
+        }
+        jellyfinLibrary.followNews()
         jellyfinLibrary.privateLibraries = { try JellyfinPrivateLibraries.load(from: directory) }
         jellyfinLibrary.hintCache = { [weak self] in
             guard let self, verification == nil, !smoke, PlayerUpdates.restartedFixture == nil,
@@ -110,6 +119,7 @@ extension PlayerApp {
                 .appendingPathComponent("Contents/Helpers/okp-jellyfin-keychain").path) else { return }
         jellyfinLibrary.observePlayback(client.store.snapshot, privateSession: client.store.privateSession)
         jellyfinLibrary.configureSignInStore(JellyfinKeychainStore(directory: directory, bundleID: id))
+        jellyfinLibrary.followNetwork()
     }
 
     @MainActor func attachLibrary(to root: NSView) {

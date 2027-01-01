@@ -773,6 +773,36 @@ fn a_private_session_has_the_newest_films_and_no_marked_one_or_place() {
     assert!(place.is_null() || *place == 0.0, "{place}");
 }
 
+/// The marks are not asked for then. A server that tells them all the same does not bring them back.
+#[test]
+fn a_private_session_shows_no_marks_that_the_server_tells_unasked() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.films.lock().unwrap()[0]["UserData"] = json!({"PlaybackPositionTicks":80_000_000u64,
+        "Played":true,"PlayCount":1,"IsFavorite":true,"LastPlayedDate":"2026-01-01T00:00:00Z"});
+    let mut client = fake.client();
+    let film = newest(&mut client)["home"]["films"][0].clone();
+    assert_eq!(film["position"], 8.0, "{film}");
+    assert_eq!(film["played"], true, "{film}");
+
+    fake.policy(&mut client, true, true);
+    let reply = newest(&mut client);
+    let plain = good(&mut client, json!({"action":"home"}));
+    for shelf in [
+        &reply["items"],
+        &reply["home"]["films"],
+        &reply["home"]["recent"],
+        &plain["home"]["films"],
+    ] {
+        assert_eq!(titles(shelf), ["Anna"]);
+        let film = &shelf[0];
+        assert_eq!(film["position"], 0.0, "{film}");
+        assert_eq!(film["progress"], 0.0, "{film}");
+        for mark in ["played", "lastPlayed", "favorite"] {
+            assert!(film[mark].is_null(), "{mark}: {film}");
+        }
+    }
+}
+
 #[test]
 fn newest_films_that_do_not_come_take_nothing_away() {
     let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);

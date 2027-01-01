@@ -14,7 +14,7 @@ struct HomeLibraryRails: View {
         if library.homeAvailable {
             let epoch = library.consentEpoch
             let albums = library.musicSession.recentAlbums
-            let movies = library.recent.filter { $0.kind == "Movie" && $0.id != excluding }.prefix(12)
+            let movies = Array(library.recent.filter { $0.kind == "Movie" && $0.id != excluding }.prefix(12))
             let photos = library.homePhotos
             let columns = min(6, max(2, Int((width + 16) / 160)))
             let size = themed ? max(1, floor((width + 16) / CGFloat(columns)) - 16) : min(182, max(128, floor(width * 0.16)))
@@ -32,7 +32,7 @@ struct HomeLibraryRails: View {
                     }
                 }
                 if !movies.isEmpty {
-                    rail("Movies") {
+                    rail("Recently added", ids: movies.map(\.id)) {
                         ForEach(movies) { movie in
                             movieCard(movie, epoch: epoch, width: size)
                         }
@@ -58,7 +58,7 @@ struct HomeLibraryRails: View {
         if library.selectHomeItem(item) { openLibrary() }
     }
 
-    private func rail<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func rail<Content: View>(_ title: String, ids: [String] = [], @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.system(size: themed ? 22 : 19, weight: .semibold))
                 .tracking(themed ? -0.6 : 0)
@@ -66,9 +66,11 @@ struct HomeLibraryRails: View {
                 .accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) { content() }
+                    .scrollTargetLayout()
                     .padding(.vertical, 5)
                     .background(WindowDragBackground())
             }
+            .railKeepsPlace(of: ids)
             .frame(width: width)
             .accessibilityLabel(title)
         }
