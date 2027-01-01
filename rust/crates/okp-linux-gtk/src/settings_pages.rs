@@ -93,12 +93,13 @@ pub(crate) fn settings_subtitles_page(
 
     // Mirror the flyout: only surface the secondary picker once a dual-subtitle
     // choice exists (≥2 tracks) or a secondary is already active.
+    let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(&state);
     let offer_secondary = okp_core::subtitle_tracks::can_offer_secondary(
-        read_tracks(&state)
+        tracks
             .into_iter()
             .filter(|track| track.kind == TrackKind::Subtitle)
             .count(),
-        read_secondary_subtitle_id(&state).is_some(),
+        secondary_id.is_some(),
     );
 
     page.append(&settings_subtitle_track_section(
@@ -144,12 +145,12 @@ pub(crate) fn settings_subtitle_presentation_section(
             state.settings.subtitle_style(),
         )
     };
-    let tracks = read_tracks(&state)
+    let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(&state);
+    let tracks = tracks
         .into_iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .collect::<Vec<_>>();
-    let applicability =
-        primary_subtitle_preset_applicability(&tracks, read_secondary_subtitle_id(&state));
+    let applicability = primary_subtitle_preset_applicability(&tracks, secondary_id);
 
     let scale_values = [0.8, 1.0, 1.4];
     let (scale_row, scale_buttons) = settings_segmented_choice_row(
@@ -850,7 +851,8 @@ pub(crate) fn settings_subtitle_snapshot(
     state: &Rc<RefCell<PlayerState>>,
 ) -> SettingsSubtitleSnapshot {
     let has_media = has_loaded_media(state);
-    let tracks = read_tracks(state)
+    let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(state);
+    let tracks = tracks
         .into_iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .collect::<Vec<_>>();
@@ -859,7 +861,6 @@ pub(crate) fn settings_subtitle_snapshot(
         let served = served.get(&track.id).filter(|_| !track.external);
         served.cloned().unwrap_or_else(|| track_base_label(track))
     };
-    let secondary_id = read_secondary_subtitle_id(state);
     // Exclude the secondary track from the primary readout: mpv reports it as
     // selected too, so `find(selected)` could otherwise name the secondary as
     // the primary when no primary is set (shared core rule).
@@ -905,16 +906,16 @@ pub(crate) fn settings_subtitle_track_section(
         return section;
     }
 
-    let tracks = read_tracks(&state)
+    let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(&state);
+    let tracks = tracks
         .into_iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .collect::<Vec<_>>();
     let selected_id = if secondary {
-        read_secondary_subtitle_id(&state)
+        secondary_id
     } else {
         // The primary picker excludes the secondary track so its checkmark never
         // lands on the caption that belongs to the secondary slot.
-        let secondary_id = read_secondary_subtitle_id(&state);
         tracks
             .iter()
             .find(|track| {

@@ -125,6 +125,59 @@ fn a_file_added_to_a_jellyfin_film_just_before_a_song_returns_with_the_film() {
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run under Xvfb"]
+fn settings_do_not_label_the_secondary_subtitle_as_primary_when_it_turns_off() {
+    on_gtk_thread(|| {
+        use crate::settings_pages::settings_subtitle_snapshot;
+        use crate::track_popovers::AFTER_TRACKS_READ;
+
+        let server = Server::start_with(vec![film(FILM, "Film")], matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["eng"]);
+        pick(&player, TrackSlot::SecondarySubtitle, "eng");
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            TrackSlot::Subtitle,
+            None,
+        ));
+        has(
+            &player,
+            None,
+            Some("eng"),
+            "only the secondary subtitle is on",
+        );
+
+        let expected = settings_subtitle_snapshot(&player.state);
+        assert_eq!(expected.primary, "Off");
+        assert_ne!(expected.secondary, "Off");
+
+        let state = Rc::clone(&player.state);
+        AFTER_TRACKS_READ.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let state = state.borrow();
+                let mpv = state.mpv.as_ref().unwrap();
+                mpv.select_secondary_subtitle(None).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while mpv.observed_secondary_subtitle_id().is_some() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "secondary subtitle stayed on"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })));
+        });
+        let snapshot = settings_subtitle_snapshot(&player.state);
+        drop(AFTER_TRACKS_READ.with(|hook| hook.take()));
+        assert_eq!(snapshot.primary, expected.primary);
+        assert_eq!(snapshot.secondary, expected.secondary);
+    });
+}
+
 /// #1879: the copies that are kept for the next opening of a film.
 fn kept_copies(folder: &Path) -> Vec<String> {
     let mut kept = Vec::new();

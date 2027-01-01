@@ -16,7 +16,7 @@ use okp_core::subtitle_kind::{self, SubtitleKind};
 use thiserror::Error;
 
 use crate::ffi;
-use crate::pump::EventPump;
+use crate::pump::{EventPump, of_one_moment};
 use crate::subtitle_layout::{LayoutRecord, SubtitlePlace};
 
 mod album;
@@ -1221,11 +1221,21 @@ impl RawReader {
     }
 
     fn info_tracks(&self) -> Result<Vec<InfoTrack>, MpvError> {
+        // As in the event pump, discard a list if the secondary id changed while
+        // reading it. libmpv marks both subtitle slots as selected.
+        of_one_moment(
+            true,
+            || self.secondary_subtitle_id().unwrap_or_default(),
+            |secondary_sid| self.info_tracks_for_secondary(secondary_sid),
+        )
+        .map_or_else(|| Ok(Vec::new()), |(_, tracks)| tracks)
+    }
+
+    fn info_tracks_for_secondary(
+        &self,
+        secondary_sid: Option<i64>,
+    ) -> Result<Vec<InfoTrack>, MpvError> {
         let count = self.get_i64("track-list/count")?.unwrap_or(0).max(0);
-        // mpv flags both the primary and the secondary caption as `selected`, so
-        // read `secondary-sid` to name each subtitle slot explicitly instead of
-        // a bare "Selected" that would read the same on both.
-        let secondary_sid = self.secondary_subtitle_id()?;
         let mut tracks = Vec::new();
 
         for index in 0..count {

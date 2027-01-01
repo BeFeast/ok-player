@@ -2243,7 +2243,7 @@ fn recompute(
     let subtitles = of_one_moment(
         flags.tracks,
         || reader.secondary_subtitle_id().unwrap_or_default(),
-        read_tracks,
+        |_| read_tracks(),
     );
     let is_whole = subtitles.is_some() || !flags.tracks;
     let audio_metadata = flags
@@ -2566,17 +2566,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// None leaves both as they were known: nothing has been said of the tracks (`told`), or the engine has changed
 /// them at every look, and then the pump looks again at once.
-fn of_one_moment<T>(
+pub(crate) fn of_one_moment<T>(
     told: bool,
     second: impl Fn() -> Option<i64>,
-    tracks: impl Fn() -> T,
+    tracks: impl Fn(Option<i64>) -> T,
 ) -> Option<(Option<i64>, T)> {
     if !told {
         return None;
     }
     let mut before = second();
     for _ in 0..4 {
-        let read = tracks();
+        let read = tracks(before);
         let after = second();
         if after == before {
             return Some((after, read));
@@ -2604,13 +2604,13 @@ mod tests {
                 let look = looks.replace(looks.get() + 1);
                 if look < changes_at { Some(1) } else { Some(2) }
             };
-            let (second, selected) = of_one_moment(true, now, now).unwrap();
+            let (second, selected) = of_one_moment(true, now, |_| now()).unwrap();
             assert_eq!(second, selected, "changed at look {changes_at}");
         }
         // It changes at every look. That ends, and what was known stays as a whole.
         looks.set(0);
         let now = || Some(looks.replace(looks.get() + 1));
-        assert_eq!(of_one_moment(true, now, now), None);
+        assert_eq!(of_one_moment(true, now, |_| now()), None);
         assert_eq!(looks.get(), 9);
     }
 
@@ -2623,9 +2623,12 @@ mod tests {
             asked.set(true);
             Some(2)
         };
-        assert_eq!(of_one_moment(false, now, now), None);
+        assert_eq!(of_one_moment(false, now, |_| now()), None);
         assert!(!asked.get(), "nor is the engine asked");
-        assert_eq!(of_one_moment(true, now, now), Some((Some(2), Some(2))));
+        assert_eq!(
+            of_one_moment(true, now, |_| now()),
+            Some((Some(2), Some(2)))
+        );
     }
 
     #[test]

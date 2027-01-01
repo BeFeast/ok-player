@@ -44,18 +44,13 @@ pub(crate) fn populate_subtitle_popover(
     status_toast: Rc<StatusToast>,
 ) {
     let content = track_popover_content(PlayerPopoverKind::Subtitles, Some("Subtitles"));
-    let preview_tracks = preview_tracks(TrackKind::Subtitle);
-    let previewing_tracks = preview_tracks.is_some();
-    let tracks = preview_tracks
-        .unwrap_or_else(|| read_tracks(&state))
+    let (tracks, secondary_subtitle_id) = preview_tracks(TrackKind::Subtitle)
+        .map(|tracks| (tracks, None))
+        .unwrap_or_else(|| read_tracks_and_secondary_subtitle(&state));
+    let tracks = tracks
         .into_iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .collect::<Vec<_>>();
-    let secondary_subtitle_id = if previewing_tracks {
-        None
-    } else {
-        read_secondary_subtitle_id(&state)
-    };
     // mpv reports `selected` for the secondary caption too, so the primary
     // "Off" state and the primary checkmark must exclude the secondary track —
     // otherwise a secondary-only file reads as though a primary were active and
@@ -1827,12 +1822,39 @@ pub(crate) fn apply_audio_delay_entry(
     }
 }
 
+#[cfg(test)]
+type TrackReadHook = Option<Box<dyn FnOnce()>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_TRACKS_READ: RefCell<TrackReadHook> = const { RefCell::new(None) };
+}
+
 pub(crate) fn read_tracks(state: &Rc<RefCell<PlayerState>>) -> Vec<Track> {
-    let state = state.borrow();
-    state
+    let tracks = state
+        .borrow()
         .mpv
         .as_ref()
         .map(Mpv::observed_tracks)
+        .unwrap_or_default();
+    #[cfg(test)]
+    AFTER_TRACKS_READ.with(|hook| {
+        let callback = hook.take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    });
+    tracks
+}
+
+pub(crate) fn read_tracks_and_secondary_subtitle(
+    state: &Rc<RefCell<PlayerState>>,
+) -> (Vec<Track>, Option<i64>) {
+    state
+        .borrow()
+        .mpv
+        .as_ref()
+        .map(Mpv::observed_tracks_and_secondary_subtitle)
         .unwrap_or_default()
 }
 
@@ -1867,11 +1889,8 @@ pub(crate) fn open_subtitle_search_dialog(
         let state = state.borrow();
         (state.current_file.clone(), state.source_generation)
     };
-    let source = selected_subtitle_search_source(
-        &read_tracks(&state),
-        read_secondary_subtitle_id(&state),
-        current_file.as_deref(),
-    );
+    let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(&state);
+    let source = selected_subtitle_search_source(&tracks, secondary_id, current_file.as_deref());
     let SubtitleSearchSource::Available(path) = source else {
         status_toast.show(source.message());
         return;
@@ -1897,11 +1916,9 @@ pub(crate) fn open_subtitle_search_dialog(
                     }
                     current.current_file.clone()
                 };
-                let current_source = selected_subtitle_search_source(
-                    &read_tracks(&state),
-                    read_secondary_subtitle_id(&state),
-                    current_file.as_deref(),
-                );
+                let (tracks, secondary_id) = read_tracks_and_secondary_subtitle(&state);
+                let current_source =
+                    selected_subtitle_search_source(&tracks, secondary_id, current_file.as_deref());
                 if current_source != SubtitleSearchSource::Available(expected_path.clone()) {
                     status_toast.show("Subtitle track changed while loading");
                     return glib::ControlFlow::Break;
@@ -2157,6 +2174,7 @@ pub(crate) fn next_audio_device_restore_retry(
     (pending.attempts < max_attempts).then_some(pending)
 }
 
+#[cfg(test)]
 pub(crate) fn read_secondary_subtitle_id(state: &Rc<RefCell<PlayerState>>) -> Option<i64> {
     let state = state.borrow();
     state
