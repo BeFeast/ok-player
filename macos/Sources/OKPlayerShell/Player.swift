@@ -1787,6 +1787,9 @@ final class SmokeRun {
 /// Starts the app. The `ok-player` executable target only calls this.
 public enum PlayerLauncher {
     static let startMutedArgument = "--start-muted"
+    /// Followed by the time at which the viewer agreed to an update while the film was playing, in
+    /// seconds since 1970. The rule for it is in the core (`okp_core::play_on`).
+    static let playOnArgument = "--play-on="
     /// Defaults key that turns on the presentation log, for acceptance runs:
     /// `defaults write <bundle id> PresentationLog -bool YES`. The engine then
     /// writes one line a second of presented video frames to

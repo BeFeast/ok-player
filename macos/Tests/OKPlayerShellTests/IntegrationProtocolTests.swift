@@ -24,6 +24,7 @@ private final class FakeHandoffSession: HandoffSession {
 final class IntegrationProtocolTests: XCTestCase {
     static let covered = [
         "command-restore-queue.json",
+        "command-play-on.json",
         "command-discard-queue-resume.json",
         "command-close-for-quit.json", "command-close-for-quit-incomplete.json",
         "command-handle-link.json",
@@ -58,6 +59,7 @@ final class IntegrationProtocolTests: XCTestCase {
     func testIntegrationGoldenFixturesRoundTrip() throws {
         let commands: [String: Command] = [
             "integration/command-restore-queue.json": .restoreQueue,
+            "integration/command-play-on.json": .playOn(pressed: "1800000000"),
             "integration/command-discard-queue-resume.json": .discardQueueResume,
             "integration/command-close-for-quit.json": .closeForQuit(),
             "integration/command-close-for-quit-incomplete.json": .closeForQuit(queueIncomplete: true),

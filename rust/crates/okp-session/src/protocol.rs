@@ -172,6 +172,13 @@ pub enum Command {
     Close {},
     /// On a plain launch only, restore the queue with its current local file paused.
     RestoreQueue {},
+    /// Before [`Command::RestoreQueue`]: the player comes back from an update, and the film was
+    /// playing when the viewer agreed to it, at this time (`okp_core::play_on`). It goes on when it
+    /// is back at its place in time; any other command first, and it stays paused.
+    PlayOn {
+        /// The value of the launch argument as it came, whole seconds since 1970.
+        pressed: String,
+    },
     /// An explicit launch or incoming open supersedes even a slow resume.
     DiscardQueueResume {},
     /// Capture the working queue and close media as one normal-quit command.
@@ -1253,6 +1260,7 @@ impl Command {
             Self::HandleLink { .. }
             | Self::HandleLaunchArgs { .. }
             | Self::RestoreQueue {}
+            | Self::PlayOn { .. }
             | Self::DiscardQueueResume {}
             | Self::CloseForQuit { .. } => return Route::Integration,
             Self::ReplayCache { .. } => return Route::ReplayCache,

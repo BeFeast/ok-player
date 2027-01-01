@@ -1445,6 +1445,7 @@ impl Engine for MpvEngine {
                 return Err("the session handles URL resolver commands".to_owned());
             }
             Command::RestoreQueue {}
+            | Command::PlayOn { .. }
             | Command::DiscardQueueResume {}
             | Command::CloseForQuit { .. }
             | Command::HandleLink { .. }
