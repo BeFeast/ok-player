@@ -33,6 +33,12 @@ pub(super) struct Shell {
     features: Mutex<HostFeatures>,
 }
 
+impl Shell {
+    pub(super) fn offer(&self, address: Ipv4Addr) {
+        self.offered.lock().unwrap().push(address);
+    }
+}
+
 impl RemoteHost for Shell {
     fn player(&self) -> PlayerInfo {
         PlayerInfo {
@@ -604,6 +610,7 @@ fn a_phone_that_signed_once_gets_more_places_than_a_stranger() {
 }
 
 /// This computer's address on its network. Nothing is sent to find it.
+#[cfg(target_os = "linux")]
 fn network_address() -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?;
@@ -613,6 +620,9 @@ fn network_address() -> Option<Ipv4Addr> {
     }
 }
 
+/// Through the real network address. Only on Linux, where no firewall asks the person at the
+/// computer about it; `only_an_address_the_player_offers_gets_an_answer` has the rule everywhere.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_address_the_player_does_not_offer_gets_no_answer() {
     let Some(own) = network_address() else {
@@ -623,7 +633,7 @@ fn an_address_the_player_does_not_offer_gets_no_answer() {
     let port = player.server.port();
     let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
     assert!(exchange_at(own, port, info).is_none());
-    player.shell.offered.lock().unwrap().push(own);
+    player.shell.offer(own);
     assert_eq!(exchange_at(own, port, info).unwrap().status, 200);
 }
 
