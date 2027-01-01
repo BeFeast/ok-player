@@ -4,6 +4,7 @@ import XCTest
 /// UITests/verify-focus.py starts the server and runs these; without it they are skipped.
 final class ReturnFocusTests: XCTestCase {
     private let app = XCUIApplication()
+    private let longList = ProcessInfo.processInfo.environment["OKP_FOCUS_LONG"] == "1"
 
     private var focused: String {
         let button = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
@@ -86,7 +87,9 @@ final class ReturnFocusTests: XCTestCase {
         press(.select)
         XCTAssertTrue(button("Movies").waitForExistence(timeout: 10))
         XCTAssertFalse(button("Hidden child").exists)
-        for way in [XCUIRemote.Button.down, .left, .left, .down, .down] where !focused.hasPrefix("Shows") {
+        let moves: [XCUIRemote.Button] = longList ? Array(repeating: .down, count: 26)
+            : [.down, .left, .left, .down, .down]
+        for way in moves where !focused.hasPrefix("Shows") {
             press(way)
             usleep(400_000)
         }
@@ -149,6 +152,16 @@ final class ReturnFocusTests: XCTestCase {
 
     func testAViewerWhoGoesElsewhereWhileAPageLoadsKeepsTheFocus() {
         enterShows()
+        if longList {
+            walk(to: "Show 003")
+            for _ in 0..<4 where !focused.hasPrefix("Shows") { press(.left) }
+            assertFocus("Shows", "the active library is last")
+            press(.up, 14)
+            XCTAssertTrue(focused.hasPrefix("Extra"))
+            for _ in 0..<2 where !focused.hasPrefix("Show ") { press(.right) }
+            walk(to: "Show 003")
+            XCTAssertFalse(button("Shows").isHittable, "the active library must start off screen")
+        }
         open("Show 003")
         XCTAssertTrue(button("Back").waitForExistence(timeout: 2))
         press(.left)
