@@ -72,25 +72,37 @@ struct TVCaptionWatch {
 
     private var late = 0
     private var waits = false
+    private var selection: Int?
+    private var loadingSince: ContinuousClock.Instant?
     private var failedSince: ContinuousClock.Instant?
 
     /// `chosen`: the viewer has a track on, not one that the system shows by itself for the few
     /// foreign lines of a film. `shown`: the film has its first picture. Choosing a track again
     /// before that makes the player go back, and a slow encoder starts over: 25 s instead of 11.
-    mutating func look(_ captions: TVCaptions, chosen: Bool, shown: Bool,
+    mutating func look(_ captions: TVCaptions, chosen: Bool, shown: Bool, track: Int = 0,
                        at now: ContinuousClock.Instant = .now) -> (note: String?, again: Bool) {
         if captions.late != late { waits = true }
         late = captions.late
         let again = waits && shown
         if again { waits = false }
-        guard chosen, captions.failed else {
+        let current = chosen ? track : nil
+        if current != selection || (!captions.loading && !captions.failed) {
+            selection = current
+            loadingSince = nil
             failedSince = nil
-            return (chosen && captions.loading ? Self.loading : nil, again)
         }
-        let since = failedSince ?? now
-        failedSince = since
-        // Long enough to read. The film goes on under it.
-        return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+        guard chosen else { return (nil, again) }
+        // Use wall time, including pauses. Automatic retries stay in the same
+        // attempt until the track succeeds or the viewer changes the selection.
+        if captions.failed {
+            let since = failedSince ?? now
+            failedSince = since
+            return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+        }
+        guard captions.loading, shown, failedSince == nil else { return (nil, again) }
+        let since = loadingSince ?? now
+        loadingSince = since
+        return (since.duration(to: now) < .seconds(8) ? Self.loading : nil, again)
     }
 }
 
@@ -99,6 +111,7 @@ struct TVCaptionWatch {
 struct TVCaptionRows: Equatable {
     var names: [String]
     var chosen: String?
+    var loading = false
     /// The text of the chosen track did not come.
     var failed = false
     var silent = false
@@ -107,6 +120,7 @@ struct TVCaptionRows: Equatable {
     /// Under the row that is on.
     var trouble: String? {
         guard chosen != nil else { return nil }
+        if loading { return TVCaptionWatch.loading }
         return failed ? "Did not load. Choose it again to retry." : silent ? "There are no lines in it." : nil
     }
 
