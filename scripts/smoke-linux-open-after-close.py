@@ -31,6 +31,7 @@ def wait_for(description, condition, timeout=20):
 # The player waits 1.5 s for the queue, and one of them is held here. A disk that takes this much of
 # the rest is to blame for a queue that was too late, and not the player.
 SLOW_DISK_SECONDS = 0.3
+VAAPI_PREFETCH_STARTED = "VA-API prefetch started"
 
 
 def free_directory(output):
@@ -151,12 +152,19 @@ int main(void) {
     next_dir.mkdir()
     next_file = next_dir / "next film é.mkv"
     next_file.hardlink_to(first)
+    # An openable card selects the startup prefetch path. With no renderD
+    # entries, the probe returns before loading libva or opening a render node.
+    dri = output / "dri"
+    dri.mkdir()
+    (dri / "card0").touch()
     environment = dict(
         os.environ,
         XDG_CONFIG_HOME=str(output / "config"),
         XDG_STATE_HOME=str(output / "state"),
         XDG_CACHE_HOME=str(output / "cache"),
         GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none",
+        WAYLAND_DISPLAY="okp-smoke-unused-wayland",
+        OKP_TEST_DRI_DEVICE_ROOT=str(dri),
         LIBGL_ALWAYS_SOFTWARE="1", OKP_SKIP_UPDATE_CHECK="1",
         OKP_SKIP_OPEN_INSTALLER="1", OKP_SKIP_DEB_SELF_INSTALL="1",
         OKP_DEBUG_WINDOW_FIT="1", OKP_DEBUG_PLAYLIST_SMOKE="1",
@@ -255,11 +263,16 @@ int main(void) {
               flush=True)
 
         # Ordinary second-instance delivery must still reuse the live player.
-        forwarded, _ = start("forwarded", [str(first), str(other)])
+        assert old_log.read_text().count(VAAPI_PREFETCH_STARTED) == 1
+        assert new_log.read_text().count(VAAPI_PREFETCH_STARTED) == 1
+        forwarded, forwarded_log = start("forwarded", [str(first), str(other)])
         assert forwarded.wait(timeout=10) == 0
         wait_for("normal forwarding stopped working", lambda: loaded(new_log, first.name, 2))
         assert new.poll() is None
-        print("PASS: forwarding to the live player still replaces its queue", flush=True)
+        assert VAAPI_PREFETCH_STARTED not in forwarded_log.read_text(), (
+            "forwarding process started VA-API prefetch"
+        )
+        print("PASS: primary startups prefetch VA-API and forwarding skips it", flush=True)
 
         new.terminate()
         assert new.wait(timeout=10) == 0, "the second player failed during shutdown"

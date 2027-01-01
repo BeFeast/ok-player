@@ -35,11 +35,6 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
         flatpak,
         dri_accessible,
     });
-    // The native Wayland plane asks whether VA-API works before it picks mpv's
-    // DMA-BUF output (#1227); answer that while GTK starts.
-    if dri_accessible && env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
-        crate::vaapi_probe::prefetch();
-    }
     if let Some(units) = env::var_os("OKP_APPIMAGE_HOST_FALLBACKS") {
         eprintln!(
             "AppImage host fallback libraries in use: {}",
@@ -48,8 +43,8 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
     }
 
     for (name, value) in mode.environment_overrides() {
-        // SAFETY: this is the first statement in `main`, before GTK,
-        // Velopack, or any application worker thread is initialized.
+        // SAFETY: startup configures rendering before GTK, Velopack, or any
+        // application worker thread is initialized.
         unsafe {
             env::set_var(name, value);
         }
@@ -102,6 +97,18 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             .unwrap_or_default()
     );
     mode
+}
+
+/// Start the Wayland DMA-BUF capability probe (#1227) once this process owns
+/// the application. A process that only forwards arguments must skip it.
+pub(crate) fn prefetch_wayland_vaapi() {
+    if LINUX_RENDERER_ENVIRONMENT
+        .get()
+        .is_some_and(|environment| environment.dri_accessible)
+        && env_var_non_empty("WAYLAND_DISPLAY")
+    {
+        crate::vaapi_probe::prefetch();
+    }
 }
 
 fn env_var_non_empty(name: &str) -> bool {
