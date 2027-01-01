@@ -205,12 +205,12 @@ final class JellyfinSessionTests: XCTestCase {
 
         var tries: Int { actions.filter { $0 == "restore" }.count }
 
-        /// All the waits that are on end. Returns the longest of them.
+        /// All the waits that are on end. Returns the last one that was asked for: it has replaced those before it.
         @discardableResult func pass() -> TimeInterval {
             let ended = waits
             waits = []
             ended.forEach { $0.work() }
-            return ended.map(\.delay).max() ?? 0
+            return ended.last?.delay ?? 0
         }
     }
 
