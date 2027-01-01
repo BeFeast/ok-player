@@ -44,12 +44,12 @@ field() {
 # Compact mode is entered after the window maps: the app toggles it once media loads and
 # then refits the window, so the first snapshots that show the compact controls can be
 # taken mid-transition, with the drag target still computed from the old layout (#858).
-# A verdict is taken only from a settled snapshot: one that carries the compact play
-# plane, whose window size matches the server's (when a window id is given), and that
-# stayed the newest published snapshot for COMPACT_SETTLE_POLLS consecutive polls. The
-# reporter publishes only on change, so an unchanged newest seq means the layout held.
-# Prints the settled seq; returns 1 when nothing was ever published and 2 when the
-# record kept changing until the deadline.
+# A verdict requires a settled snapshot with an interactive Play plane and a window size
+# that matches the server (when a window id is given). Auto-hide keeps the button mapped
+# for its fade, but turns off hit testing. Its rectangle can then cover the video drag
+# target legitimately, even in a snapshot that stays unchanged.
+# Prints the settled seq; returns 1 when no interactive Play plane was published and 2
+# when a candidate was seen but the geometry never settled.
 COMPACT_SETTLE_POLLS="${COMPACT_SETTLE_POLLS:-10}"
 COMPACT_POLL_INTERVAL="${COMPACT_POLL_INTERVAL:-0.1}"
 COMPACT_DEADLINE_POLLS="${COMPACT_DEADLINE_POLLS:-300}"
@@ -57,25 +57,19 @@ COMPACT_DEADLINE_POLLS="${COMPACT_DEADLINE_POLLS:-300}"
 wait_for_settled_compact() {
   local log="$1" window_id="${2:-}"
   local seq last_seq="" stable=0 seen=0 candidate
-  local play_w play_h record_w record_h server_w server_h poll
+  local play_w play_h play_interactive record_w record_h server_w server_h poll
   for poll in $(seq 1 "$COMPACT_DEADLINE_POLLS"); do
-    # The controls hide after 2.5 seconds without real travel (#1565), and the play plane
-    # leaves the record with them. A slow machine needs longer to settle.
+    # Real pointer travel keeps the controls interactive (#1565).
     if [[ -n "$window_id" ]]; then
       xdotool mousemove --window "$window_id" "$((40 + poll % 2 * 3))" 40 >/dev/null 2>&1 || true
     fi
     seq="$(newest_seq "$log")"
-    if [[ -n "$seq" && "$seq" == "$last_seq" ]]; then
-      stable=$((stable + 1))
-    else
-      stable=0
-      last_seq="$seq"
-    fi
     candidate=0
     if [[ -n "$seq" ]]; then
       play_w="$(field compact-play w "$log" "$seq")"
       play_h="$(field compact-play h "$log" "$seq")"
-      if [[ -n "$play_w" && "$play_w" -gt 0 && -n "$play_h" && "$play_h" -gt 0 ]]; then
+      play_interactive="$(field compact-play interactive "$log" "$seq")"
+      if [[ "$play_interactive" == 1 && -n "$play_w" && "$play_w" -gt 0 && -n "$play_h" && "$play_h" -gt 0 ]]; then
         seen=1
         candidate=1
         if [[ -n "$window_id" ]]; then
@@ -90,9 +84,20 @@ wait_for_settled_compact() {
         fi
       fi
     fi
-    if (( candidate == 1 && stable >= COMPACT_SETTLE_POLLS )); then
-      printf '%s\n' "$seq"
-      return 0
+    if (( candidate == 1 )); then
+      if [[ "$seq" == "$last_seq" ]]; then
+        stable=$((stable + 1))
+      else
+        stable=0
+        last_seq="$seq"
+      fi
+      if (( stable >= COMPACT_SETTLE_POLLS )); then
+        printf '%s\n' "$seq"
+        return 0
+      fi
+    else
+      stable=0
+      last_seq=""
     fi
     sleep "$COMPACT_POLL_INTERVAL"
   done
@@ -135,7 +140,7 @@ if [[ "${1:-}" == "--compact-verdict" ]]; then
     if (( status == 2 )); then
       echo "the compact geometry record never settled" >&2
     else
-      echo "no compact geometry record was published" >&2
+      echo "no compact geometry record with interactive Play was published" >&2
     fi
     exit 1
   fi
@@ -487,7 +492,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     if (( status == 2 )); then
       echo "the compact geometry record never settled" >&2
     else
-      echo "no compact geometry record was published" >&2
+      echo "no compact geometry record with interactive Play was published" >&2
     fi
     tail -n 60 "$OUT_DIR/compact-app.log" >&2
     exit 1

@@ -1103,9 +1103,10 @@ impl VolumeControl {
                 _ => return glib::Propagation::Proceed,
             };
             let x = control.track_x_of(event);
+            let track = control.track.clone();
             let control = control.clone();
             // Report after GTK has laid the thumb out for this step.
-            glib::timeout_add_local_once(Duration::from_millis(80), move || {
+            after_volume_pointer_layout(&track, move || {
                 control.report_pointer_geometry(phase, x);
             });
             glib::Propagation::Proceed
@@ -1561,6 +1562,27 @@ fn range_slider(range: &impl IsA<gtk::Widget>) -> Option<gtk::Widget> {
         }
     }
     None
+}
+
+fn after_volume_pointer_layout(widget: &impl IsA<gtk::Widget>, report: impl FnOnce() + 'static) {
+    let Some(clock) = widget.frame_clock() else {
+        return;
+    };
+    let report = Cell::new(Some(report));
+    let handler = Rc::new(Cell::new(None));
+    let own = Rc::clone(&handler);
+    let id = clock.connect_after_paint(move |clock| {
+        let report = report.take();
+        if let Some(id) = own.take() {
+            clock.disconnect(id);
+        }
+        if let Some(report) = report {
+            report();
+        }
+    });
+    handler.set(Some(id));
+    // An input event that leaves the value unchanged still needs a sample.
+    clock.request_phase(gdk::FrameClockPhase::PAINT);
 }
 
 /// Theme-independent audio-track identity used by both the OSC and its adaptive
@@ -2855,6 +2877,50 @@ mod tests {
         window.present();
         settle_main_loop(40);
         (window, player, controls, chrome)
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn volume_pointer_sample_waits_for_thumb_allocation_on_a_busy_main_loop() {
+        on_gtk_thread(|| {
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+            let window = gtk::Window::builder()
+                .default_width(200)
+                .child(&scale)
+                .build();
+            window.present();
+            settle_main_loop(10);
+
+            let slider = range_slider(&scale).expect("the scale has a thumb");
+            let old_x = slider.compute_bounds(&scale).unwrap().x();
+            let sampled = Rc::new(Cell::new(None));
+            let result = Rc::clone(&sampled);
+            let sample_scale = scale.clone();
+            let sample_slider = slider.clone();
+            after_volume_pointer_layout(&scale, move || {
+                result.set(Some(
+                    sample_slider.compute_bounds(&sample_scale).unwrap().x(),
+                ));
+            });
+            scale.set_value(100.0);
+            assert_eq!(slider.compute_bounds(&scale).unwrap().x(), old_x);
+
+            // Simulate time spent handling events before GTK can dispatch its frame.
+            // When GLib resumes, the old default-priority timeout is already due.
+            std::thread::sleep(Duration::from_millis(100));
+            settle_main_loop(20);
+            let laid_out_x = slider.compute_bounds(&scale).unwrap().x();
+            window.destroy();
+            assert!(
+                laid_out_x > old_x,
+                "GTK moved the actual thumb during layout"
+            );
+            assert_eq!(
+                sampled.get(),
+                Some(laid_out_x),
+                "sampled the old GTK allocation"
+            );
+        });
     }
 
     #[test]

@@ -39,17 +39,18 @@ fail() {
 # "clear" puts the drag target in the strip above it, "overlap" spreads it across the
 # whole video, over the play control.
 snapshot() {
-  local seq="$1" drag="$2"
+  local seq="$1" drag="$2" interactive="${3:-1}"
   local drag_rect
   case "$drag" in
     clear) drag_rect='local-x=0.0 local-y=40.0 w=480.0 h=50.0' ;;
     overlap) drag_rect='local-x=0.0 local-y=40.0 w=480.0 h=190.0' ;;
+    hidden) drag_rect='local-x=16.0 local-y=8.0 w=448.0 h=254.0' ;;
     none) drag_rect='' ;;
     *) fail "unknown drag shape $drag" ;;
   esac
   printf 'interaction: geometry part=window reason=layout seq=%s w=480.0 h=270.0\n' "$seq"
   printf 'interaction: geometry part=video reason=layout seq=%s local-x=0.0 local-y=0.0 w=480.0 h=270.0 interactive=1\n' "$seq"
-  printf 'interaction: geometry part=compact-play reason=layout seq=%s local-x=210.0 local-y=105.0 w=60.0 h=60.0 interactive=1\n' "$seq"
+  printf 'interaction: geometry part=compact-play reason=layout seq=%s local-x=218.0 local-y=113.0 w=44.0 h=44.0 interactive=%s\n' "$seq" "$interactive"
   if [[ -n "$drag_rect" ]]; then
     printf 'interaction: geometry part=drag-target reason=layout seq=%s %s interactive=1\n' "$seq" "$drag_rect"
   fi
@@ -136,12 +137,29 @@ expect_fail 'compact record that never settles' 'the compact geometry record nev
 begin
 printf 'interaction: geometry part=window reason=map seq=1 w=480.0 h=270.0\n' >"$log"
 verdict
-expect_fail 'no compact record' 'no compact geometry record was published'
+expect_fail 'no compact record' 'no compact geometry record with interactive Play was published'
 
 # 7. A settled record with no drag target at all is clear (nothing can cover a control).
 begin
 snapshot 1 none >"$log"
 verdict
 expect_pass 'settled compact record without a drag target'
+
+# 8. Auto-hide leaves the Play allocation mapped. It can outlast the settle period
+#    before pointer movement is processed and makes the control targetable again.
+begin
+snapshot 4 hidden 0 >"$log"
+at_poll 12 5 clear
+verdict
+expect_pass 'hidden Play can overlap the drag target until revealed'
+grep -qx 'compact_seq=5' "$TEST_ROOT/out" || fail 'auto-hide: verdict did not use the revealed record'
+
+# 9. The same starting sample can also be followed by an actual interactive overlap.
+begin
+snapshot 4 hidden 0 >"$log"
+at_poll 12 5 hidden 1
+verdict
+expect_fail 'revealed Play still overlapping the drag target' 'the compact drag target overlaps the compact play control'
+grep -qx 'compact_seq=5' "$TEST_ROOT/out" || fail 'auto-hide: overlap was not judged on the revealed record'
 
 echo 'window-geometry compact settle tests passed'

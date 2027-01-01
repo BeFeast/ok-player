@@ -15,6 +15,7 @@ from pathlib import Path
 PR_SET_CHILD_SUBREAPER = 36
 TERM_GRACE_SECONDS = 2.0
 KILL_GRACE_SECONDS = 2.0
+UNINTERRUPTIBLE_KILL_GRACE_SECONDS = 30.0
 
 
 def enable_child_subreaper() -> None:
@@ -89,15 +90,38 @@ def describe(pid: int) -> str:
     return f"{pid} [{read(process / 'cmdline')[:120] or read(process / 'comm')}] {' '.join(threads[:6])}"
 
 
+def has_uninterruptible_thread(pid: int) -> bool:
+    # A sleeping group leader can have a worker still blocked in the kernel.
+    for thread in Path(f"/proc/{pid}").glob("task/[0-9]*"):
+        try:
+            stat = (thread / "stat").read_text(errors="replace")
+            if stat.rsplit(") ", 1)[-1].startswith("D "):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def drain_descendants(root_pid: int, sig: signal.Signals, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
     while True:
         signal_descendants(root_pid, sig)
         reap_exited_children()
-        if not descendant_pids(root_pid):
+        remaining = descendant_pids(root_pid)
+        if not remaining:
             return True
-        if time.monotonic() >= deadline:
-            return False
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            # SIGKILL is pending while a thread blocks in the kernel (e.g. disk I/O).
+            # Extend only while every remaining process is held up this way.
+            if sig != signal.SIGKILL or elapsed >= UNINTERRUPTIBLE_KILL_GRACE_SECONDS:
+                return False
+            unblocked = {pid for pid in remaining if not has_uninterruptible_thread(pid)}
+            if unblocked:
+                # A thread can disappear (or become a zombie) between the two /proc reads.
+                reap_exited_children()
+                if unblocked.intersection(descendant_pids(root_pid)):
+                    return False
         time.sleep(0.02)
 
 
