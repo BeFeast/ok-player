@@ -168,9 +168,14 @@ public struct PlayerState: Decodable, Equatable, Sendable {
     public var tracks: PlayerTracks?
     /// The account whose lists this phone gets now, on a player that has several.
     public var user: String?
+    /// Of an episode, from a player that finds the others.
+    public var episodes: PlayingShow?
+    /// Another id each time that "Skip intro" comes on the screen.
+    public var skipIntro: String?
 
     enum CodingKeys: String, CodingKey {
-        case status, item, position, duration, volume, muted, fullscreen, can, message, tracks, user
+        case status, item, position, duration, volume, muted, fullscreen, can, message, tracks, user, episodes
+        case skipIntro = "skip_intro"
     }
 
     public init(status: PlaybackStatus, item: NowPlayingItem? = nil, position: Double = 0, duration: Double? = nil,
@@ -202,6 +207,8 @@ public struct PlayerState: Decodable, Equatable, Sendable {
         user = try box.decodeIfPresent(String.self, forKey: .user)
         // Lists that this app cannot read leave the other controls as they are.
         tracks = try? box.decodeIfPresent(PlayerTracks.self, forKey: .tracks)
+        episodes = try? box.decodeIfPresent(PlayingShow.self, forKey: .episodes)
+        skipIntro = try? box.decodeIfPresent(String.self, forKey: .skipIntro)
     }
 }
 
@@ -219,14 +226,16 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
     public var artwork: String?
     /// What it is about. Nil from an older player.
     public var overview: String?
+    /// Only in the list of all episodes of a show. Specials are 0.
+    public var season: Int?
 
     enum CodingKeys: String, CodingKey {
         case kind = "type"
-        case id, title, subtitle, source, role, duration, progress, artwork, overview
+        case id, title, subtitle, source, role, duration, progress, artwork, overview, season
     }
 
     public init(id: String, kind: Kind, title: String, subtitle: String? = nil, source: String? = nil, role: String? = nil,
-                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil, overview: String? = nil) {
+                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil, overview: String? = nil, season: Int? = nil) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -237,6 +246,7 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         self.progress = progress
         self.artwork = artwork
         self.overview = overview
+        self.season = season
     }
 
     /// A tap shows what it is first. A tap by accident must not turn a TV on.
@@ -260,6 +270,7 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         progress = try box.decodeIfPresent(Double.self, forKey: .progress).map { min(max($0, 0), 1) }
         artwork = try box.decodeIfPresent(String.self, forKey: .artwork)
         overview = try box.decodeIfPresent(String.self, forKey: .overview)
+        season = try? box.decodeIfPresent(Int.self, forKey: .season)
     }
 }
 
@@ -308,6 +319,8 @@ public enum PlayerAction: Equatable, Sendable {
     case fullscreen(Bool)
     /// The id of a sound or of subtitles, "Off" among them, from `PlayerState.tracks`.
     case track(String)
+    /// The id of the button from `PlayerState.skipIntro`.
+    case skipIntro(String)
 }
 
 /// One user action. Its id stays the same when a lost reply is retried, so the
@@ -339,6 +352,7 @@ public struct PlayerCommand: Encodable, Sendable {
         case .mute(let on): try put("mute"); try box.encode(on, forKey: .value)
         case .fullscreen(let on): try put("fullscreen"); try box.encode(on, forKey: .value)
         case .track(let id): try put("track"); try box.encode(id, forKey: .value)
+        case .skipIntro(let id): try put("skip_intro"); try box.encode(id, forKey: .value)
         }
     }
 }

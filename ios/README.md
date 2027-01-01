@@ -83,6 +83,7 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 - Volume and full screen are shown only if the player lists them in `capabilities`. A player that sends no list keeps both.
 - **Seeking** on Now Playing: a finger anywhere from the picture down to the buttons moves the film sideways, and the higher it goes, the slower. The player gets one `seek`, when the finger is gone, and **Back to** returns for 30 seconds. The gesture is `App/SeekArea.swift`, its arithmetic `SeekPad`. Another way to seek replaces that one view and keeps `SeekDraft`.
 - **Audio** and **Subtitles** on Now Playing are there only for a player with `tracks` in `capabilities`. They show what the player has on. A tap sends the id of the row and marks nothing by itself.
+- **Skip intro** on Now Playing is there as long as an Apple TV with `skip_intro` in `capabilities` shows that button. **Episodes**, with every season of the show that plays, needs `episodes`. Previous and Next follow what the player says it can do.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
 - Keys and tokens are in the Keychain of this phone only; players and addresses are in UserDefaults.
 

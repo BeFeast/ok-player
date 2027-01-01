@@ -5,6 +5,11 @@ struct NowPlayingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    /// The show whose episodes are on the screen.
+    @State private var show: Show?
+
+    private struct Show: Identifiable { var id: String }
+
     private var link: PlayerLink { model.link }
 
     var body: some View {
@@ -34,6 +39,7 @@ struct NowPlayingView: View {
         .padding(.horizontal, 24)
         .background(Color(.canvas).ignoresSafeArea())
         .presentationDragIndicator(.visible)
+        .sheet(item: $show) { EpisodePicker(node: $0.id) }
     }
 
     private var header: some View {
@@ -62,6 +68,12 @@ struct NowPlayingView: View {
                     }
                     .multilineTextAlignment(.center)
                 }
+            }
+            // Over the titles of an episode, as long as the TV shows the same button.
+            if let button = link.skipIntro {
+                Button { link.send(.skipIntro(button)) } label: { Label("Skip intro", systemImage: "forward.fill").frame(maxWidth: .infinity) }
+                    .buttonStyle(FilledButton())
+                    .accessibilityIdentifier("skip-intro")
             }
             Group {
                 transport(state)
@@ -143,6 +155,9 @@ struct NowPlayingView: View {
             if link.controlsFullscreen {
                 wide(state.fullscreen ? "Exit full screen" : "Full screen",
                      state.fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") { link.send(.fullscreen(!state.fullscreen)) }
+            }
+            if let playing = link.show {
+                wide("Episodes", "list.bullet") { show = Show(id: playing.node) }.accessibilityIdentifier("episodes")
             }
             wide("Stop", "stop.fill") {
                 link.send(.stop)

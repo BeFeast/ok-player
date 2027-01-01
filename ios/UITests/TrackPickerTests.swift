@@ -164,6 +164,87 @@ final class TrackPickerTests: XCTestCase {
         try checkTheEndsOfAllLists()
     }
 
+    /// Home begins an episode without ever having opened its show.
+    func testEveryEpisodeIsWithinReachAlsoFromHome() throws {
+        try openFilm()
+        XCTAssertFalse(app.buttons["episodes"].exists, "a film has none")
+        XCTAssertFalse(app.buttons["Next"].isEnabled)
+        app.buttons["Close"].tap()
+        app.tabBars.buttons["Home"].tap()
+        see(app.buttons["home-play"], "the episode that was begun")
+        app.buttons["home-play"].tap()
+        let title = app.staticTexts["title"], next = app.buttons["Next"], previous = app.buttons["Previous"]
+        func plays(_ name: String, line: UInt = #line) {
+            let there = expectation(for: NSPredicate(format: "label == %@", name), evaluatedWith: title)
+            let result = XCTWaiter.wait(for: [there], timeout: 15)
+            if result != .completed { keep("not \(name)") }
+            XCTAssertEqual(result, .completed, "\(title.exists ? title.label : "nothing") plays and not \(name)", line: line)
+        }
+        plays("3. What the Tide Left")
+        see(app.buttons["episodes"], "the way to the other episodes")
+        next.tap()
+        plays("4. Old Friends")
+        previous.tap()
+        plays("3. What the Tide Left")
+
+        app.buttons["episodes"].tap()
+        let on = app.buttons["episode-on"]
+        see(on, "the one that plays is marked")
+        XCTAssertTrue(on.label.hasPrefix("3. What the Tide Left") && on.isHittable, "and in sight")
+        keep("the episodes")
+        func find(_ place: Int, _ name: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "identifier == 'episode' AND label BEGINSWITH %@ AND label CONTAINS %@", name, "season \(place)")).firstMatch
+        }
+        for _ in 1...10 where !find(1, "7. Homecoming").isHittable { app.swipeUp() }
+        find(1, "7. Homecoming").tap()
+        plays("7. Homecoming")
+        // Over the end of the season.
+        next.tap()
+        plays("1. Arrivals")
+        previous.tap()
+        plays("7. Homecoming")
+
+        app.buttons["episodes"].tap()
+        see(on, "the list follows")
+        for _ in 1...15 where !find(3, "7. Homecoming").isHittable { app.swipeUp() }
+        find(3, "7. Homecoming").tap()
+        sleep(2)
+        plays("7. Homecoming")
+        XCTAssertFalse(next.isEnabled, "the last one of the show")
+        keep("the last episode")
+        app.buttons["episodes"].tap()
+        see(on, "the list")
+        for _ in 1...20 where !find(1, "1. Arrivals").isHittable { app.swipeDown() }
+        find(1, "1. Arrivals").tap()
+        plays("1. Arrivals")
+        sleep(2)
+        XCTAssertFalse(previous.isEnabled, "the first one of the show")
+    }
+
+    func testSkipIntroComesAndGoesWithTheButtonOfTheTV() throws {
+        try openFilm()
+        app.buttons["Close"].tap()
+        app.tabBars.buttons["TV Shows"].tap()
+        see(row("Harbour Lights"), "the shows")
+        row("Harbour Lights").tap()
+        see(row("Season 2"), "the seasons")
+        row("Season 2").tap()
+        see(row("1. Arrivals"), "the episodes")
+        row("1. Arrivals").tap()
+        see(app.buttons["page-play"], "the page of the episode")
+        app.buttons["page-play"].tap()
+        let skip = app.buttons["skip-intro"], position = app.descendants(matching: .any)["position"].firstMatch
+        see(position, "the controls")
+        XCTAssertFalse(skip.exists, "the titles have not begun")
+        see(skip, "the TV shows its button")
+        keep("skip intro")
+        skip.tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: skip)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 5), .completed)
+        sleep(1)
+        XCTAssertGreaterThanOrEqual(seconds(position), 45, "at the end of the titles")
+    }
+
     func testBothListsShowAndChangeWhatTheTVHasOn() throws {
         try openFilm()
         let audio = app.buttons["audio"], subtitles = app.buttons["subtitles"]
