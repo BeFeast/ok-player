@@ -96,7 +96,8 @@ final class OwnCalls: PlayerCalls {
         case .stop: _ = session.stop()
         case .seek(let seconds): _ = session.move(to: seconds)
         case .skip(let seconds): _ = session.skip(by: seconds)
-        case .next, .previous, .volume, .mute, .fullscreen: break
+        // This iPhone names no tracks to itself: its player has a list of its own.
+        case .next, .previous, .volume, .mute, .fullscreen, .track: break
         }
         return current()
     }

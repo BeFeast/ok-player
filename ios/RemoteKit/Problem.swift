@@ -4,6 +4,8 @@ import Foundation
 public enum RemoteProblem: Error, Equatable, Sendable {
     case localNetworkDenied
     case noPlayers
+    /// The phone could not look for players.
+    case searchFailed
     case unreachable(String)
     /// The computer is on, but the remote server is not: closed player, switched off, or a Private Session.
     case notListening(String)
@@ -19,12 +21,21 @@ public enum RemoteProblem: Error, Equatable, Sendable {
     case busy(String)
     case other(String)
 
+    /// OK Player is probably closed there, or the device sleeps. Opening it is the way out.
+    public var mayBeClosed: Bool {
+        switch self {
+        case .unreachable, .notListening: return true
+        default: return false
+        }
+    }
+
     public var title: String {
         switch self {
         case .localNetworkDenied: return "Local Network is off"
-        case .noPlayers: return "No players found"
+        case .noPlayers: return "Looking for players…"
+        case .searchFailed: return "Can’t search this network"
         case .unreachable(let name): return "Can’t reach \(name)"
-        case .notListening(let name): return "\(name) is not taking remotes"
+        case .notListening(let name): return "Open OK Player on \(name)"
         case .privateSession(let name): return "\(name) is in a Private Session"
         case .pairAgain(let name): return "\(name) no longer knows this phone"
         case .unavailable: return "Not available right now"
@@ -42,11 +53,13 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .localNetworkDenied:
             return "Allow Local Network for OK Player Remote in Settings, so it can find your players."
         case .noPlayers:
-            return "Open OK Player on a computer in this network and turn on Remote control in its Settings."
-        case .unreachable:
-            return "Check that the computer is on and that this phone is in the same network. The app keeps trying."
+            return "Open OK Player on your Apple TV or computer. It appears here by itself. If it does not, turn on Phone Remote in OK Player on the Apple TV, or Remote control in its Settings on the computer."
+        case .searchFailed:
+            return "Check that this iPhone is on your Wi-Fi. The app keeps trying."
+        case .unreachable(let name):
+            return "Open OK Player on \(name), and check that this iPhone is in the same network. It connects by itself."
         case .notListening:
-            return "OK Player may be closed, in a Private Session, or have Remote control turned off. The app keeps trying."
+            return "It is closed or in a Private Session, or remotes are turned off: Phone Remote on an Apple TV, Remote control in Settings on a computer. It connects by itself."
         case .privateSession:
             return "Remote control comes back when the Private Session ends."
         case .pairAgain:

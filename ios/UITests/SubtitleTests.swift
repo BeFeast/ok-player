@@ -59,8 +59,8 @@ final class SubtitleTests: XCTestCase {
         }
         continueAfterFailure = false
         app.launch()
-        see(app.buttons["this-iphone"], "the app starts at Home")
-        app.buttons["this-iphone"].tap()
+        see(app.buttons["start-own"], "the app starts at Home")
+        app.buttons["start-own"].tap()
         let address = app.textFields["jellyfin-address"]
         see(address, "the sign-in form")
         address.tap()
@@ -69,6 +69,7 @@ final class SubtitleTests: XCTestCase {
         app.buttons["connect"].tap()
         turnOn(app.switches["Movies"])
         app.buttons["show-libraries"].tap()
+        app.tabBars.buttons["Movies"].tap()
         let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
         see(film, "the film")
         film.tap()

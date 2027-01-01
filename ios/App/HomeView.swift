@@ -1,10 +1,11 @@
 import RemoteKit
 import SwiftUI
 
-/// Where the app starts: watch on this phone, or control a player in the network. It has its own tab, so
-/// it is one tap away from every list.
+/// Where the app starts: what to go on with, what comes next and what is new, from the chosen player or from the
+/// library of this phone. What is set up once is in Settings, one tap away.
 struct HomeView: View {
     enum Route: Hashable {
+        case settings
         case pair(id: String)
         case pairAddress(PlayerAddress)
         case addAddress
@@ -17,38 +18,39 @@ struct HomeView: View {
     var body: some View {
         @Bindable var model = model
         NavigationStack(path: $model.homePath) {
-            List {
-                ownSection
-                if model.link.isOwn { otherLibraries }
-                runningSection
-                if !model.missing.isEmpty { missingSection }
-                if !model.link.isOwn { otherLibraries }
-                Section {
-                    Button(action: model.openFeedback) { Label("Send Feedback", systemImage: "exclamationmark.bubble") }
-                        .accessibilityIdentifier("home-feedback")
+            content
+                .background(Color(.canvas).ignoresSafeArea())
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    FeedbackButton()
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Settings", systemImage: "gearshape") { model.openSettings() }
+                            .labelStyle(.iconOnly).accessibilityIdentifier("settings")
+                    }
                 }
-                .listRowBackground(Color(.surface))
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color(.canvas))
-            .refreshable { await model.reloadRoot() }
-            .navigationTitle("Home")
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .pair(let id): PairingView(pairing: model.pairing(id: id))
-                case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
-                case .addAddress: AddressView { model.homePath.append(Route.pairAddress($0)) }
-                case .server: OwnServerSettings()
-                case .libraries: OwnLibraries()
+                .navigationDestination(for: Route.self) { route in
+                    Group {
+                        switch route {
+                        case .settings: SettingsView()
+                        case .pair(let id): PairingView(pairing: model.pairing(id: id))
+                        case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
+                        case .addAddress: AddressView { model.homePath.append(Route.pairAddress($0)) }
+                        case .server: OwnServerSettings()
+                        case .libraries: OwnLibraries()
+                        }
+                    }
+                    .onAppear { model.settingsPages += 1 }
+                    .onDisappear { model.settingsPages -= 1 }
                 }
-            }
-            .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
-                    .onAppear { model.homeFolders += 1 }
-                    .onDisappear { model.homeFolders -= 1 }
-                    // Another player was chosen, or other libraries. This folder belongs to those before.
-                    .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
-            }
+                .navigationDestination(for: BrowseItem.self) { item in
+                    FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
+                        // Another player was chosen, or other libraries. This folder belongs to those before.
+                        .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
+                }
+        }
+        .task(id: Reason(connections: model.link.connections, title: model.link.state?.item?.title, lists: model.listsID)) {
+            await model.reloadHome()
         }
         .task {
             // Another library may have come since.
@@ -61,116 +63,171 @@ struct HomeView: View {
         }
     }
 
-    // MARK: This phone
-
-    private var ownSection: some View {
-        let session = model.own.session
-        return Section {
-            Button { model.useThisPhone() } label: {
-                PlayerRow(name: model.own.player.name, platform: "ios", detail: ownDetail, isChosen: model.link.isOwn)
-            }
-            .accessibilityIdentifier("this-iphone")
-            if session.user != nil {
-                NavigationLink(value: Route.libraries) { Label("Choose Libraries", systemImage: "books.vertical") }
-                    .accessibilityIdentifier("own-libraries")
-            }
-            if session.user != nil || session.saved {
-                NavigationLink(value: Route.server) { Label("Jellyfin Server", systemImage: "server.rack") }
-                    .accessibilityIdentifier("own-server")
-            }
-        } header: { Text("Watch on this iPhone") }
-        .listRowBackground(Color(.surface))
+    /// What was watched changes with every video, so the rows load again when one starts or stops.
+    private struct Reason: Equatable {
+        var connections: Int
+        var title: String?
+        var lists: String
     }
 
-    private var ownDetail: String {
-        let session = model.own.session
-        if session.code != nil { return "Waiting for the Quick Connect code" }
-        if let status = session.status { return status }
-        if session.user != nil || session.saved {
-            if session.error != nil { return "Can’t open your library" }
-            if session.user != nil, !session.isOpen { return "Choose the libraries to show" }
-            let server = session.host.map { "Jellyfin on \($0)" } ?? "Jellyfin"
-            return session.privateSession ? server + " · Private Session" : server
-        }
-        return "Sign in to your Jellyfin server"
+    /// Coming back to a player whose library is known is no reason for another page.
+    private var isConnected: Bool { model.link.phase == .connected || (model.link.phase == .connecting && model.root.isLoaded) }
+
+    private var title: String {
+        let own = model.own.session
+        // The same as the page for the choice says.
+        return model.link.isOwn && !own.isOpen && own.user != nil && own.status == nil && own.error == nil ? "Choose libraries" : "Home"
     }
 
-    // MARK: Players in the network
-
-    private var runningSection: some View {
-        Section {
-            if model.discovery.status == .denied {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(RemoteProblem.localNetworkDenied.title).font(.headline)
-                    Text(RemoteProblem.localNetworkDenied.detail).font(.subheadline).foregroundStyle(Color(.textMuted))
-                    Button("Open Settings", action: AppModel.openSettings)
-                }
-                .padding(.vertical, 4)
-            } else if model.running.isEmpty {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    Text("Looking for players…").foregroundStyle(Color(.textMuted))
-                }
-            }
-            ForEach(model.running) { entry in
-                Button { open(entry) } label: { row(entry) }
-            }
-            NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
-                .accessibilityIdentifier("add-by-address")
-        } header: { Text("Control a player") } footer: {
-            if model.running.isEmpty { Text(RemoteProblem.noPlayers.detail) }
-        }
-        .listRowBackground(Color(.surface))
-    }
-
-    private var missingSection: some View {
-        Section {
-            ForEach(model.missing) { player in
-                Button { model.use(player) } label: {
-                    PlayerRow(name: player.name, platform: player.platform, detail: (isChosen(player.id) ? model.linkStatus : nil) ?? "Not found now", isChosen: isChosen(player.id))
-                }
-                .swipeActions { forget(player) }
-                .contextMenu { forget(player) }
-            }
-        } header: { Text("Remembered") } footer: { Text("Swipe left to forget a player.") }
-        .listRowBackground(Color(.surface))
-    }
-
-    private func isChosen(_ id: String) -> Bool { model.link.player?.id == id }
-
-    private func forget(_ player: RememberedPlayer) -> some View {
-        Button("Forget", systemImage: "trash", role: .destructive) { model.forget(player) }
-    }
-
-    @ViewBuilder private func row(_ entry: AppModel.PlayerEntry) -> some View {
-        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: !entry.isPaired ? "Tap to pair" : isChosen(entry.id) ? model.linkStatus : nil,
-                            isChosen: entry.isPaired && isChosen(entry.id))
-        if let known = model.remembered.first(where: { $0.id == entry.id }) {
-            row.swipeActions { forget(known) }.contextMenu { forget(known) }
+    @ViewBuilder private var content: some View {
+        if model.link.isOwn, !model.own.session.isOpen {
+            // The sign-in itself, so nothing has to be looked for.
+            OwnLibraryView()
+        } else if model.home.standing != .shown, !isConnected {
+            StartView()
         } else {
-            row
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    rows
+                    OtherLibraries()
+                }
+                .padding(.vertical, 8)
+            }
+            .refreshable {
+                await model.reloadRoot()
+                await model.reloadHome()
+            }
         }
     }
 
-    private func open(_ entry: AppModel.PlayerEntry) {
-        if entry.isPaired, let player = model.remembered.first(where: { $0.id == entry.id }) {
-            model.use(player)
-        } else {
-            model.homePath.append(Route.pair(id: entry.id))
+    @ViewBuilder private var rows: some View {
+        switch model.home.standing {
+        case .shown:
+            HomeRows(arrangement: model.home.arrangement, gaps: model.home.gaps) { Task { await model.reloadHome() } }
+        case .loading:
+            VStack(spacing: 16) {
+                ProgressView().controlSize(.large)
+                Text("Loading what \(model.chosenName) has…").foregroundStyle(Color(.textMuted))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 120)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("home-loading")
+        case .failed(let problem):
+            ProblemView(problem: problem) { Task { await model.reloadHome() } }.padding(.top, 40)
+        case .empty:
+            MessageView(icon: "house", title: "Nothing here yet",
+                        detail: "What you watch and what is new comes here. Until then, pick something in the other tabs.") {
+                if model.link.isOwn {
+                    Button("Choose Libraries") { model.openSettings(.libraries) }.buttonStyle(FilledButton())
+                } else {
+                    Button("Open Settings") { model.openSettings() }.buttonStyle(FilledButton())
+                }
+            }
+            .accessibilityIdentifier("home-empty")
         }
     }
+}
 
-    // MARK: What has no tab
+/// The rows as they look. It gets everything it shows, so another design can take its place.
+private struct HomeRows: View {
+    var arrangement: HomeShelves.Arrangement
+    var gaps: [HomeShelves.Gap]
+    var tryAgain: () -> Void
 
-    @ViewBuilder private var otherLibraries: some View {
+    var body: some View {
+        if let lead = arrangement.lead { LeadCard(item: lead, heading: arrangement.heading, isBegun: arrangement.role == .resume) }
+        ForEach(arrangement.rows) { shelf in
+            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters)
+                .accessibilityIdentifier("home-\(shelf.role.rawValue)")
+        }
+        ForEach(gaps) { gap in
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("\(gap.title) did not load. \(gap.problem.detail)").font(.footnote).foregroundStyle(Color(.warning))
+                Spacer(minLength: 0)
+                Button("Try again", action: tryAgain).font(.footnote.weight(.semibold)).frame(minHeight: 44)
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+/// The title to go on with, large, and one tap from playing.
+private struct LeadCard: View {
+    @Environment(AppModel.self) private var model
+    var item: BrowseItem
+    var heading: String
+    var isBegun: Bool
+
+    private var action: String {
+        let verb = isBegun ? "Resume" : "Play"
+        guard let name = model.link.isOwn ? model.playbackTV?.name : model.link.player?.name else { return verb }
+        return "\(verb) on \(name)"
+    }
+
+    var body: some View {
+        ArtworkView(value: item.artwork, ratio: 0.88, radius: 26)
+            .overlay(alignment: .bottom) { words }
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(.horizontal, 16)
+            .contextMenu {
+                Button("Play from the beginning", systemImage: "arrow.counterclockwise") { model.play(item, from: .beginning) }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("home-lead")
+    }
+
+    private var words: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(heading).font(.subheadline.weight(.semibold)).opacity(0.85)
+            Text(item.title).font(.largeTitle.bold()).lineLimit(2).minimumScaleFactor(0.6)
+            if let subtitle = item.subtitle { Text(subtitle).font(.subheadline).lineLimit(1).opacity(0.85) }
+            if let progress = item.progress, progress > 0 {
+                ProgressView(value: progress).tint(Color(.accent)).padding(.top, 6).accessibilityHidden(true)
+            }
+            if let left = TimeText.left(duration: item.duration, progress: item.progress) {
+                Text(left).font(.subheadline).monospacedDigit().opacity(0.85)
+            }
+            Button { model.play(item) } label: {
+                Label(action, systemImage: "play.fill").lineLimit(1).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(FilledButton())
+            .padding(.top, 8)
+            .accessibilityLabel("\(action): \(item.title)")
+            .accessibilityIdentifier("home-play")
+        }
+        .foregroundStyle(.white)
+        .padding(18)
+        .padding(.top, 90)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // White words need a dark ground on any picture, in both appearances.
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.75), .black.opacity(0.92)], startPoint: .top, endPoint: .bottom))
+    }
+}
+
+/// Libraries without a tab of their own.
+private struct OtherLibraries: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         // Not while the player is away: nothing in them would open.
         if model.link.phase == .connected, !model.otherFolders.isEmpty {
-            Section("More on \(model.chosenName)") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("More on \(model.chosenName)").font(.title3.bold()).foregroundStyle(Color(.text)).accessibilityAddTraits(.isHeader)
                 ForEach(model.otherFolders) { folder in
-                    NavigationLink(value: folder) { Label(folder.title, systemImage: "folder") }
+                    NavigationLink(value: folder) {
+                        HStack {
+                            Label(folder.title, systemImage: "folder").foregroundStyle(Color(.text))
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Color(.textMuted)).accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .listRowBackground(Color(.surface))
+            .padding(.horizontal, 16)
         }
     }
 }
@@ -184,68 +241,5 @@ struct FeedbackButton: ToolbarContent {
             Button("Send Feedback", systemImage: "exclamationmark.bubble", action: model.openFeedback)
                 .labelStyle(.iconOnly).accessibilityIdentifier("feedback")
         }
-    }
-}
-
-private struct PlayerRow: View {
-    var name: String
-    var platform: String
-    var detail: String?
-    var isChosen: Bool
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: PlatformIcon.name(platform)).font(.title3).foregroundStyle(Color(isChosen ? .link : .textMuted)).frame(width: 32)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).foregroundStyle(Color(isChosen ? .link : .text)).fontWeight(isChosen ? .semibold : .regular)
-                if let detail { Text(detail).font(.footnote).foregroundStyle(Color(.textMuted)) }
-            }
-            Spacer()
-            if isChosen { Image(systemName: "checkmark").foregroundStyle(Color(.link)).accessibilityLabel("In use") }
-        }
-        .frame(minHeight: 40)
-        .contentShape(Rectangle())
-    }
-}
-
-struct AddressView: View {
-    var add: (PlayerAddress) -> Void
-    @State private var text = ""
-    @State private var isWrong = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Form {
-            Section {
-                TextField("192.0.2.10 or desk.example", text: $text)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.continue)
-                    .focused($focused)
-                    .onSubmit(submit)
-                    .accessibilityIdentifier("address")
-            } footer: {
-                if isWrong {
-                    Text("This is not an address. Type it like 192.0.2.10 or desk.example, with :port at the end if needed.").foregroundStyle(Color(.danger))
-                } else {
-                    Text("OK Player shows its address in Settings, under Remote control.")
-                }
-            }
-            .listRowBackground(Color(.surface))
-            Section { Button("Continue", action: submit).disabled(text.isEmpty) }
-                .listRowBackground(Color(.surface))
-        }
-        .scrollContentBackground(.hidden)
-        .background(Color(.canvas))
-        .navigationTitle("Add by address")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { focused = true }
-        .onChange(of: text) { isWrong = false }
-    }
-
-    private func submit() {
-        guard let address = TypedAddress.parse(text) else { isWrong = true; return }
-        add(address)
     }
 }

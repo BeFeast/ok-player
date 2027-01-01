@@ -164,13 +164,16 @@ public struct PlayerState: Decodable, Equatable, Sendable {
     public var fullscreen: Bool
     public var can: Allowed
     public var message: String?
+    /// Nil from a player that does not name them.
+    public var tracks: PlayerTracks?
 
     enum CodingKeys: String, CodingKey {
-        case status, item, position, duration, volume, muted, fullscreen, can, message
+        case status, item, position, duration, volume, muted, fullscreen, can, message, tracks
     }
 
     public init(status: PlaybackStatus, item: NowPlayingItem? = nil, position: Double = 0, duration: Double? = nil,
-                volume: Double = 100, muted: Bool = false, fullscreen: Bool = false, can: Allowed = Allowed(), message: String? = nil) {
+                volume: Double = 100, muted: Bool = false, fullscreen: Bool = false, can: Allowed = Allowed(), message: String? = nil,
+                tracks: PlayerTracks? = nil) {
         self.status = status
         self.item = item
         self.position = position
@@ -180,6 +183,7 @@ public struct PlayerState: Decodable, Equatable, Sendable {
         self.fullscreen = fullscreen
         self.can = can
         self.message = message
+        self.tracks = tracks
     }
 
     public init(from decoder: Decoder) throws {
@@ -193,6 +197,8 @@ public struct PlayerState: Decodable, Equatable, Sendable {
         fullscreen = try box.decodeIfPresent(Bool.self, forKey: .fullscreen) ?? false
         can = try box.decodeIfPresent(Allowed.self, forKey: .can) ?? Allowed()
         message = try box.decodeIfPresent(String.self, forKey: .message)
+        // Lists that this app cannot read leave the other controls as they are.
+        tracks = try? box.decodeIfPresent(PlayerTracks.self, forKey: .tracks)
     }
 }
 
@@ -288,6 +294,8 @@ public enum PlayerAction: Equatable, Sendable {
     case volume(Int)
     case mute(Bool)
     case fullscreen(Bool)
+    /// The id of a sound or of subtitles, "Off" among them, from `PlayerState.tracks`.
+    case track(String)
 }
 
 /// One user action. Its id stays the same when a lost reply is retried, so the
@@ -318,6 +326,7 @@ public struct PlayerCommand: Encodable, Sendable {
         case .volume(let level): try put("volume"); try box.encode(min(max(level, 0), 100), forKey: .value)
         case .mute(let on): try put("mute"); try box.encode(on, forKey: .value)
         case .fullscreen(let on): try put("fullscreen"); try box.encode(on, forKey: .value)
+        case .track(let id): try put("track"); try box.encode(id, forKey: .value)
         }
     }
 }

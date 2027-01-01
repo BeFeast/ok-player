@@ -11,6 +11,11 @@
   <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
   <!-- build.sh says which source this is. A report names it. -->
   <key>OKPSourceSHA</key><string>$(OKP_SOURCE_SHA)</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLName</key><string>com.befeast.okplayer.remote.wake</string>
+    <key>CFBundleURLSchemes</key><array><string>okplayerremote</string></array>
+  </dict></array>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>

@@ -73,7 +73,7 @@ extension RemoteProblem {
     var icon: String {
         switch self {
         case .localNetworkDenied: return "network.slash"
-        case .noPlayers: return "magnifyingglass"
+        case .noPlayers, .searchFailed: return "magnifyingglass"
         case .unreachable: return "wifi.exclamationmark"
         case .notListening: return "powersleep"
         case .privateSession: return "eye.slash"
@@ -96,24 +96,29 @@ struct ProblemView: View {
         MessageView(icon: problem.icon, title: problem.title, detail: problem.detail) {
             switch problem {
             case .localNetworkDenied:
-                Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
-                goHome
+                Button("Open iPhone Settings", action: AppModel.openSystemSettings).buttonStyle(FilledButton())
+                choose
             case .noPlayers:
-                Button("Add by address") { model.goHome(.addAddress) }.buttonStyle(FilledButton())
-                goHome
+                Button("Choose a Player") { model.openSettings() }.buttonStyle(FilledButton())
             case .pairAgain, .anotherDevice:
                 Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton())
-            case .wrongPlayer:
-                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
+            case .wrongPlayer, .searchFailed:
+                Button("Choose a Player") { model.openSettings() }.buttonStyle(FilledButton())
             case .updateNeeded, .updatePlayer:
-                goHome
+                choose
             default:
-                Button("Try again", action: retry).buttonStyle(FilledButton())
-                goHome
+                // With a library, the line above the tabs has this button on every page.
+                if problem.mayBeClosed, model.tabs.isEmpty, let tv = model.closedTV {
+                    OpenTVButton(tv: tv).buttonStyle(FilledButton())
+                    Button("Try again", action: retry).frame(minHeight: 44)
+                } else {
+                    Button("Try again", action: retry).buttonStyle(FilledButton())
+                }
+                choose
             }
         }
     }
 
     /// Another player, or this phone itself.
-    private var goHome: some View { Button("Go to Home") { model.goHome() }.frame(minHeight: 44) }
+    private var choose: some View { Button("Choose another player") { model.openSettings() }.frame(minHeight: 44) }
 }

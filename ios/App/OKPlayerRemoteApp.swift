@@ -13,7 +13,11 @@ struct OKPlayerRemoteApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                .onOpenURL { model.receive($0) }
                 .tint(Color(.link))
+                #if OKP_REMOTE_SETUP
+                .task { await model.runSetup() }
+                #endif
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     switch phase {
                     case .active: model.enterForeground()

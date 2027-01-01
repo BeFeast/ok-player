@@ -36,8 +36,18 @@ final class HomeTests: XCTestCase {
         let home = app.tabBars.buttons["Home"]
         see(home, "Home is in sight", line: line)
         home.tap()
-        see(app.buttons["this-iphone"], "Home offers this iPhone", line: line)
     }
+
+    private func openSettings(line: UInt = #line) {
+        goHome(line: line)
+        // A second tap on the tab leaves the page that was open.
+        if !app.buttons["settings"].waitForExistence(timeout: 2) { app.tabBars.buttons["Home"].tap() }
+        see(app.buttons["settings"], "Home has the way to Settings", line: line)
+        app.buttons["settings"].tap()
+        see(app.buttons["this-iphone"], "Settings offers this iPhone", line: line)
+    }
+
+    private func openMovies() { app.tabBars.buttons["Movies"].tap() }
 
     /// The list of the one that is chosen, and nothing of the other.
     private func assertFilms(_ here: String, not there: String, line: UInt = #line) {
@@ -64,6 +74,8 @@ final class HomeTests: XCTestCase {
     }
 
     private func pair() {
+        // It stands below the players and this iPhone.
+        for _ in 1...3 where !app.buttons["add-by-address"].isHittable { app.swipeUp() }
         app.buttons["add-by-address"].tap()
         let address = app.textFields["address"]
         see(address, "a field for the address")
@@ -75,35 +87,51 @@ final class HomeTests: XCTestCase {
     }
 
     func testFromTheLibraryToAPlayerAndBack() {
-        // The app starts at Home, and the sign-in form does not lock anybody in.
-        see(app.buttons["this-iphone"], "the app starts at Home")
-        app.buttons["this-iphone"].tap()
-        see(app.textFields["jellyfin-address"], "the sign-in form")
-        goHome()
+        // Nothing is chosen yet. Both ways are one tap away, and nothing is set up on Home.
+        see(app.buttons["start-own"], "Home offers this iPhone")
+        XCTAssertFalse(app.buttons["add-by-address"].exists, "that is in Settings")
+        app.buttons["start-player"].tap()
+        see(app.buttons["this-iphone"], "Settings")
+        XCTAssertFalse(app.switches["private-session"].exists, "there is no account yet")
         app.buttons["this-iphone"].tap()
         signIn()
+
+        // Home has what was watched and what follows.
+        see(app.staticTexts["Continue Watching"], "a row of Home")
+        see(app.buttons["home-play"], "one tap goes on with a film")
+        see(app.staticTexts["Last Local"], "the film that was begun")
+        see(app.staticTexts["Next Episode"], "another row")
+        see(item("The Answer"), "the episode after the last one")
+        openMovies()
         assertFilms("Last Local", not: "Northbound")
 
-        // A library without a tab is two taps away.
+        // A library without a tab stays on Home.
         goHome()
+        for _ in 1...3 where !item("Home Videos").isHittable { app.swipeUp() }
         item("Home Videos").tap()
         see(item("Garden"), "a home video")
 
-        goHome()
-        app.tabBars.buttons["Home"].tap()
+        openSettings()
+        for name in ["own-libraries", "own-server"] { see(app.buttons[name], "\(name) is in Settings") }
+        see(app.switches["private-session"], "so is the Private Session")
         pair()
-        assertFilms("Northbound", not: "Last Local")
-        goHome()
+        // A player from before Home still has Continue Watching.
+        see(app.staticTexts["Continue Watching"], "the row of an older player")
+        XCTAssertFalse(item("The Answer").exists, "it belongs to this iPhone")
         XCTAssertFalse(item("Home Videos").exists, "a library of this iPhone")
+        openMovies()
+        assertFilms("Northbound", not: "Last Local")
 
         for _ in 1...2 {
+            openSettings()
             app.buttons["this-iphone"].tap()
+            openMovies()
             assertFilms("Last Local", not: "Northbound")
             app.buttons["player-button"].tap()
-            see(item("Desk Mac"), "the line above the tabs leads to Home")
+            see(item("Desk Mac"), "the line above the tabs leads to Settings")
             item("Desk Mac").tap()
+            openMovies()
             assertFilms("Northbound", not: "Last Local")
-            goHome()
         }
     }
 }

@@ -25,7 +25,12 @@ const MAX_PAGES_WITHOUT_ITEMS: usize = 40;
 
 pub(super) enum Node {
     Top,
+    /// The rows of the phone's first screen, in their order.
+    Home,
     Continue,
+    Next,
+    Recent,
+    Suggested,
     /// One film library, or the main one.
     Movies(Option<Uuid>),
     Shows,
@@ -42,7 +47,11 @@ impl Node {
             return Some(Self::Top);
         };
         Some(match text {
+            "home" => Self::Home,
             "jellyfin.continue" => Self::Continue,
+            "jellyfin.next" => Self::Next,
+            "jellyfin.recent" => Self::Recent,
+            "jellyfin.suggested" => Self::Suggested,
             "jellyfin.movies" => Self::Movies(None),
             "jellyfin.shows" => Self::Shows,
             "youtube.subscriptions" => Self::Subscriptions,
@@ -145,6 +154,24 @@ impl RemoteCatalogue {
                     .unwrap_or_default(),
                 host.features().youtube,
             )),
+            Node::Home => Ok(self.home()),
+            Node::Next => {
+                let page = self.jellyfin(host, Jellyfin::remote_next)?;
+                Ok(self.videos("Next episode", "videos", page))
+            }
+            Node::Recent => {
+                let page = self.jellyfin(host, Jellyfin::remote_recent)?;
+                let items = page.rows.iter().filter_map(cover).collect();
+                Ok(self.page("Recently added", "posters", items, None))
+            }
+            Node::Suggested => {
+                let (film, page) = self.jellyfin(host, Jellyfin::remote_suggested)?;
+                let title = film.map_or_else(
+                    || "Suggested".to_owned(),
+                    |film| format!("More like {film}"),
+                );
+                Ok(self.videos(&title, "posters", page))
+            }
             Node::Continue => {
                 let page = self.jellyfin(host, |client| client.remote_continue())?;
                 Ok(self.videos("Continue watching", "list", page))
@@ -167,6 +194,21 @@ impl RemoteCatalogue {
             Node::Subscriptions if !host.features().youtube => Err(stale()),
             Node::Subscriptions => self.subscriptions(host, cursor),
         }
+    }
+
+    /// Each row is a folder of its own, so a slow one holds up no other.
+    fn home(&self) -> Value {
+        let row = |role: &str, title: &str| {
+            json!({"id":format!("jellyfin.{role}"),"type":"folder","source":"jellyfin",
+                "role":role,"title":title})
+        };
+        let rows = vec![
+            row("continue", "Continue watching"),
+            row("next", "Next episode"),
+            row("recent", "Recently added"),
+            row("suggested", "Suggested"),
+        ];
+        self.page("Home", "list", rows, None)
     }
 
     /// The main film library keeps one id whatever the server calls it. Others
@@ -706,6 +748,17 @@ fn video(row: &Value, name_series: bool) -> Option<Value> {
         item.insert("artwork".into(), library_artwork(id).into());
     }
     Some(Value::Object(item))
+}
+
+/// A title among covers. An episode's own picture is a still that does not name its show.
+fn cover(row: &Value) -> Option<Value> {
+    let mut item = video(row, true)?;
+    if let Some(show) = row["seriesPoster"]["id"].as_str()
+        && let Ok(show) = Uuid::try_parse(show)
+    {
+        item["artwork"] = library_artwork(show).into();
+    }
+    Some(item)
 }
 
 fn youtube_video(video: &FeedVideo) -> Value {

@@ -167,6 +167,13 @@ public enum TimeText {
         let (hours, minutes, rest) = (whole / 3600, whole / 60 % 60, whole % 60)
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
     }
+
+    /// What is left of a title that was begun: 1 h 13 min left. Nil when nobody knows.
+    public static func left(duration: Double?, progress: Double?) -> String? {
+        guard let duration, duration.isFinite, duration > 0, let progress, progress > 0, progress < 1 else { return nil }
+        let minutes = max(1, Int((min(duration, 359_999) * (1 - progress) / 60).rounded()))
+        return minutes < 60 ? "\(minutes) min left" : minutes % 60 == 0 ? "\(minutes / 60) h left" : "\(minutes / 60) h \(minutes % 60) min left"
+    }
 }
 
 /// Where an `artwork` value is loaded from.

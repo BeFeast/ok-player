@@ -7,6 +7,7 @@
 #                          needs OKP_IOS_TEAM_ID in the environment
 #
 # OKP_IOS_BUILD sets the build number.
+# OKP_IOS_SETUP=1 makes a build that can be paired from its launch environment, see RemoteKit/Setup.swift.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p Generated
@@ -53,6 +54,7 @@ case "${1:-simulator}" in
 esac
 options+=("OKP_SOURCE_SHA=$(git describe --always --abbrev=40 --dirty --exclude '*')")
 if [[ -n "${OKP_IOS_BUILD:-}" ]]; then options+=("CURRENT_PROJECT_VERSION=$OKP_IOS_BUILD"); fi
+if [[ "${OKP_IOS_SETUP:-}" = 1 ]]; then options+=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_REMOTE_SETUP'); fi
 xcodebuild -quiet -project OKPlayerRemote.xcodeproj -scheme OKPlayerRemote -derivedDataPath .build-xcode "${options[@]}" build
 app="$PWD/.build-xcode/Build/Products/$products/OKPlayerRemote.app"
 if [[ "${1:-simulator}" = device ]]; then codesign --verify --deep --strict "$app"; fi

@@ -333,6 +333,7 @@ pub(super) struct Playback {
     revision: u64,
     message: Option<&'static str>,
     answered: HashSet<String>,
+    tracks: Tracks,
 }
 
 impl Default for Playback {
@@ -348,6 +349,55 @@ impl Default for Playback {
             revision: 1,
             message: None,
             answered: HashSet::new(),
+            tracks: Tracks::default(),
+        }
+    }
+}
+
+const SOUNDS: [&str; 3] = ["Russian · Dubbed", "English", "Hebrew"];
+const SUBTITLES: [&str; 4] = ["Off", "English", "English · SDH", "Hebrew · עברית"];
+
+/// What an Apple TV says of its tracks. Another sound is on after the film has opened again.
+#[derive(Default)]
+struct Tracks {
+    audio: usize,
+    subtitles: usize,
+    /// A sound that was chosen, and when it is on.
+    pending: Option<(usize, Instant)>,
+}
+
+impl Tracks {
+    /// The same row of another film has another id.
+    fn rows(film: &str, kind: &str, names: &[&str]) -> Vec<Value> {
+        let id = |at| format!("{kind}-{at}-{film}");
+        let rows = names.iter().enumerate();
+        rows.map(|(at, name)| json!({"id":id(at),"name":name}))
+            .collect()
+    }
+
+    fn document(&mut self, film: &str) -> Value {
+        if let Some((sound, when)) = self.pending
+            && Instant::now() >= when
+        {
+            (self.audio, self.pending) = (sound, None);
+        }
+        let audio = Self::rows(film, "sound", &SOUNDS);
+        let subtitles = Self::rows(film, "text", &SUBTITLES);
+        json!({
+            "audio_on": audio[self.audio]["id"], "subtitles_on": subtitles[self.subtitles]["id"],
+            "pending": self.pending.map(|(sound, _)| audio[sound]["id"].clone()),
+            "audio": audio, "subtitles": subtitles,
+            "note": "1 more is pictures, which this player cannot show", "problem": null,
+        })
+    }
+
+    /// A row of another film changes nothing.
+    fn choose(&mut self, film: &str, id: &str, opening: Duration) {
+        let place = |rows: Vec<Value>| rows.iter().position(|row| row["id"] == id);
+        if let Some(at) = place(Self::rows(film, "text", &SUBTITLES)) {
+            self.subtitles = at;
+        } else if let Some(at) = place(Self::rows(film, "sound", &SOUNDS)) {
+            self.pending = (at != self.audio).then(|| (at, Instant::now() + opening));
         }
     }
 }
@@ -387,6 +437,7 @@ impl Playback {
     fn open(&mut self, item: Value, resume: bool, opening: Duration) {
         let progress = item["progress"].as_f64().filter(|_| resume).unwrap_or(0.0);
         self.item = Some(item);
+        self.tracks = Tracks::default();
         self.message = None;
         self.go("opening", progress * self.duration());
         self.since += opening;
@@ -413,6 +464,15 @@ impl Playback {
             },
             "message": self.message,
         })
+    }
+
+    /// The same with the tracks, as only an Apple TV has them.
+    pub(super) fn state_with_tracks(&mut self) -> Value {
+        let mut state = self.state();
+        if let Some(film) = self.item.as_ref().and_then(|item| item["id"].as_str()) {
+            state["tracks"] = self.tracks.document(film);
+        }
+        state
     }
 
     pub(super) fn play(&mut self, body: &Value, opening: Duration) -> Result<Value, Refusal> {
@@ -454,6 +514,12 @@ impl Playback {
                 if self.item.is_some() {
                     let paused = self.status == "paused";
                     self.go(if paused { "paused" } else { "playing" }, target);
+                }
+            }
+            "track" => {
+                let id = value.as_str().ok_or_else(bad)?;
+                if let Some(film) = self.item.as_ref().and_then(|item| item["id"].as_str()) {
+                    self.tracks.choose(film, id, opening);
                 }
             }
             "stop" => {
