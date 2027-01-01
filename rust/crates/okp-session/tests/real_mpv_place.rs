@@ -157,15 +157,10 @@ fn a_film_that_goes_on_after_an_update_really_moves_and_keeps_its_new_place() {
         if round % 2 == 1 {
             config.app.platform = okp_core::app::Platform::MacOs;
         }
-        // The real output, and not a sound from it.
-        #[cfg(target_os = "macos")]
-        {
-            config.mpv_options.retain(|option| option.name != "ao");
-            for (name, value) in [("ao", "coreaudio"), ("mute", "yes"), ("volume", "0")] {
-                config.mpv_options.push(okp_session::protocol::MpvOption {
-                    name: name.to_owned(),
-                    value: value.to_owned(),
-                });
+        // Silent and without a device, and still an output that the player looks after, unlike "null".
+        for option in &mut config.mpv_options {
+            if option.name == "ao" {
+                option.value = "null,".to_owned();
             }
         }
         let session = Session::new(&config).unwrap();
