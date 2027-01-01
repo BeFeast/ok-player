@@ -8,6 +8,10 @@ A stand-in then plays the last moment of a close: it has the player's name on th
 no object behind it, and leaves once a launch has asked it twice.
 OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush. Exits with 75
 when the old player was gone before the launch, so that nothing is known.
+OKP_SMOKE_SLOW_CLOSE=resume or handoff stalls the queue write itself for five
+seconds and checks either a plain restart or an explicit open during the write.
+The update mode starts the replacement with the play-on permission during that write.
+The stalled modes keep a previous queue on disk and hold the new write for one minute.
 """
 
 import json
@@ -60,6 +64,9 @@ def saved_files(config):
 
 
 def run(binary, output):
+    slow_close = os.environ.get("OKP_SMOKE_SLOW_CLOSE", "")
+    assert slow_close in ("", "resume", "handoff", "update", "stalled", "stalled-restart")
+    stalled = slow_close in ("stalled", "stalled-restart")
     config = output / "config" / "ok-player"
     config.mkdir(parents=True)
     (config / "settings.json").write_text(
@@ -86,23 +93,37 @@ static double now(void) {
     clock_gettime(CLOCK_MONOTONIC, &at);
     return at.tv_sec + at.tv_nsec / 1e9;
 }
-int fsync(int fd) {
-    static int (*real_fsync)(int);
-    if (!real_fsync) real_fsync = dlsym(RTLD_NEXT, "fsync");
+static int is_queue(int fd) {
     char link[64], path[4096];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t size = readlink(link, path, sizeof path - 1);
-    int queue = 0;
-    if (size >= 0) {
-        path[size] = '\0';
-        if (strstr(path, "/ok-player/.tmp")) {
-            queue = 1;
-            fprintf(stderr, "queue flush held for one second\n");
-            sleep_for(1);
-            fprintf(stderr, "queue flush reached the disk at %.3f\n", now());
-            const char *slow = getenv("OKP_SMOKE_SLOW_DISK_SECONDS");
-            if (slow) sleep_for(atof(slow));
-        }
+    if (size < 0) return 0;
+    path[size] = '\0';
+    return strstr(path, "/ok-player/.tmp") != NULL;
+}
+ssize_t write(int fd, const void *bytes, size_t size) {
+    ssize_t (*real_write)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+    const char *mode = getenv("OKP_SMOKE_SLOW_CLOSE");
+    if (mode && *mode && is_queue(fd)) {
+        fprintf(stderr, "queue write started at %.3f\n", now());
+        sleep_for(!strncmp(mode, "stalled", 7) ? 60 : 5);
+        ssize_t result = real_write(fd, bytes, size);
+        fprintf(stderr, "queue write returned at %.3f\n", now());
+        return result;
+    }
+    return real_write(fd, bytes, size);
+}
+int fsync(int fd) {
+    static int (*real_fsync)(int);
+    if (!real_fsync) real_fsync = dlsym(RTLD_NEXT, "fsync");
+    const char *mode = getenv("OKP_SMOKE_SLOW_CLOSE");
+    int queue = (!mode || !*mode) && is_queue(fd);
+    if (queue) {
+        fprintf(stderr, "queue flush held for one second\n");
+        sleep_for(1);
+        fprintf(stderr, "queue flush reached the disk at %.3f\n", now());
+        const char *slow = getenv("OKP_SMOKE_SLOW_DISK_SECONDS");
+        if (slow) sleep_for(atof(slow));
     }
     int result = real_fsync(fd);
     if (queue && result == 0) fprintf(stderr, "queue flush completed at %.3f\n", now());
@@ -165,12 +186,15 @@ int main(void) {
     processes = []
     logs = []
 
-    def start(name, args, cwd=None, program=binary):
+    def start(name, args, cwd=None, program=binary, slow=True, **extra_env):
         path = output / (name + ".log")
         log = path.open("w")
         logs.append(log)
+        env = dict(environment, **extra_env)
+        if not slow:
+            env.pop("LD_PRELOAD")
         process = subprocess.Popen(
-            [program, *args], cwd=cwd, env=environment,
+            [program, *args], cwd=cwd, env=env,
             stdout=log, stderr=subprocess.STDOUT,
         )
         processes.append(process)
@@ -201,6 +225,16 @@ int main(void) {
         return int(value[1]) if value else -1
 
     try:
+        queue_path = config / "queue-resume.json"
+        if stalled:
+            prior, prior_log = start("prior", [str(next_file)], slow=False)
+            wait_for("the previous queue did not load", lambda: loaded(prior_log, next_file.name, 1))
+            wait_for("the previous file did not play", lambda: position() > 0)
+            prior.terminate()
+            assert prior.wait(timeout=8) == 0
+            assert saved_files(config) == [str(next_file)]
+            prior_bytes = queue_path.read_bytes()
+
         old, old_log = start("old", [str(first), str(other)])
         wait_for("the original queue did not load", lambda: loaded(old_log, first.name, 2))
         wait_for("the original window did not appear", lambda: windows(old))
@@ -208,9 +242,75 @@ int main(void) {
                  "'Playing'" in property_value("PlaybackStatus") and position() > 0)
         # SIGTERM uses the player's close-request handler, including in Xvfb
         # without a window manager to translate Alt+F4 into a close request.
+        if stalled:
+            # An explicit open normally consumes previous queues. Restore a known document
+            # after that open, so the stalled writer has an existing document to replace.
+            queue_path.write_bytes(prior_bytes)
+        pressed = int(time.time())
+        close_started = time.monotonic()
         old.terminate()
         wait_for("the original window did not close", lambda:
                  "window close lifecycle: window hidden" in old_log.read_text())
+        if slow_close:
+            wait_for("the queue write did not reach the disk", lambda:
+                     "queue write started" in old_log.read_text())
+            if stalled:
+                assert old.poll() is None, "the old player exited before the new launch"
+                assert queue_path.read_bytes() == prior_bytes
+                restart_env = {"OKP_RESTART_AWAIT_PRIMARY": "1"} if slow_close == "stalled-restart" else {}
+                launch_started = time.monotonic()
+                resumed, resumed_log = start("resumed", [], slow=False, **restart_env)
+                try:
+                    status = old.wait(timeout=max(0, close_started + 8 - time.monotonic()))
+                except subprocess.TimeoutExpired as error:
+                    raise AssertionError("the old player exceeded 8 s during the 60 s write") from error
+                close_elapsed = time.monotonic() - close_started
+                assert status == 0, "the old player failed during shutdown"
+                assert "queue write returned" not in old_log.read_text()
+                wait_for("the new launch did not show a window within 10 s", lambda: windows(resumed),
+                         timeout=launch_started + 10 - time.monotonic())
+                launch_elapsed = time.monotonic() - launch_started
+                wait_for("the new launch did not restore the previous queue", lambda:
+                         loaded(resumed_log, next_file.name, 1))
+                print(f"PASS: 60 s write stalled; old player exited in {close_elapsed:.3f} s; "
+                      f"new window in {launch_elapsed:.3f} s; previous queue restored", flush=True)
+            elif slow_close == "update":
+                replaced, replaced_log = start("replacement", [f"--play-on={pressed}"], slow=False)
+                wait_for("the update did not reopen the queue it waited for", lambda:
+                         loaded(replaced_log, first.name, 2), timeout=10)
+                wait_for("the update did not resume playing", lambda:
+                         "'Playing'" in property_value("PlaybackStatus") and position() > 0)
+                assert windows(replaced), "the replacement did not show a window"
+                assert old.wait(timeout=1) == 0
+                assert "queue write returned" in old_log.read_text()
+                print("PASS: the update waited for the five-second write and continued playing",
+                      flush=True)
+            elif slow_close == "resume":
+                assert old.wait(timeout=12) == 0
+                saved = saved_files(config)
+                resumed, resumed_log = start("resumed", [], slow=False)
+                wait_for("the next launch did not show a window", lambda: windows(resumed))
+                if not saved:
+                    # Read the visible application's MPRIS state on the empty-start path.
+                    wait_for("the next launch did not expose playback status", lambda:
+                             "'Stopped'" in property_value("PlaybackStatus"))
+                    print("The next launch sees an empty queue and Stopped", flush=True)
+                assert saved == [str(first), str(other)], f"next launch found {saved}"
+                wait_for("the next launch did not restore the saved queue", lambda:
+                         loaded(resumed_log, first.name, 2))
+                assert "queue write returned" in old_log.read_text()
+                print("PASS: the next launch restored both rows after a five-second write",
+                      flush=True)
+            else:
+                new, new_log = start("new", [next_file.name], cwd=next_dir, slow=False)
+                wait_for("the file open waited for the slow queue write", lambda:
+                         loaded(new_log, next_file.name, 1), timeout=4)
+                assert "queue write returned" not in old_log.read_text()
+                wait_for("the new file did not play", lambda:
+                         "'Playing'" in property_value("PlaybackStatus") and position() > 0)
+                print("PASS: the relative Unicode file opens while the queue write is stalled",
+                      flush=True)
+            return
         wait_for("the old queue writer did not start", lambda:
                  "queue flush held for one second" in old_log.read_text())
         wait_for("the old window stayed visible during shutdown", lambda: not windows(old))

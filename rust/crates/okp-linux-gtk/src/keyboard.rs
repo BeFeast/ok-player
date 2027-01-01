@@ -1,5 +1,8 @@
 use super::*;
 
+// Leave time for GTK and native teardown inside the eight-second close budget.
+const QUEUE_SHUTDOWN_GRACE: Duration = Duration::from_secs(7);
+const WINDOW_CLOSE_LIMIT: Duration = Duration::from_secs(8);
 const APP_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 struct AppShutdownWatchdog {
@@ -8,16 +11,13 @@ struct AppShutdownWatchdog {
 }
 
 impl AppShutdownWatchdog {
-    fn arm() -> Self {
+    fn arm(limit: Duration) -> Self {
         let (cancel, cancellation) = mpsc::channel();
         let join = std::thread::Builder::new()
             .name("okp-app-shutdown-watchdog".to_owned())
             .spawn(move || {
-                if cancellation.recv_timeout(APP_SHUTDOWN_DEADLINE).is_err() {
-                    eprintln!(
-                        "Application shutdown exceeded the {:?} deadline; exiting now",
-                        APP_SHUTDOWN_DEADLINE
-                    );
+                if cancellation.recv_timeout(limit).is_err() {
+                    eprintln!("Application shutdown exceeded the {limit:?} deadline; exiting now");
                     exit_without_destructors(0);
                 }
             })
@@ -603,12 +603,18 @@ pub(crate) fn detach_engine_for_close(
     detached
 }
 
+#[derive(Default)]
+pub(crate) struct WindowClose {
+    pub(crate) started: Cell<bool>,
+    pub(crate) explicit_open: Cell<bool>,
+}
+
 pub(crate) fn connect_progress_persistence(
     app: &gtk::Application,
     window: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     launch_delivery: LaunchDeliveryGate,
-) -> Rc<Cell<bool>> {
+) -> Rc<WindowClose> {
     let timer_state = Rc::clone(&state);
     // Progress itself is saved by the session history on its own cadence (`refresh_history`
     // on every engine poll); this keeps the observed choices and the companion reporter.
@@ -619,12 +625,12 @@ pub(crate) fn connect_progress_persistence(
 
     let close_state = Rc::clone(&state);
     let close_app = app.clone();
-    let close_started = Rc::new(Cell::new(false));
+    let close_started = Rc::new(WindowClose::default());
     let closing = Rc::clone(&close_started);
     window.connect_close_request(move |window| {
         // A logout or `kill` does not wait for an answer.
         let terminated = TERMINATION_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0;
-        if !close_started.get() && !terminated {
+        if !close_started.started.get() && !terminated {
             let player = window.downgrade();
             if asks_about_mpv_conf_edits(&close_state, move || {
                 if let Some(player) = player.upgrade() {
@@ -634,21 +640,21 @@ pub(crate) fn connect_progress_persistence(
                 return glib::Propagation::Stop;
             }
         }
-        if close_started.replace(true) {
+        if close_started.started.replace(true) {
             return glib::Propagation::Stop;
         }
         if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
             eprintln!("window close lifecycle: close-request");
         }
+        let queue_deadline = Instant::now() + QUEUE_SHUTDOWN_GRACE;
+        let close_watchdog = AppShutdownWatchdog::arm(WINDOW_CLOSE_LIMIT);
         close_state.borrow_mut().url_resolver.cancel();
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
         save_settings_now(&mut close_state.borrow_mut());
-        let queue_worker = crate::queue_resume::save_queue_for_next_start(
-            &close_state,
-            crate::save_video::SHUTDOWN_GRACE,
-        );
+        let queue_worker =
+            crate::queue_resume::flush_queue_for_next_start(&close_state, queue_deadline);
         // The last progress is on disk before the window goes (writer thread).
         let _ = history::report_history_events(close_state.borrow_mut().history.finish());
         shutdown_replay_cache(&close_state);
@@ -665,7 +671,6 @@ pub(crate) fn connect_progress_persistence(
         let viewing_worker = library.and_then(|library| library.finish_viewing());
         // All of them finish within the one grace period below.
         let workers: Vec<_> = [
-            queue_worker,
             save_worker,
             karaoke_worker,
             scribe_worker,
@@ -711,37 +716,46 @@ pub(crate) fn connect_progress_persistence(
         }
         let close_app = close_app.clone();
         let shutdown_app = close_app.clone();
-        finish_after_save_shutdown(&shutdown_app, cleanup, move || {
-            let shutdown_watchdog = AppShutdownWatchdog::arm();
-            // A decoder may have started another one, which would outlive the player.
-            crate::thumbnails::suspend_poster_generation();
-            crate::integration::end_tools();
-            if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
-                eprintln!("window close lifecycle: idle quit");
-            }
-            // Quit before any libmpv Drop. Mpv::drop can block in
-            // terminate_destroy; doing that on the GTK thread starves
-            // Application::quit and leaves a headless residual process. The
-            // watchdog makes the process boundary finite even if native or
-            // libmpv teardown stops responding.
-            close_app.quit();
-            if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
-                eprintln!("window close lifecycle: quit requested");
-            }
-            if let Some(mut render_loop) = render_loop
-                && !render_loop.stop_and_join()
-            {
-                eprintln!(
-                    "Native render shutdown missed its deadline; exiting without unsafe teardown"
-                );
-                exit_without_destructors(0);
-            }
-            drop(engine);
-            if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
-                eprintln!("window close lifecycle: engine teardown complete");
-            }
-            drop(shutdown_watchdog);
-        });
+        let closing = Rc::clone(&close_started);
+        crate::save_video::finish_after_close(
+            &shutdown_app,
+            cleanup,
+            queue_worker,
+            queue_deadline,
+            closing,
+            move || {
+                let shutdown_watchdog = AppShutdownWatchdog::arm(APP_SHUTDOWN_DEADLINE);
+                // A decoder may have started another one, which would outlive the player.
+                crate::thumbnails::suspend_poster_generation();
+                crate::integration::end_tools();
+                if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
+                    eprintln!("window close lifecycle: idle quit");
+                }
+                // Quit before any libmpv Drop. Mpv::drop can block in
+                // terminate_destroy; doing that on the GTK thread starves
+                // Application::quit and leaves a headless residual process. The
+                // watchdog makes the process boundary finite even if native or
+                // libmpv teardown stops responding.
+                close_app.quit();
+                if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
+                    eprintln!("window close lifecycle: quit requested");
+                }
+                if let Some(mut render_loop) = render_loop
+                    && !render_loop.stop_and_join()
+                {
+                    eprintln!(
+                        "Native render shutdown missed its deadline; exiting without unsafe teardown"
+                    );
+                    exit_without_destructors(0);
+                }
+                drop(engine);
+                if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
+                    eprintln!("window close lifecycle: engine teardown complete");
+                }
+                drop(shutdown_watchdog);
+                drop(close_watchdog);
+            },
+        );
         glib::Propagation::Proceed
     });
 

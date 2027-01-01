@@ -689,7 +689,7 @@ struct AppRuntime {
     window: gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     launch_delivery: LaunchDeliveryGate,
-    closing: Rc<Cell<bool>>,
+    closing: Rc<keyboard::WindowClose>,
 }
 
 /// One launch waiting in the ordered delivery queue. The cold-start command line, every command
@@ -2939,11 +2939,18 @@ fn run_player_application() -> glib::ExitCode {
     app.connect_command_line(move |app, command_line| {
         // Do not present the dying window or put a new request into its queue.
         // Presenting can even realize another engine before the scheduled quit.
-        if runtime
-            .borrow()
-            .as_ref()
-            .is_some_and(|runtime| runtime.closing.get())
+        if let Some(runtime) = runtime.borrow().as_ref()
+            && runtime.closing.started.get()
         {
+            // A file launch supersedes the closed player's queue. Give the old process
+            // its normal grace, then let the caller retry with its original arguments.
+            // An updater's play-on permission is a request to restore the saved queue.
+            if command_line.arguments().iter().skip(1).any(|arg| {
+                !arg.as_encoded_bytes()
+                    .starts_with(okp_core::play_on::ARGUMENT.as_bytes())
+            }) {
+                runtime.closing.explicit_open.set(true);
+            }
             return RETRY_CLOSING_PRIMARY;
         }
         let args = command_line.arguments().into_iter().skip(1).collect();

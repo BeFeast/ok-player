@@ -1613,11 +1613,38 @@ pub(crate) fn place_to_keep(mpv: &Mpv) -> Option<f64> {
     Some(mpv.place_before_seek().unwrap_or(at))
 }
 
-/// The window closes: hand the queue in front to a thread that writes it, or drop what an
-/// earlier start left. Nothing is written once `grace` has passed.
+/// Capture the same queue for the real close and for tests of the bounded handoff.
+#[cfg(test)]
 pub(crate) fn save_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
     grace: Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    save_on_close(state, |side, front, was_playing| {
+        side.quit_with_play_on(front, grace, was_playing)
+    })
+}
+
+pub(crate) fn flush_queue_for_next_start(
+    state: &Rc<RefCell<PlayerState>>,
+    deadline: Instant,
+) -> Option<std::thread::JoinHandle<()>> {
+    save_on_close(state, |side, front, was_playing| {
+        side.quit_after_flush(
+            front,
+            deadline,
+            crate::save_video::SHUTDOWN_GRACE / 2,
+            was_playing,
+        )
+    })
+}
+
+fn save_on_close(
+    state: &Rc<RefCell<PlayerState>>,
+    quit: impl FnOnce(
+        &mut okp_session::queue_handoff::ShellQueueResume,
+        &FrontQueue<'_>,
+        bool,
+    ) -> Option<std::thread::JoinHandle<()>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
@@ -1638,7 +1665,7 @@ pub(crate) fn save_queue_for_next_start(
             private_session: false,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return state.queue_resume.quit(&front, grace);
+        return quit(&mut state.queue_resume, &front, false);
     }
     // A song may play over a film that could not open yet. The film is the one that has not
     // had its turn, so it comes back.
@@ -1656,7 +1683,7 @@ pub(crate) fn save_queue_for_next_start(
             private_session: state.private_session,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return state.queue_resume.quit(&front, grace);
+        return quit(&mut state.queue_resume, &front, false);
     }
     let loaded = state.media_load_state == network_media::MediaLoadState::Playing;
     let source = (loaded || state.media_load_state == network_media::MediaLoadState::Loading)
@@ -1686,9 +1713,7 @@ pub(crate) fn save_queue_for_next_start(
     let was_playing = !state.private_session
         && !state.remote.is_unnamed(state.source_generation)
         && playback.is_some_and(|mpv| !mpv.observed_playback_state().paused);
-    let writer = state
-        .queue_resume
-        .quit_with_play_on(&front, grace, was_playing);
+    let writer = quit(&mut state.queue_resume, &front, was_playing);
     if state.playlist.is_opening() {
         state.queue_resume.kept_rows(state.playlist.list());
     }
