@@ -696,11 +696,13 @@ impl EmptySurface {
         };
         let (movies, textures) = self.home_movies.borrow().clone();
         let resumable = |movie: &&crate::jellyfin_view::HomeMovieItem| matches!((movie.position, movie.duration), (Some(p), Some(d)) if d > 0.0 && p > 1.0 && p / d < 0.96);
-        let pick = movies
+        let mut lead_candidates = movies
             .iter()
-            .filter(|movie| movie.backdrop)
+            .filter(|movie| movie.backdrop && movie.recent_kind.is_none());
+        let pick = lead_candidates
+            .clone()
             .find(resumable)
-            .or_else(|| movies.iter().find(|movie| movie.backdrop));
+            .or_else(|| lead_candidates.next());
         let Some(movie) = pick else {
             while let Some(child) = host.first_child() {
                 host.remove(&child);
