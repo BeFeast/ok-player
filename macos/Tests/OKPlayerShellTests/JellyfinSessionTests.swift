@@ -290,6 +290,10 @@ final class JellyfinSessionTests: XCTestCase {
         away.answer = JellyfinReply(error: "Expired", expired: true)
         away.pass()
         XCTAssertEqual(heard.last, false)
+        away.login = JellyfinReply(user: "Viewer")
+        away.library.connect(password: "fixture")
+        XCTAssertEqual(away.library.user, "Viewer")
+        XCTAssertEqual(heard.last, true, "A press of Play from before counts again")
 
         let moved = Away(MemorySignIn(saved))
         moved.library.mayAnswerChanged = { [unowned moved] in heard.append(moved.library.mayAnswer) }

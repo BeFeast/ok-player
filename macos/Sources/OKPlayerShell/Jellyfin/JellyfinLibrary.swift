@@ -972,7 +972,7 @@ final class JellyfinLibrary {
 
     /// Whether a title that waits for the account can still get its address without a new sign-in.
     var mayAnswer: Bool { user != nil || restoring || unreached != nil }
-    /// The server has refused the saved sign-in, or it is waited for again. The queue does not change with that.
+    /// The server has refused the saved sign-in, it is waited for again, or the viewer has signed in. The queue does not change with that.
     @ObservationIgnored var mayAnswerChanged: (() -> Void)?
 
     /// The viewer pressed Play on a title that waits for the server: it is asked now, not at the next try.
@@ -1442,6 +1442,7 @@ final class JellyfinLibrary {
             } else if let remember, !guest {
                 finishSignIn(remember: remember)
             }
+            mayAnswerChanged?()
             visibilityChanged?()
             if playlistProfile != nil {
                 viewingChanged?()
