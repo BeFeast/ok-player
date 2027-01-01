@@ -25,6 +25,18 @@ fn write_film(path: &Path) {
     assert!(made.expect("ffmpeg starts").success());
 }
 
+fn write_film_with_sound(path: &Path) {
+    let ffmpeg = std::env::var_os("OKP_VERIFY_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    let made = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=640x360:r=25:d=40")
+        .args(["-f", "lavfi", "-i", "sine=d=40", "-c:v", "mpeg4"])
+        .args(["-c:a", "aac", "-shortest"])
+        .arg(path)
+        .status();
+    assert!(made.expect("ffmpeg starts").success());
+}
+
 fn open(session: &Session, film: &Path) {
     let action = PlaylistAction::Open {
         sources: vec![MediaSource::local(film)],
@@ -128,5 +140,65 @@ fn wait_for_place(read: impl Fn() -> Option<f64>, near: impl Fn(f64) -> bool) ->
             return at;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The clock has to move, and not only the player has to say that it plays.
+#[test]
+fn a_film_that_goes_on_after_an_update_really_moves_and_keeps_its_new_place() {
+    let _lock = engine_lock();
+    let films = unique_temp_dir("okp-place-films");
+    let film = films.path().join("film.mkv");
+    write_film_with_sound(&film);
+    // On a Mac the player opens its audio output anew before a film plays.
+    for round in 0..6 {
+        let dir = unique_temp_dir("okp-place");
+        let mut config = headless_config(dir.path());
+        if round % 2 == 1 {
+            config.app.platform = okp_core::app::Platform::MacOs;
+        }
+        // The real output, and not a sound from it.
+        #[cfg(target_os = "macos")]
+        {
+            config.mpv_options.retain(|option| option.name != "ao");
+            for (name, value) in [("ao", "coreaudio"), ("mute", "yes"), ("volume", "0")] {
+                config.mpv_options.push(okp_session::protocol::MpvOption {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
+        }
+        let session = Session::new(&config).unwrap();
+        session.set_quit_save_timeout(WAIT_LIMIT);
+        open(&session, &film);
+        seek(&session, 10.0);
+        let there = wait_for_place(|| session.snapshot().time_pos, |at| (at - 10.0).abs() < 0.5);
+        assert!(there.is_some_and(|at| at > 9.0), "{there:?}");
+        assert!(wait_for(|| !session.snapshot().seeking));
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+
+        let session = Session::new(&config).unwrap();
+        session.set_quit_save_timeout(WAIT_LIMIT);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        session.dispatch(&Command::PlayOn {
+            pressed: now.as_secs().to_string(),
+        });
+        session.dispatch(&Command::RestoreQueue {});
+        let moved = wait_for_place(|| session.snapshot().time_pos, |at| at > 12.0);
+        assert!(
+            moved.is_some_and(|at| at > 12.0),
+            "round {round}: {:?}",
+            session.snapshot()
+        );
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        let kept = wait_for_place(|| place(dir.path(), &film), |at| at > 12.0);
+        assert!(kept.is_some_and(|at| at > 12.0), "round {round}: {kept:?}");
     }
 }
