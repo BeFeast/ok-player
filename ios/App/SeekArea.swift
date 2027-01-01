@@ -197,7 +197,7 @@ private struct FilmLine: View {
 
     var body: some View {
         GeometryReader { space in
-            let at = { (seconds: Double) in space.size.width * min(max(seconds / duration, 0), 1) }
+            let at = { (seconds: Double) -> CGFloat in space.size.width * CGFloat(min(max(seconds / duration, 0), 1)) }
             ZStack(alignment: .leading) {
                 Capsule().fill(Color(.borderSubtle)).frame(height: 6)
                 Capsule().fill(Color(.accent)).frame(width: max(6, at(position)), height: 6)
@@ -227,9 +227,9 @@ private struct Ruler: View, Animatable {
 
     var body: some View {
         Canvas { canvas, size in
-            let middle = size.width / 2
-            let x = { (seconds: Double) in middle + (seconds - target) / scale }
-            let fill = { (rect: CGRect, role: PaletteRole) in canvas.fill(Path(rect), with: .color(Color(role))) }
+            let middle = Double(size.width) / 2
+            func x(_ seconds: Double) -> Double { middle + (seconds - target) / scale }
+            func fill(_ rect: CGRect, _ role: PaletteRole) { canvas.fill(Path(rect), with: .color(Color(role))) }
             let mark = SeekRuler.mark(scale), label = SeekRuler.label(scale)
             var index = max(0, ((target - middle * scale) / mark).rounded(.up))
             while index * mark <= min(duration, target + middle * scale) {
@@ -316,6 +316,10 @@ private struct SidewaysDrag: UIViewRepresentable {
             guard let finger, touches.contains(finger) else { return }
             state = state == .possible ? .failed : .cancelled
         }
+
+        /// The sheet has a pan of its own, and one quick movement can be enough for both at once. It waits
+        /// for this one, which fails as soon as the finger goes down.
+        override func shouldBeRequiredToFail(by other: UIGestureRecognizer) -> Bool { other is UIPanGestureRecognizer }
 
         override func reset() {
             super.reset()
