@@ -75,7 +75,7 @@ public final class PlayerLink {
         let endpoint: PlayerEndpoint?
     }
     @ObservationIgnored private var client: Connection?
-    @ObservationIgnored private let lists = Relisting()
+    @ObservationIgnored private let lists: Relisting
     @ObservationIgnored private let own: OwnPlayer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Task<Void, Never>?
@@ -84,6 +84,8 @@ public final class PlayerLink {
     @ObservationIgnored private var epoch = 0
     /// Seeks that wait for an earlier command. Until theirs is sent the player can only report the old place.
     @ObservationIgnored private var waitingSeeks = 0
+    /// Titles chosen so far.
+    @ObservationIgnored private var plays = 0
 
     public init(memory: PlayerMemory, secrets: PlayerSecrets, own: OwnPlayer? = nil, transport: Transport = NetworkTransport(),
                 sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) }) {
@@ -92,6 +94,7 @@ public final class PlayerLink {
         self.own = own
         self.transport = transport
         self.sleep = sleep
+        lists = Relisting(sleep: sleep)
     }
 
     public var state: PlayerState? { clock?.state }
@@ -167,6 +170,7 @@ public final class PlayerLink {
     public func suspend() {
         loop?.cancel()
         loop = nil
+        lists.stop()
         client = nil
         if phase == .connected { phase = .connecting }
     }
@@ -247,7 +251,7 @@ public final class PlayerLink {
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil
-        lists.reconnected()
+        lists.stop()
         connections += 1
         phase = .connected
         return client
@@ -263,8 +267,13 @@ public final class PlayerLink {
         try await ask { try await self.lists.list(.search(source: source, text: text), cursor: cursor, ask: Self.asking($0)) }
     }
 
-    public func artwork(path: String) async throws -> Data {
-        try await ask { calls in try await self.lists.listed(path, ask: Self.asking(calls)) { try await calls.artwork(path: path) } }
+    /// Takes one of the `turns` for each question, and none while the player gets ready.
+    public func artwork(path: String, turns: Turns) async throws -> Data {
+        try await ask { calls in
+            try await self.lists.listed(path, waits: true, ask: Self.asking(calls)) {
+                try await turns.take { try await calls.artwork(path: path) }
+            }
+        }
     }
 
     private static func asking(_ calls: PlayerCalls) -> Relisting.Ask {
@@ -331,7 +340,17 @@ public final class PlayerLink {
 
     public func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
         let request = PlayRequest(item: item.id, start: start)
-        enqueue { calls in try await self.lists.listed(item.id, ask: Self.asking(calls)) { try await calls.play(request) } }
+        plays += 1
+        let chosen = plays
+        enqueue { calls in
+            var isAgain = false
+            return try await self.lists.listed(item.id, waits: false, ask: Self.asking(calls)) {
+                // Something else was chosen while the list was read.
+                if isAgain, chosen != self.plays { throw CancellationError() }
+                isAgain = true
+                return try await calls.play(request)
+            }
+        }
     }
 
     /// Only the newest value is sent while an earlier one is on its way.
