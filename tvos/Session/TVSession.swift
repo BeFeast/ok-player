@@ -271,6 +271,57 @@ final class TVSession {
         status = nil
     }
 
+    /// Everybody who has signed in, on a device that knows several.
+    var users: TVUsers? { store as? TVUsers }
+
+    /// Somebody else goes on here, who has signed in before. Nobody is signed out.
+    func use(_ id: String) async {
+        guard let users, users.isAdding || users.currentID != id || (user == nil && status == nil),
+              users.list.contains(where: { $0.id == id }) else { return }
+        var unkept = false
+        do { try users.choose(id) } catch { unkept = true }
+        await openChosen()
+        if unkept, users.currentID == id, warning == nil { warning = "Could not save this choice. The next start opens the one from before." }
+    }
+
+    /// The form for one more sign-in. The one in use stays signed in on the server and in the store.
+    func addUser() async {
+        guard let users else { return }
+        users.beginAdding()
+        guard await leave("Closing this library…") else { return }
+        privateLibraries = []
+        started = true
+    }
+
+    /// Back to the one from before.
+    func cancelAdding() async {
+        guard let users, users.isAdding else { return }
+        users.cancelAdding()
+        await openChosen()
+    }
+
+    private func openChosen() async {
+        guard await leave("Opening the library…") else { return }
+        started = false
+        await start()
+    }
+
+    /// Nothing of the one in use stays on the screen, and no later answer of theirs counts. The server is
+    /// not told, so their sign-in stays good.
+    private func leave(_ message: String) async -> Bool {
+        chosenSubtitles = [:]
+        let current = begin(message)
+        clearAccount()
+        saved = false
+        // The last place belongs to the one who leaves. The core has to have it first.
+        await samples?.value
+        guard current == epoch else { return false }
+        _ = await send(["action": "disconnect"])
+        guard current == epoch else { return false }
+        status = nil
+        return true
+    }
+
     private func clearAccount() {
         if let presentation { closeVideo(presentation) }
         playback = TVPlayback()
@@ -318,6 +369,7 @@ final class TVSession {
             return
         }
         user = name
+        store.signedIn(as: name)
         verifiedLAN = reply.verifiedLAN == true
         unsaved = remember
         await refresh(remember: remember)

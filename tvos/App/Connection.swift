@@ -156,3 +156,44 @@ final class TVKeychain: TVStore {
         guard status == errSecSuccess else { throw TVFailure.storage }
     }
 }
+
+/// The secure store for several users: one item for each name, on this device only.
+struct TVKeychainItems: TVSecretItems {
+    let service: String
+
+    private func query(_ name: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: name,
+            kSecAttrSynchronizable as String: false,
+        ]
+    }
+
+    func read(_ name: String) throws -> Data? {
+        var request = query(name)
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw TVFailure.storage }
+        return data
+    }
+
+    func write(_ data: Data, _ name: String) throws {
+        let fields: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        var status = SecItemUpdate(query(name) as CFDictionary, fields as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query(name).merging(fields) { _, new in new } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw TVFailure.storage }
+    }
+
+    func delete(_ name: String) throws {
+        let status = SecItemDelete(query(name) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw TVFailure.storage }
+    }
+}
