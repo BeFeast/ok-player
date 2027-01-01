@@ -183,6 +183,8 @@ pub struct Installation {
     running: String,
     /// The build that this updater started and that did not open.
     failed: OnceCell<PathBuf>,
+    /// The time of the press, when a film was playing (#2004).
+    play_on: OnceCell<String>,
 }
 
 pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Result<Installation> {
@@ -210,6 +212,7 @@ pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Resul
         inode,
         running: build.to_owned(),
         failed: OnceCell::new(),
+        play_on: OnceCell::new(),
     })
 }
 
@@ -237,6 +240,13 @@ fn managed_build(directory: &Path, link: &Path) -> Result<String> {
 }
 
 impl Installation {
+    /// The film that was playing at the press goes on in the new build.
+    pub fn plays_on(&self, pressed: &str) {
+        if okp_core::play_on::PlayOn::read(pressed).is_some() {
+            let _ = self.play_on.set(pressed.to_owned());
+        }
+    }
+
     pub fn directory(&self) -> &Path {
         &self.directory
     }
@@ -459,6 +469,16 @@ impl Installation {
         }
     }
 
+    /// Only for a build that knows the argument, and not when the update failed: then the viewer
+    /// reads first what happened.
+    fn play_on_argument(&self, image: &Path, failure: Option<&str>) -> Option<String> {
+        let pressed = self.play_on.get().filter(|_| failure.is_none())?;
+        let link = image.strip_prefix(&self.directory).ok()?;
+        let build: u64 = managed_build(&self.directory, link).ok()?.parse().ok()?;
+        (build >= okp_core::play_on::FIRST_LINUX_BUILD)
+            .then(|| format!("{}{pressed}", okp_core::play_on::ARGUMENT))
+    }
+
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
         let lock = self.directory.join(LOCK);
         let mut command = Command::new("/usr/bin/flock");
@@ -467,6 +487,7 @@ impl Installation {
             .args(["--close", "--shared"])
             .arg(lock)
             .arg(image)
+            .args(self.play_on_argument(image, failure))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

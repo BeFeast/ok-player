@@ -68,13 +68,18 @@ class SignedAppImage(unittest.TestCase):
 #include <stdlib.h>
 #include <unistd.h>
 
-int main(void) {
+int main(int argc, char **argv) {
     const char *receipt = getenv("OKP_UPDATE_RESTART_RECEIPT");
     const char *reopened = getenv("OKP_UPDATE_RESTART_ERROR");
     const char *record = getenv("OKP_TEST_REOPEN_RECORD");
     if (record && (!receipt || PUBLISH_RECEIPT)) {
         // The test reads the record as soon as it is there, so it appears whole.
         char part[4096];
+        snprintf(part, sizeof part, "%s.arguments", record);
+        FILE *given = fopen(part, "w");
+        if (!given) return 3;
+        for (int i = 1; i < argc; i++) fprintf(given, "%s\\n", argv[i]);
+        fclose(given);
         snprintf(part, sizeof part, "%s.part", record);
         FILE *out = fopen(part, "w");
         if (!out) return 3;
@@ -219,14 +224,14 @@ int main(void) {
         self.target.symlink_to(link)
         return link
 
-    def restart(self, release, record):
+    def restart(self, release, record, commit="commit"):
         """What Install & Relaunch does in the player, up to the end of the updater."""
         player, helper = self.stage(release, reopen_record=record)
         self.assertEqual(helper.stdout.readline(), "ready\n", "the updater refused")
         helper.stdin.write("confirm\n")
         helper.stdin.flush()
         self.assertEqual(helper.stdout.readline(), "confirmed\n")
-        helper.stdin.write("commit\n")
+        helper.stdin.write(commit + "\n")
         helper.stdin.close()
         self.assertFalse(record.exists(), "a second player opened before the first quit")
         player.terminate()
@@ -241,6 +246,19 @@ int main(void) {
         self.assertTrue(record.exists(), "no player was opened")
         build, _, error = record.read_text().partition("\n")
         return int(build), error.strip()
+
+    def test_a_playing_film_is_named_only_to_a_build_that_knows_the_argument(self):
+        pressed = "1800000000"
+        for build, commit, given in ((1202, f"commit playing {pressed}", ""), (1203, "commit", ""),
+                                     (1204, "commit playing now", ""),
+                                     (1205, f"commit playing {pressed}", f"--play-on={pressed}\n")):
+            with self.subTest(build=build, commit=commit):
+                self.target.unlink()
+                self.target.symlink_to(self.previous)
+                record = self.work / f"opened-{build}"
+                self.restart(self.release(build=build), record, commit)
+                self.assertEqual(self.opened(record), (build, ""))
+                self.assertEqual(record.with_name(record.name + ".arguments").read_text(), given)
 
     def test_a_build_installed_while_the_player_was_open_is_opened_without_a_download(self):
         for installed in (NEW_BUILD, NEW_BUILD + 1):

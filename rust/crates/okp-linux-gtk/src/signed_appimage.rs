@@ -293,12 +293,20 @@ impl AppImageUpdates {
         let Some((channel, sha256)) = self.lifecycle.borrow_mut().start_install() else {
             return;
         };
+        let plays = |player: &Rc<RefCell<PlayerState>>| {
+            let state = player.borrow();
+            state.media_load_state == network_media::MediaLoadState::Playing
+                && (state.mpv.as_ref()).is_some_and(|mpv| !mpv.observed_playback_state().paused)
+        };
+        let pressed = (self.player.borrow().upgrade())
+            .filter(plays)
+            .and_then(|_| okp_core::play_on::value(SystemTime::now()));
         let mut command = self.command("install", channel);
         command.arg(sha256).arg(std::process::id().to_string());
         let root = self.root.clone();
         self.work(
             move || stage_and_confirm(spawn_detached(&command, &root).map_err(|e| e.to_string())?),
-            |updates, result| {
+            move |updates, result| {
                 let result = result.and_then(|mut child| {
                     let player = updates
                         .player
@@ -306,7 +314,8 @@ impl AppImageUpdates {
                         .upgrade()
                         .ok_or("The player window has closed.")?;
                     save_current_progress(&player);
-                    commit(&mut child)?;
+                    // A viewer who paused during the download finds the film paused.
+                    commit(&mut child, pressed.as_deref().filter(|_| plays(&player)))?;
                     if !close_player_window() {
                         return Err("Could not close OK Player for restart.".into());
                     }
@@ -471,11 +480,16 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
     Err(problem)
 }
 
-/// Authorize the install the updater confirmed; the caller closes the player next.
-fn commit(child: &mut Child) -> Result<(), String> {
+/// Authorize the install the updater confirmed; the caller closes the player next. `playing` is the
+/// time of the press when a film was playing: it goes on in the new build (#2004).
+fn commit(child: &mut Child, playing: Option<&str>) -> Result<(), String> {
     let mut input = child.stdin.take().ok_or("The updater input is closed.")?;
+    let line = playing.map_or_else(
+        || "commit\n".to_owned(),
+        |pressed| format!("commit playing {pressed}\n"),
+    );
     input
-        .write_all(b"commit\n")
+        .write_all(line.as_bytes())
         .map_err(|error| error.to_string())
 }
 
@@ -521,7 +535,7 @@ mod tests {
             r#"echo ready; read -r a; [ "$a" = confirm ] && echo confirmed; read -r b; [ "$b" = commit ]"#,
         ))
         .unwrap();
-        commit(&mut confirmed).unwrap();
+        commit(&mut confirmed, None).unwrap();
         assert!(confirmed.wait().unwrap().success());
 
         for (reply, problem) in [

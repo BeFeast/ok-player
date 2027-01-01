@@ -21,6 +21,9 @@ mod mac;
 #[cfg(target_os = "macos")]
 use mac as adapter;
 
+/// `commit` from a player whose film was playing; the time of the press follows.
+const COMMIT_PLAYING: &str = "commit playing ";
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run() -> Result<()> {
@@ -177,6 +180,12 @@ pub fn run() -> Result<()> {
                     // re-check ran closes stdin instead, and nothing is installed.
                     Revalidation::Current => match commands.recv() {
                         Ok(command) if command == "commit" => break,
+                        // The same, and a film was playing at the press.
+                        #[cfg(target_os = "linux")]
+                        Ok(command) if command.starts_with(COMMIT_PLAYING) => {
+                            old.plays_on(&command[COMMIT_PLAYING.len()..]);
+                            break;
+                        }
                         // The viewer quit instead of waiting for the verdict.
                         #[cfg(target_os = "macos")]
                         Ok(command) if command == "quit" => {
@@ -327,7 +336,10 @@ fn watch_input(quit_limit: Duration) -> (mpsc::Receiver<String>, Arc<Mutex<Stage
             let mut line = String::new();
             if matches!(input.read_line(&mut line), Ok(count) if count > 0) {
                 let command = line.trim_end();
-                if command == "commit" || command == "relaunch" {
+                if command == "commit"
+                    || command == "relaunch"
+                    || cfg!(target_os = "linux") && command.starts_with(COMMIT_PLAYING)
+                {
                     // Mark the authorization before the main thread can see it,
                     // so a close right after it cannot discard the stage.
                     let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);

@@ -19,6 +19,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Followed by the time of the press, in whole seconds since 1970.
 pub const ARGUMENT: &str = "--play-on=";
 
+/// The first Linux build that knows [`ARGUMENT`]. An earlier one takes it for a launch of its own and
+/// drops the saved queue (#1960).
+pub const FIRST_LINUX_BUILD: u64 = 1203;
+
 /// Counted from the press and not from the start of the player.
 pub const LIMIT: Duration = Duration::from_secs(60);
 
@@ -44,6 +48,13 @@ pub fn take_mark(profile: &Path) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlayOn {
     pressed: SystemTime,
+}
+
+/// The value after [`ARGUMENT`] for a press at that time.
+#[must_use]
+pub fn value(pressed: SystemTime) -> Option<String> {
+    let since = pressed.duration_since(UNIX_EPOCH).ok()?;
+    Some(since.as_secs().to_string())
 }
 
 impl PlayOn {
