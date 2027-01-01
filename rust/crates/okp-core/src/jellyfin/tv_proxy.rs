@@ -4,7 +4,7 @@
 use super::{
     Failure,
     tv_parts::{self, Cuts, Parts},
-    tv_subtitles::{Asked, Report, Subtitles},
+    tv_subtitles::{Asked, Patience, Report, Subtitles},
 };
 use crate::sha256sums::sha256_hex;
 use std::{
@@ -1556,7 +1556,8 @@ impl Session {
             let spawned = thread::Builder::new()
                 .name("tv-hls-text".into())
                 .spawn(move || {
-                    let text = reading(&path, None).and_then(|response| {
+                    let read = || {
+                        let response = reading(&path, None)?;
                         if response.status() != 200 {
                             return Err(Failure::Unavailable);
                         }
@@ -1568,7 +1569,8 @@ impl Session {
                             return Err(Failure::InvalidReply);
                         }
                         Ok(text)
-                    });
+                    };
+                    let text = Patience::SERVER.read(read, || session.strong_count() > 0);
                     subtitles.arrived(track, text);
                 });
             if spawned.is_err() {

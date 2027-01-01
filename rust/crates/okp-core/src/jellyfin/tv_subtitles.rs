@@ -86,6 +86,43 @@ struct Loads {
     last: Option<usize>,
 }
 
+/// How long to wait for a text that the server still takes out of the film.
+///
+/// A gateway in front of the server gives up after a minute or so, and the server goes on. That
+/// answer is no refusal: the same request a little later gets the text.
+pub(super) struct Patience {
+    /// An error after this much waiting came from a gateway. A server that refuses does so at once.
+    held: Duration,
+    pause: Duration,
+    /// From the first request.
+    total: Duration,
+}
+
+impl Patience {
+    pub(super) const SERVER: Self = Self {
+        held: Duration::from_secs(20),
+        pause: Duration::from_secs(2),
+        total: Duration::from_secs(900),
+    };
+
+    pub(super) fn read(
+        &self,
+        read: impl Fn() -> Result<Vec<u8>, Failure>,
+        wanted: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, Failure> {
+        let begun = Instant::now();
+        loop {
+            let asked = Instant::now();
+            let text = read();
+            let is_held = matches!(text, Err(Failure::Unavailable)) && asked.elapsed() >= self.held;
+            if !is_held || begun.elapsed() >= self.total || !wanted() {
+                return text;
+            }
+            std::thread::sleep(self.pause);
+        }
+    }
+}
+
 /// The renditions of one open film.
 #[derive(Default)]
 pub(super) struct Subtitles {
@@ -706,6 +743,59 @@ mod tests {
         let drawn = Subtitles::of(&source, "edition", Clock::Film, true);
         assert!(drawn.is_empty() && drawn.media("/p").is_empty());
         assert_eq!(drawn.report().picture_tracks.len(), 3);
+    }
+
+    #[test]
+    fn a_gateway_that_gives_up_first_does_not_lose_the_text() {
+        let patience = Patience {
+            held: Duration::from_millis(20),
+            pause: Duration::ZERO,
+            total: Duration::from_secs(60),
+        };
+        let asked = std::cell::Cell::new(0);
+        // `slow` requests are held and then refused, as by a gateway. The next one has the answer.
+        let read = |slow: u32, then: fn() -> Result<Vec<u8>, Failure>| {
+            asked.set(0);
+            let text = patience.read(
+                || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() <= slow {
+                        std::thread::sleep(patience.held);
+                        return Err(Failure::Unavailable);
+                    }
+                    then()
+                },
+                || asked.get() < 5,
+            );
+            (text.ok(), asked.get())
+        };
+        assert_eq!(
+            read(2, || Ok(b"text".to_vec())),
+            (Some(b"text".to_vec()), 3)
+        );
+        assert_eq!(
+            read(0, || Err(Failure::Denied)),
+            (None, 1),
+            "a refusal is told"
+        );
+        assert_eq!(read(1, || Err(Failure::Denied)), (None, 2));
+        assert_eq!(
+            read(99, || Ok(Vec::new())),
+            (None, 5),
+            "the film was closed"
+        );
+        let over = Patience {
+            total: Duration::ZERO,
+            ..patience
+        };
+        let once = over.read(
+            || {
+                std::thread::sleep(over.held);
+                Err(Failure::Unavailable)
+            },
+            || true,
+        );
+        assert!(once.is_err(), "not for ever");
     }
 
     #[test]
