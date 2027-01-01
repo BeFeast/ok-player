@@ -819,7 +819,9 @@ fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
     episode["SeriesName"] = "Space".into();
     episode["ParentIndexNumber"] = 1.into();
     episode["IndexNumber"] = 3.into();
-    episode["UserData"] = json!({"PlaybackPositionTicks":15_000_000_000_u64});
+    episode["UserData"] = json!({
+        "PlaybackPositionTicks":15_000_000_000_u64, "MediaSourceId":"original"
+    });
     let (client, calls) = library(
         &[],
         vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
@@ -870,9 +872,16 @@ fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
     let plays = player.shell.plays.lock().unwrap().clone();
     assert_eq!(plays.len(), 1);
     assert!(plays[0].resume);
-    let PlayMedia::Jellyfin { item, position } = &plays[0].media else {
+    let PlayMedia::Jellyfin { item, position, .. } = &plays[0].media else {
         panic!("a library item");
     };
+    let media = serde_json::to_value(&plays[0].media).unwrap();
+    assert_eq!(media["edition"], "original");
+    assert_eq!(media["position"], 1500.0);
+    let mut legacy = media;
+    legacy.as_object_mut().unwrap().remove("edition");
+    let media: PlayMedia = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(media).unwrap(), legacy);
     assert_eq!((item.as_str(), *position), (hex(22).as_str(), 1500.0));
     // A shell that keeps typed titles reads the row it was told to play.
     let chosen = |id: &str| window(&mut client.lock().unwrap(), json!({"action":"row","id":id}));

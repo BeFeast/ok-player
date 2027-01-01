@@ -13,8 +13,10 @@ struct TVPresentation: Identifiable {
     let item: TVItem
     /// Where it was asked to open, in seconds from the start. `TVSession.place` goes on from there.
     var start = 0.0
-    /// It goes on at the place the core keeps, whatever `start` says.
+    /// It goes on at the last place the core finds. `start` is what a list showed.
     var resumes = false
+    /// The file that `start` is a place in, if the list said so.
+    var edition: String?
     /// When the viewer or a phone asked for it.
     var asked = ContinuousClock.now
 }

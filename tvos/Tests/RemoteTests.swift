@@ -455,6 +455,28 @@ final class RemoteTests: XCTestCase {
         XCTAssertFalse(session.run(.play))
     }
 
+    /// #1799
+    func testAPhoneThatResumesSendsTheFileOfItsPlaceAndOneThatDoesNotSendsNone() async throws {
+        let session = await makeSession()
+        let player = TVRemotePlayer(session: session) { _ in }
+        for resume in [true, false] {
+            let text = """
+            {"id":"1","title":"Last Local","resume":\(resume),
+             "media":{"source":"jellyfin","item":"film","position":1500,"edition":"cut"}}
+            """
+            let request = try JSONDecoder().decode(PhonePlay.self, from: Data(text.utf8))
+            let before = session.opens
+            player.play(request, wanted: { true }) { XCTFail($0) }
+            for _ in 0..<200 where session.opens == before { await Task.yield() }
+            let shown = try XCTUnwrap(session.presentation)
+            _ = await session.stream(shown)
+            let listed = plays.last?["phoneResume"] as? [String: Any]
+            XCTAssertEqual(listed?["position"] as? Double, resume ? 1500 : nil)
+            XCTAssertEqual(listed?["edition"] as? String, resume ? "cut" : nil)
+            XCTAssertEqual(plays.last?["start"] as? Double, resume ? 1500 : 0)
+        }
+    }
+
     func testPhonesAndTheSwitchSurviveEmptiedCaches() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

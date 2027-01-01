@@ -272,6 +272,7 @@ final class VideoRunner {
             }
             session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
+            session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = TVWatch.waits(visible: visible, playing: playing, paused: paused, away: away, moves: moves)

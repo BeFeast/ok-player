@@ -25,13 +25,15 @@ struct TVLibraryChoice: Decodable, Identifiable, Equatable {
 
 /// What a device is called, and what it does with a library that is its own.
 struct TVDevice {
-    /// Set on a device that keeps places and shows chosen libraries only. An Apple TV does neither.
+    /// Set on a device that keeps places and shows chosen libraries only. An Apple TV shows all.
     struct Own {
         /// The folder for the places. They leave neither the device nor that folder.
         var places: URL
     }
     var name = "Apple TV"
     var own: Own?
+    /// Where an Apple TV keeps places. Nil: it keeps none.
+    var places: TVPlaces?
 }
 
 struct TVReply: Decodable {
@@ -168,6 +170,9 @@ final class TVSession {
     @ObservationIgnored private var keeper: String?
     @ObservationIgnored private var length: Double?
     @ObservationIgnored private var samples: Task<Void, Never>?
+    /// When the places were last copied, and what the core was last told on an Apple TV.
+    @ObservationIgnored private lazy var copied = clock()
+    @ObservationIgnored private lazy var told = (playing: false, at: clock())
     /// What the open video has and this device does not play yet.
     private(set) var lacks = TVLacks()
     @ObservationIgnored private var stopping: Task<Void, Never>?
@@ -252,11 +257,13 @@ final class TVSession {
     func signOut() async {
         chosenSubtitles = [:]
         let current = begin("Signing out…")
-        if device.own != nil {
+        if device.own != nil || device.places != nil {
             close()
             // The core forgets the places with the account. The last one has to be there first.
             if let presentation { closeVideo(presentation) }
             await samples?.value
+            // An Apple TV is shared by a household. Nothing of what was watched stays on it.
+            await device.places?.forget()
             guard current == epoch else { return }
         }
         clearAccount()
@@ -336,6 +343,12 @@ final class TVSession {
             "action": "visibility", "private_libraries": privateLibraries,
             "show_adult": false, "libraries": true,
         ]
+        if let places = device.places {
+            await samples?.value
+            await places.restore()
+            guard current == epoch else { return }
+            policy["viewing"] = ["directory": places.directory.path]
+        }
         if let own = device.own {
             close()
             // The core ends the stream with the old policy. Its place has to be there first.
@@ -588,7 +601,7 @@ extension TVSession {
     }
 
     /// Replaces the video on screen, if there is one.
-    func present(_ item: TVItem, from start: Double = 0, resumes: Bool = false,
+    func present(_ item: TVItem, from start: Double = 0, resumes: Bool = false, edition: String? = nil,
                  asked: ContinuousClock.Instant = .now) {
         if let presentation { closeVideo(presentation) }
         opening = TVOpening()
@@ -597,7 +610,7 @@ extension TVSession {
         place = start
         holds = asleep
         playback = TVPlayback(phase: .loading)
-        presentation = TVPresentation(item: item, start: start, resumes: resumes, asked: asked)
+        presentation = TVPresentation(item: item, start: start, resumes: resumes, edition: edition, asked: asked)
     }
 
     enum OpeningStage { case url, ready, picture }
@@ -662,11 +675,26 @@ extension TVSession {
             "duration": length, "playing": playing, "stopped": stopped, "finished": finished,
         ]
         let earlier = samples
-        samples = Task { [send] in
+        let copies = !playing || copied.duration(to: clock()) >= .seconds(60)
+        if copies { copied = clock() }
+        samples = Task { [send, places = device.places] in
             await earlier?.value
             _ = await send(sample)
+            if copies { await places?.keep() }
         }
     }
+
+    /// For an Apple TV, whose player asks often: at every change between playing and paused, and
+    /// every few seconds while it plays.
+    func keepPlaceInTurn(_ request: TVPresentation, playing: Bool) {
+        guard device.places != nil, presentation?.id == request.id, keeper != nil, opening.picture != nil else { return }
+        guard playing != told.playing || (playing && told.at.duration(to: clock()) >= .seconds(5)) else { return }
+        told = (playing, clock())
+        keepPlace(playing: playing)
+    }
+
+    /// The last place has reached the core. A list that is read before shows the one from before.
+    func placeIsKept() async { await samples?.value }
 
     /// The address of the stream went while the app was suspended. The same video opens again at
     /// its place, and paused if it was.
@@ -744,8 +772,13 @@ extension TVSession {
         if device.own != nil {
             play["iphone"] = true
             play["resume"] = request.resumes && !resumed
-            await samples?.value
+        } else if request.resumes, !resumed {
+            // The list can be old. The core asks the server, and takes the last place it knows.
+            var listed: [String: Any] = ["position": place]
+            listed["edition"] = request.edition
+            play["phoneResume"] = listed
         }
+        await samples?.value
         // The network can take a while to return after sleep.
         streamRefusal = nil
         let patient = holds
@@ -770,10 +803,10 @@ extension TVSession {
             return nil
         }
         opening.copied = reply.copied == true
+        if let start = reply.start { place = start }
+        resumed = true
+        keeper = device.own != nil || device.places != nil ? reply.place : nil
         if device.own != nil {
-            if let start = reply.start { place = start }
-            resumed = true
-            keeper = reply.place
             lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
         }
         reached(.url, request)
