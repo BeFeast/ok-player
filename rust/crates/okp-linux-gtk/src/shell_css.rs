@@ -870,6 +870,10 @@ pub(crate) const SHELL_CSS: &str = "
         .yt-badge { margin: 6px; padding: 2px 5px; border-radius: 5px; font-size: 11px; font-weight: 650; }
         .yt-card { padding: 10px; border: 1px solid transparent; border-radius: 12px; transition: border-color 100ms ease; }
         .yt-actions { margin-top: 3px; }
+        .yt-shelf { padding: 12px 18px 4px; }
+        .yt-shelf-strip { padding-bottom: 8px; }
+        .yt-offer { transition: border-color 100ms ease, opacity 140ms ease; }
+        .yt-offer.is-away { opacity: 0; }
         .yt-pop { padding: 5px; }
         .yt-empty { padding: 60px 12px; }
         .yt-banner { padding: 7px 12px; margin: 8px 18px 0; border-radius: 9px; }
@@ -886,6 +890,7 @@ pub(crate) const SHELL_CSS: &str = "
         button.yt-button.yt-refresh { font-size: 18px; padding: 0 5px; }
         button.yt-button.yt-choice { border-radius: 16px; padding: 0 10px; min-height: 26px; }
         .yt-actions button.yt-button, .yt-actions menubutton.yt-menu > button { min-height: 25px; min-width: 12px; padding: 0 7px; font-size: 11.5px; }
+        .yt-actions button.yt-button.yt-apart { margin-left: 14px; }
         .yt-button.is-selected, .yt-nav.is-selected .yt-name { font-weight: 650; }
         .yt-page .yt-button:disabled { opacity: 0.48; }
         .is-light .yt-page { background: @okp_light_canvas; color: @okp_light_text; }
