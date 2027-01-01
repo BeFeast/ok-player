@@ -222,11 +222,13 @@ impl Server {
                     .collect(),
             );
         }
+        // Of a film it says nothing: a real server answers for its own rights here.
         if let Some(item) = line.split("/Items/").nth(1)
             && item.get(32..33) == Some(" ")
+            && let Some(episode) = titles.iter().find(|title| title["Id"] == item[..32])
+            && episode["Type"] == "Episode"
         {
-            let title = titles.iter().find(|title| title["Id"] == item[..32]);
-            return title.cloned().unwrap_or_else(|| json!({}));
+            return episode.clone();
         }
         if let Some(ids) = line.split("/Items?ids=").nth(1) {
             let ids = ids.split('&').next().unwrap();
