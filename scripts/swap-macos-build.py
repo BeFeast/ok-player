@@ -144,6 +144,13 @@ class Mac:
         return "OKP_" in self.run("ps", "-E", "-p", pid, "-o", "command=", check=True).stdout
 
     def writing(self, pid):
+        """Two looks: between the passes of an export its file is open in no process for a moment."""
+        if self.writes(pid):
+            return True
+        self.sleep(1)
+        return self.writes(pid)
+
+    def writes(self, pid):
         """Whether the player, or a program it started, has one of its unfinished files open. A quit would drop it."""
         pids, rows = {pid}, []
         for line in self.run("ps", "-axo", "pid=,ppid=,command=", check=True).stdout.splitlines():
