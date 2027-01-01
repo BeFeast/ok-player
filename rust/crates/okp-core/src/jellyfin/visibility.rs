@@ -554,6 +554,9 @@ impl Visibility {
                 .filter(|row| self.eligible(row))
                 .filter_map(|row| id(row).ok())
                 .filter(|item| !known.contains_key(item) && unique.insert(*item))
+                // What is told from kept answers leaves it out, and does not fail for it: the server was
+                // asked already, and the news ask it again.
+                .filter(|item| !(super::server::is_replay() && self.ancestry_unchecked(*item)))
                 .take(MAX_PROBES.min(MAX_ENTRIES.saturating_sub(known.len())))
                 .collect::<Vec<_>>()
         };
