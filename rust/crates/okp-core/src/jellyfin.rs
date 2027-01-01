@@ -2433,7 +2433,8 @@ impl Newest {
         };
         match self.films {
             None => {}
-            Some(Ok((films, who))) => {
+            Some(Ok((mut films, who))) => {
+                viewing.redact(&mut films); // the titles are, where their page is answered
                 catalogue.update_with_identities(Shelf::NewFilms, films, who, viewing)?;
             }
             Some(Err(error @ (Failure::Expired | Failure::AccountClosed))) => return Err(error),

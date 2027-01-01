@@ -40,6 +40,29 @@ private actor FakeOwn: PlayerCalls {
     }
 }
 
+/// It shows a picture and plays a film only when it listed them since it started.
+private actor Forgetful: PlayerCalls {
+    private var hasListed = false
+    private(set) var plays: [String] = []
+
+    func startsAgain() { hasListed = false }
+    private func check() throws { if !hasListed { throw PlayerFault(status: 404, code: "not_found", message: "This list is out of date. Open it again.") } }
+
+    func state() async throws -> PlayerState { PlayerState(status: .idle, position: 0) }
+    func browse(node: String?, cursor: String?) async throws -> BrowsePage {
+        hasListed = true
+        return BrowsePage(title: "Movies", layout: .posters, items: [BrowseItem(id: "film", kind: .video, title: "Film", artwork: "/v1/artwork?id=film")])
+    }
+    func search(source: String, text: String, cursor: String?) async throws -> BrowsePage { try await browse(node: nil, cursor: nil) }
+    func artwork(path: String) async throws -> Data { try check(); return Data(path.utf8) }
+    func command(_ command: PlayerCommand) async throws -> PlayerState { try await state() }
+    func play(_ request: PlayRequest) async throws -> PlayerState {
+        try check()
+        plays.append(request.item)
+        return try await state()
+    }
+}
+
 /// Holds an answer back.
 private actor Gate {
     private var isOpen = false
@@ -338,5 +361,26 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertTrue(card(position: 200).says(moreThan: shown, after: 10))
         XCTAssertTrue(card(position: 60, playing: false).says(moreThan: shown, after: 0))
         XCTAssertFalse(card(position: 60, playing: false).says(moreThan: card(position: 60, playing: false), after: 500))
+    }
+
+    func testCoversAndFilmsOfAListOutliveANewStartOfThePlayer() async throws {
+        let calls = Forgetful()
+        let own = OwnPlayer(calls: calls)
+        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems()), own: own)
+        link.choose(own.player)
+        _ = await eventually { link.phase == .connected }
+        let film = try await link.browse(node: "movies").items[0]
+        await calls.startsAgain()
+        link.resume()
+        _ = await eventually { link.connections == 2 }
+        let cover = try await link.artwork(path: film.artwork!)
+        XCTAssertEqual(cover, Data("/v1/artwork?id=film".utf8))
+        await calls.startsAgain()
+        link.play(film)
+        for _ in 0..<500 where await calls.plays.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let plays = await calls.plays
+        XCTAssertEqual(plays, ["film"])
+        XCTAssertNil(link.notice)
+        link.suspend()
     }
 }
