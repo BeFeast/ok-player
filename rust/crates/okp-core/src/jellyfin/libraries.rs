@@ -498,7 +498,7 @@ impl SetCheck {
     }
 }
 
-/// Check the collection's own ancestry before reading its members by page.
+/// Check the collection's own ancestry when the folder list is unavailable.
 /// Stop at the first title whose ancestry permits display, without issuing grants.
 fn visible_set(
     server: &Server,
@@ -514,8 +514,7 @@ fn visible_set(
     if stopped.load(Ordering::Acquire) {
         return Err(Failure::Unavailable);
     }
-    let folders = visibility.folders();
-    if folders.waiting() || folders.hides_some() {
+    if visibility.folders().waiting() {
         let ancestry = server.ancestors(set)?;
         if !visibility.permits_collection_ancestry(set, &ancestry) {
             return Ok(SetCheck::Empty);

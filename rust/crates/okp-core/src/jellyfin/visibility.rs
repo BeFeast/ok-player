@@ -26,6 +26,8 @@ pub(super) struct Visibility {
     choices: Option<Vec<Value>>,
     roots: Vec<Value>,
     forbidden: HashSet<Uuid>,
+    /// Collections views omitted from the library selection, without an explicit denial.
+    unselected_collections: HashSet<Uuid>,
     physical: HashSet<Uuid>,
     // Cached proofs never outlive this policy. Never hold a lock during I/O.
     // Some(root) proves a specific physical collection. None records denial.
@@ -223,6 +225,12 @@ impl Visibility {
                         && is_physical(kind, collection, view["CollectionType"].is_null()))
                 {
                     continue;
+                }
+                if kind == "CollectionFolder"
+                    && collection == Some("boxsets")
+                    && !allowed.contains(&root)
+                {
+                    policy.unselected_collections.insert(root);
                 }
                 choices.push(json!({
                     "id":root.simple().to_string(), "title":root_text(view, "Name")?,
@@ -428,10 +436,13 @@ impl Visibility {
     }
 
     pub(super) fn eligible(&self, row: &Value) -> bool {
-        self.eligible_in(row, false)
+        !self.closed
+            && id(row).is_ok_and(|item| !self.forbidden.contains(&item))
+            && self.eligible_content(row, false)
+            && !self.parent_forbidden(row, false)
     }
 
-    fn eligible_in(&self, row: &Value, ancestor: bool) -> bool {
+    fn eligible_content(&self, row: &Value, ancestor: bool) -> bool {
         let folder = row["IsFolder"] == true
             || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
         let hidden_name = if ancestor {
@@ -439,15 +450,30 @@ impl Visibility {
         } else {
             folder && row["Name"].as_str().is_some_and(explicit)
         };
+        self.show_adult || !(labelled(row) || hidden_name)
+    }
+
+    fn parent_forbidden(&self, row: &Value, collection_ancestry: bool) -> bool {
+        !self.show_adult
+            && row["ParentId"]
+                .as_str()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+                .is_some_and(|parent| {
+                    self.forbidden.contains(&parent)
+                        && !(collection_ancestry && self.unselected_collections.contains(&parent))
+                })
+    }
+
+    fn permits_ancestor(&self, row: &Value, item: Uuid, collection_ancestry: bool) -> bool {
+        // Choosing which libraries to list does not change a set's eligibility in Movies.
+        let unselected_view = collection_ancestry
+            && row["Type"] == "CollectionFolder"
+            && self.unselected_collections.contains(&item);
         !self.closed
-            && id(row).is_ok_and(|item| !self.forbidden.contains(&item))
-            && (self.show_adult
-                || !(labelled(row)
-                    || hidden_name
-                    || row["ParentId"]
-                        .as_str()
-                        .and_then(|raw| Uuid::parse_str(raw).ok())
-                        .is_some_and(|parent| self.forbidden.contains(&parent))))
+            && (!self.forbidden.contains(&item) || unselected_view)
+            && self.membership_not_denied(item)
+            && self.eligible_content(row, true)
+            && !self.parent_forbidden(row, collection_ancestry)
     }
 
     /// A direct listing cannot overturn an earlier ancestry rejection.
@@ -456,12 +482,13 @@ impl Visibility {
     }
 
     pub(super) fn not_denied(&self, item: Uuid) -> bool {
-        !self.closed
-            && !self.forbidden.contains(&item)
-            && self
-                .membership
-                .read()
-                .is_ok_and(|m| m.get(&item) != Some(&None))
+        !self.closed && !self.forbidden.contains(&item) && self.membership_not_denied(item)
+    }
+
+    fn membership_not_denied(&self, item: Uuid) -> bool {
+        self.membership
+            .read()
+            .is_ok_and(|m| m.get(&item) != Some(&None))
     }
 
     /// Record the individual row, never an inherited grant for its contents.
@@ -838,7 +865,7 @@ impl Visibility {
 
     /// Whether every folder up to the library is one that browsing shows.
     fn open_ancestry(&self, item: Uuid, reply: &Value) -> bool {
-        self.permits_ancestry(item, reply)
+        self.permits_ancestry(item, reply, false)
             && reply
                 .as_array()
                 .is_some_and(|chain| chain.iter().any(|row| row["Type"] == "CollectionFolder"))
@@ -847,21 +874,18 @@ impl Visibility {
     /// Collections can live outside a physical library. Their own ancestors
     /// must still be visible before a member can supply their artwork.
     pub(super) fn permits_collection_ancestry(&self, item: Uuid, reply: &Value) -> bool {
-        self.permits_ancestry(item, reply)
-            && (self.folders.waiting()
-                || reply
-                    .as_array()
-                    .is_some_and(|chain| !chain.iter().any(|row| self.folders.hides_row(row))))
+        self.permits_ancestry(item, reply, true)
     }
 
-    fn permits_ancestry(&self, item: Uuid, reply: &Value) -> bool {
+    fn permits_ancestry(&self, item: Uuid, reply: &Value, collection_ancestry: bool) -> bool {
         let Some(chain) = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH) else {
             return false;
         };
         let mut seen = HashSet::from([item]);
         chain.iter().all(|row| {
-            id(row).is_ok_and(|above| seen.insert(above) && self.not_denied(above))
-                && self.eligible_in(row, true)
+            id(row).is_ok_and(|above| {
+                seen.insert(above) && self.permits_ancestor(row, above, collection_ancestry)
+            })
         })
     }
 
@@ -1086,7 +1110,7 @@ impl Visibility {
         let mut root = None;
         for row in chain {
             let parent = id(row).ok()?;
-            if !seen.insert(parent) || !self.not_denied(parent) || !self.eligible_in(row, true) {
+            if !seen.insert(parent) || !self.permits_ancestor(row, parent, false) {
                 return None;
             }
             if row["Type"] == "CollectionFolder" {
