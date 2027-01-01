@@ -105,8 +105,15 @@ class History(hover.Fixture):
                 payload["MediaSources"][0]["ETag"] = COPY_REVISION
         super().reply(payload, *args, **kwargs)
 
+    def opens_video(self):
+        """One opening asks for the start of the file once: one byte, or the decoder's whole first range.
+
+        The player keeps that range, so the decoder does not ask for the start again.
+        """
+        return self.headers.get("Range", "").startswith("bytes=0-")
+
     def video_range(self):
-        if self.headers.get("Range") == "bytes=0-0":
+        if self.opens_video():
             self.server.stream_probes += 1
         if self.server.copies:
             self.server.ranges.append((self.headers.get("Range"), self.headers.get("If-Range")))
@@ -190,7 +197,7 @@ class Series(History):
                                 "RunTimeTicks": self.server.fixture[0]["RunTimeTicks"]}]})
                     return
                 if path == f"/Videos/{item}/stream" and params.get("mediaSourceId") == [EDITIONS[n]]:
-                    if self.headers.get("Range") == "bytes=0-0":
+                    if self.opens_video():
                         self.server.events.append(f"play-{n}")
                     self.video_range()
                     return
