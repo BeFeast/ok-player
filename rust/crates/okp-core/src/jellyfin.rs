@@ -208,6 +208,8 @@ enum Action {
         folders: Vec<OpenFolder>,
     },
     Children(libraries::Page),
+    /// Recheck a title after replacement of the app, before its shelves are loaded.
+    TvRestore { id: Uuid },
     QueueMusic {
         root: Uuid,
         parent: Uuid,
@@ -1170,7 +1172,8 @@ impl Jellyfin {
                             self.viewing.forget_streams(place.take());
                         }
                         let (stream, copied) = opened?;
-                        let mut reply = json!({"stream":stream.url(),"copied":copied});
+                        let mut reply = json!({"stream":stream.url(),"copied":copied,
+                            "fileRevision": direct::options::revision(source, multiple)});
                         if let Some(place) = &place {
                             reply["place"] = place.as_str().into();
                         }
@@ -1761,6 +1764,17 @@ impl Jellyfin {
                         self.catalogue.title(&id)?;
                         let found = similar(server, visibility, &id, self.viewing.private)?;
                         return self.catalogue.relate(&id, found, &self.viewing);
+                    }
+                    Action::TvRestore { id } => {
+                        if self.viewing.private || !matches!(self.scope, Scope::Configured) {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let row = title(server, visibility, id, &self.viewing)?;
+                        return self.catalogue.update(
+                            Shelf::Lookup,
+                            json!({"items":[row]}),
+                            &self.viewing,
+                        );
                     }
                     Action::Row { id } => {
                         let mut page = json!({"items":[self.catalogue.row(&id)?]});
