@@ -11,6 +11,7 @@
 //! and only in memory, because History may know nothing of the file.
 
 use super::*;
+use okp_core::file_subtitle_delays::{FileSubtitleDelays, Shown};
 use okp_core::hand_picked_tracks::{
     HandPickedTracks, Opens, PickedTracks, SubtitleWish, TrackSlot,
 };
@@ -55,6 +56,13 @@ struct OfFile {
     follows: bool,
     ab_loop: AbLoopState,
     added: AddedSubtitles,
+    /// The delay of each subtitle. The film of a server has rules of its own.
+    delays: Option<FileSubtitleDelays>,
+    /// The first and the second subtitle that the engine was asked for, and for how many more polls
+    /// that holds.
+    delay_waits: [Option<(Option<i64>, u32)>; 2],
+    /// The viewer has asked for another subtitle, and it is not seen yet.
+    another_chosen: bool,
     /// What YouTube has for it. The texts that were read are among the added files, and both wait
     /// together while a song plays over the video.
     youtube: YoutubeCaptions,
@@ -131,6 +139,7 @@ impl OfFile {
         }
         if select {
             self.given_first = None;
+            self.another_chosen = true;
             self.first_has_no_number();
             self.added.first = Some(file.to_owned());
         }
@@ -421,6 +430,19 @@ pub(crate) fn loaded(
     } else if let Some(mpv) = state.mpv.as_ref() {
         state.choices.file.added.give_back(mpv, &mut choices);
     }
+    if !has_film_of_server(state) && state.lanes.active() == MediaLane::Video {
+        let kept = choices.clone();
+        (choices.subtitle_delay, choices.subtitle_delay_of) = (None, None);
+        choices.subtitle_delays = None;
+        // What the engine was asked for before this load says nothing now.
+        state.choices.file.chosen.subtitle_delay = None;
+        if let Some(delays) = &mut state.choices.file.delays {
+            delays.loads_again();
+        } else {
+            let delays = with_shown(state, |shown| FileSubtitleDelays::loaded(&kept, shown));
+            state.choices.file.delays = delays;
+        }
+    }
     state.choices.file.chosen = per_file(&choices);
     // Also when the film loads once more: what came along the queue is among them. Off holds before
     // the film has any subtitles: the files of its server come later.
@@ -492,6 +514,12 @@ pub(crate) fn pick_track(
             }
         } else {
             chose(&mut state, PickedTracks::only(slot, id).into());
+        }
+        if slot != TrackSlot::Audio {
+            state.choices.file.another_chosen = true;
+            let place = usize::from(slot == TrackSlot::SecondarySubtitle);
+            state.choices.file.delay_waits[place] = Some((id, ServerFilm::ATTEMPTS));
+            follow_delays(&mut state);
         }
         match slot {
             TrackSlot::Audio => {}
@@ -627,6 +655,123 @@ fn loads(state: &PlayerState) -> SubtitleLoads {
     } else {
         SubtitleLoads::Yes
     }
+}
+
+/// What the engine shows of the subtitles of the open file. None for a film of a server, which has
+/// rules of its own, and while a file loads.
+fn with_shown<T>(state: &mut PlayerState, then: impl FnOnce(&Shown) -> T) -> Option<T> {
+    if state.lanes.active() != MediaLane::Video
+        || has_film_of_server(state)
+        || !state.choices.file.loaded
+    {
+        return None;
+    }
+    let (tracks, mut second) = state.mpv.as_ref()?.observed_tracks_and_secondary_subtitle();
+    let mut on = tracks.iter().filter(|track| track.selected);
+    let first = on.find(|track| track.kind == TrackKind::Subtitle && Some(track.id) != second);
+    let mut first = first.map(|track| track.id);
+    // The engine tells of what it was asked for a moment later.
+    let waits = &mut state.choices.file.delay_waits;
+    let is_off = matches!(waits[0], Some((None, polls)) if polls > 0)
+        && (first.is_some() || tracks.iter().all(|it| it.kind != TrackKind::Subtitle));
+    for (shown, waits) in [&mut first, &mut second].into_iter().zip(waits) {
+        match waits {
+            // Without any track, Off looks as if it had come already.
+            Some((asked, polls)) if (*asked != *shown || is_off) && *polls > 0 => *shown = *asked,
+            _ => *waits = None,
+        }
+    }
+    if second == first {
+        second = None;
+    }
+    let delay = subtitle_delay(state);
+    let tracks: Vec<_> = tracks
+        .into_iter()
+        .filter(|track| track.kind == TrackKind::Subtitle)
+        .map(open_track)
+        .collect();
+    Some(then(&Shown {
+        film: state.current_file.as_deref(),
+        tracks: &tracks,
+        first,
+        second,
+        is_off,
+        delay,
+        private: in_private(state),
+    }))
+}
+
+fn open_track(track: okp_mpv::Track) -> OpenTrack {
+    OpenTrack {
+        id: track.id,
+        rank: SubtitleKind {
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+        }
+        .rank(),
+        language: track.lang,
+        file: track.external_filename.filter(|_| track.external),
+    }
+}
+
+/// The subtitle that is on gets its own delay (#1880). Runs with every engine poll.
+pub(crate) fn follow_delays(state: &mut PlayerState) {
+    if state.media_load_state != network_media::MediaLoadState::Playing
+        || state.pending_preferences.is_some()
+    {
+        return;
+    }
+    let Some(mut delays) = state.choices.file.delays.take() else {
+        return;
+    };
+    let chosen = state.choices.file.another_chosen;
+    let answer = with_shown(state, |shown| delays.look(shown, chosen));
+    state.choices.file.delays = Some(delays);
+    let answer = answer.unwrap_or_default();
+    if let Some(keep) = answer.keep {
+        state.choices.file.another_chosen = false;
+        state.history.choose(keep);
+    }
+    if let (Some(delay), Some(mpv)) = (answer.delay, state.mpv.as_ref()) {
+        match mpv.set_subtitle_delay(delay) {
+            Ok(()) => state.choices.file.chosen.subtitle_delay = Some(delay),
+            Err(error) => eprintln!("Failed to give the subtitle its delay: {error}"),
+        }
+        refresh_delay_labels(state);
+    }
+}
+
+/// One poll has passed since the viewer asked for another subtitle.
+pub(crate) fn delay_waited(state: &mut PlayerState) {
+    for (_, polls) in state.choices.file.delay_waits.iter_mut().flatten() {
+        *polls = polls.saturating_sub(1);
+    }
+}
+
+/// See [`FileSubtitleDelays::differs`].
+pub(crate) fn delay_is_not_of_what_is_on(state: &mut PlayerState, delay: f64) -> bool {
+    let Some(delays) = state.choices.file.delays.take() else {
+        return false;
+    };
+    let differs = with_shown(state, |shown| delays.differs(delay, shown));
+    state.choices.file.delays = Some(delays);
+    differs.unwrap_or(false)
+}
+
+/// The viewer moved the subtitle that is on: what History is to keep of it. None when the rules of
+/// a file do not hold.
+fn delay_moved(state: &mut PlayerState, delay: f64) -> Option<Preferences> {
+    let mut delays = state.choices.file.delays.take()?;
+    // A file that was just added comes on next, and is the one that is meant.
+    let added = crate::playlist_ops::pending_subtitle_choice(state)
+        .and_then(|(path, _)| path.to_str())
+        .map(str::to_owned);
+    let keep = with_shown(state, |shown| match &added {
+        Some(file) => delays.moved_for_added(file, delay, shown),
+        None => delays.moved(delay, shown),
+    });
+    state.choices.file.delays = Some(delays);
+    keep.map(Option::unwrap_or_default)
 }
 
 /// Give the engine the files that have come, and the film the subtitles it begins with. Runs with
@@ -829,19 +974,7 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         asked_delay: subtitle_delay(state),
         film,
         preferred: state.choices.hand_picked.languages(),
-        tracks: tracks
-            .into_iter()
-            .map(|track| OpenTrack {
-                id: track.id,
-                rank: SubtitleKind {
-                    forced: track.forced,
-                    hearing_impaired: track.hearing_impaired,
-                }
-                .rank(),
-                language: track.lang,
-                file: track.external_filename.filter(|_| track.external),
-            })
-            .collect(),
+        tracks: tracks.into_iter().map(open_track).collect(),
     })
 }
 
@@ -866,16 +999,16 @@ fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
             SubtitleAction::Second(id) => mpv.select_secondary_subtitle(id).inspect(|()| {
                 state.choices.hand_picked.remembered_second(id, private);
             }),
-            // A film that loads once more has its own already.
-            SubtitleAction::Delay(_) if state.choices.file.chosen.subtitle_delay.is_some() => {
-                Ok(())
-            }
-            SubtitleAction::Delay(seconds) => mpv.set_subtitle_delay(seconds),
+            // The next step goes on from here, and so does a film that loads once more.
+            SubtitleAction::Delay(seconds) => mpv.set_subtitle_delay(seconds).inspect(|()| {
+                state.choices.file.chosen.subtitle_delay = Some(seconds);
+            }),
         };
         if let Err(error) = done {
             eprintln!("Failed to give the film its subtitles: {error}");
         }
     }
+    refresh_delay_labels(state);
 }
 
 /// [`playing`] right after a command: the next film can be there before the event pump has seen
@@ -923,11 +1056,22 @@ pub(crate) fn delay_asked(state: &mut PlayerState) {
 }
 
 /// The viewer chose this for the open file. History hears of it with its next save.
-pub(crate) fn chose(state: &mut PlayerState, choice: Preferences) {
+pub(crate) fn chose(state: &mut PlayerState, mut choice: Preferences) {
+    let delay = choice.subtitle_delay;
+    if let Some(delay) = delay
+        && let Some(keep) = delay_moved(state, delay)
+    {
+        choice.subtitle_delay = keep.subtitle_delay;
+        choice.subtitle_delay_of = keep.subtitle_delay_of;
+        choice.subtitle_delays = keep.subtitle_delays;
+    }
     if current_history_source(state).is_none() {
         return;
     }
-    let own = per_file(&choice);
+    let own = Preferences {
+        subtitle_delay: delay,
+        ..per_file(&choice)
+    };
     if !own.is_empty() {
         state.choices.file.private |= in_private(state);
         state.choices.file.chosen.merge(own);

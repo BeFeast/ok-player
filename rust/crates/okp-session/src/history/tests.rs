@@ -1760,11 +1760,12 @@ fn a_history_file_written_by_the_linux_build_loads_and_keeps_its_fields() {
                 kind: TrackKind::Subtitle,
                 id: None,
             },
-            Command::SetSubtitleDelay { seconds: -0.35 },
             Command::SetSubtitleScale { scale: 1.1 },
             Command::AudioSettings {
                 action: crate::protocol::AudioSettingsAction::SetDelay { seconds: 0.12 },
             },
+            // For the subtitle that is on, which is known only now.
+            Command::SetSubtitleDelay { seconds: -0.35 },
         ]
     );
 
