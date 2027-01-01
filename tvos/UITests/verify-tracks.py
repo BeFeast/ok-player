@@ -89,7 +89,7 @@ def main():
         env = dict(os.environ, TEST_RUNNER_OKP_TRACKS_PORT=str(server.server_port))
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
-             "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/TrackMenuTests",
+             "-destination", f"id={sys.argv[1]}", f"-only-testing:OKPlayerTVUITests/{os.environ.get('OKP_TEST', 'TrackMenuTests')}",
              "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=HERE.parent, env=env)
         server.film.stop()
