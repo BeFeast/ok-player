@@ -18534,6 +18534,355 @@ exit 1
             }
         }
 
+        fn handoff_subtitle(id: i64, path: Option<&str>) -> okp_mpv::Track {
+            okp_mpv::Track {
+                id,
+                kind: okp_mpv::TrackKind::Subtitle,
+                selected: false,
+                external: path.is_some(),
+                external_filename: path.map(str::to_owned),
+                default: false,
+                forced: false,
+                hearing_impaired: false,
+                visual_impaired: false,
+                title: None,
+                lang: path.is_none().then(|| "eng".to_owned()),
+                codec: Some("subrip".to_owned()),
+                audio_channels: None,
+            }
+        }
+
+        fn handoff_audio() -> okp_mpv::Track {
+            okp_mpv::Track {
+                kind: okp_mpv::TrackKind::Audio,
+                selected: true,
+                codec: Some("aac".to_owned()),
+                ..handoff_subtitle(1, None)
+            }
+        }
+
+        fn switching_with_subtitle_attachment(
+            ab_loop: AbLoopPoints,
+        ) -> (TestDir, Session, Arc<FakeState>) {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/switchcommit.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .unwrap();
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .unwrap();
+            let staged_file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&staged_file, b"cached-commit-vod").unwrap();
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(staged_file, 17).unwrap(),
+                    1,
+                )
+                .unwrap()
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: false,
+                        ..ForwardLoadOptions::default()
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(20.0);
+                    obs.playback.paused = false;
+                    obs.video = Some(okp_mpv::VideoDimensions {
+                        width: 1920,
+                        height: 1080,
+                    });
+                    obs.tracks = vec![
+                        handoff_audio(),
+                        handoff_subtitle(7, None),
+                        handoff_subtitle(8, Some("/media/handoff.srt")),
+                    ];
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let _ = session.drain_events();
+
+            {
+                let mut state = lock(&session.shared.state);
+                let candidate = state
+                    .replay_cache
+                    .pin_candidate_for_handoff(url, None)
+                    .expect("pin cached commit candidate");
+                let rev = candidate.file_revision;
+                let ver = candidate.version();
+                let obs = lock(&handle.observation).clone();
+                let mut preserved =
+                    state.snapshot_current_playback_state(&*session.shared.engine, &obs, url);
+                preserved.active_has_audio = false;
+                preserved.active_has_video = false;
+                preserved.audio_intent = None;
+                preserved.subtitle_intent = SelectedTrackIntent::Off;
+                preserved.external_subtitles = vec!["/media/handoff.srt".to_owned()];
+                preserved.ab_loop = ab_loop;
+                preserved.secondary_subtitle_intent = SelectedTrackIntent::Off;
+                assert_eq!(handle.number_load(), Some(2));
+                state.load = Some(2);
+                state.pending_local_handoff = Some(PendingLocalHandoff {
+                    url: url.to_owned(),
+                    format_selector: None,
+                    source_generation: state.source_generation,
+                    candidate,
+                    local_path: cached_path.clone(),
+                    expected_revision: rev,
+                    candidate_version: ver,
+                    expected_duration_secs: Some(120.0),
+                    expected_video_codec: None,
+                    expected_container_fps: None,
+                    req: LocalHandoffLoad {
+                        local_path: cached_path,
+                        start_seconds: 20.0,
+                        paused: false,
+                        speed: 1.0,
+                        title: None,
+                        chapters_ffmetadata: None,
+                        audio_off: false,
+                        subtitle_off: true,
+                    },
+                    started_at: Instant::now(),
+                    preserved,
+                    staging_structural_verified: true,
+                    phase: PendingLocalHandoffPhase::Switching {
+                        previous_load: Some(1),
+                        target_entry: Some(2),
+                        pending_seeks: Vec::new(),
+                        pending_actions: Vec::new(),
+                    },
+                });
+            }
+
+            (root, session, handle)
+        }
+
+        fn load_handoff_copy(session: &Session, handle: &FakeState) {
+            handle.publish_for_loads(
+                |obs| {
+                    obs.tracks = vec![handoff_audio(), handoff_subtitle(3, None)];
+                    obs.playback.time_pos = Some(20.0);
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(wait_for(|| {
+                session.snapshot();
+                lock(&session.shared.state).pending_commit_handoff.is_some()
+            }));
+        }
+
+        fn finish_handoff_attachment(session: &Session, handle: &FakeState) {
+            handle.publish(
+                |obs| {
+                    obs.tracks
+                        .push(handoff_subtitle(4, Some("/media/handoff.srt")))
+                },
+                vec![],
+            );
+            assert!(wait_for(|| replay_query(session).active_source_state
+                == ReplayCacheSourceState::PlayingCached));
+        }
+
+        #[test]
+        fn handoff_attach_newer_controls_win() {
+            let cases = [
+                (
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id: None,
+                    },
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id: Some(3),
+                    },
+                ),
+                (
+                    Command::SetPaused { paused: true },
+                    Command::SetPaused { paused: false },
+                ),
+                (
+                    Command::SetSpeed { speed: 1.5 },
+                    Command::SetSpeed { speed: 2.0 },
+                ),
+                (
+                    Command::SetSubtitleDelay { seconds: 0.5 },
+                    Command::SetSubtitleDelay { seconds: 0.75 },
+                ),
+            ];
+            let mut failures = Vec::new();
+            for (held, newer) in cases {
+                let (_root, session, handle) =
+                    switching_with_subtitle_attachment(AbLoopPoints::default());
+                assert!(matches!(
+                    session.dispatch(&held),
+                    DispatchResult::Accepted { .. }
+                ));
+                load_handoff_copy(&session, &handle);
+                assert!(matches!(
+                    session.dispatch(&newer),
+                    DispatchResult::Accepted { .. }
+                ));
+                finish_handoff_attachment(&session, &handle);
+                let sent = lock(&handle.forwarded);
+                let last = sent
+                    .iter()
+                    .rev()
+                    .map(|(cmd, _)| cmd)
+                    .find(|cmd| std::mem::discriminant(*cmd) == std::mem::discriminant(&newer));
+                if last != Some(&newer) {
+                    failures.push(format!("expected {newer:?}, got {last:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        #[test]
+        fn handoff_attach_held_subtitle_uses_copy_track_number() {
+            let (_root, session, handle) =
+                switching_with_subtitle_attachment(AbLoopPoints::default());
+            assert!(matches!(
+                session.dispatch(&Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id: Some(8),
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            load_handoff_copy(&session, &handle);
+            finish_handoff_attachment(&session, &handle);
+            let last = handle.forwarded().into_iter().rev().find(|cmd| {
+                matches!(
+                    cmd,
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(
+                last,
+                Some(Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id: Some(4)
+                })
+            );
+        }
+
+        #[test]
+        fn handoff_attach_loop_set_survives_commit() {
+            let (_root, session, handle) =
+                switching_with_subtitle_attachment(AbLoopPoints::default());
+            load_handoff_copy(&session, &handle);
+            session.dispatch(&Command::SeekDetails {
+                action: SeekDetailsAction::ToggleAbLoop {},
+            });
+            let expected = lock(&session.shared.state).ab_loop;
+            assert!(expected.a.is_some());
+            finish_handoff_attachment(&session, &handle);
+            assert_eq!(lock(&session.shared.state).ab_loop, expected);
+        }
+
+        #[test]
+        fn handoff_attach_loop_clear_survives_commit() {
+            let (_root, session, handle) =
+                switching_with_subtitle_attachment(AbLoopPoints::new(Some(4.0), Some(8.0)));
+            load_handoff_copy(&session, &handle);
+            session.dispatch(&Command::SeekDetails {
+                action: SeekDetailsAction::ClearAbLoop {},
+            });
+            finish_handoff_attachment(&session, &handle);
+            let state = lock(&session.shared.state);
+            assert_eq!(state.ab_loop, AbLoopPoints::default());
+            assert!(state.pending_ab_loop_restore.is_none());
+        }
+
+        #[test]
+        fn handoff_attach_audio_delay_survives_stream_fallback() {
+            let (_root, session, handle) =
+                switching_with_subtitle_attachment(AbLoopPoints::default());
+            load_handoff_copy(&session, &handle);
+            let delay = Command::AudioSettings {
+                action: AudioSettingsAction::SetDelay { seconds: 0.4 },
+            };
+            assert!(matches!(
+                session.dispatch(&delay),
+                DispatchResult::Applied {}
+            ));
+            finish_handoff_attachment(&session, &handle);
+            let first = lock(&handle.forwarded).len();
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = None;
+                    obs.playback.time_pos = None;
+                    obs.audio_delay = 0.0;
+                },
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Error(-1),
+                        path: None,
+                        diagnostic_messages: Vec::new(),
+                        last_duration: Some(120.0),
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(wait_for(|| {
+                session.snapshot();
+                lock(&handle.forwarded)[first..]
+                    .iter()
+                    .any(|(cmd, _)| matches!(cmd, Command::Open { .. }))
+            }));
+            play_loaded(&handle, 3);
+            assert!(wait_for(|| {
+                session.snapshot();
+                lock(&handle.forwarded)[first..]
+                    .iter()
+                    .any(|(cmd, _)| cmd == &delay)
+            }));
+        }
+
         #[test]
         fn mid_switching_queued_seek_and_controls_reply_truthfully_on_commit_and_rollback() {
             let audio_track = okp_mpv::Track {
