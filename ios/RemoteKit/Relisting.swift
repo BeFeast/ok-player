@@ -81,7 +81,7 @@ final class Relisting {
             try Task.checkCancellation()
             guard player == self.player else { throw CancellationError() }
             do { return try await call() } catch let again as PlayerFault where again.isUnlisted {
-                absent.insert(key)
+                if player == self.player { absent.insert(key) }
                 throw again
             }
         }

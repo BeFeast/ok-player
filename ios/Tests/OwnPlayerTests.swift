@@ -44,14 +44,25 @@ private actor FakeOwn: PlayerCalls {
 private actor Forgetful: PlayerCalls {
     private var hasListed = false
     private(set) var plays: [String] = []
+    private(set) var lists = 0
+    private var gate: Gate?
 
-    func startsAgain() { hasListed = false }
+    /// With a gate the next list stays on its way until that opens.
+    func startsAgain(_ gate: Gate? = nil) {
+        hasListed = false
+        self.gate = gate
+    }
     private func check() throws { if !hasListed { throw PlayerFault(status: 404, code: "not_found", message: "This list is out of date. Open it again.") } }
 
     func state() async throws -> PlayerState { PlayerState(status: .idle, position: 0) }
     func browse(node: String?, cursor: String?) async throws -> BrowsePage {
+        lists += 1
+        await gate?.wait()
         hasListed = true
-        return BrowsePage(title: "Movies", layout: .posters, items: [BrowseItem(id: "film", kind: .video, title: "Film", artwork: "/v1/artwork?id=film")])
+        return BrowsePage(title: "Movies", layout: .posters, items: [
+            BrowseItem(id: "film", kind: .video, title: "Film", artwork: "/v1/artwork?id=film"),
+            BrowseItem(id: "other", kind: .video, title: "Other"),
+        ])
     }
     func search(source: String, text: String, cursor: String?) async throws -> BrowsePage { try await browse(node: nil, cursor: nil) }
     func artwork(path: String) async throws -> Data { try check(); return Data(path.utf8) }
@@ -78,6 +89,26 @@ private actor Gate {
 @MainActor
 final class OwnPlayerTests: XCTestCase {
     private let desk = RememberedPlayer(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "192.0.2.10")])
+
+    func testAFilmThatWasGivenUpWhileItsListWasReadDoesNotStart() async throws {
+        let calls = Forgetful()
+        let own = OwnPlayer(calls: calls)
+        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems()), own: own)
+        link.choose(own.player)
+        _ = await eventually { link.phase == .connected }
+        let films = try await link.browse(node: "movies").items
+        let gate = Gate()
+        await calls.startsAgain(gate)
+        link.play(films[0])
+        for _ in 0..<500 where await calls.lists < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        link.play(films[1])
+        await gate.open()
+        for _ in 0..<500 where await calls.plays.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let plays = await calls.plays
+        XCTAssertEqual(plays, ["other"])
+        XCTAssertNil(link.notice)
+        link.suspend()
+    }
 
     func testCoversAndFilmsOfAListOutliveANewStartOfThePlayer() async throws {
         let calls = Forgetful()
