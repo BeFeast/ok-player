@@ -351,6 +351,9 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
+    if route.ends_with("/UserData") {
+        return json!({"ItemId":FILM,"PlaybackPositionTicks":0,"Played":false,"PlayCount":0});
+    }
     let rows: Vec<Value> = if route.ends_with("/Users/Me") {
         let user = host.account.load(Ordering::SeqCst);
         return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer","Policy":{"EnableAllFolders":true}});
@@ -424,7 +427,12 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             .into_iter()
             .filter(|item| query.contains(&id(item)))
             .map(|mut item| {
-                item["MediaSources"] = json!([{"Id":"edit1","Protocol":"File","Container":"wav"}]);
+                let edition = if item["Type"] == "Audio" {
+                    "song"
+                } else {
+                    "edit1"
+                };
+                item["MediaSources"] = json!([{"Id":edition,"Protocol":"File","Container":"wav"}]);
                 item
             })
             .collect()

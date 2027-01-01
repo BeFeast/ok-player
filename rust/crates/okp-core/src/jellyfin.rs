@@ -76,7 +76,7 @@ pub use direct::{
     is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
     private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
 };
-pub(crate) use direct::{resume_placeholder, valid_media_source_id};
+pub(crate) use direct::{album_edition, resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
@@ -190,6 +190,8 @@ enum Action {
         root: Uuid,
         parent: Uuid,
         ids: Vec<Uuid>,
+        #[serde(default)]
+        private: bool,
     },
     /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
     /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
@@ -655,13 +657,42 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
+        self.request_in_session(request, false)
+    }
+
+    /// Apply privacy to the next library request without revoking a live decoder's
+    /// grants or losing the album already listed by the shell. Account and policy
+    /// changes themselves must still reach the permanent viewing state.
+    pub fn request_in_session(&mut self, request: &[u8], private: bool) -> Value {
         let (action, ask, after) = match Action::read(request) {
             Ok((action, ask, after)) => (Ok(action), ask, after),
             Err(error) => (Err(error), None, None),
         };
         self.term = self.viewing.places.term(ask, after);
         let polling = matches!(action, Ok(Action::Poll));
-        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
+        let result = action.and_then(|action| {
+            let chosen_private = matches!(
+                action,
+                Action::Play { private: true, .. }
+                    | Action::PlayQueued { private: true, .. }
+                    | Action::QueueMusic { private: true, .. }
+            );
+            let private_read = private
+                && !action.changes_what_is_kept()
+                && !matches!(
+                    action,
+                    Action::Poll | Action::Restore { .. } | Action::KeepViewing { .. }
+                );
+            if self.viewing.private || !(chosen_private || private_read) {
+                return self.dispatch(action, ask);
+            }
+            let isolated = self.viewing.private_request();
+            let public = std::mem::replace(&mut self.viewing, isolated);
+            let result = self.dispatch(action, ask);
+            self.viewing = public;
+            result
+        });
+        let reply = match result {
             Ok(response) => response,
             // The viewer has signed out, and that is why. The account stays until `logout`, which tells
             // the server, and saves what it has to save before that.
@@ -936,9 +967,17 @@ impl Jellyfin {
                         }
                         return Ok(reply);
                     }
-                    Action::QueueMusic { root, parent, ids } => {
+                    Action::QueueMusic {
+                        root, parent, ids, ..
+                    } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
-                        return self.music.queue(server, parent, tracks, ids);
+                        return self.music.queue(
+                            server,
+                            parent,
+                            tracks,
+                            ids,
+                            self.viewing.playlist_profile(visibility),
+                        );
                     }
                     Action::TvPlay {
                         id,

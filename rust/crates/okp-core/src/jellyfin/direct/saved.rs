@@ -974,7 +974,12 @@ pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
         return None;
     }
     let pin = &entry.pin;
-    Some((entry.profile.clone(), pin.item, pin.edition.clone()))
+    let edition = if entry.music && valid_media_source_id(&pin.edition) {
+        format!("{ALBUM_FILE}{}", pin.edition)
+    } else {
+        pin.edition.clone()
+    };
+    Some((entry.profile.clone(), pin.item, edition))
 }
 
 /// How the engine loads a row whose tracks were chosen on the page of the film.
@@ -1005,9 +1010,6 @@ fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>
         _ => return Err(Failure::NoDirectPlay),
     };
     let versions = versions(row)?;
-    if music && versions.len() > 1 {
-        return Err(Failure::NoDirectPlay);
-    }
     let mut selected = None;
     for source in versions {
         let id = field(source, "Id")?;
@@ -1071,6 +1073,28 @@ struct Batch {
     streams: Vec<String>,
 }
 
+// Resolve the album item only after the account and visibility checks. Bind
+// the new ticket to the concrete edition so PlaybackInfo must still match.
+fn listed_edition<'a>(row: Option<&'a Value>, edition: &'a str) -> Result<&'a str, Failure> {
+    if !album_edition(edition) {
+        return Ok(edition);
+    }
+    let Some(row) = row else { return Ok(edition) };
+    if row["Type"] != "Audio" {
+        return Err(Failure::NoDirectPlay);
+    }
+    if let Some(id) = edition.strip_prefix(ALBUM_FILE) {
+        return Ok(id);
+    }
+    versions(row)?
+        .iter()
+        .find_map(|source| {
+            music::container(source["Container"].as_str()?)?;
+            file_source_id(source)
+        })
+        .ok_or(Failure::NoDirectPlay)
+}
+
 impl Batch {
     /// A row for each pin, and how many of them are discs. What `checked.rows` does not list has a
     /// row that opens nothing.
@@ -1090,17 +1114,24 @@ impl Batch {
         let mut discs = 0;
         for (item, edition) in pins {
             let hidden_now = hidden_by_folders(server, item);
-            let found = if hidden_now {
-                None
-            } else {
-                match resolve(rows.get(&item), edition) {
-                    // Automatic advance skips a disc; the other rows still play.
-                    Err(Failure::DiscImage) => {
-                        discs += 1;
-                        None
-                    }
-                    other => other?,
+            let row = if hidden_now { None } else { rows.get(&item) };
+            let listed = listed_edition(row, edition)
+                .and_then(|id| resolve(row, id).map(|found| (id, found)));
+            // Keep one occurrence per pin so the playhead and later rows stay aligned.
+            let (edition, found) = match listed {
+                Ok((id, Some(found))) => (id, Some(found)),
+                Ok((_, None)) => (edition.as_str(), None),
+                Err(Failure::NoDirectPlay | Failure::DiscImage | Failure::InvalidReply)
+                    if album_edition(edition) =>
+                {
+                    (edition.as_str(), None)
                 }
+                // Automatic advance skips a disc; the other rows still play.
+                Err(Failure::DiscImage) => {
+                    discs += 1;
+                    (edition.as_str(), None)
+                }
+                Err(error) => return Err(error),
             };
             let (title, music, suffix, state) = match found {
                 Some(m) => (m.title, m.music, m.suffix, State::Ready),
@@ -1390,7 +1421,7 @@ impl Playlists {
             else {
                 return Err(Failure::InvalidRequest);
             };
-            if owner != profile || !source.valid() {
+            if owner != profile || !source.valid_with_album(true) {
                 return Err(Failure::InvalidRequest);
             }
             pins.push((*item, edition));
@@ -1891,11 +1922,12 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         } else {
             visible_row_fresh(&server, item)?.ok_or(Failure::NotListed)?
         };
-        let found = resolve(Some(&row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
+        let edition = listed_edition(Some(&row), &ticket.pin.edition)?;
+        let found = resolve(Some(&row), edition)?.ok_or(Failure::NoDirectPlay)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
             return Err(Failure::InvalidRequest);
         }
-        ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
+        ticket.pin = Pin::new(item, edition, found.title);
         ticket.music = found.music;
         ticket.verified_set = verified_set;
         ticket.artwork = if found.music {

@@ -211,6 +211,18 @@ fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
     PINS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Album browsing gives item IDs, not editions. The colon cannot occur in a
+// media source ID. Keep the Audio constraint even after learning the file ID.
+const ALBUM_ORIGINAL: &str = "audio:original";
+const ALBUM_FILE: &str = "audio:file:";
+
+pub(crate) fn album_edition(edition: &str) -> bool {
+    edition == ALBUM_ORIGINAL
+        || edition
+            .strip_prefix(ALBUM_FILE)
+            .is_some_and(valid_media_source_id)
+}
+
 type ResumeRef = (String, Uuid, String);
 
 fn resume_placeholders() -> MutexGuard<'static, HashMap<String, ResumeRef>> {
@@ -274,7 +286,7 @@ pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
     if !is_direct_play(location) {
         return None;
     }
-    if let Some(pin) = saved::resume_pin(location) {
+    if let Some(pin) = saved::resume_pin(location).or_else(|| music::resume_pin(location)) {
         return Some(pin);
     }
     if let Some(pin) = resume_placeholders().get(location) {
@@ -598,7 +610,7 @@ pub(super) fn prepare(
     }
     *handoff = Some(Handoff(
         location,
-        Some(saved::Pin::new(item, selected.id, title)),
+        (!viewing.private).then(|| saved::Pin::new(item, selected.id, title)),
     ));
     Ok(reply)
 }

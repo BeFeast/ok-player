@@ -624,6 +624,118 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Equal(77.5, answer.Start);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Signing_out_in_private_only_retires_the_jellyfin_rows(bool shuffled)
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        LeaveInJellyfin();
+        using var player = Start();
+        var list = Taken(player)!.Playlist;
+        string row = list.Current!;
+        Assert.Single(player.JellyfinRows(list, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], list));
+        Assert.True(list.Rename(row, stream));
+        player.Cancel(); // The authorized row opened.
+        list = Playlist.Restore(list.Items, 1, shuffled ? [0, 2, 1] : [], RepeatMode.One);
+        Assert.True(player.HoldLocal(Playing(list), resume: true));
+        Assert.True(SpinWait.SpinUntil(() => File.Exists(Waiting), Limit));
+        player.PrivateChanged(true);
+        player.JellyfinSignedOut(new MediaLanes(), path => path, _ => false);
+        Assert.True(player.ReturnsLocal);
+        Assert.False(File.Exists(Waiting));
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.Equal(new[] { _files[0], _files[2] }, back.Playlist.Items);
+        Assert.Equal(shuffled ? 0 : 1, back.Playlist.CurrentIndex);
+        Assert.Equal(shuffled ? new[] { 0, 1 } : Array.Empty<int>(), back.Playlist.ShuffledOrder);
+        Assert.Equal(RepeatMode.One, back.Playlist.Repeat);
+        Assert.Equal(0.0, back.Position);
+        Assert.False(back.ContinuesLocal);
+        Assert.False(back.Waits);
+        Assert.Empty(player.JellyfinRows(list, new string('b', 64), []));
+        player.Finish();
+        Assert.False(File.Exists(Waiting));
+        using var restarted = Start();
+        Assert.Null(Taken(restarted));
+    }
+
+    [Theory]
+    [InlineData(MediaLane.Video, "okpjellyfin://1/Jellyfin.mkv")]
+    [InlineData(MediaLane.Music, "okpjellyfin://1/Music.audio")]
+    public void Private_Jellyfin_return_waits_for_the_right_account(MediaLane lane, string stream)
+    {
+        LeaveInJellyfin();
+        using var player = Start();
+        var list = Taken(player)!.Playlist;
+        string row = list.Current!;
+        Assert.Single(player.JellyfinRows(list, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], list));
+        Assert.True(list.Rename(row, stream));
+        player.Cancel(); // The authorized row opened.
+        Assert.True(player.HoldLocal(Playing(list) with { Lane = lane }, resume: true));
+        player.PrivateChanged(true);
+        player.Cancel();
+        Assert.True(player.ReturnsLocal);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.True(back.Waits);
+        Assert.Equal(lane, back.Lane);
+        Assert.NotEqual(stream, back.Playlist.Current);
+        Assert.Empty(player.JellyfinRows(back.Playlist, new string('b', 64), []));
+        Assert.Single(player.JellyfinRows(back.Playlist, new string('a', 64), []));
+        Assert.Equal(77.5, player.Answered(["okpjellyfin://2/fresh"], back.Playlist)!.Start);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Private_Jellyfin_eof_returns_at_the_public_place_with_a_fresh_grant(bool lastRow)
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        LeaveInJellyfin();
+        using var player = Start();
+        var waiting = Taken(player)!.Playlist;
+        Assert.Single(player.JellyfinRows(waiting, new string('a', 64), []));
+        Assert.NotNull(player.Answered([stream], waiting));
+        player.Cancel();
+        var list = new Playlist(lastRow ? [_files[0], stream] : [stream, _files[0]], stream, sort: false);
+        Assert.True(player.HoldLocal(new FrontQueue(list, stream, 35, AutoAdvance: lastRow), resume: false));
+        player.PrivateChanged(true);
+
+        player.NaturalEnd(stream, MediaLane.Video);
+        Assert.True(player.ReturnsLocal);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.False(back.ContinuesLocal);
+        Assert.True(back.Waits);
+        Assert.Equal(list.CurrentIndex, back.Playlist.CurrentIndex);
+        Assert.Equal(lastRow, back.AutoAdvance);
+        Assert.NotEqual(stream, back.Playlist.Current);
+        Assert.Single(player.JellyfinRows(back.Playlist, new string('a', 64), []));
+        Assert.Equal(35.0, player.Answered(["okpjellyfin://2/fresh"], back.Playlist)!.Start);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_Jellyfin_sign_out_preserves_the_local_queue(bool displaced)
+    {
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        using var player = Start();
+        var list = Playlist.Restore([_files[0], stream, _files[1], _files[2]], 2, [2, 1, 3, 0], RepeatMode.All);
+        Assert.True(player.HoldLocal(Playing(list), resume: false));
+        player.PrivateChanged(true);
+        if (displaced)
+            player.Cancel();
+
+        player.JellyfinSignedOut(new MediaLanes(), path => path, _ => false);
+        var back = Assert.IsType<ResumedQueue>(player.PrivateChanged(false));
+        Assert.Equal(_files, back.Playlist.Items);
+        Assert.Equal(new[] { 1, 2, 0 }, back.Playlist.ShuffledOrder);
+        Assert.Equal(1, back.Playlist.CurrentIndex);
+        Assert.Equal(77.5, back.Position);
+        Assert.Equal(!displaced, back.ContinuesLocal);
+    }
+
     [Fact]
     public void A_queue_that_still_waits_is_kept_again_also_over_a_private_session()
     {

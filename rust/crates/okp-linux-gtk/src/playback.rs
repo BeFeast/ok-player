@@ -1158,6 +1158,11 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    if state.private_session != enabled
+        && let Some(library) = state.library.upgrade()
+    {
+        library.switch_private(enabled, state.current_url.as_deref());
+    }
     if enabled && !state.private_session {
         crate::file_choices::settle_server_film(state);
     }

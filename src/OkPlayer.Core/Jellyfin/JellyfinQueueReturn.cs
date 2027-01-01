@@ -220,6 +220,10 @@ public sealed class JellyfinQueueReturn(
     /// <summary>This entry opens nothing before its account is there.</summary>
     public bool Waits(string? row) => row is not null && _waiting.Contains(row);
 
+    /// <summary>A restored row can wait for its account after an ordinary sign-out. The service raises
+    /// SignedOut before Changed, so a row with a live location has not been renamed back yet.</summary>
+    public bool KeepsOnSignOut(string row) => !isPrivate() && (Waits(row) || _opened.ContainsKey(row));
+
     /// <summary>This entry waits, or the server does not offer it: nothing of it was played.</summary>
     public bool Unplayed(string? row) =>
         Waits(row) || IsPage(row) || (row is not null && _opened.ContainsKey(row) && JellyfinPlaylist.IsUnavailable(row));
@@ -517,7 +521,7 @@ public sealed class JellyfinQueueReturn(
             KeepLook(); // while it is still the location that plays
         // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
         // may take its time, and what is watched meanwhile is private.
-        if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
+        if (privateSession && !resume.HoldingJellyfin && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
             WaitAgain(all: true);
         if (privateSession)
             BringOver(); // what this session does is not brought over

@@ -55,8 +55,18 @@ public sealed partial class PlayerView
             new JellyfinHistoryPlace( // next to history.json
                 AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
         {
+            KeepQueuePlaying = () => _queueResume.HoldingJellyfin && !_queueResume.ReturnsLocal,
             PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
             FromPrivate = _history.IsPrivate,
+        };
+        jellyfin.SignedOut += () =>
+        {
+            if (_queueResume.JellyfinSignedOut(_lanes, WaitingName, _history.IsFromPrivate, _queueReturn.KeepsOnSignOut)
+                && !_viewUnloaded)
+            {
+                RebuildUpNext();
+                ApplyPage();
+            }
         };
         jellyfin.Refused += OnJellyfinRefused;
         return jellyfin;

@@ -321,7 +321,7 @@ impl LibrarySurface {
     /// only: signing it out would end the saved sign-in.
     pub(super) fn renew_client(&self) {
         if self.unusable_client.take() {
-            self.client.take();
+            self.take_client();
             self.album_reads.borrow_mut().clear();
             self.plays_asked.set(0); // nobody hears the answers
         }

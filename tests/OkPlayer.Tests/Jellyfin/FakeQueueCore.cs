@@ -106,7 +106,7 @@ internal sealed class FakeQueueCore
                     (_kept, _held, _place) = (_kept || _held, false,
                         (request.GetProperty("row").GetString()!, request.GetProperty("position").GetDouble()));
                 break;
-            case "letGo" or "discardHeld":
+            case "letGo" or "discardHeld" or "discardHeldWaiting":
                 (OnDisk, _held) = (OnDisk && !_held, false);
                 break;
             case "setPrivate":

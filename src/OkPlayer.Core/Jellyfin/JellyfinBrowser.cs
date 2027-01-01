@@ -275,6 +275,8 @@ public sealed class JellyfinBrowser : IDisposable
         // The libraries are known. Shelves come below them, so nothing moves under the pointer.
         page.Sections = Shelves(("Libraries", _service.Libraries));
         Changed?.Invoke();
+        if (_service.DeferringPolicy)
+            return; // no public shelves or automatic policy refresh over a playing queue
         var resume = (await _service.ContinueWatchingAsync()).Select(JellyfinEntry.Of).ToArray();
         page.Sections = Shelves(("Libraries", _service.Libraries), ("Continue watching", resume));
         Changed?.Invoke();
@@ -352,9 +354,12 @@ public sealed class JellyfinBrowser : IDisposable
 
     private Task FillSearchAsync(JellyfinPage page) => LoadAsync(page, async () =>
     {
-        if (_service.AwaitsServer)
+        if (_service.DeferringPolicy || _service.AwaitsServer)
         {
-            await _service.AskServerAsync(); // when it answers, the pages begin at Home, and this is searched for there
+            if (_service.DeferringPolicy)
+                await _service.ApplyDeferredPolicyAsync();
+            else
+                await _service.AskServerAsync(); // when it answers, the pages begin at Home, and this is searched for there
             if (Current.Kind == JellyfinPageKind.Home && !_pages.Contains(page))
                 await SearchAsync(page.Title);
             return;
@@ -376,6 +381,14 @@ public sealed class JellyfinBrowser : IDisposable
 
     private Task LoadMoreAsync(JellyfinPage page) => !page.HasMore ? Task.CompletedTask : LoadAsync(page, async () =>
     {
+        if (_service.DeferringPolicy)
+        {
+            await _service.ApplyDeferredPolicyAsync();
+            if (Current.Kind == JellyfinPageKind.Home && !_pages.Contains(page)
+                && _service.Libraries.FirstOrDefault(folder => folder.Id == page.Root) is { } root)
+                await OpenAsync(root);
+            return;
+        }
         for (int i = 0; i < MaxEmptyPages && page.NextOffset is { } offset; i++)
         {
             var (entries, next) = await _service.ChildrenAsync(page.Root!, page.Parent!, offset, page.Music);

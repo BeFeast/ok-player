@@ -87,6 +87,16 @@ impl Viewing {
         })
     }
 
+    /// A private request still belongs to this account for film_in_private, but
+    /// has no history, reports, poster cache, or playlist profile.
+    pub(super) fn private_request(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            private: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn account(&self) -> Option<&str> {
         self.identity.as_deref()
     }
