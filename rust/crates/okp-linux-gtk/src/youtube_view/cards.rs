@@ -1,6 +1,6 @@
 use super::*;
 
-fn duration(s: u32) -> String {
+pub(super) fn duration(s: u32) -> String {
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
@@ -205,6 +205,7 @@ impl FeedShape {
 
 impl YoutubeView {
     pub(super) fn render_feed(self: &Rc<Self>) {
+        self.render_shelf();
         let m = self.data.borrow();
         let text = self.search.text();
         let result = m.query(m.feed.clone(), (!text.is_empty()).then(|| text.into()));
@@ -244,6 +245,7 @@ impl YoutubeView {
             0
         };
         self.thumbnails.reset_targets();
+        self.want_shelf_pictures();
         self.cards.borrow_mut().clear();
         clear(&self.feed);
         if total == 0 {
@@ -486,7 +488,8 @@ impl YoutubeView {
             selected(tile, index == i);
             if index == i
                 && reveal
-                && let Some(rect) = tile.compute_bounds(&self.feed)
+                && let Some(content) = self.feed.parent()
+                && let Some(rect) = tile.compute_bounds(&content)
             {
                 let adj = self.scroller.vadjustment();
                 adj.clamp_page(
