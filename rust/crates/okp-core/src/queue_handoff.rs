@@ -238,6 +238,7 @@ struct Saved {
     gone: Vec<PathBuf>,
     /// Nothing is written later.
     deadline: Instant,
+    wait_for_flush: bool,
     /// It must not come back. Held while the document is published.
     taken_back: Arc<Mutex<bool>>,
 }
@@ -1041,12 +1042,36 @@ impl ShellQueueResume {
     /// comes back. Returns the thread that writes, which publishes nothing once
     /// `grace` has passed.
     pub fn quit(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
-        let writer = self.keep(front, grace);
+        self.quit_with(front, grace, false)
+    }
+
+    /// Keep the queue on an ordinary close even if the profile disk is slow. The shell
+    /// owns the worker and can still exit to hand off an explicit open.
+    pub fn quit_after_flush(
+        &mut self,
+        front: &FrontQueue<'_>,
+        probe_limit: Duration,
+    ) -> Option<JoinHandle<()>> {
+        self.quit_with(front, probe_limit, true)
+    }
+
+    fn quit_with(
+        &mut self,
+        front: &FrontQueue<'_>,
+        grace: Duration,
+        wait_for_flush: bool,
+    ) -> Option<JoinHandle<()>> {
+        let writer = self.keep(front, grace, wait_for_flush);
         self.has_quit = true;
         writer
     }
 
-    fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
+    fn keep(
+        &mut self,
+        front: &FrontQueue<'_>,
+        grace: Duration,
+        wait_for_flush: bool,
+    ) -> Option<JoinHandle<()>> {
         let deadline = Instant::now() + grace;
         self.remove_doomed();
         self.take_rows_out(TRIED);
@@ -1059,6 +1084,7 @@ impl ShellQueueResume {
                 stays: true,
                 gone: Vec::new(),
                 deadline,
+                wait_for_flush,
                 taken_back: Arc::default(),
             })
         };
@@ -1073,7 +1099,7 @@ impl ShellQueueResume {
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Publication::Preparing { quit_deadline } = &mut *state {
+            if !wait_for_flush && let Publication::Preparing { quit_deadline } = &mut *state {
                 *quit_deadline = Some(deadline);
             }
             return checkpoint.writer.take();
@@ -1104,6 +1130,7 @@ impl ShellQueueResume {
             stays: false,
             gone: Vec::new(),
             deadline,
+            wait_for_flush,
             taken_back: Arc::clone(&taken_back),
         });
         thread::Builder::new()
@@ -1111,7 +1138,7 @@ impl ShellQueueResume {
             .spawn(move || {
                 if let Some(queue) = queue
                     && let Err(error) =
-                        save(&profile, &queue, deadline, &taken_back, Fingerprint::of)
+                        save_on_close(&profile, &queue, deadline, wait_for_flush, &taken_back)
                 {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
@@ -1186,6 +1213,7 @@ impl ShellQueueResume {
             .and_then(|queue| queue.without_file(gone));
         let profile = self.profile.clone()?;
         let (queue, deadline) = (saved.queue.clone(), saved.deadline);
+        let wait_for_flush = saved.wait_for_flush;
         let gone = saved.gone.clone();
         let stays = saved.stays;
         let taken_back = Arc::clone(&saved.taken_back);
@@ -1206,7 +1234,9 @@ impl ShellQueueResume {
             let written = queue
                 .or_else(|| stays.then(on_disk).flatten())
                 .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-                .and_then(|queue| save(&profile, &queue, deadline, &taken_back, Fingerprint::of));
+                .and_then(|queue| {
+                    save_on_close(&profile, &queue, deadline, wait_for_flush, &taken_back)
+                });
             if written.is_err() {
                 // Rather none than one that opens with a file that is gone.
                 drop_all(queue_resume::clear(&profile));
@@ -1315,6 +1345,29 @@ fn drop_waiting(profile: &Path) {
 
 fn lock<T>(taken_back: &Mutex<T>) -> MutexGuard<'_, T> {
     taken_back.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn save_on_close(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    wait_for_flush: bool,
+    taken_back: &Mutex<bool>,
+) -> std::io::Result<()> {
+    if !wait_for_flush {
+        return save(profile, queue, deadline, taken_back, Fingerprint::of);
+    }
+    let slot = queue.slot();
+    // A detached media volume still has a bounded time to identify the current file.
+    // The profile write itself must complete before the document can replace its predecessor.
+    let wait = deadline.saturating_duration_since(Instant::now()) / 2;
+    let prepared = queue_resume::prepare_within(profile, slot, queue, wait)?;
+    let taken_back = lock(taken_back);
+    if *taken_back {
+        return Ok(());
+    }
+    prepared.commit()?;
+    queue_resume::clear_others(profile, slot)
 }
 
 /// One quit leaves one document.

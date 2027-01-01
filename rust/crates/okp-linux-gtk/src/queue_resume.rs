@@ -1453,11 +1453,29 @@ pub(crate) fn place_to_keep(mpv: &Mpv) -> Option<f64> {
     Some(mpv.place_before_seek().unwrap_or(at))
 }
 
-/// The window closes: hand the queue in front to a thread that writes it, or drop what an
-/// earlier start left. Nothing is written once `grace` has passed.
+/// Capture the same queue for the real close and for tests of the bounded handoff.
+#[cfg(test)]
 pub(crate) fn save_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
     grace: Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    save_on_close(state, |side, front| side.quit(front, grace))
+}
+
+pub(crate) fn flush_queue_for_next_start(
+    state: &Rc<RefCell<PlayerState>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    save_on_close(state, |side, front| {
+        side.quit_after_flush(front, crate::save_video::SHUTDOWN_GRACE)
+    })
+}
+
+fn save_on_close(
+    state: &Rc<RefCell<PlayerState>>,
+    quit: impl FnOnce(
+        &mut okp_session::queue_handoff::ShellQueueResume,
+        &FrontQueue<'_>,
+    ) -> Option<std::thread::JoinHandle<()>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
@@ -1478,7 +1496,7 @@ pub(crate) fn save_queue_for_next_start(
             private_session: false,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return state.queue_resume.quit(&front, grace);
+        return quit(&mut state.queue_resume, &front);
     }
     // A song may play over a film that could not open yet. The film is the one that has not
     // had its turn, so it comes back.
@@ -1496,7 +1514,7 @@ pub(crate) fn save_queue_for_next_start(
             private_session: state.private_session,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return state.queue_resume.quit(&front, grace);
+        return quit(&mut state.queue_resume, &front);
     }
     let loaded = state.media_load_state == network_media::MediaLoadState::Playing;
     let source = (loaded || state.media_load_state == network_media::MediaLoadState::Loading)
@@ -1523,7 +1541,7 @@ pub(crate) fn save_queue_for_next_start(
         private_session: state.private_session,
         resume_enabled: state.settings.resume_enabled(),
     };
-    let writer = state.queue_resume.quit(&front, grace);
+    let writer = quit(&mut state.queue_resume, &front);
     if state.playlist.is_opening() {
         state.queue_resume.kept_rows(state.playlist.list());
     }

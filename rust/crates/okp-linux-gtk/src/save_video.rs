@@ -494,11 +494,10 @@ pub(crate) fn shutdown_save_video(state: &Rc<RefCell<PlayerState>>) -> Option<Jo
     player.save_video.save.shutdown_detached()
 }
 
-/// How long the process waits, once its window has closed, for file work to finish. As long
-/// as the shared session waits for the saved queue: a busy disk needs more than a second for
-/// one flush (#1374).
+/// Grace for unrelated shutdown workers and for a queue superseded by an explicit open.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
+#[cfg(test)]
 pub(crate) fn finish_after_save_shutdown(
     application: &impl IsA<gtk::gio::Application>,
     worker: Option<JoinHandle<()>>,
@@ -507,37 +506,64 @@ pub(crate) fn finish_after_save_shutdown(
     finish_after(application, worker, SHUTDOWN_GRACE, finish);
 }
 
+#[cfg(test)]
 pub(crate) fn finish_after(
     application: &impl IsA<gtk::gio::Application>,
     worker: Option<JoinHandle<()>>,
     grace: Duration,
     finish: impl FnOnce() + 'static,
 ) {
-    let Some(worker) = worker else {
+    finish_io(application, worker, None, grace, || true, finish);
+}
+
+pub(crate) fn finish_after_close(
+    application: &impl IsA<gtk::gio::Application>,
+    worker: Option<JoinHandle<()>>,
+    queue: Option<JoinHandle<()>>,
+    closing: Rc<crate::keyboard::WindowClose>,
+    finish: impl FnOnce() + 'static,
+) {
+    finish_io(
+        application,
+        worker,
+        queue,
+        SHUTDOWN_GRACE,
+        move || closing.explicit_open.get(),
+        finish,
+    );
+}
+
+fn finish_io(
+    application: &impl IsA<gtk::gio::Application>,
+    mut worker: Option<JoinHandle<()>>,
+    mut queue: Option<JoinHandle<()>>,
+    grace: Duration,
+    explicit_open: impl Fn() -> bool + 'static,
+    finish: impl FnOnce() + 'static,
+) {
+    if worker.is_none() && queue.is_none() {
         glib::idle_add_local_once(finish);
         return;
-    };
-    // Keep the loop alive briefly after its last window closes so normal I/O
-    // can observe cancellation and remove its owned partial before app.quit().
+    }
     let hold = application.hold();
     let deadline = Instant::now() + grace;
-    let mut worker = Some(worker);
     let mut finish = Some(finish);
     let mut hold = Some(hold);
     glib::timeout_add_local(Duration::from_millis(10), move || {
-        let completed = worker.as_ref().is_some_and(|worker| worker.is_finished());
-        if !completed && Instant::now() < deadline {
-            return glib::ControlFlow::Continue;
-        }
-        if completed {
-            if let Some(worker) = worker.take() {
-                let _ = worker.join();
+        let expired = Instant::now() >= deadline;
+        let complete = |job: &mut Option<JoinHandle<()>>, abandon: bool| {
+            if job.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Some(job) = job.take() {
+                    let _ = job.join();
+                }
+            } else if abandon && job.take().is_some() {
+                eprintln!("Background file work did not stop within its shutdown grace period");
             }
-        } else {
-            // A blocked kernel operation cannot be cancelled safely in-process.
-            // App exit stays bounded; crash/forced-exit cleanup is best effort.
-            eprintln!("Background file work did not stop within its shutdown grace period");
-            drop(worker.take());
+        };
+        complete(&mut worker, expired);
+        complete(&mut queue, expired && explicit_open());
+        if worker.is_some() || queue.is_some() {
+            return glib::ControlFlow::Continue;
         }
         if let Some(finish) = finish.take() {
             finish();

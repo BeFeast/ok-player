@@ -6,8 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="$(realpath "${1:-$ROOT/rust/target/debug/okp-linux-gtk}")"
 WORK="$(mktemp -d)"
-# The player gives the write of the queue a second and a half. A busy disk of a build machine
-# can need longer for one flush, so the profile is in memory where that is possible.
+# Keep the regular resume smoke fast even when the build machine's disk is busy.
 CONFIG="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
 trap 'rm -rf -- "$WORK" "$CONFIG"' EXIT
 
