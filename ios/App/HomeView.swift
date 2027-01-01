@@ -25,6 +25,7 @@ struct HomeView: View {
             content
                 .background(Color(.canvas).ignoresSafeArea())
                 .navigationTitle(title)
+                .overlay { if hasPicture { ClockGround().opacity(isPast ? 1 : 0).animation(.easeOut(duration: 0.15), value: isPast) } }
                 .modifier(BarOverPicture(isOn: hasPicture && !isPast))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -163,6 +164,21 @@ struct HomeView: View {
             }
             .accessibilityIdentifier("home-empty")
         }
+    }
+}
+
+/// What is scrolled up goes away under the clock, however large its letters are. The veil of the system only blurs it.
+private struct ClockGround: View {
+    var body: some View {
+        VStack(spacing: 0) {
+            LinearGradient(stops: [.init(color: Color(.canvas), location: 0.5), .init(color: Color(.canvas).opacity(0), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 120)
+            Spacer(minLength: 0)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
