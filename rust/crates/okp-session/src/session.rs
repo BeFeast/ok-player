@@ -10086,6 +10086,10 @@ impl State {
             match engine.forward(&command, 0) {
                 Ok(_) => {
                     self.tracks.forwarded(&command);
+                    if chosen {
+                        // A handoff that waits for its files would give back the delay of the one before.
+                        self.handoff_remembers_delay(seconds);
+                    }
                     self.queue.push_once(Event::SubtitlesChanged {});
                 }
                 Err(message) => self.queue.push(Event::Error {

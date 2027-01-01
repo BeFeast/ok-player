@@ -3138,3 +3138,66 @@ fn lines_follow_their_text_except_in_the_tracks_that_would_come_out_wrong() {
     seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
     assert_eq!(lock(&fake.subtitle_layouts).len(), sent);
 }
+
+/// The files of a handoff come a moment after the viewer has turned another subtitle on. That one keeps its own
+/// delay, and does not get the one from before.
+#[test]
+fn a_subtitle_that_is_chosen_during_a_handoff_keeps_its_own_delay() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+    let dir = unique_temp_dir("okp-session-own-delay-handoff");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = |on: i64, late: bool| {
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, on == 1),
+            mpv_sub(2, "he", "subrip", false, None, on == 2),
+        ];
+        if late {
+            tracks.push(mpv_sub(
+                3,
+                "und",
+                "subrip",
+                true,
+                Some("/media/late.srt"),
+                false,
+            ));
+        }
+        tracks
+    };
+    load_file(&session, &handle, "/media/test.mkv", tracks(1, false));
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(0.25));
+    handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+    {
+        let mut state = lock(&session.shared.state);
+        let first = state.tracks.subtitle_intent(Some(1));
+        state.handoff_waits_for(Some(PendingHandoffSubtitles {
+            expected_external_paths: vec!["/media/late.srt".to_owned()],
+            subtitle_intent: first,
+            secondary_subtitle_intent: SelectedTrackIntent::Off,
+            subtitle_delay: 0.25,
+            strict: false,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }));
+    }
+    session.dispatch(&primary_command(Some(2)));
+    handle.publish(
+        |obs| {
+            obs.tracks = tracks(2, false);
+            obs.subtitle_delay = 0.0;
+        },
+        vec![],
+    );
+    session.snapshot();
+    handle.publish(|obs| obs.tracks = tracks(2, true), vec![]);
+    assert!(wait_for(|| lock(&session.shared.state)
+        .pending_handoff_subtitles
+        .is_none()));
+    for _ in 0..5 {
+        session.snapshot();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut sent = handle.forwarded();
+    sent.retain(|it| matches!(it, Command::SetSubtitleDelay { .. }));
+    assert_eq!(sent, [delay(0.25), delay(0.0)]);
+}
