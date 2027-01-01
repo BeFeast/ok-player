@@ -2130,7 +2130,7 @@ mod tests {
         };
         assert!(!part(&lists[0], 0).contains("Привет"));
         until("it has come so far", || !proxy.subtitles().loading);
-        let second = part(&lists[0], 20);
+        let second = part(&lists[0], 10);
         assert!(
             second.ends_with("00:01:01.000 --> 00:01:02.500\nПривет\n\n"),
             "{second}"
@@ -2226,15 +2226,15 @@ mod tests {
             .map(|u| u.trim_end_matches('"').to_owned())
             .unwrap();
         let sub_list = load(&url, &sub_list_url, "");
-        let part_20 = sub_list
+        let part_10 = sub_list
             .lines()
             .filter(|l| l.ends_with(".vtt"))
-            .nth(20)
+            .nth(10)
             .unwrap();
-        let vtt_20 = load(&url, part_20, "");
+        let vtt_10 = load(&url, part_10, "");
         assert!(
-            vtt_20.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
-            "prefetched video at 120s must not skip subtitles at 60s: {vtt_20}"
+            vtt_10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "prefetched video at 120s must not skip subtitles at 60s: {vtt_10}"
         );
     }
 

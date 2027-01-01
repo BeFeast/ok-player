@@ -26,26 +26,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Seconds of one part. 3 s keeps normal sequential playback well under [`MAX_DISTANT_HOLD`]
-/// (3.0 s + poll < 3.8 s < 6 s AVPlayer timeout) while keeping per-part Range reads tiny.
-const PART: u32 = 3;
+/// Seconds of one part. 6 s gives AVPlayer a ~6 s segment timeout; [`MAX_HOLD`] is statically
+/// asserted to be at most one third of `PART` (<= 2 s) so AVPlayer never aborts a held request.
+const PART: u32 = 6;
 /// Parts ahead of current playback position allowed to read via Range before full Stream.srt arrives.
-/// 1 part ahead = current + next (6 s); distant VOD requests are held up to [`MAX_DISTANT_HOLD`].
+/// 1 part ahead = current + next (12 s); any held request is bounded by [`MAX_HOLD`].
 const RANGE_WINDOW_AHEAD: u32 = 1;
-/// Forward jump threshold (> 30 unread parts = > 90 s) that triggers one O(1) track re-selection
+/// Forward jump threshold (> 15 unread parts = > 90 s) that triggers one O(1) track re-selection
 /// instead of letting AVPlayer drain hundreds of passed empty parts at ~20 ms/part.
-const FORWARD_SEEK_RESET_PARTS: u32 = 30;
+const FORWARD_SEEK_RESET_PARTS: u32 = 15;
 /// Debounce window to coalesce rapid seeks / scrubbing into a single re-selection on the final spot.
 const SEEK_COALESCE: Duration = Duration::from_millis(100);
 /// Grace window after a non-sequential `.vtt` seek request during which stale `currentTime()` polls
 /// from the old position are ignored.
 const NON_SEQ_SEEK_GRACE: Duration = Duration::from_millis(1500);
-/// Upper bound on holding an in-window / failed-extract part so the picture can never stall for 6 s.
-const MAX_HOLD: Duration = Duration::from_millis(1800);
-/// Unconditional upper bound on holding ANY distant part (`part > play_part + 1`), whether paused,
-/// backgrounded, or prefetching. Strictly below AVPlayer's ~6 s abort timeout so AVPlayer never
-/// hits 7 consecutive aborts and kills the HLS stream.
-const MAX_DISTANT_HOLD: Duration = Duration::from_millis(3800);
+/// Single unconditional hold cap (1.0 s) for ALL subtitle requests (in-window, distant, paused,
+/// backgrounded, or failed-extract). Statically asserted <= PART / 3 so AVPlayer never aborts.
+const MAX_HOLD: Duration = Duration::from_millis(1000);
+const _: () = assert!(
+    MAX_HOLD.as_millis() * 3 <= (PART as u128) * 1000,
+    "MAX_HOLD must be at most one third of PART"
+);
 const RANGE_BUDGET_WINDOW: Duration = Duration::from_secs(30);
 const MAX_RANGE_BYTES_30S: u64 = 100 * 1024 * 1024;
 const JUMP_LOOKBACK_SECONDS: f64 = 8.0;
@@ -737,11 +738,13 @@ impl Subtitles {
                         self.text_cv.notify_all();
                     }
                 }
+                let direct_cues = idx.has_direct_cue_positions(ordinal);
                 let budget_cap = range_budget_cap(rs.file_size);
-                let est_part_bytes = if idx.has_direct_cue_positions(ordinal) {
+                let est_part_bytes = if direct_cues {
                     4096
                 } else if self.seconds > 0.0 {
-                    ((rs.file_size as f64) * (f64::from(PART) / self.seconds)).ceil() as u64
+                    // Cluster-only MKVs read whole clusters (~1.5x part size with alignment).
+                    ((rs.file_size as f64) * (f64::from(PART) * 1.5 / self.seconds)).ceil() as u64
                 } else {
                     0
                 };
@@ -779,28 +782,34 @@ impl Subtitles {
                         let on_screen = part <= play_part;
                         let in_window = part <= play_part.saturating_add(RANGE_WINDOW_AHEAD);
                         let used_30s = loads.range_bytes_in_window(Instant::now());
-                        // Account for the upcoming part BEFORE reading so ahead prefetch strictly
-                        // stays within the 5% / 100 MiB budget; never block the on-screen part.
+                        // Account for the upcoming part BEFORE reading so Range strictly stays
+                        // within the 5% / 100 MiB budget; on direct-cue files (kilobytes) never
+                        // block the on-screen part, while cluster-only files respect the 5% cap
+                        // even across rapid seeks (releasing empty with `skipped_past` instead of
+                        // saturating the channel or stalling video).
                         let within_budget = used_30s.saturating_add(est_part_bytes) <= budget_cap;
-                        if on_screen || (in_window && within_budget) {
+                        let allow_on_screen = on_screen && (direct_cues || within_budget);
+                        if allow_on_screen || (in_window && within_budget) {
                             loads.budget_waiting.remove(&track);
                             break;
                         }
-                        let held_for = self.elapsed_since(hold_started, hold_started_fake);
-                        // Safety cap: in-window / first-part hold releases at MAX_HOLD (1.8 s).
-                        let first_for_track = !loads.range_ready.contains(&track);
-                        if (in_window || first_for_track) && held_for >= MAX_HOLD {
+                        if on_screen && !within_budget {
+                            // Cluster-only file exhausted its 5% 30 s budget: answer empty
+                            // immediately (0 ms video stall) and let Stream.srt / next window fill it.
                             loads.skipped_past.insert((track, part));
-                            released_empty = true;
-                            break;
+                            loads.budget_waiting.insert(track);
+                            drop(loads);
+                            return Some(self.vtt(&[], part));
                         }
-                        // Unconditional cap on EVERY distant hold (`part > play_part + 1`),
-                        // whether paused, backgrounded, or prefetching: strictly < 6 s AVPlayer
-                        // abort timeout so AVPlayer never aborts 7 times and kills the stream.
-                        // Recording `(track, part)` in `skipped_past` ensures resuming playback
-                        // refreshes via one `late` without re-reading already-cached parts.
-                        if !in_window && held_for >= MAX_DISTANT_HOLD {
+                        let held_for = self.elapsed_since(hold_started, hold_started_fake);
+                        // Single unconditional hold limit (1.0 s <= PART / 3) for ALL requests:
+                        // never stall playback or hit AVPlayer's segment abort timeout.
+                        if held_for >= MAX_HOLD {
                             loads.skipped_past.insert((track, part));
+                            if in_window || !loads.range_ready.contains(&track) {
+                                released_empty = true;
+                                break;
+                            }
                             drop(loads);
                             return Some(self.vtt(&[], part));
                         }
@@ -843,8 +852,12 @@ impl Subtitles {
                 let (from, to) = (f64::from(part * PART), f64::from((part + 1) * PART));
                 let lookback_s = if is_seq && prev_tail.is_some() {
                     0.0
-                } else {
+                } else if direct_cues {
                     JUMP_LOOKBACK_SECONDS
+                } else {
+                    // Cluster-only MKVs (no CueRelativePosition): read ONLY the cluster containing
+                    // the target timestamp on seek so video never waits on multi-cluster reads.
+                    0.0
                 };
                 let extracted = {
                     let _guard = rs.range_lock.lock().unwrap();
@@ -2247,7 +2260,7 @@ mod tests {
         // Simulate 3-minute pause (180 s) then 10-minute pause (600 s) with AVPlayer sequentially
         // requesting distant parts 2, 3, 4... Every single request must return empty at 3.8 s (< 6 s)
         // with ZERO Range reads so AVPlayer never aborts or kills the stream.
-        let step_ms = MAX_DISTANT_HOLD.as_millis() as u64;
+        let step_ms = MAX_HOLD.as_millis() as u64;
         let mut p = 2_u32;
         let mut empty_releases = 0_u32;
         for (pause_label, pause_ms) in [("3 min", 180_000_u64), ("10 min", 600_000_u64)] {
@@ -2330,7 +2343,7 @@ mod tests {
         let _ = film.part_or_range(0, 1, &|| true).unwrap();
 
         // 1. Pause at part 0: part 2 times out at 3.8 s.
-        let step_ms = MAX_DISTANT_HOLD.as_millis() as u64;
+        let step_ms = MAX_HOLD.as_millis() as u64;
         {
             let f = Arc::clone(&film);
             let h = std::thread::spawn(move || f.part_or_range(0, 2, &|| true));
