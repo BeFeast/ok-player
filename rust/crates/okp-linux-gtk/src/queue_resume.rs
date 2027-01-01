@@ -397,7 +397,12 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
         if chosen {
             let mut split = okp_core::url_start::split_start_time(url);
             split.start = Some(place);
-            loads |= crate::playlist_ops::arm_legacy_replay_after_failure(state, split, true);
+            loads |= crate::playlist_ops::arm_legacy_replay_after_failure(
+                state,
+                split,
+                open_intent(chosen),
+                private,
+            );
         }
     }
     let waited = state.borrow().queue_resume.waits_for_play(&row);

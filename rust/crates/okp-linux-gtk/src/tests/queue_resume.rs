@@ -1138,7 +1138,7 @@ fn an_address_with_a_credential_never_reaches_the_disk() {
     }
 }
 
-const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
+pub(crate) const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
 
 impl Folder {
     fn page_document(&self) -> PathBuf {
@@ -1279,6 +1279,74 @@ fn the_card_of_the_waiting_video_in_history_keeps_its_queue_and_a_cleared_histor
     assert!(folder.page_document().exists());
 }
 
+pub(crate) fn cached_youtube_fixture(root: &Path, format: Option<&str>, video: bool) -> PathBuf {
+    use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+    use okp_core::replay_handoff::{
+        CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
+    };
+    let files = root.join("replay-cache");
+    let cache = okp_core::replay_cache::ReplayCache::open(files, 16 * 1024 * 1024).unwrap();
+    let staging = cache
+        .begin_download_for_format(PAGE, DownloadJobId(1), format)
+        .unwrap();
+    let directory = &staging.download_target().staging_directory;
+    let (media, duration_ms) = if video {
+        let media = directory.join("fixture.mkv");
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=64x64:r=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440",
+                "-t",
+                "4",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&media)
+            .status()
+            .unwrap();
+        assert!(generated.success());
+        (media, 4000)
+    } else {
+        let media = directory.join("media.wav");
+        tone(&media, 120);
+        (media, 120_000)
+    };
+    let fingerprint = compute_content_fingerprint(&media).unwrap();
+    let metadata = CachedMediaMetadata {
+        video_id: Some("SameVideo01".to_owned()),
+        duration_ms: Some(duration_ms),
+        verified_duration_ms: Some(duration_ms),
+        has_video: Some(video),
+        has_audio: Some(true),
+        container_verified: true,
+        video_height: video.then_some(64),
+        audio_tracks: vec![TrackDescriptor {
+            id: 1,
+            ..TrackDescriptor::default()
+        }],
+        availability: Some("public".to_owned()),
+        ..CachedMediaMetadata::default()
+    };
+    let length = fs::metadata(&media).unwrap().len();
+    let media = DownloadedMedia::new(media, length).unwrap();
+    cache
+        .complete_download_with_metadata(staging, media, 1, Some(fingerprint), Some(metadata))
+        .unwrap()
+        .path
+}
+
 impl Run {
     /// A saved copy of the video, two minutes long, and no way to reach YouTube.
     fn save_a_copy(&self, folder: &Folder) -> PathBuf {
@@ -1292,82 +1360,10 @@ impl Run {
         format: Option<&str>,
         video: bool,
     ) -> PathBuf {
-        use okp_core::media_download::{DownloadJobId, DownloadedMedia};
-        use okp_core::replay_handoff::{
-            CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
-        };
         let mut state = self.state.borrow_mut();
         state.settings.set_replay_cache_enabled(true);
         let root = folder.root.path().join("cache");
-        let copy = {
-            let files = root.join("replay-cache");
-            let cache = okp_core::replay_cache::ReplayCache::open(files, 16 * 1024 * 1024).unwrap();
-            let staging = cache
-                .begin_download_for_format(PAGE, DownloadJobId(1), format)
-                .unwrap();
-            let directory = &staging.download_target().staging_directory;
-            let (media, duration_ms) = if video {
-                let media = directory.join("fixture.mkv");
-                let generated = std::process::Command::new("ffmpeg")
-                    .args([
-                        "-nostdin",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "color=s=64x64:r=10",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "sine=frequency=440",
-                        "-t",
-                        "4",
-                        "-c:v",
-                        "mpeg4",
-                        "-c:a",
-                        "pcm_s16le",
-                    ])
-                    .arg(&media)
-                    .status()
-                    .unwrap();
-                assert!(generated.success());
-                (media, 4000)
-            } else {
-                let media = directory.join("media.wav");
-                tone(&media, 120);
-                (media, 120_000)
-            };
-            let fingerprint = compute_content_fingerprint(&media).unwrap();
-            let metadata = CachedMediaMetadata {
-                video_id: Some("SameVideo01".to_owned()),
-                duration_ms: Some(duration_ms),
-                verified_duration_ms: Some(duration_ms),
-                has_video: Some(video),
-                has_audio: Some(true),
-                container_verified: true,
-                video_height: video.then_some(64),
-                audio_tracks: vec![TrackDescriptor {
-                    id: 1,
-                    ..TrackDescriptor::default()
-                }],
-                availability: Some("public".to_owned()),
-                ..CachedMediaMetadata::default()
-            };
-            let length = fs::metadata(&media).unwrap().len();
-            let media = DownloadedMedia::new(media, length).unwrap();
-            cache
-                .complete_download_with_metadata(
-                    staging,
-                    media,
-                    1,
-                    Some(fingerprint),
-                    Some(metadata),
-                )
-                .unwrap()
-                .path
-        };
+        let copy = cached_youtube_fixture(&root, format, video);
         state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(root);
         let missing = okp_core::url_resolver::UrlResolverMode::Missing;
         state.url_resolver.configure(missing, None, None).unwrap();
@@ -1412,27 +1408,214 @@ fn history_plays_a_custom_format_saved_copy_offline_on_first_open() {
     run.until("the offline copy plays", |run| run.position() >= 0.5);
 }
 
+fn prefer_japanese(run: &Run) {
+    let mut player = run.state.borrow_mut();
+    let action = okp_session::audio_settings::AudioSettingsAction::SetLanguage {
+        language: "jpn".to_owned(),
+    };
+    assert!(matches!(
+        okp_session::audio_settings::edit_mpv_audio_settings(&mut player.settings, None, &action,),
+        okp_session::protocol::DispatchResult::Applied {}
+    ));
+    player.url_resolver.set_youtube_audio_language("jpn");
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
+    super::on_gtk_thread(|| {
+        use super::file_choices::page_repeat::{Host, serve};
+        use okp_core::canvas_layers::{CanvasInputs, CanvasOwner, project};
+
+        let folder = Folder::new();
+        let run = folder.start();
+        run.save_a_copy_with_format(&folder, None, true);
+        prefer_japanese(&run);
+        let film = folder.root.path().join("long.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=64x64:r=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono",
+                "-t",
+                "2700",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let port = serve(
+            fs::read(film).unwrap(),
+            "video/mp4",
+            Arc::new(std::sync::Mutex::new(Host::Answers)),
+            Arc::default(),
+        );
+        let reply = format!(
+            r#"printf '%s\n' '{{"title":"Long video","duration":2700,"url":"http://127.0.0.1:{port}/vod.mp4","vcodec":"mp4v","acodec":"mp4a","height":64}}'"#,
+        );
+        let unavailable = folder.root.path().join("unavailable");
+        let tool = format!("[ ! -f '{}' ] || exit 1\n{reply}", unavailable.display());
+        run.answer_with(&folder, &tool);
+
+        let toast = Rc::new(StatusToast::new());
+        let tick = || {
+            drain_mpv_events(&run.state, &toast);
+            poll_url_resolution(&run.state);
+            refresh_history(&run.state);
+            if let Some(duration) = run.playback().duration {
+                try_pending_resume(&run.state, duration);
+            }
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !done() {
+                tick();
+                assert!(
+                    Instant::now() < deadline,
+                    "load state: {:?}",
+                    run.load_state()
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(load_history_url(&run.state, PAGE.to_owned()));
+        wait(&|| run.load_state() == network_media::MediaLoadState::Playing);
+        let later: Vec<_> = (0..3).map(|index| folder.item(index)).collect();
+        assert!(matches!(
+            queue_playlist_items(&run.state, later, QueueInsertMode::Append),
+            QueueOutcome::Queued(3)
+        ));
+        let items = run.items();
+        run.state
+            .borrow()
+            .mpv
+            .as_ref()
+            .unwrap()
+            .seek_absolute(2400.0)
+            .unwrap();
+        wait(&|| (2399.0..2404.0).contains(&run.position()));
+
+        // Deliver the media host's expiry diagnostic at the shell boundary. The initial
+        // stream, seek, resolver retry and subsequent GTK Retry use their normal paths.
+        fs::write(&unavailable, "").unwrap();
+        let engine_url = run.state.borrow().resolved_engine_url.clone().unwrap();
+        assert!(retry_refused_stream(
+            &run.state,
+            Some(&engine_url),
+            &["ffmpeg: HTTP error 403 Forbidden".to_owned()],
+        ));
+        wait(&|| !run.state.borrow().url_resolver.is_resolving());
+        assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+        assert_eq!(run.items(), items);
+        assert_eq!(run.index(), Some(0));
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(&super::test_application())
+            .build();
+        let overlay = MediaStateOverlay::new(&window, Rc::clone(&run.state), toast.clone());
+        {
+            let state = run.state.borrow();
+            overlay.update(
+                project(CanvasInputs {
+                    owner: CanvasOwner::Player,
+                    has_media: true,
+                    song: false,
+                    load_state: state.media_load_state,
+                    paused: false,
+                    buffering: false,
+                }),
+                state.retry_load_source.is_some(),
+                None,
+                state.last_load_diagnostic.as_ref(),
+                None,
+                false,
+            );
+        }
+        assert!(overlay.widget().reveals_child());
+        assert_eq!(overlay.retry_button.label().as_deref(), Some("Retry"));
+        assert!(overlay.retry_button.is_sensitive());
+        fs::remove_file(unavailable).unwrap();
+        overlay.retry_button.emit_clicked();
+        wait(&|| {
+            run.load_state() == network_media::MediaLoadState::Playing
+                && (2399.0..2404.0).contains(&run.position())
+        });
+        assert_eq!(run.items(), items);
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn legacy_fallback_does_not_restore_removed_history_or_play_private_copy() {
+    super::on_gtk_thread(|| {
+        for private in [false, true] {
+            let folder = Folder::new();
+            let run = folder.start();
+            run.save_a_copy_with_format(&folder, None, true);
+            prefer_japanese(&run);
+            run.answer_with(&folder, "exit 1");
+            let source = PlaylistItem::Url(PAGE.to_owned());
+            {
+                let mut state = run.state.borrow_mut();
+                set_private_session(&mut state, private);
+                if !private {
+                    state.history.record_source_opened(
+                        &source,
+                        Some(0.5),
+                        false,
+                        okp_core::nfo_metadata::HistoryTitleUpdate::Set("Remove me".into()),
+                    );
+                }
+            }
+            assert!(load_history_url(&run.state, PAGE.to_owned()));
+            if !private {
+                assert!(
+                    crate::history_actions::forget_history_source(
+                        &mut run.state.borrow_mut(),
+                        &source,
+                    )
+                    .unwrap()
+                );
+            }
+
+            let toast = StatusToast::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(
+                run.load_state(),
+                network_media::MediaLoadState::Failed | network_media::MediaLoadState::Playing
+            ) {
+                poll_url_resolution(&run.state);
+                drain_mpv_events(&run.state, &toast);
+                assert!(Instant::now() < deadline, "open did not finish");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(run.state.borrow().history.search("").is_empty());
+            assert!(run.state.borrow().replay_engine_path.is_none());
+        }
+    });
+}
+
 #[test]
 fn history_tries_the_preferred_language_before_playing_a_legacy_copy() {
     let folder = Folder::new();
     let run = folder.start();
     let copy = run.save_a_copy_with_format(&folder, None, true);
     run.answer_with(&folder, "exit 1");
-    {
-        let mut player = run.state.borrow_mut();
-        let action = okp_session::audio_settings::AudioSettingsAction::SetLanguage {
-            language: "jpn".to_owned(),
-        };
-        assert!(matches!(
-            okp_session::audio_settings::edit_mpv_audio_settings(
-                &mut player.settings,
-                None,
-                &action,
-            ),
-            okp_session::protocol::DispatchResult::Applied {}
-        ));
-        player.url_resolver.set_youtube_audio_language("jpn");
-    }
+    prefer_japanese(&run);
     assert!(load_history_url(&run.state, PAGE.to_owned()));
     assert!(run.state.borrow().replay_engine_path.is_none());
     run.until("the resolver fails and the offline copy opens", |run| {

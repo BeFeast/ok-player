@@ -694,6 +694,10 @@ case "$*" in
     if [ -f "$dir/tv-format-miss" ]; then
       printf 'ERROR: [youtube] x: Requested format is not available.\n' >&2; exit 1
     fi
+    if [ -f "$dir/tv-portrait" ]; then
+      printf '{"title":"Reduced","duration":30,"url":"http://127.0.0.1:9/portrait.mp4","vcodec":"avc1","acodec":"mp4a","width":720,"height":1280}\n'
+      exit 0
+    fi
     if [ -f "$dir/tv-720p" ]; then
       printf '{"title":"Reduced","duration":30,"url":"http://127.0.0.1:9/v720.mp4","vcodec":"avc1","acodec":"mp4a","height":720}\n'
       exit 0
@@ -717,7 +721,12 @@ case "$*" in
       exit 0
     fi
     if [ -f "$dir/alt-after-primary-works" ]; then ok; fi; wall ;;
-  *"player_client=android_vr,web_embedded,"*) if [ -f "$dir/alt-after-guest-works" ]; then ok; fi; wall ;;
+  *"player_client=android_vr,web_embedded,"*)
+    if [ -f "$dir/alt-portrait" ]; then
+      printf '{"title":"Upgraded","duration":30,"url":"http://127.0.0.1:9/portrait-hd.mp4","vcodec":"avc1","acodec":"mp4a","width":1080,"height":1920}\n'
+      exit 0
+    fi
+    if [ -f "$dir/alt-after-guest-works" ]; then ok; fi; wall ;;
   *"--js-runtimes"*) if [ -f "$dir/js-works" ]; then ok; fi; wall ;;
 esac
 if [ -f "$dir/default-refused-stream" ]; then
@@ -1361,6 +1370,20 @@ printf '{{"title":"Signed in","duration":5,"url":"http://127.0.0.1:9/v.mp4"}}\n'
                 .iter()
                 .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs")
         );
+    }
+
+    #[test]
+    fn portrait_recovery_upgrades_the_short_side_and_records_hd() {
+        let fake = Fake::new();
+        fake.enable("tv-portrait");
+        fake.enable("alt-portrait");
+        let mut settings = managed(&fake);
+        settings.guest_visionos_replied = Some(Arc::new(AtomicBool::new(true)));
+        let result = open_managed(&fake, URL, &settings);
+        assert_eq!(fake.calls().len(), 2);
+        let stream = result.result.unwrap();
+        assert_eq!(stream.video_short_side(), Some(1080));
+        assert!(result.recovered_hd);
     }
 
     #[test]

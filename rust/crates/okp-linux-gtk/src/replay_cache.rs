@@ -238,6 +238,9 @@ pub(crate) fn set_replay_cache_enabled(
 ) {
     let mut state = state.borrow_mut();
     state.settings.set_replay_cache_enabled(enabled);
+    if !enabled {
+        state.legacy_replay_after_failure = None;
+    }
     if let Err(error) = state.settings.save() {
         eprintln!("Failed to save replay-cache setting: {error}");
         status_toast.show("Could not save replay-cache setting");

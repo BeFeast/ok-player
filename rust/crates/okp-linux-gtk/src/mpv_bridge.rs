@@ -2030,6 +2030,12 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
     ) {
         eprintln!("Failed to restore video adjustments: {error}");
     }
+    let preferred_language = state.borrow().settings.preferred_audio_language();
+    if !preferred_language.is_empty()
+        && let Err(error) = mpv.set_preferred_audio_language(&preferred_language)
+    {
+        eprintln!("Failed to restore preferred audio language: {error}");
+    }
     let audio_normalization = state.borrow().settings.audio_normalization_enabled();
     if let Err(error) = mpv.set_audio_normalization(audio_normalization) {
         eprintln!("Failed to restore audio normalization: {error}");

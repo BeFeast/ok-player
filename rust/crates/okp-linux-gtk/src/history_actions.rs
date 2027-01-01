@@ -65,9 +65,15 @@ fn record_trash_answer(
 }
 
 /// Remove `source` from History together with its poster and its place in a saved queue.
-fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std::io::Result<bool> {
+pub(crate) fn forget_history_source(
+    state: &mut PlayerState,
+    source: &PlaylistItem,
+) -> std::io::Result<bool> {
     let active = current_history_source(state).as_ref() == Some(source);
     let removed = state.history.remove_source_persisted(source, active)?;
+    if active {
+        state.legacy_replay_after_failure = None;
+    }
     if removed && active {
         state.pending_resume = None;
         state.pending_preferences = None;

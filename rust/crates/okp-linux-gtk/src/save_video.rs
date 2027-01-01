@@ -10,6 +10,7 @@ use super::*;
 use std::thread::JoinHandle;
 
 use okp_core::save_export::SavePickerOutcome;
+use okp_core::url_resolver;
 use okp_session::save_video::{
     PrepareInput, SaveVideoActionResult, SaveVideoEvent, SessionSaveVideo,
 };
@@ -109,8 +110,32 @@ fn prepare_input(
         None
     } else {
         player
-            .replay_cache
-            .acquire(&original_url, format_selector.as_deref())
+            .playing_replay
+            .as_ref()
+            .filter(|copy| {
+                player.media_load_state == network_media::MediaLoadState::Playing
+                    && player.replay_engine_path.as_ref() == Some(&copy.path)
+                    && player.current_url.as_deref() == Some(original_url.as_str())
+                    && !player.opening_from_private
+                    && !player.remote.is_unnamed(player.source_generation)
+            })
+            .cloned()
+            .or_else(|| {
+                player
+                    .replay_cache
+                    .acquire(&original_url, format_selector.as_deref())
+            })
+            .or_else(|| {
+                permits_legacy_replay(player, &original_url)
+                    .then(|| {
+                        url_resolver::LEGACY_REPLAY_SELECTORS
+                            .into_iter()
+                            .find_map(|selector| {
+                                player.replay_cache.acquire(&original_url, selector)
+                            })
+                    })
+                    .flatten()
+            })
     };
     PrepareInput {
         original_url,
@@ -660,6 +685,81 @@ mod tests {
     use okp_core::save_export::{
         SaveExportCancellation, SaveExportError, SaveExportRequest, export_saved_video,
     };
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn save_video_exports_legacy_copies_offline() {
+        crate::tests::on_gtk_thread(|| {
+            use crate::tests::queue_resume::{PAGE, cached_youtube_fixture};
+
+            for (legacy_selector, playing) in [
+                (None, false),
+                (Some(url_resolver::DEFAULT_YTDL_FORMAT), false),
+                (None, true),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let cache_dir = root.path().join("cache");
+                let copy = cached_youtube_fixture(&cache_dir, legacy_selector, true);
+                let mut player = PlayerState {
+                    replay_cache: ReplayCacheRuntime::without_tool_for_tests(cache_dir),
+                    save_video: SaveVideoSession::with_data_dir(None),
+                    ..PlayerState::default()
+                };
+                player.settings.set_replay_cache_enabled(true);
+                player
+                    .url_resolver
+                    .configure(url_resolver::UrlResolverMode::Missing, None, None)
+                    .unwrap();
+                let state = Rc::new(RefCell::new(player));
+                let toast = Rc::new(StatusToast::new());
+                if playing {
+                    let silent = [("ao".to_owned(), "null".to_owned())];
+                    let mut mpv = Mpv::new_headless_with_options(&silent).unwrap();
+                    mpv.start_event_pump();
+                    state.borrow_mut().mpv = Some(mpv);
+                    assert!(load_history_url(&state, PAGE.to_owned()));
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while state.borrow().media_load_state != network_media::MediaLoadState::Playing
+                    {
+                        drain_mpv_events(&state, &toast);
+                        assert!(Instant::now() < deadline, "the saved copy did not load");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    // The next open would use the new selector. Save the copy already playing.
+                    state
+                        .borrow_mut()
+                        .settings
+                        .set_raw_mpv_config("ytdl-format=best[height<=720]");
+                }
+                let SaveVideoActionResult::Prepared { job_id, .. } = prepare_save(
+                    &mut state.borrow_mut(),
+                    PAGE.to_owned(),
+                    Some("Saved".into()),
+                ) else {
+                    panic!("Save Video must work with a legacy copy and no extractor");
+                };
+                let path = root.path().join("saved.mkv");
+                let window = gtk::ApplicationWindow::builder()
+                    .application(&crate::tests::test_application())
+                    .build();
+                destination_chosen(
+                    &window,
+                    &state,
+                    &toast,
+                    job_id,
+                    SavePickerOutcome::Selected(path.clone()),
+                );
+                let context = glib::MainContext::default();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while state.borrow().save_video.poller.is_some() {
+                    context.iteration(false);
+                    assert!(Instant::now() < deadline, "Save Video did not finish");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(fs::read(path).unwrap(), fs::read(copy).unwrap());
+            }
+        });
+    }
 
     /// #812: a save of the video the cache is downloading joins that download.
     #[test]

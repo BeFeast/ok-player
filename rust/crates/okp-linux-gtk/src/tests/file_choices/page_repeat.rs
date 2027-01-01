@@ -18,7 +18,7 @@ enum Kind {
 
 /// How the host answers. The first lookup names `/a/` addresses and any later one of yt-dlp `/b/`.
 #[derive(Clone, Copy, PartialEq)]
-enum Host {
+pub(in crate::tests) enum Host {
     Answers,
     /// The connection breaks in the middle of the file.
     BreaksOff,
@@ -42,11 +42,16 @@ fn quiet_mp3(seconds: u32) -> Vec<u8> {
     frame.repeat((f64::from(seconds) * 44_100.0 / 1152.0) as usize)
 }
 
-fn serve(sound: Vec<u8>, host: Arc<Mutex<Host>>, asked: Arc<AtomicUsize>) -> u16 {
+pub(in crate::tests) fn serve(
+    media: Vec<u8>,
+    media_type: &'static str,
+    host: Arc<Mutex<Host>>,
+    asked: Arc<AtomicUsize>,
+) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXTINF:3.0,\npart.mp3\n#EXT-X-ENDLIST\n";
-    let files = Arc::new([list.as_bytes().to_vec(), quiet_mp3(LENGTH), sound]);
+    let files = Arc::new([list.as_bytes().to_vec(), quiet_mp3(LENGTH), media]);
     thread::spawn(move || {
         for socket in listener.incoming() {
             let Ok(mut socket) = socket else { return };
@@ -80,7 +85,7 @@ fn serve(sound: Vec<u8>, host: Arc<Mutex<Host>>, asked: Arc<AtomicUsize>) -> u16
                 } else if first.contains(".mp3") {
                     (&files[1], "audio/mpeg")
                 } else {
-                    (&files[2], "audio/wav")
+                    (&files[2], media_type)
                 };
                 let (size, rest) = (file.len(), &file[from.min(file.len())..]);
                 let head = format!(
@@ -111,6 +116,7 @@ impl Page {
         let (asked, guests) = (Arc::default(), Arc::<AtomicUsize>::default());
         let port = serve(
             fs::read(sound).unwrap(),
+            "audio/wav",
             Arc::clone(&host),
             Arc::clone(&asked),
         );

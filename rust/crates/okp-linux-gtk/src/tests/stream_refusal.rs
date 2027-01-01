@@ -443,6 +443,7 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         media_ext: None,
         audio_ext: None,
         video_height: None,
+        video_width: None,
         av1: None,
     };
     let ephemeral_hits = Arc::new(AtomicUsize::new(0));
@@ -508,6 +509,7 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         media_ext: None,
         audio_ext: None,
         video_height: None,
+        video_width: None,
         av1: None,
     };
     let ephemeral_hits2 = Arc::clone(&ephemeral_hits);

@@ -207,6 +207,7 @@ mod tests {
             media_ext: None,
             audio_ext: None,
             video_height: None,
+            video_width: None,
             av1: None,
         }
     }

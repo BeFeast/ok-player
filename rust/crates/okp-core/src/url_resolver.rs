@@ -44,7 +44,7 @@ use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 pub const DEFAULT_YTDL_FORMAT: &str =
     "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
-macro_rules! youtube_audio_defaults {
+macro_rules! youtube_tagged_audio {
     ($video:expr, $muxed:expr) => {
         concat!(
             $video,
@@ -63,6 +63,14 @@ macro_rules! youtube_audio_defaults {
             "+bestaudio[format_note~='(?i)\\(default\\)'][format_note!~=?'(?i)dub|descriptive']/",
             $muxed,
             "[format_note~='(?i)\\(default\\)'][format_note!~=?'(?i)dub|descriptive']/",
+        )
+    };
+}
+
+macro_rules! youtube_audio_defaults {
+    ($video:expr, $muxed:expr) => {
+        concat!(
+            youtube_tagged_audio!($video, $muxed),
             $video,
             "+bestaudio/",
             $muxed
@@ -97,6 +105,14 @@ pub const YOUTUBE_ORIGINAL_VOD_FORMAT: &str = concat!(
     youtube_audio_defaults!("bestvideo", "best")
 );
 
+/// Built-in cache identities used by earlier releases.
+pub const LEGACY_REPLAY_SELECTORS: [Option<&str>; 4] = [
+    None,
+    Some(DEFAULT_YTDL_FORMAT),
+    Some(LEGACY_YOUTUBE_VOD_FORMAT),
+    Some(YOUTUBE_ORIGINAL_VOD_FORMAT),
+];
+
 /// Prefer the viewer's language for YouTube VOD, then use the built-in audio tiers.
 pub fn youtube_vod_format(language: &str) -> String {
     let Some(tag) = crate::settings_store::audio_language(language).filter(|tag| !tag.is_empty())
@@ -119,9 +135,9 @@ pub fn youtube_vod_format(language: &str) -> String {
     let video = capped_youtube_video!("bestvideo");
     let muxed = capped_youtube_video!("best");
     format!(
-        "{}{}/{}{}",
+        "{}{}{}{video}+bestaudio/{muxed}/{}",
         tiers(video, muxed),
-        youtube_audio_defaults!(
+        youtube_tagged_audio!(
             capped_youtube_video!("bestvideo"),
             capped_youtube_video!("best")
         ),
@@ -132,7 +148,7 @@ pub fn youtube_vod_format(language: &str) -> String {
 
 pub(crate) fn is_default_vod_format(format: &str) -> bool {
     format == DEFAULT_YTDL_FORMAT
-        || format.contains(youtube_audio_defaults!(
+        || format.contains(youtube_tagged_audio!(
             capped_youtube_video!("bestvideo"),
             capped_youtube_video!("best")
         )) && format.ends_with(youtube_audio_defaults!("bestvideo", "best"))
@@ -275,8 +291,16 @@ pub struct ResolvedUrlStream {
     pub audio_ext: Option<String>,
     /// Pixel height of the selected video track when reported (`None` for audio-only or unknown).
     pub video_height: Option<u64>,
+    /// Pixel width of the selected video track when reported.
+    pub video_width: Option<u64>,
     /// The same picture in AV1, when `media_url` is H.264 and the page has both.
     pub av1: Option<Av1Video>,
+}
+
+impl ResolvedUrlStream {
+    pub(crate) fn video_short_side(&self) -> Option<u64> {
+        self.video_height.into_iter().chain(self.video_width).min()
+    }
 }
 
 /// An AV1 track that can take the place of the H.264 one: as tall, as many frames, the same
@@ -1510,6 +1534,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
         media_ext: streams.media_ext,
         audio_ext: streams.audio_ext,
         video_height: streams.video_height,
+        video_width: streams.video_width,
         av1: streams.av1,
     };
     crate::page_facts::remember_stream(&resolved, true);
@@ -1585,6 +1610,7 @@ struct ExtractedStreams<'a> {
     media_ext: Option<String>,
     audio_ext: Option<String>,
     video_height: Option<u64>,
+    video_width: Option<u64>,
     av1: Option<Av1Video>,
 }
 
@@ -1766,6 +1792,7 @@ fn extract_streams(
                 audio_ext: separate_audio
                     .and_then(|(_, fmt)| sanitized_format_ext_str(fmt.ext.as_deref())),
                 video_height: video_fmt.height.filter(|height| *height > 0),
+                video_width: video_fmt.width.filter(|width| *width > 0),
                 av1,
             });
         }
@@ -1779,6 +1806,7 @@ fn extract_streams(
                 media_ext: sanitized_format_ext_str(audio_fmt.ext.as_deref()),
                 audio_ext: None,
                 video_height: None,
+                video_width: None,
                 av1: None,
             });
         }
@@ -1811,6 +1839,9 @@ fn extract_streams(
         audio_ext: None,
         video_height: codec_present_str(entry.vcodec.as_deref())
             .then(|| entry.height.filter(|height| *height > 0))
+            .flatten(),
+        video_width: codec_present_str(entry.vcodec.as_deref())
+            .then(|| entry.width.filter(|width| *width > 0))
             .flatten(),
         av1: None,
     })
@@ -2002,6 +2033,8 @@ struct RawYtDlpRoot {
     filesize: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_u64")]
     height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    width: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_headers")]
     http_headers: Option<RawHeaders>,
 }
@@ -2044,6 +2077,7 @@ impl RawYtDlpRoot {
             acodec: self.acodec,
             filesize: self.filesize,
             height: self.height,
+            width: self.width,
             http_headers: self.http_headers,
         };
         if playlist {
@@ -2114,6 +2148,8 @@ struct RawYtDlpEntry {
     filesize: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_u64")]
     height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    width: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_headers")]
     http_headers: Option<RawHeaders>,
 }

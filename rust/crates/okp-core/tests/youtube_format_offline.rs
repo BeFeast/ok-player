@@ -106,7 +106,22 @@ fn youtube_format_matrix() {
     large["height"] = json!(2160);
     let mut unknown = large.clone();
     unknown.as_object_mut().unwrap().remove("height");
+    let mut low_untagged = video.clone();
+    low_untagged["format_id"] = json!("low");
+    low_untagged["width"] = json!(640);
+    low_untagged["height"] = json!(360);
+    low_untagged["acodec"] = json!("mp4a.40.2");
+    let mut large_japanese = large.clone();
+    large_japanese["format_id"] = json!("japanese");
+    large_japanese["language"] = json!("ja");
+    large_japanese["acodec"] = json!("mp4a.40.2");
     cases.extend([
+        (
+            "uncapped preferred audio before untagged 360p",
+            "jpn",
+            vec![low_untagged, large_japanese],
+            "japanese",
+        ),
         (
             "portrait",
             "ru",

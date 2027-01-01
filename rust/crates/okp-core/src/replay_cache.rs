@@ -269,6 +269,23 @@ pub struct ReplayCachePin {
     released: bool,
 }
 
+impl Clone for ReplayCachePin {
+    fn clone(&self) -> Self {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if !self.released {
+            for name in std::iter::once(&self.file).chain(&self.extra_files) {
+                *inner.pins.entry(name.clone()).or_default() += 1;
+            }
+        }
+        Self {
+            inner: Arc::clone(&self.inner),
+            file: self.file.clone(),
+            extra_files: self.extra_files.clone(),
+            released: self.released,
+        }
+    }
+}
+
 impl ReplayCachePin {
     fn release_under_lock(&mut self, inner: &mut Inner) {
         if self.released {
@@ -356,6 +373,7 @@ impl Drop for ReplayCachePin {
     }
 }
 
+#[derive(Clone)]
 pub struct AcquiredReplay {
     pub source_url: String,
     pub path: PathBuf,

@@ -1165,6 +1165,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         state.server_subtitles.stop(); // at once: nothing more is asked for or written
     }
     if state.private_session != enabled {
+        state.legacy_replay_after_failure = None;
         state
             .remote
             .private_switched(enabled, state.source_generation);
@@ -1297,6 +1298,7 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 /// is handed to the shared store, which keeps it out of History until the user
 /// opens it again, as on macOS (#1042).
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
+    state.legacy_replay_after_failure = None;
     let subtitles = state.server_film.memory.lock_to_clear()?;
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;

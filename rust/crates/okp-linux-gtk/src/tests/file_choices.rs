@@ -2,7 +2,7 @@
 
 mod last_subtitle;
 mod live_statistics;
-mod page_repeat;
+pub(super) mod page_repeat;
 mod youtube_captions;
 
 use super::*;
@@ -10,6 +10,81 @@ use crate::file_choices::{looped, pick_track};
 use crate::music_lane::{LaneReturn, start_lane, swap_lanes};
 use okp_core::hand_picked_tracks::TrackSlot;
 use okp_core::media_lanes::MediaLane;
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn restarted_player_selects_the_preferred_audio_language_in_mpv() {
+    super::on_gtk_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        okp_core::settings_store::SettingsStore::edit_audio_at(
+            settings_path.clone(),
+            okp_core::settings_store::AudioSettingsEdit::Language("jpn".to_owned()),
+        )
+        .unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(settings_path),
+            ..PlayerState::default()
+        }));
+        assert_eq!(state.borrow().settings.preferred_audio_language(), "jpn");
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mpv = Mpv::new_headless_with_options(&silent).unwrap();
+        let mut mpv = crate::mpv_bridge::finish_configured_mpv(&state, mpv);
+        mpv.start_event_pump();
+        state.borrow_mut().mpv = Some(mpv);
+
+        let tone = dir.path().join("tone.wav");
+        silence(&tone, 20);
+        let film = dir.path().join("two-languages.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(tone)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "0:a",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:1",
+                "language=jpn",
+                "-disposition:a:0",
+                "default",
+                "-disposition:a:1",
+                "0",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        load_media_path(&state, film);
+        let toast = StatusToast::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            drain_mpv_events(&state, &toast);
+            let player = state.borrow();
+            if player.media_load_state == network_media::MediaLoadState::Playing
+                && let Some(track) = player
+                    .mpv
+                    .as_ref()
+                    .unwrap()
+                    .observed_tracks()
+                    .into_iter()
+                    .find(|track| track.kind == TrackKind::Audio && track.selected)
+            {
+                assert_eq!(track.lang.as_deref(), Some("jpn"));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mpv did not select an audio track"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
 
 const LIMIT: Duration = Duration::from_secs(60);
 const LOOP: AbLoopState = AbLoopState {

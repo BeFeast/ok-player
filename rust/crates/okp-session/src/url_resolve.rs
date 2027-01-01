@@ -5894,6 +5894,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             media_ext: None,
             audio_ext: None,
             video_height: None,
+            video_width: None,
             av1: None,
         }
     }

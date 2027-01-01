@@ -883,6 +883,7 @@ struct TrackCandidate {
     content_length: Option<u64>,
     ext: Option<String>,
     height: Option<u64>,
+    width: Option<u64>,
 }
 
 impl TrackCandidate {
@@ -1160,6 +1161,10 @@ fn extract_track_candidate(
         sig_param,
         content_length: parse_content_length(format),
         ext: mime_container_ext(mime),
+        width: format
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|w| *w > 0),
         height: format
             .get("height")
             .and_then(Value::as_u64)
@@ -1596,6 +1601,7 @@ fn build_resolved_stream(
         media_ext: parsed.video.ext,
         audio_ext: parsed.audio.ext,
         video_height: parsed.video.height,
+        video_width: parsed.video.width,
         av1: None,
     };
     crate::youtube_captions::remember_player_reply(original_url, reply);

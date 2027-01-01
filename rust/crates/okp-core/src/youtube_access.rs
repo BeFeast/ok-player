@@ -2215,7 +2215,7 @@ pub fn resolve_with_recovery(
         tried.push(step);
         let recovered_hd = recovery_set
             && result.as_ref().is_ok_and(|(stream, _)| {
-                stream.is_youtube_vod() && stream.video_height == Some(1080)
+                stream.is_youtube_vod() && stream.video_short_side() == Some(1080)
             });
         if let Some(fallback) = degraded_fallback.take() {
             // A confirmed lower-resolution VOD is still useful when the
@@ -2223,7 +2223,7 @@ pub fn resolve_with_recovery(
             let (result, probed_tracks) = match result {
                 _ if control.is_cancelled() => (Err(UrlResolveError::Cancelled), None),
                 Err(UrlResolveError::Cancelled) => (Err(UrlResolveError::Cancelled), None),
-                Ok((stream, probed)) if stream.video_height > fallback.video_height => {
+                Ok((stream, probed)) if stream.video_short_side() > fallback.video_short_side() => {
                     (Ok(stream), probed)
                 }
                 _ => (Ok(fallback), None),
@@ -2241,7 +2241,9 @@ pub fn resolve_with_recovery(
                 if paired
                     && step == AccessStep::Default
                     && stream.is_youtube_vod()
-                    && stream.video_height.is_some_and(|height| height < 1080)
+                    && stream
+                        .video_short_side()
+                        .is_some_and(|height| height < 1080)
                 {
                     // Partial client hits (e.g. `tv` yielding only muxed 360p)
                     // must not short-circuit recovery ahead of higher-res clients.

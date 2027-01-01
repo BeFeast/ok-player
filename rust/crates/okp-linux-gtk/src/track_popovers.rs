@@ -2520,6 +2520,8 @@ pub(crate) fn drain_mpv_events(
                 // `FileLoaded` erase its diagnostic.
                 let loaded = {
                     let mut state = state.borrow_mut();
+                    state.legacy_replay_after_failure = None;
+                    state.url_refresh = None;
                     if state.media_load_state != network_media::MediaLoadState::Failed {
                         state.media_load_state = network_media::MediaLoadState::Playing;
                         state.last_load_diagnostic = None;

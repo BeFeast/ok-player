@@ -490,6 +490,10 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .get("height")
             .and_then(Value::as_u64)
             .filter(|height| *height > 0),
+        video_width: video_fmt
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|width| *width > 0),
         av1,
     };
     crate::youtube_captions::remember_player_reply(original, reply);

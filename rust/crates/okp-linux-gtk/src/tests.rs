@@ -11,7 +11,7 @@ mod fullscreen_ack;
 mod history_in_place;
 mod home_scroll;
 mod karaoke;
-mod queue_resume;
+pub(crate) mod queue_resume;
 mod resting_pointer;
 mod seek_hover_storyboard;
 mod stream_refusal;
