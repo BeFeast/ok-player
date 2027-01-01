@@ -10,8 +10,9 @@ private final class Shelves {
     /// Titles whose picture the player does not have.
     var bare: Set<String> = []
     var pause: Duration = .zero
-    /// How many questions it answers with that it is not ready.
+    /// How many lists it answers with a refusal, and with which.
     var notReady = 0
+    var reason = "Jellyfin folders are still loading. Try again shortly."
 
     func startsAgain() {
         listed = []
@@ -42,7 +43,6 @@ private final class Shelves {
 
     func open(_ key: String) async throws -> String {
         try await Task.sleep(for: pause)
-        try ready()
         guard listed.contains(key), !bare.contains(key) else { throw Self.refusal }
         return key
     }
@@ -50,7 +50,7 @@ private final class Shelves {
     private func ready() throws {
         guard notReady > 0 else { return }
         notReady -= 1
-        throw PlayerFault(status: 503, code: "unavailable", message: "Jellyfin folders are still loading. Try again shortly.")
+        throw PlayerFault(status: 503, code: "unavailable", message: reason)
     }
 
     private static func name(_ list: Relisting.List) -> String {
@@ -71,15 +71,17 @@ private final class Shelves {
 @MainActor
 final class RelistingTests: XCTestCase {
     private let player = Shelves()
-    private let lists = Relisting(sleep: { try await Task.sleep(for: .milliseconds(Int($0))) })
+    /// A second takes ten milliseconds.
+    private let lists = Relisting(sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 10))) })
+    private let turns = Turns(2)
 
     private func browse(_ list: Relisting.List, _ cursor: String? = nil) async throws -> BrowsePage {
         try await lists.list(list, cursor: cursor) { try await self.player.browse($0, $1) }
     }
 
-    private func open(_ key: String) async throws -> String {
-        try await lists.listed(key, ask: { try await self.player.browse($0, $1) }) {
-            try await self.lists.patiently { try await self.player.open(key) }
+    private func open(_ key: String, waits: Bool = true) async throws -> String {
+        try await lists.listed(key, waits: waits, ask: { try await self.player.browse($0, $1) }) {
+            try await self.turns.take { try await self.player.open(key) }
         }
     }
 
@@ -100,21 +102,79 @@ final class RelistingTests: XCTestCase {
         XCTAssertEqual(player.pages, ["movies -"])
     }
 
-    func testCoversWaitForAPlayerThatStillReadsItsLibrary() async throws {
+    func testCoversWaitForAPlayerThatStillReadsItsFoldersAndAskItAsOne() async throws {
         let page = try await browse(.folder("movies"))
         player.startsAgain()
-        player.pause = .milliseconds(2)
-        player.notReady = page.items.count + 3
+        player.notReady = 3
         let came = await covers(page.items)
         XCTAssertEqual(came, page.items.compactMap(\.artwork))
+        XCTAssertEqual(player.pages.count, 4)
     }
 
-    func testAPlayerThatStaysAwayIsNotAskedForever() async throws {
+    func testAPlayerThatStaysBusyIsGivenUpAndAskedAnewAtTheNextLook() async throws {
         let page = try await browse(.folder("movies"))
         player.startsAgain()
         player.notReady = .max
-        let came = await covers(page.items)
+        var came = await covers(page.items)
         XCTAssertEqual(came, [])
+        XCTAssertEqual(player.pages.count, Relisting.waits.count + 1)
+        player.notReady = 0
+        came = await covers(page.items)
+        XCTAssertEqual(came.count, Shelves.perPage)
+    }
+
+    /// The same code, and waiting helps none of them.
+    func testASignedOutPlayerIsNotWaitedFor() async throws {
+        for reason in ["Sign in to Jellyfin on the player.", "Jellyfin is unavailable."] {
+            lists.forget()
+            let page = try await browse(.folder("movies"))
+            player.startsAgain()
+            player.reason = reason
+            player.notReady = .max
+            let came = await covers(page.items)
+            XCTAssertEqual(came, [])
+            XCTAssertEqual(player.pages, ["movies -"])
+            player.notReady = 0
+        }
+    }
+
+    func testWaitingCoversLeaveTheTurnsToOthers() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.notReady = .max
+        let waiting = page.items.compactMap(\.artwork).map { path in Task { try? await self.open(path) } }
+        while player.pages.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+        let other = await turns.take { "another screen" }
+        XCTAssertEqual(other, "another screen")
+        XCTAssertLessThan(player.pages.count, Relisting.waits.count + 1, "it waited for the others")
+        for one in waiting { _ = await one.value }
+    }
+
+    func testTheLastCoverThatLeavesTheScreenEndsTheAsking() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.notReady = .max
+        let waiting = page.items.compactMap(\.artwork).map { path in Task { try? await self.open(path) } }
+        while player.pages.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+        waiting.forEach { $0.cancel() }
+        for one in waiting { _ = await one.value }
+        let asked = player.pages.count
+        XCTAssertLessThanOrEqual(asked, 2)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.pages.count, asked)
+    }
+
+    func testAFilmIsNotHeldBackByAPlayerThatIsNotReady() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.notReady = .max
+        do {
+            _ = try await open(page.items[0].id, waits: false)
+            XCTFail("it opened")
+        } catch let fault as PlayerFault {
+            XCTAssertEqual(fault.message, player.reason)
+        }
+        XCTAssertEqual(player.pages, ["movies -"])
     }
 
     func testCoversOfALaterPageComeToo() async throws {
