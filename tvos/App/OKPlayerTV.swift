@@ -36,7 +36,13 @@ struct OKPlayerTV: App {
     }
 
     private static func places() -> TVPlaces {
-        TVPlaces(directory: URL.cachesDirectory.appending(path: "Places", directoryHint: .isDirectory), copy: TVDefaultsPlaceCopy())
+        let root = URL.cachesDirectory.appending(path: "Places", directoryHint: .isDirectory)
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        if let name = ProcessInfo.processInfo.environment["OKP_UPDATE_SUITE"], let defaults = UserDefaults(suiteName: name) {
+            return TVPlaces(directory: root.appendingPathComponent(name), copy: TVDefaultsPlaceCopy(defaults: defaults))
+        }
+        #endif
+        return TVPlaces(directory: root, copy: TVDefaultsPlaceCopy())
     }
 
     var body: some Scene {

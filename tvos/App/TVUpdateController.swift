@@ -41,6 +41,9 @@ final class TVUpdateController {
         guard worker == nil, box.installed > 0 else { return }
         let place = box.take()
         try? box.create()
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        updateTrace("start build=\(box.installed) place=\(place != nil) signedIn=\(session.user != nil) opens=\(session.opens)")
+        #endif
         worker = Task {
             if let place {
                 while !active && !session.asleep && place.at > 0 && okp_update_fresh(UInt64(place.at)) {
@@ -174,6 +177,9 @@ final class TVUpdateController {
     private func restore(_ place: TVUpdatePlace, session: TVSession) async {
         let process = ProcessInfo.processInfo
         let launch = process.environment["OKP_UPDATE_ID"].flatMap { UUID(uuidString: $0) }
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        updateTrace("restore active=\(active) id=\(launch == place.id) build=\(box.installed == place.build) account=\(accountKey(session) == place.account) age=\(now - place.at) asleep=\(session.asleep)")
+        #endif
         guard active, let account = accountKey(session), place.at > 0,
               place.matches(launch: launch, installed: box.installed, account: account),
               okp_update_fresh(UInt64(place.at)), !session.privateSession, !session.asleep else { return }
@@ -181,7 +187,10 @@ final class TVUpdateController {
         await session.restoreUpdate(item: place.item, position: place.position, wanted: {
             self.active && self.accountKey(session) == account && okp_update_fresh(UInt64(place.at))
         }) { revision, at, duration in
-            mayPlay && okp_update_play_on(UInt64(place.at), place.revision, revision,
+            #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+            updateTrace("picture playOn=\(mayPlay) sameFile=\(place.revision == revision) from=\(place.position) at=\(at)")
+            #endif
+            return mayPlay && okp_update_play_on(UInt64(place.at), place.revision, revision,
                                           place.position, at, duration)
         }
     }
@@ -242,3 +251,15 @@ private struct TVUpdatePanel: View {
         #endif
     }
 }
+
+#if OKP_UPDATE_TEST && targetEnvironment(simulator)
+/// Synthetic test sessions only. Never log account data, item IDs or URLs.
+func updateTrace(_ line: String) {
+    let info = ProcessInfo.processInfo
+    guard let suite = info.environment["OKP_UPDATE_SUITE"] else { return }
+    let folder = URL.cachesDirectory.appendingPathComponent("Update").appendingPathComponent(suite)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent("trace-\(Date().timeIntervalSince1970)-\(UUID())")
+    try? "pid=\(info.processIdentifier) \(line)".write(to: file, atomically: true, encoding: .utf8)
+}
+#endif

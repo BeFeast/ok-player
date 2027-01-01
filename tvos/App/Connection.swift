@@ -39,6 +39,11 @@ final class TVConnection: @unchecked Sendable {
 
     func send(_ request: [String: Any]) async -> TVReply {
         let reply = await requestData(request, as: TVReply.self)
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        if let action = request["action"] as? String, ["connect", "poll", "tvrestore", "tvplay"].contains(action) {
+            updateTrace("\(action) success=\(reply != nil && reply?.error == nil) rows=\(reply?.items?.count ?? 0) stream=\(reply?.stream != nil)")
+        }
+        #endif
         return reply ?? TVReply(error: "Could not read the server response.")
     }
 
