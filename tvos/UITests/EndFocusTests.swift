@@ -99,10 +99,15 @@ final class EndFocusTests: XCTestCase {
         sleep(1)
         let end = Date().addingTimeInterval(25)
         while Date() < end, !focused.hasPrefix("Last Local") { usleep(100_000) }
+        XCTAssertTrue(focused.hasPrefix("Last Local"), "Home did not return to the original card")
         press(.down)
-        usleep(500_000)
+        let moved = Date().addingTimeInterval(1)
+        while Date() < moved, !focused.hasPrefix("Fourth Film") { usleep(50_000) }
         let chosen = focused
-        XCTAssertTrue(["Third", "Next", "Last"].contains { chosen.hasPrefix($0) }, "on \(chosen)")
+        guard chosen.hasPrefix("Fourth Film") else {
+            XCTFail("Down did not move to Fourth Film in Recently Added. Focus is on \(chosen)")
+            return
+        }
         let place = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch.frame
         sleep(7)
         XCTAssertEqual(focused, chosen, "pulled back while Home loaded")

@@ -12,7 +12,7 @@ server lists once it has been played:
   stays    Continue Watching still has it, in the second place
   leaves   Continue Watching has the two other films
   empties  Continue Watching is empty, and only Recently Added is there
-With "slow" at the end of NAME, Continue Watching then takes four seconds.
+In leavesslow, Continue Watching takes four seconds and Fourth Film is always in Recently Added.
 """
 from datetime import datetime, timezone
 import importlib.util
@@ -43,6 +43,7 @@ def film(number, name, position):
 
 
 LAST, NEXT, THIRD = film(0, "Last Local", 50), film(101, "Next Film", 20), film(102, "Third Film", 10)
+FOURTH = film(103, "Fourth Film", 0)
 
 
 class Jellyfin(remote.Jellyfin):
@@ -74,6 +75,8 @@ class Jellyfin(remote.Jellyfin):
                 return self.rows(NEXT, LAST)
             return self.rows(*([] if Jellyfin.case.startswith("empties") else [NEXT, THIRD]))
         if uri.path == "/Items" and "sortBy" in params and "parentId" not in params and "ids" not in params:
+            if Jellyfin.case == "leavesslow":
+                return self.rows(FOURTH, THIRD, NEXT, LAST)
             return self.rows(THIRD, NEXT, LAST)
         super().do_GET()
 
