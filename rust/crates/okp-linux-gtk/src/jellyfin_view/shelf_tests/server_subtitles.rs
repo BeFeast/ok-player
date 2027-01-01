@@ -809,15 +809,17 @@ fn both_subtitles_go_on_to_the_next_episode_in_a_private_session() {
         open_on_page(&player, &[FILM, OTHER]);
         film_has_loaded(&player);
         crate::playback::switch_private_session(&player.state);
-        let first = subtitle_on(&player).expect("the engine turns one on by itself");
-        let mut tracks = crate::track_popovers::read_tracks(&player.state);
-        tracks.retain(|it| it.kind == TrackKind::Subtitle && it.id != first);
-        let (first, second) = (Some(first), Some(tracks[0].id));
+        // The engine turns one on by itself, and only for a moment: it is not asked which.
+        let inside = || {
+            let tracks = crate::track_popovers::read_tracks(&player.state).into_iter();
+            let tracks = tracks.filter(|it| it.kind == TrackKind::Subtitle);
+            tracks.map(|it| it.id).collect::<Vec<_>>()
+        };
+        player.until("both tracks are there", || inside().len() == 2);
+        let (first, second) = (Some(inside()[0]), Some(inside()[1]));
         let on = |what: &str| {
             after_polls(&player, what, || {
-                let state = player.state.borrow();
-                let mpv = state.mpv.as_ref().unwrap();
-                mpv.observed_secondary_subtitle_id() == second
+                subtitle_on(&player) == first && second_on(&player) == second
             });
         };
         assert!(crate::file_choices::pick_track(
