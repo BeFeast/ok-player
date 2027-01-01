@@ -120,9 +120,9 @@ fn talk(mut stream: Tls, seen: &Seen, request: &str) -> std::io::Result<(Answer,
 
 /// What a phone signs, and with what.
 #[derive(Clone)]
-struct Signed<'a> {
+pub(super) struct Signed<'a> {
     version: u32,
-    client: &'a str,
+    pub(super) client: &'a str,
     key: &'a [u8],
     player: String,
     certificate: String,
@@ -131,7 +131,7 @@ struct Signed<'a> {
     nonce: &'a str,
     method: &'a str,
     target: &'a str,
-    body: &'a str,
+    pub(super) body: &'a str,
 }
 
 impl Signed<'_> {
@@ -174,7 +174,12 @@ fn request(method: &str, target: &str, header: &str, body: &str) -> String {
 
 impl Player {
     /// Everything a phone signs from, taken the way a phone takes it.
-    fn signed<'a>(&self, nonce: &'a str, method: &'a str, target: &'a str) -> Signed<'a> {
+    pub(super) fn signed<'a>(
+        &self,
+        nonce: &'a str,
+        method: &'a str,
+        target: &'a str,
+    ) -> Signed<'a> {
         let (info, certificate) = exchange_tls(self.server.port(), INFO).unwrap();
         let info = info.json();
         Signed {
@@ -192,7 +197,7 @@ impl Player {
         }
     }
 
-    fn send_signed(&self, secure: bool, signed: &Signed<'_>) -> Answer {
+    pub(super) fn send_signed(&self, secure: bool, signed: &Signed<'_>) -> Answer {
         let text = request(signed.method, signed.target, &signed.header(), signed.body);
         self.raw(secure, &text)
     }
@@ -215,7 +220,7 @@ impl Player {
         talk(stream, &seen, text).unwrap().0
     }
 
-    fn know(&self, client: &str) {
+    pub(super) fn know(&self, client: &str) {
         let key = SigningKey::from_bytes(&KEY);
         self.profile.add_secure(client, "Phone", &key).unwrap();
     }

@@ -19,6 +19,10 @@ extension TVSession {
         state.duration = now.duration
         state.canSeek = now.canSeek
         state.tracks = tracks.map(remoteTracks)
+        state.users = (users?.list ?? []).map { user in
+            .init(id: user.id, name: user.name, household: user.id == users?.primaryID, current: user.id == users?.current?.id,
+                  phones: users?.phones(of: user.id) ?? [])
+        }
         return state
     }
 
@@ -51,11 +55,18 @@ extension TVSession {
 /// Lets the shared remote control drive this app's session. Both live on the main thread.
 final class TVRemotePlayer: RemotePlayer {
     private let session: TVSession
+    private let household: TVHousehold
     private let share: (OpaquePointer) -> Void
 
-    init(session: TVSession, share: @escaping (OpaquePointer) -> Void) {
+    init(session: TVSession, household: TVHousehold, share: @escaping (OpaquePointer) -> Void) {
         self.session = session
+        self.household = household
         self.share = share
+    }
+
+    func join(_ user: PhoneJoin) { MainActor.assumeIsolated { household.join(user) } }
+    func use(_ wanted: PhoneUse) {
+        Task { @MainActor [household] in await household.use(wanted.user) }
     }
 
     var remoteOpenCount: UInt64 { MainActor.assumeIsolated { session.opens } }

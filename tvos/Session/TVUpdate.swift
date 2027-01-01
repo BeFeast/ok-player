@@ -35,6 +35,8 @@ struct TVUpdatePlace: Codable, Equatable {
     let item: String
     let revision: String
     let position: Double
+    /// Whose film it was, when it was not that of the household.
+    var user: String?
 
     func matches(launch: UUID?, installed: Int, account: String) -> Bool {
         id == launch && installed == build && self.account == account &&

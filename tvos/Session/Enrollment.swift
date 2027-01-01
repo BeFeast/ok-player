@@ -71,4 +71,8 @@ protocol TVStore {
     var source: TVGrantSource { get }
     func load() throws -> TVGrant?
     func save(_ grant: TVGrant?) throws
+    /// The name that the server has for the one who is signed in now.
+    func signedIn(as name: String)
+    /// The file with the places of the one who is signed in now.
+    func keepsPlaces(in document: String)
 }

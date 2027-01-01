@@ -1801,3 +1801,18 @@ fn desktop_home_after_completion_elsewhere() {
     server.titles.lock().unwrap()[0]["UserData"] = completed_elsewhere(LATER);
     assert_eq!(home(), json!([]));
 }
+
+/// A device with several accounts removes the places of one of them by it (#2028).
+#[test]
+fn the_document_with_the_places_of_an_account_is_named() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, reply) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 600.0, true, false);
+    let files = std::fs::read_dir(folder.path()).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(files, [reply["document"].as_str().unwrap()]);
+    assert!(phone.shows(folder.path(), &[1, 3], true)["document"].is_null());
+}

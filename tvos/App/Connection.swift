@@ -91,78 +91,67 @@ final class TVConnection: @unchecked Sendable {
     }
 }
 
-final class TVKeychain: TVStore {
-    private var importedLaunchGrant = false
-    private let service: String
-    /// An operator can hand a grant over at launch.
-    private let enrolls: Bool
+/// A grant that an operator hands over when the app starts. It becomes a user beside the others.
+final class TVEnrollment {
+    private var hasTakenLaunchGrant = false
 
-    init(service: String = "com.befeast.okplayer.tv.jellyfin", enrolls: Bool = true) {
-        self.service = service
-        self.enrolls = enrolls
+    func take(_ save: (TVGrant) throws -> Void) throws -> TVGrantSource? {
+        let env = ProcessInfo.processInfo.environment
+        if !hasTakenLaunchGrant, env["OKP_TV_ACCESS_TOKEN"] != nil {
+            try save(TVGrant.enroll(env))
+            hasTakenLaunchGrant = true
+            return .environment
+        }
+        // An operator may transfer a single file to the installed app's data
+        // container. Delete it as soon as Keychain takes ownership.
+        guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let url = directory.appendingPathComponent("OKPlayerEnrollment.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size < 32_768 else { throw TVFailure.enrollment }
+        try save(TVGrant.enroll(file: Data(contentsOf: url)))
+        try FileManager.default.removeItem(at: url)
+        return .enrollment
     }
+}
 
-    private(set) var source = TVGrantSource.none
+/// The secure store for several users: one item for each name, on this device only.
+struct TVKeychainItems: TVSecretItems {
+    let service: String
 
-    private var query: [String: Any] {
+    private func query(_ name: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: "current",
+            kSecAttrAccount as String: name,
             kSecAttrSynchronizable as String: false,
         ]
     }
 
-    func load() throws -> TVGrant? {
-        let env = ProcessInfo.processInfo.environment
-        source = .none
-        if enrolls && !importedLaunchGrant && env["OKP_TV_ACCESS_TOKEN"] != nil {
-            let grant = try TVGrant.enroll(env)
-            try save(grant)
-            importedLaunchGrant = true
-            source = .environment
-            return grant
-        }
-        // An operator may transfer a single file to the installed app's data
-        // container. Delete it as soon as Keychain takes ownership.
-        if enrolls, let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let url = directory.appendingPathComponent("OKPlayerEnrollment.json")
-            if FileManager.default.fileExists(atPath: url.path) {
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                guard values.isRegularFile == true, let size = values.fileSize, size < 32_768
-                else { throw TVFailure.enrollment }
-                let grant = try TVGrant.enroll(file: Data(contentsOf: url))
-                try save(grant)
-                try FileManager.default.removeItem(at: url)
-                source = .enrollment
-                return grant
-            }
-        }
-        var request = query
+    func read(_ name: String) throws -> Data? {
+        var request = query(name)
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw TVFailure.storage }
-        let grant = try JSONDecoder().decode(TVGrant.self, from: data)
-        source = .keychain
-        return grant
+        return data
     }
 
-    func save(_ grant: TVGrant?) throws {
-        guard let grant else {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw TVFailure.storage }
-            return
-        }
+    func write(_ data: Data, _ name: String) throws {
         let fields: [String: Any] = [
-            kSecValueData as String: try JSONEncoder().encode(grant),
+            kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
-        var status = SecItemUpdate(query as CFDictionary, fields as CFDictionary)
+        var status = SecItemUpdate(query(name) as CFDictionary, fields as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(fields) { _, new in new } as CFDictionary, nil)
+            status = SecItemAdd(query(name).merging(fields) { _, new in new } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw TVFailure.storage }
+    }
+
+    func delete(_ name: String) throws {
+        let status = SecItemDelete(query(name) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw TVFailure.storage }
     }
 }

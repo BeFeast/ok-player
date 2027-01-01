@@ -32,6 +32,8 @@ struct RemoteFeatures: Encodable, Equatable {
     var fullscreen = true
     /// It names its tracks in the state and changes them.
     var tracks = false
+    /// It names its accounts in the state and changes between them.
+    var users = false
 }
 
 /// What a phone asked the player to do.
@@ -98,6 +100,21 @@ struct PhonePlay: Decodable, Equatable {
     var resume: Bool
 }
 
+/// The account of a phone's owner, who has let this player in. Holds a sign-in: never log it.
+struct PhoneJoin: Decodable, Equatable {
+    var phone: String
+    var id: String
+    var name: String
+    var server: String
+    var credential: String
+}
+
+/// A phone wants this account to be open now.
+struct PhoneUse: Decodable, Equatable {
+    var phone: String
+    var user: String
+}
+
 struct PairingPrompt: Decodable, Equatable {
     var pairingId: String
     var clientName: String
@@ -112,6 +129,8 @@ enum RemoteEvent: Equatable {
     case play(PhonePlay)
     case showPairing(PairingPrompt)
     case hidePairing(String)
+    case join(PhoneJoin)
+    case use(PhoneUse)
 
     /// One entry of a drained list. An entry this shell does not know is skipped.
     struct Entry: Decodable {
@@ -120,11 +139,15 @@ enum RemoteEvent: Equatable {
         var play: PhonePlay?
         var showPairing: PairingPrompt?
         var hidePairing: Hidden?
+        var joinUser: PhoneJoin?
+        var useUser: PhoneUse?
 
         var event: RemoteEvent? {
             if let command { return .command(command) }
             if let play { return .play(play) }
             if let showPairing { return .showPairing(showPairing) }
+            if let joinUser { return .join(joinUser) }
+            if let useUser { return .use(useUser) }
             return hidePairing.map { .hidePairing($0.pairingId) }
         }
     }
@@ -180,6 +203,16 @@ struct RemoteHostState: Encodable, Equatable {
         var problem: String?
     }
 
+    /// `okp_core::remote::HostUser`.
+    struct User: Encodable, Equatable {
+        var id: String
+        var name: String
+        /// Open to every paired phone.
+        var household: Bool
+        var current: Bool
+        var phones: [String]
+    }
+
     var status = Status.idle
     var title: String?
     var media: String?
@@ -203,6 +236,8 @@ struct RemoteHostState: Encodable, Equatable {
     var message: String?
     /// The last `PhonePlay` that failed before anything was opened.
     var failedPlay: FailedPlay?
+    /// Of a player that several people share.
+    var users: [User] = []
 }
 
 /// The picture the player already shows for what plays. `id` tells one from the next
@@ -239,4 +274,14 @@ protocol RemotePlayer: AnyObject {
     var remoteAccountConnected: Bool { get }
     /// The sign-in's cookies as a `WebCookie` list document; `nil` without a sign-in.
     func remoteCookies(_ completion: @escaping (String?) -> Void)
+    /// Keep the account that a phone has brought.
+    func join(_ user: PhoneJoin)
+    /// Open this account now.
+    func use(_ wanted: PhoneUse)
+}
+
+/// A player with one account.
+extension RemotePlayer {
+    func join(_ user: PhoneJoin) {}
+    func use(_ wanted: PhoneUse) {}
 }

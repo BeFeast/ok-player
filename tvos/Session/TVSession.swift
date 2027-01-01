@@ -61,6 +61,8 @@ struct TVReply: Decodable {
     var choices: [TVLibraryChoice]?
     var fileRevision: String?
     var place: String?
+    /// The file with the places of this account.
+    var document: String?
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
@@ -306,8 +308,7 @@ final class TVSession {
             // The core forgets the places with the account. The last one has to be there first.
             if let presentation { closeVideo(presentation) }
             await samples?.value
-            // An Apple TV is shared by a household. Nothing of what was watched stays on it.
-            await device.places?.forget()
+            await forgetPlaces()
             guard current == epoch else { return }
         }
         clearAccount()
@@ -320,6 +321,70 @@ final class TVSession {
         _ = await send(["action": "logout"])
         guard current == epoch else { return }
         status = nil
+    }
+
+    /// An Apple TV is shared by a household. Nothing of what was watched by somebody who has left stays on
+    /// it, and nothing is lost of those who stay.
+    private func forgetPlaces() async {
+        guard let places = device.places else { return }
+        guard let users, !users.list.isEmpty else { return await places.forget() }
+        // Nobody leaves who has not come yet.
+        guard let leaving = users.current else { return }
+        let others = users.list.filter { $0.id != leaving.id }
+        guard !others.isEmpty else { return await places.forget() }
+        await places.forget(users.document(of: leaving.id), keeping: others.map { users.document(of: $0.id) })
+    }
+
+    /// Everybody who has signed in, on a device that knows several.
+    var users: TVUsers? { store as? TVUsers }
+
+    /// Somebody else goes on here, who has signed in before. Nobody is signed out.
+    func use(_ id: String) async {
+        guard let users, users.isAdding || users.currentID != id || (user == nil && status == nil),
+              users.list.contains(where: { $0.id == id }) else { return }
+        var unkept = false
+        do { try users.choose(id) } catch { unkept = true }
+        await openChosen()
+        if unkept, users.currentID == id, warning == nil { warning = "Could not save this choice. The next start opens the one from before." }
+    }
+
+    /// The form for one more sign-in. The one in use stays signed in on the server and in the store.
+    func addUser() async {
+        guard let users else { return }
+        users.beginAdding()
+        guard await leave("Closing this library…") else { return }
+        privateLibraries = []
+        started = true
+    }
+
+    /// Back to the one from before.
+    func cancelAdding() async {
+        guard let users, users.isAdding else { return }
+        users.cancelAdding()
+        await openChosen()
+    }
+
+    private func openChosen() async {
+        guard await leave("Opening the library…") else { return }
+        started = false
+        await start()
+    }
+
+    /// Nothing of the one in use stays on the screen, and no later answer of theirs counts. The server is
+    /// not told, so their sign-in stays good.
+    private func leave(_ message: String) async -> Bool {
+        signOuts &+= 1
+        (chosenSubtitles, chosenSounds) = ([:], [:])
+        let current = begin(message)
+        clearAccount()
+        saved = false
+        // The last place belongs to the one who leaves. The core has to have it first.
+        await samples?.value
+        guard current == epoch else { return false }
+        _ = await send(["action": "disconnect"])
+        guard current == epoch else { return false }
+        status = nil
+        return true
     }
 
     private func clearAccount() {
@@ -370,6 +435,7 @@ final class TVSession {
             return
         }
         user = name
+        store.signedIn(as: name)
         verifiedLAN = reply.verifiedLAN == true
         unsaved = remember
         await refresh(remember: remember)
@@ -413,6 +479,7 @@ final class TVSession {
             return
         }
         choices = result.choices ?? []
+        if let document = result.document { store.keepsPlaces(in: document) }
         // The first load may have failed, and this is the one after it.
         if remember || unsaved, !address.lowercased().hasPrefix("http://") {
             status = "Saving this account…"

@@ -99,7 +99,7 @@ final class RemoteTests: XCTestCase {
 
     func testUpdateRestoresTheEpisodeChosenByAPhone() async throws {
         let old = await makeSession()
-        let player = TVRemotePlayer(session: old) { _ in }
+        let player = TVRemotePlayer(session: old, household: TVHousehold(session: old)) { _ in }
         let json = """
         {"id":"1","title":"Arrival","resume":false,"media":{"source":"jellyfin","item":"episode"}}
         """
@@ -530,7 +530,7 @@ final class RemoteTests: XCTestCase {
     /// #1799
     func testAPhoneThatResumesSendsTheFileOfItsPlaceAndOneThatDoesNotSendsNone() async throws {
         let session = await makeSession()
-        let player = TVRemotePlayer(session: session) { _ in }
+        let player = TVRemotePlayer(session: session, household: TVHousehold(session: session)) { _ in }
         for resume in [true, false] {
             let text = """
             {"id":"1","title":"Last Local","resume":\(resume),
