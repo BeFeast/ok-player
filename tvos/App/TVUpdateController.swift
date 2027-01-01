@@ -37,7 +37,8 @@ final class TVUpdateController {
                 await restore(place, session: session)
             }
             while !Task.isCancelled {
-                if active, let request = try? box.next(at: now) {
+                if active, !session.asleep, !(session.privateSession && session.presentation != nil),
+                   let request = try? box.next(at: now) {
                     do { try await offer(request, session: session) }
                     catch {
                         try? box.answer(request, .failed, at: now)
@@ -79,6 +80,7 @@ final class TVUpdateController {
         try box.answer(request, .shown, at: now)
         let deadline = ContinuousClock.now + .seconds(15)
         while true {
+            if session.privateSession && session.presentation != nil { return }
             if display.cancelled {
                 try box.answer(request, .cancelled, at: now)
                 return
@@ -96,7 +98,12 @@ final class TVUpdateController {
         display.seconds = 0
         let state = session.standing
         let playing = state.status == .playing
-        guard session.presentation == nil || playing || state.status == .paused else { throw TVFailure.storage }
+        guard session.presentation == nil ||
+                ((playing || state.status == .paused) && session.opening.picture != nil &&
+                 session.playback.phase != .loading && session.transport?.seeking == false) else {
+            try box.answer(request, .expired, at: now)
+            return
+        }
         var resumeOnFailure = false
         defer {
             if resumeOnFailure, session.opens == opened, active, !session.asleep { _ = session.pause(false) }
@@ -108,9 +115,14 @@ final class TVUpdateController {
             session.keepPlace(playing: false)
             await session.placeIsKept()
         }
-        guard active, session.opens == opened, session.policies == policy,
+        guard active, !session.asleep, session.opens == opened, session.policies == policy,
+              session.standing.item == state.item,
+              session.presentation == nil || (!session.privateSession && session.standing.status == .paused &&
+                  session.transport?.seeking == false && session.opening.picture != nil &&
+                  session.playback.phase != .loading && abs(session.standing.position - state.position) < 1),
               box.request() == request, request.valid(at: now, installed: box.installed) else {
-            throw TVFailure.storage
+            try box.answer(request, .expired, at: now)
+            return
         }
         let stamp = now
         var place: TVUpdatePlace?
@@ -169,12 +181,12 @@ private struct TVUpdatePanel: View {
             Color.black.opacity(0.35).ignoresSafeArea()
             VStack(spacing: 32) {
                 if display.seconds > 0 {
-                    Text("Обновление через \(display.seconds) с").monospacedDigit().font(.headline)
-                    Button("Отменить") { display.cancel() }
+                    Text("Updating in \(display.seconds) s").monospacedDigit().font(.headline)
+                    Button("Cancel") { display.cancel() }
                         .focused($focused)
                         .onAppear { focused = true }
                 } else {
-                    ProgressView("Обновление…")
+                    ProgressView("Updating…")
                 }
             }
             .padding(48)

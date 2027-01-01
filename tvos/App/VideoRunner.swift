@@ -21,6 +21,7 @@ private final class PlayerTransport: TVTransport {
     var duration: Double? {
         player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
+    var seeking: Bool { target != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     var paused: Bool { player.timeControlStatus == .paused }
     private(set) var pausedByViewer = false
     func setPaused(_ paused: Bool) {

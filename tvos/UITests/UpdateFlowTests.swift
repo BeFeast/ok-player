@@ -5,7 +5,7 @@ final class UpdateFlowTests: XCTestCase {
     private let app = XCUIApplication()
     private var port = ""
     private let remote = XCUIRemote.shared
-    private var cancel: XCUIElement { app.buttons["Отменить"].firstMatch }
+    private var cancel: XCUIElement { app.buttons["Cancel"].firstMatch }
 
     private struct Message: Decodable {
         var id: String?
@@ -93,8 +93,10 @@ final class UpdateFlowTests: XCTestCase {
         remote.press(key)
         let answer = try await response(id, "cancelled")
         XCTAssertEqual(try XCTUnwrap(answer.retryAt) - XCTUnwrap(answer.at), 3600)
-        if source != .idle {
-            try await Task.sleep(for: .milliseconds(600))
+        try await Task.sleep(for: .milliseconds(600))
+        if source == .idle {
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch.hasFocus)
+        } else {
             remote.press(.select)
             let jump = try await clock("jump")
             XCTAssertEqual(jump, 24.375, accuracy: 0.5)
@@ -119,6 +121,10 @@ final class UpdateFlowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(go.at) - XCTUnwrap(shown.at), 15)
         XCTAssertEqual(go.playOn, paused ? nil : go.at)
         let before = try await clock("paused")
+        remote.press(.menu)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(app.state, .runningForeground)
+        _ = try await response(id, "go")
         app.terminate()
         _ = try await read("__clear")
         app.launchEnvironment["OKP_UPDATE_ID"] = id

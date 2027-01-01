@@ -10,8 +10,13 @@ protocol TVTransport: AnyObject {
     var position: Double { get }
     var duration: Double? { get }
     var paused: Bool { get }
+    var seeking: Bool { get }
     func setPaused(_ paused: Bool)
     func seek(to seconds: Double)
+}
+
+extension TVTransport {
+    var seeking: Bool { false }
 }
 
 /// A library row as the core's `row` action returns it.
