@@ -249,16 +249,7 @@ final class AppModel {
             tvLaunch.send(item, from: start, to: tv, model: self)
             return
         }
-        if !link.isOwn, let tv = link.player, tv.platform == "tvos" {
-            if link.phase == .connected, let state = link.state {
-                guard TVSelection.available(state.status) else {
-                    tvLaunch.problem = state.status == .error ? "Dismiss the playback error on the TV first." : "Close the current video on the TV first."
-                    return
-                }
-                link.play(item, from: start)
-                sheet = .nowPlaying
-                return
-            }
+        if !link.isOwn, let tv = link.player, tv.platform == "tvos", link.phase != .connected {
             tvLaunch.send(item, from: start, to: tv, model: self)
             return
         }

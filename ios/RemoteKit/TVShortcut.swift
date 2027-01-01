@@ -2,6 +2,7 @@ import Foundation
 
 /// Only the random return address travels through Shortcuts. The film stays in memory.
 public struct TVShortcut: Sendable {
+    public static let defaultName = "OK TV"
     public enum Result: String, CaseIterable, Sendable { case success, cancel, error }
     private let ticket = UUID().uuidString.lowercased()
     private let expires: ContinuousClock.Instant
@@ -52,24 +53,22 @@ extension TVSelection {
 
     /// The remote can answer before Jellyfin has restored the TV's session.
     /// Retry only the read. Sending Play twice could restart a film.
-    @MainActor public static func start(
-        _ item: BrowseItem, from mode: PlayRequest.Start, valid: () -> Bool,
-        search: () async throws -> BrowsePage, state: () async throws -> PlaybackStatus,
-        play: (PlayRequest) async throws -> Void,
+    @MainActor public static func ready(
+        valid: () -> Bool, read: () async throws -> BrowsePage,
         wait: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) },
         now: () -> ContinuousClock.Instant = { .now }
-    ) async throws {
+    ) async throws -> BrowsePage {
         let deadline = now() + .seconds(30)
         func check() throws {
             try Task.checkCancellation()
             guard valid() else { throw CancellationError() }
         }
-        let page: BrowsePage
         while true {
             try check()
             do {
-                page = try await search()
-                break
+                let page = try await read()
+                try check()
+                return page
             } catch let error as PlayerFault where error.status == 503 && error.code == "unavailable" {
                 try check()
                 guard now() < deadline else { throw error }
@@ -77,11 +76,21 @@ extension TVSelection {
                 guard now() < deadline else { throw error }
             }
         }
-        try check()
+    }
+
+    @MainActor public static func start(
+        _ item: BrowseItem, from mode: PlayRequest.Start, replaces: Bool = false, valid: () -> Bool,
+        search: () async throws -> BrowsePage, state: () async throws -> PlaybackStatus,
+        play: (PlayRequest) async throws -> Void,
+        wait: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) },
+        now: () -> ContinuousClock.Instant = { .now }
+    ) async throws {
+        let page = try await ready(valid: valid, read: search, wait: wait, now: now)
         guard let request = request(for: item, in: page, start: mode) else { throw Failure.missing }
         let status = try await state()
-        try check()
-        guard available(status) else { throw status == .error ? Failure.playerError : Failure.busy }
+        try Task.checkCancellation()
+        guard valid() else { throw CancellationError() }
+        guard replaces || available(status) else { throw status == .error ? Failure.playerError : Failure.busy }
         try await play(request)
     }
 }

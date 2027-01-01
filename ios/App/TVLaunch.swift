@@ -6,7 +6,7 @@ import UIKit
 @MainActor @Observable
 final class TVLaunch {
     var destination = "" { didSet { if destination != oldValue { cancel() } } }
-    func name(for id: String) -> String { names[id] ?? "" }
+    func name(for id: String) -> String { names[id] ?? TVShortcut.defaultName }
     func setName(_ value: String, for id: String) {
         names[id] = value
         UserDefaults.standard.set(names, forKey: "tvShortcutNames")
@@ -61,7 +61,8 @@ final class TVLaunch {
             }
             var client = await connect()
             guard valid(), model.active else { return }
-            if client == nil {
+            let neededWake = client == nil
+            if neededWake {
                 guard await wake(tv), valid() else { return }
                 status = "Waiting for \(tv.name)…"
                 let end = ContinuousClock.now + .seconds(25)
@@ -82,9 +83,19 @@ final class TVLaunch {
                     problem = "Pair with \(tv.name) again from Home."
                     return
                 }
-                guard let item else { model.use(tv); return }
+                guard let item else {
+                    status = "Waiting for the library on \(tv.name)…"
+                    do {
+                        _ = try await TVSelection.ready(valid: { valid() && model.active },
+                                                        read: { try await client.browse(node: nil) })
+                    } catch let fault as PlayerFault where fault.code == "unavailable" {
+                        // Open the normal retry screen if sign-in still has not finished.
+                    }
+                    if valid(), model.active { model.use(tv) }
+                    return
+                }
                 status = "Finding the video on \(tv.name)…"
-                try await TVSelection.start(item, from: start, valid: { valid() && model.active }, search: {
+                try await TVSelection.start(item, from: start, replaces: !model.link.isOwn && !neededWake, valid: { valid() && model.active }, search: {
                     try await client.search(source: "jellyfin", text: String(item.title.prefix(200)))
                 }, state: {
                     try await client.state().status
@@ -112,17 +123,18 @@ final class TVLaunch {
         }
     }
 
+    private func setupHint(_ tv: RememberedPlayer, otherwise message: String) {
+        let key = "tvWakeHint." + tv.id
+        if UserDefaults.standard.bool(forKey: key) { problem = message; return }
+        UserDefaults.standard.set(true, forKey: key)
+        problem = "In Shortcuts, create “OK TV” with Wake Apple TV and Open App on Apple TV → OK Player for \(tv.name). For another name, edit Home."
+    }
+
     private func wake(_ tv: RememberedPlayer) async -> Bool {
         let callback = TVShortcut()
-        let configured = names[tv.id] ?? ""
+        let configured = name(for: tv.id)
         guard let url = callback.url(name: configured) else {
-            let key = "tvWakeHint." + tv.id
-            if !UserDefaults.standard.bool(forKey: key) {
-                UserDefaults.standard.set(true, forKey: key)
-                problem = "In Shortcuts, add Wake Apple TV and Open App on Apple TV → OK Player for \(tv.name). Enter the shortcut name in Home."
-            } else {
-                problem = "\(tv.name) is offline. Set a shortcut name in Home."
-            }
+            setupHint(tv, otherwise: "\(tv.name) is offline. Set a shortcut name in Home.")
             return false
         }
         shortcut = callback
@@ -136,13 +148,13 @@ final class TVLaunch {
             case .success: return true
             case .cancel: return false
             case .error:
-                problem = "Shortcuts could not run “\(configured)”. Check its name and Apple TV actions."
+                setupHint(tv, otherwise: "Shortcuts could not run “\(configured)”. Check its name and Apple TV actions.")
                 return false
             case nil: break
             }
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return false }
         }
-        if !Task.isCancelled { problem = "Shortcuts did not return in time. Try again." }
+        if !Task.isCancelled { setupHint(tv, otherwise: "Shortcuts did not return in time. Try again.") }
         return false
     }
 }

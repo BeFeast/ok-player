@@ -90,3 +90,31 @@ extension TVShortcutTests {
         }
     }
 }
+
+extension TVShortcutTests {
+    @MainActor func testOnlyAnExplicitRemoteSelectionMayReplacePlayback() async throws {
+        let film = BrowseItem(id: "jellyfin.video.a", kind: .video, title: "A")
+        var plays = 0
+        for replace in [false, true] {
+            do {
+                try await TVSelection.start(film, from: .resume, replaces: replace, valid: { true }, search: {
+                    BrowsePage(title: "", layout: .list, items: [film])
+                }, state: { .playing }, play: { _ in plays += 1 })
+                XCTAssertTrue(replace)
+            } catch TVSelection.Failure.busy { XCTAssertFalse(replace) }
+        }
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor func testWakeWithoutAFilmWaitsForTheRoot() async throws {
+        var reads = 0
+        let result = try await TVSelection.ready(valid: { true }, read: {
+            reads += 1
+            if reads == 1 { throw PlayerFault(status: 503, code: "unavailable", message: "Starting") }
+            return BrowsePage(title: "Root", layout: .list, items: [])
+        }, wait: {})
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(result.title, "Root")
+        XCTAssertEqual(TVShortcut.defaultName, "OK TV")
+    }
+}
