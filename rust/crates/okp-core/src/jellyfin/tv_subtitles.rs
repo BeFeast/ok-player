@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Seconds of one part.
-const PART: u32 = 60;
+const PART: u32 = if cfg!(target_os = "tvos") { 2 } else { 60 };
 const MAX_TRACKS: usize = 64;
 /// AVPlayer asks for all parts of a film at once. A server that refuses is asked once for them.
 const REFUSED: Duration = Duration::from_secs(5);
