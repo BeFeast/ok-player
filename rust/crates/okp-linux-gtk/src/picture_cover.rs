@@ -1,6 +1,6 @@
 //! What is opened next never shows the picture of the video before (#1920).
 //!
-//! The engine keeps its last picture until another one comes. A song has none, and a page of a site
+//! The engine keeps its last picture until another one comes. A song may have none, and a page of a site
 //! needs seconds for its first one. So a black cover lies over the video from the moment something
 //! else is opened until the engine has a picture of that. It covers the picture of every video, not
 //! only of a private session: nobody has to know where a picture came from.
@@ -36,6 +36,7 @@ fn waits_for_picture(state: &PlayerState) -> bool {
         network_media::MediaLoadState::Playing => {
             let mpv = state.mpv.as_ref();
             mpv.is_some_and(|mpv| mpv.observed_video_dimensions().is_some())
+                || has_own_picture(state)
         }
         _ => false,
     }

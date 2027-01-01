@@ -16,9 +16,13 @@ struct Window {
 
 impl Window {
     fn new(covered: bool) -> Self {
+        Self::with_options(covered, Vec::new())
+    }
+
+    fn with_options(covered: bool, mut options: Vec<(String, String)>) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut mpv = Mpv::new_headless_with_options(&[("ao".to_owned(), "null".to_owned())])
-            .expect("libmpv is required");
+        options.push(("ao".to_owned(), "null".to_owned()));
+        let mut mpv = Mpv::new_headless_with_options(&options).expect("libmpv is required");
         mpv.start_event_pump();
         let state = Rc::new(RefCell::new(PlayerState {
             settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
@@ -129,6 +133,7 @@ impl Window {
 
     fn turn(&self) {
         crate::track_popovers::drain_mpv_events(&self.state, &self.toast);
+        crate::music_lane::sync_loaded(&self.state, playback::has_loaded_media(&self.state));
         if let Some(cover) = self.state.borrow().picture_cover.clone() {
             cover.follow(&self.state.borrow());
         }
@@ -192,6 +197,133 @@ fn a_song_does_not_show_the_last_picture_of_the_film_before() {
         window.until("the film again", |window| {
             window.plays(&film) && window.pixel() == RED
         });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_does_not_show_the_last_picture_of_a_private_film() {
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        let (film, song) = (window.film("film.mkv"), window.song());
+        window.until("the window", |window| window.layers.width() > 0);
+        crate::playback::set_private_session(&mut window.state.borrow_mut(), true);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        crate::playback::set_private_session(&mut window.state.borrow_mut(), false);
+        window.open(&song);
+        window.next_frame();
+        window.for_a_while(|window| assert_eq!(window.pixel(), BLACK));
+        assert!(window.plays(&song));
+        assert_eq!(window.pixel(), BLACK, "a song has no picture");
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn music_hides_the_picture_of_a_parked_film_until_it_returns() {
+    use okp_core::media_lanes::MediaLane;
+
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        let (film, song) = (window.film("film.mkv"), window.song());
+        window.until("the window", |window| window.layers.width() > 0);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        assert!(crate::music_lane::start_lane(
+            &window.state,
+            MediaLane::Music,
+            vec![PlaylistItem::Local(song.clone())],
+            0,
+            0.0,
+        ));
+        window.next_frame();
+        window.for_a_while(|window| assert_eq!(window.pixel(), BLACK));
+        assert!(window.plays(&song));
+        assert_eq!(
+            crate::music_lane::swap_lanes(&window.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        window.until("the parked film returns", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_audio_cover_can_replace_the_previous_film_picture() {
+    on_gtk_thread(|| {
+        let art_dir = tempfile::tempdir().unwrap();
+        let art = art_dir.path().join("cover.png");
+        let window = Window::with_options(
+            true,
+            vec![("cover-art-files".into(), art.to_string_lossy().into_owned())],
+        );
+        let (film, song) = (window.film("film.mkv"), window.song());
+        window.until("the window", |window| window.layers.width() > 0);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        image::RgbImage::from_pixel(32, 32, image::Rgb([0, 0, 255]))
+            .save(&art)
+            .unwrap();
+        window.open(&song);
+        window.until("the song starts", |window| window.plays(&song));
+        window.for_a_while(|window| {
+            assert!(window.pixel() == BLACK || window.has_own_picture());
+        });
+        assert!(window.has_own_picture(), "the cover never became ready");
+        assert_eq!(
+            window.pixel(),
+            RED,
+            "the overlay has uncovered the picture area"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_in_a_hidden_folder_is_covered_during_youtube_resolution() {
+    use okp_core::url_resolver::UrlResolverMode;
+
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        fs::create_dir(window.root.path().join(".hidden")).unwrap();
+        let film = window.film(".hidden/film.mkv");
+        let executable = window.root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(
+            &executable,
+            "#!/bin/sh\nsleep 2\nprintf '%s\\n' '{\"url\":\"http://127.0.0.1:9/video.mp4\"}'\n",
+        );
+        window
+            .state
+            .borrow_mut()
+            .url_resolver
+            .configure(
+                UrlResolverMode::Executable,
+                Some(executable.to_string_lossy().into_owned()),
+                Some(5000),
+            )
+            .unwrap();
+        window.until("the window", |window| window.layers.width() > 0);
+        window.open(&film);
+        window.until("the picture of the hidden film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+
+        crate::playlist_ops::load_media_url(
+            &window.state,
+            "https://www.youtube.com/watch?v=fixture1920".to_owned(),
+        );
+        assert!(window.state.borrow().url_resolver.is_resolving());
+        window.next_frame();
+        window.for_a_while(|window| assert_eq!(window.pixel(), BLACK));
     });
 }
 

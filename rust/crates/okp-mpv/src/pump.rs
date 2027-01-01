@@ -122,6 +122,7 @@ pub(crate) struct Snapshot {
     media_info_entry: Option<i64>,
     /// The entry whose playback has begun: its first picture is out, if it has any.
     begun: Option<i64>,
+    album_art_ready: bool,
     audio_metadata: Option<AudioMetadata>,
     /// Since when the file stands still at its end: see `Mpv::hold_at_end`.
     end: Option<Instant>,
@@ -534,6 +535,7 @@ impl Default for Snapshot {
             media_info: None,
             media_info_entry: None,
             begun: None,
+            album_art_ready: false,
             audio_metadata: None,
             end: None,
             location: None,
@@ -830,13 +832,13 @@ impl EventPump {
     }
 
     /// Whether the picture that is out is of `entry`, or of what it led to: the engine puts the parts
-    /// of a playlist in its place, with later numbers. A song has none.
+    /// of a playlist in its place, with later numbers. A song may have cover art.
     pub(crate) fn shows_picture_since(&self, entry: Option<i64>) -> bool {
         let snapshot = lock(&self.shared.snapshot);
         snapshot
             .begun
             .is_some_and(|begun| entry.is_none_or(|entry| begun >= entry))
-            && snapshot.video_dimensions.is_some()
+            && (snapshot.video_dimensions.is_some() || snapshot.album_art_ready)
     }
 
     /// Where the engine itself is, whatever [`Self::playback_state`] tells.
@@ -1740,6 +1742,7 @@ fn drain_events(
                     let mut snapshot = lock(&shared.snapshot);
                     snapshot.media_info_entry = None;
                     snapshot.begun = None;
+                    snapshot.album_art_ready = false;
                     snapshot.location = None;
                     snapshot.place = None;
                     snapshot.clock = None;
@@ -1816,7 +1819,12 @@ fn drain_events(
                     };
                     previous.mark("mpv restart-previous");
                 }
-                lock(&shared.snapshot).begun = lifecycle.loaded;
+                let album_art_ready = shared.reader.album_art_ready();
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    snapshot.begun = lifecycle.loaded;
+                    snapshot.album_art_ready = album_art_ready;
+                }
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
                 });
@@ -1831,8 +1839,13 @@ fn drain_events(
                     .ok()
                     .flatten();
                 lifecycle.renderer.now = shared.reader.size_on_screen();
-                if video_dimensions.is_some() {
-                    lock(&shared.snapshot).video_dimensions = video_dimensions;
+                let album_art_ready = shared.reader.album_art_ready();
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    if video_dimensions.is_some() {
+                        snapshot.video_dimensions = video_dimensions;
+                    }
+                    snapshot.album_art_ready = album_art_ready;
                 }
                 lifecycle.push(MpvEvent::VideoReconfig { video_dimensions });
                 flags.media_info = true;

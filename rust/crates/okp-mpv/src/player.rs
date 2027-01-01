@@ -648,6 +648,18 @@ impl RawReader {
         )
     }
 
+    /// An album cover counts as a picture without contributing to window sizing.
+    pub(crate) fn album_art_ready(&self) -> bool {
+        self.get_flag("current-tracks/video/albumart")
+            .ok()
+            .flatten()
+            == Some(true)
+            && rotated_size(&|name| self.get_i64(name), FILTER_INPUT_SIZE)
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
     /// The size of the picture the renderer holds right now, whichever file it came from.
     pub(crate) fn size_on_screen(&self) -> Option<VideoDimensions> {
         rotated_size(&|name| self.get_i64(name), RENDERER_SIZE)
