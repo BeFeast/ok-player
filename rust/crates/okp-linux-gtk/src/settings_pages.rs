@@ -436,6 +436,7 @@ pub(crate) fn settings_audio_page(
         Rc::clone(&state),
         Rc::clone(&status_toast),
     ));
+    summary.append(&settings_audio_language_row(&state, &status_toast));
     page.append(&summary);
     page.append(&settings_audio_device_section(
         Rc::clone(&state),
@@ -444,6 +445,54 @@ pub(crate) fn settings_audio_page(
     page.append(&settings_audio_track_section(state, status_toast));
 
     page
+}
+
+fn settings_audio_language_row(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.add_css_class("okp-settings-row");
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    labels.set_hexpand(true);
+    let label = gtk::Label::new(Some("Preferred language"));
+    label.set_xalign(0.0);
+    labels.append(&label);
+    let detail = gtk::Label::new(Some("ISO code, such as en or jpn. Applies to new files."));
+    detail.set_xalign(0.0);
+    detail.set_wrap(true);
+    detail.add_css_class("dim-label");
+    labels.append(&detail);
+    row.append(&labels);
+
+    let entry = gtk::Entry::builder()
+        .placeholder_text("Automatic")
+        .text(state.borrow().settings.preferred_audio_language())
+        .width_chars(12)
+        .valign(gtk::Align::Center)
+        .build();
+    entry.update_property(&[gtk::accessible::Property::Label("Preferred audio language")]);
+    let state = Rc::clone(state);
+    let status_toast = Rc::clone(status_toast);
+    entry.connect_activate(move |entry| {
+        let mut player = state.borrow_mut();
+        let language = entry.text().to_string();
+        if language == player.settings.preferred_audio_language() {
+            return;
+        }
+        let action = AudioSettingsAction::SetLanguage { language };
+        edit_audio_settings(&mut player, &action, &status_toast);
+        entry.set_text(&player.settings.preferred_audio_language());
+    });
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(|focus| {
+        if let Some(entry) = focus.widget().and_downcast::<gtk::Entry>() {
+            entry.emit_activate();
+        }
+    });
+    entry.add_controller(focus);
+    row.append(&entry);
+    row
 }
 
 pub(crate) fn settings_screenshot_section(
@@ -3195,6 +3244,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn audio_page_saves_and_clears_the_preferred_language() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(path.clone()),
+                ..PlayerState::default()
+            }));
+            let page = settings_audio_page(Rc::clone(&state), Rc::new(StatusToast::new()));
+            let mut widgets = vec![page.upcast::<gtk::Widget>()];
+            let entry = loop {
+                let widget = widgets
+                    .pop()
+                    .expect("Preferred language field in Audio settings");
+                if let Ok(entry) = widget.clone().downcast::<gtk::Entry>()
+                    && entry.placeholder_text().as_deref() == Some("Automatic")
+                {
+                    break entry;
+                }
+                let mut child = widget.first_child();
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    widgets.push(widget);
+                }
+            };
+            let saved =
+                || settings::SettingsStore::open_at(path.clone()).preferred_audio_language();
+            let page_url = "https://youtu.be/fixture0001";
+            entry.set_text("jpn");
+            entry.emit_activate();
+            assert_eq!(saved(), "jpn");
+            assert_eq!(
+                state.borrow().url_resolver.select_format_for(page_url),
+                okp_core::url_resolver::youtube_vod_format("jpn")
+            );
+            entry.set_text("");
+            entry.emit_activate();
+            assert!(saved().is_empty());
+            assert_eq!(
+                state.borrow().url_resolver.select_format_for(page_url),
+                okp_core::url_resolver::YOUTUBE_ORIGINAL_VOD_FORMAT
+            );
+        });
     }
 
     #[test]
