@@ -116,6 +116,8 @@ final class CatalogTests: XCTestCase {
 
     func testWhatIsLeft() {
         XCTAssertEqual(TimeText.left(duration: 7080, progress: 0.38), "1 h 13 min left")
+        XCTAssertEqual(TimeText.stopped(duration: 7080, progress: 2712.0 / 7080), "Stopped at 45:12 · 1 h 13 min left")
+        XCTAssertNil(TimeText.stopped(duration: nil, progress: 0.5))
         XCTAssertEqual(TimeText.left(duration: 7200, progress: 0.5), "1 h left")
         XCTAssertEqual(TimeText.left(duration: 600, progress: 0.99), "1 min left")
         for (duration, progress) in [(nil, 0.5), (600, nil), (600, 0), (600, 1), (0, 0.5)] as [(Double?, Double?)] {

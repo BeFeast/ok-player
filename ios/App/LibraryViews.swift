@@ -121,10 +121,20 @@ struct ShelfRow: View {
     var title: String
     var items: [BrowseItem]
     var isWide: Bool
+    /// The same titles on a page of their own.
+    var all: BrowseItem?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.title3.bold()).foregroundStyle(Color(.text)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+            HStack {
+                Text(title).font(.title3.bold()).foregroundStyle(Color(.text)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 12)
+                if let all {
+                    NavigationLink("See all", value: all).font(.subheadline).foregroundStyle(Color(.link)).frame(minHeight: 44)
+                        .accessibilityLabel("See all: \(title)")
+                }
+            }
+            .padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(items) { item in

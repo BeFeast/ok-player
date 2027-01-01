@@ -179,9 +179,11 @@ private struct HomeRows: View {
     var tryAgain: () -> Void
 
     var body: some View {
-        if let lead = arrangement.lead { LeadCard(item: lead, heading: arrangement.heading, isBegun: arrangement.role == .resume) }
+        if let lead = arrangement.lead { LeadCard(item: lead, heading: [.resume, .next].contains(arrangement.role) ? arrangement.heading : "Start here",
+                                                isBegun: arrangement.role == .resume) }
         ForEach(arrangement.rows) { shelf in
-            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters)
+            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters,
+                     all: [.resume, .recent].contains(shelf.role) ? BrowseItem(id: shelf.id, kind: .folder, title: shelf.title) : nil)
                 .accessibilityIdentifier("home-\(shelf.role.rawValue)")
         }
         ForEach(gaps) { gap in
@@ -203,9 +205,24 @@ private struct LeadCard: View {
     var isBegun: Bool
 
     private var action: String {
+        if let now { return now.status == .playing ? "Pause" : "Play" }
         let verb = isBegun ? "Resume" : "Play"
-        guard let name = model.link.isOwn ? model.playbackTV?.name : model.link.player?.name else { return verb }
-        return "\(verb) on \(name)"
+        guard let place else { return verb }
+        return "\(verb) on \(place)"
+    }
+
+    /// Nil: on this phone.
+    private var place: String? { model.link.isOwn ? model.playbackTV?.name : model.link.player?.name }
+
+    /// What plays, if it is this title. The button then stops and goes on, and begins nothing anew.
+    private var now: PlayerState? {
+        guard model.link.hasItem, let state = model.link.state, state.item?.title == item.title,
+              state.status == .playing || state.status == .paused else { return nil }
+        return state
+    }
+
+    private func press() {
+        if let now { model.link.send(now.status == .playing ? .pause : .play) } else { model.play(item) }
     }
 
     var body: some View {
@@ -222,17 +239,17 @@ private struct LeadCard: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(heading).font(.subheadline.weight(.semibold)).opacity(0.85)
+            Text(now == nil ? heading : "On \(place ?? "this iPhone") now").font(.subheadline.weight(.semibold)).opacity(0.85)
             Text(item.title).font(.largeTitle.bold()).lineLimit(2).minimumScaleFactor(0.6)
             if let subtitle = item.subtitle { Text(subtitle).font(.subheadline).lineLimit(1).opacity(0.85) }
             if let progress = item.progress, progress > 0 {
                 ProgressView(value: progress).tint(Color(.accent)).padding(.top, 6).accessibilityHidden(true)
             }
-            if let left = TimeText.left(duration: item.duration, progress: item.progress) {
+            if let left = TimeText.stopped(duration: item.duration, progress: item.progress) {
                 Text(left).font(.subheadline).monospacedDigit().opacity(0.85)
             }
-            Button { model.play(item) } label: {
-                Label(action, systemImage: "play.fill").lineLimit(1).frame(maxWidth: .infinity)
+            Button(action: press) {
+                Label(action, systemImage: now?.status == .playing ? "pause.fill" : "play.fill").lineLimit(1).frame(maxWidth: .infinity)
             }
             .buttonStyle(FilledButton())
             .padding(.top, 8)
