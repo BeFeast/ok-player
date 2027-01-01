@@ -20,6 +20,18 @@ const TRIED: &str = ".tried";
 /// refuse everything that begins with `--verify-` before they become an app.
 const PROOF_ARGUMENT: &str = "--verify-update-starts=";
 
+fn install_lock(path: &Path) -> Result<File> {
+    let file = open_lock(path)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if try_lock(&file, libc::LOCK_EX)? {
+            return Ok(file);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("Another OK Player process is using the installation.".into())
+}
+
 pub fn watch_process(pid: libc::pid_t) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::kqueue() };
     if fd < 0 {

@@ -246,7 +246,7 @@ def install(data, metadata, root):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise ValueError("Close OK Player before updating") from error
+            raise ValueError("Close OK Player before updating. If you see none, restart the computer") from error
         current = installed_build(managed)
         if current >= metadata["build"]:
             print(f"Build {current} is already installed")

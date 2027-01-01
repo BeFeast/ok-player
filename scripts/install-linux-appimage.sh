@@ -6,7 +6,9 @@ channel="${1:?usage: install-linux-appimage.sh <beta|stable>}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 launcher="$HOME/.local/bin/ok-player"
 if [[ -e "$launcher" || -L "$launcher" ]]; then
-  cmp -s "$launcher" "$root/scripts/launch-linux-appimage.sh" || {
+  # The launcher of earlier builds passed its lock on to everything the player started (#1951).
+  cmp -s "$launcher" "$root/scripts/launch-linux-appimage.sh" ||
+    sed 's/flock --close /flock /' "$root/scripts/launch-linux-appimage.sh" | cmp -s "$launcher" - || {
     echo "Move the existing launcher aside before installing: $launcher" >&2
     exit 1
   }

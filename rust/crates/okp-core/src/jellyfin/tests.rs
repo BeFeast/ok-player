@@ -8,6 +8,7 @@ mod discover;
 mod focus;
 mod hidden_folders;
 mod identity;
+mod intro;
 mod libraries;
 mod live_parts;
 mod music;

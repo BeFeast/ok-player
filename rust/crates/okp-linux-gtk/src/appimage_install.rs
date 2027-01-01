@@ -27,7 +27,8 @@ const BUILD_PREFIX: &str = "0.11.0-beta.0.";
 /// Runs the managed AppImage the way the in-app updater relaunches it: it marks the run as a
 /// managed install (so updates replace the link, not a file in `Downloads`), falls back to
 /// extract-and-run where FUSE is unavailable, and holds the shared install lock so an update
-/// never swaps the image under a running player.
+/// never swaps the image under a running player. `--close` keeps the lock with `flock`: what the
+/// player starts can outlive it, and would stop every update (#1951).
 const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
 # OK Player launcher, written by the AppImage's own installer.
 root=${0%/*}
@@ -40,11 +41,43 @@ OKP_SKIP_UPDATE_CHECK=1
 export OKP_MANAGED_APPIMAGE OKP_SKIP_UPDATE_CHECK
 for flock in /usr/bin/flock /bin/flock; do
     if [ -x "$flock" ]; then
-        exec "$flock" --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
+        exec "$flock" --close --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
     fi
 done
 exec "$root/OK-Player.AppImage" "$@"
 "#;
+
+/// The launcher that the install script puts on the `PATH`.
+const SCRIPT_LAUNCHER: &str = include_str!("../../../../scripts/launch-linux-appimage.sh");
+
+/// Renew the launchers of earlier builds, which passed the install lock on to everything the
+/// player started (#1951). Only the exact text that OK Player wrote is replaced.
+fn renew_launchers(data_home: &Path, home: &Path) -> Vec<PathBuf> {
+    let root = data_home.join("ok-player");
+    if !matches!(managed_image(&root), ManagedImage::Build(_)) {
+        return Vec::new();
+    }
+    [
+        (root.join(MANAGED_LAUNCHER), LAUNCHER_SCRIPT),
+        (home.join(".local/bin/ok-player"), SCRIPT_LAUNCHER),
+    ]
+    .into_iter()
+    .filter(|(path, current)| {
+        let earlier = current.replacen("--close ", "", 1);
+        fs::symlink_metadata(path).is_ok_and(|info| info.is_file())
+            && fs::read(path).is_ok_and(|text| text == earlier.as_bytes())
+    })
+    .filter_map(
+        |(path, current)| match write_atomically(&path, current.as_bytes(), 0o755, true) {
+            Ok(()) => Some(path),
+            Err(error) => {
+                eprintln!("Could not renew {}: {error}", path.display());
+                None
+            }
+        },
+    )
+    .collect()
+}
 
 /// One launcher icon in the user's hicolor theme.
 pub(crate) struct LauncherIcon {
@@ -207,8 +240,9 @@ pub(crate) fn refresh_icon_theme(data_home: &Path) {
 }
 
 /// At startup: replace stock legacy launcher icons the user's data directory still holds (an
-/// AppImage or script install of Beta 1001 or older), leaving any other icon alone.
-pub(crate) fn migrate_launcher_icons_on_startup() {
+/// AppImage or script install of Beta 1001 or older), leaving any other icon alone, and renew the
+/// launchers.
+pub(crate) fn migrate_launcher_on_startup() {
     if flatpak_install_detected(
         env::var_os("FLATPAK_ID").as_deref(),
         Path::new("/.flatpak-info").is_file(),
@@ -219,6 +253,11 @@ pub(crate) fn migrate_launcher_icons_on_startup() {
         return;
     };
     std::thread::spawn(move || {
+        if let Some(home) = env::var_os("HOME") {
+            for launcher in renew_launchers(&data_home, Path::new(&home)) {
+                eprintln!("Renewed the launcher {}", launcher.display());
+            }
+        }
         let report = update_launcher_icons(&data_home, IconMode::MigrateOnly);
         if report.changed() {
             eprintln!(
@@ -466,7 +505,7 @@ fn install_image(plan: &InstallPlan) -> std::io::Result<()> {
     {
         return Err(Error::new(
             ErrorKind::WouldBlock,
-            "the installed OK Player is running; close it and try again",
+            "the installed OK Player is running; close it and try again. If you see none, restart the computer",
         ));
     }
     match managed_image(&plan.root) {
@@ -1120,6 +1159,9 @@ mod tests {
             r#"#!/bin/sh
 printf '%s|%s|%s\n' "$OKP_MANAGED_APPIMAGE" "$OKP_SKIP_UPDATE_CHECK" "$*"
 flock --nonblock "${0%/*}/.appimage.lock" true || echo locked
+for held in /proc/$$/fd/*; do
+    case $(readlink "$held") in *.appimage.lock) echo inherited ;; esac
+done
 "#,
         );
         let output = Command::new(&launcher)
@@ -1132,5 +1174,61 @@ flock --nonblock "${0%/*}/.appimage.lock" true || echo locked
             String::from_utf8_lossy(&output.stdout),
             "1|1|/media/a b.mkv --x\nlocked\n"
         );
+    }
+
+    #[test]
+    fn launchers_of_earlier_builds_are_renewed_and_no_others() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".local/share");
+        let root = data.join("ok-player");
+        let menu = root.join(MANAGED_LAUNCHER);
+        let terminal = home.path().join(".local/bin/ok-player");
+        fs::create_dir_all(terminal.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("builds/1400")).unwrap();
+        let earlier = |script: &str| script.replace("--close --shared", "--shared");
+        okp_test_fixtures::write_executable(&menu, earlier(LAUNCHER_SCRIPT));
+        okp_test_fixtures::write_executable(&terminal, earlier(SCRIPT_LAUNCHER));
+        // These are the very texts that were released.
+        for (script, released) in [
+            (
+                LAUNCHER_SCRIPT,
+                "a21ca4cd166de1e6d15d6c85a6c8acf6a7b69f318f797221b88734c9d92441f8",
+            ),
+            (
+                SCRIPT_LAUNCHER,
+                "f39d3fcb518d49b89306f43326f1ede1f3d672ca2fbc1e8ab42e35f870d7a3f8",
+            ),
+        ] {
+            assert_eq!(
+                okp_core::sha256sums::sha256_hex(earlier(script).as_bytes()),
+                released
+            );
+        }
+        // Without an installation of its own OK Player writes nothing.
+        assert!(renew_launchers(&data, home.path()).is_empty());
+
+        let image = Path::new("builds/1400").join(image_name(1400));
+        fs::write(root.join(&image), b"x").unwrap();
+        symlink(&image, root.join(MANAGED_IMAGE)).unwrap();
+        assert_eq!(
+            renew_launchers(&data, home.path()),
+            [menu.clone(), terminal.clone()]
+        );
+        for (path, script) in [(&menu, LAUNCHER_SCRIPT), (&terminal, SCRIPT_LAUNCHER)] {
+            assert_eq!(fs::read_to_string(path).unwrap(), script);
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o755);
+        }
+        assert!(renew_launchers(&data, home.path()).is_empty());
+
+        // One that somebody changed is theirs, and so is what a link leads to.
+        let own = format!("{}# mine\n", earlier(LAUNCHER_SCRIPT));
+        fs::write(&menu, &own).unwrap();
+        let elsewhere = home.path().join("elsewhere");
+        fs::write(&elsewhere, earlier(SCRIPT_LAUNCHER)).unwrap();
+        fs::remove_file(&terminal).unwrap();
+        symlink(&elsewhere, &terminal).unwrap();
+        assert!(renew_launchers(&data, home.path()).is_empty());
+        assert_eq!(fs::read_to_string(&menu).unwrap(), own);
+        assert!(fs::symlink_metadata(&terminal).unwrap().is_symlink());
     }
 }
