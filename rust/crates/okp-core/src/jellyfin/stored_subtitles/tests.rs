@@ -198,6 +198,122 @@ fn global_budget_evicts_the_oldest_closed_film_across_players() {
     assert!(profile.open(&film("oldest", "one")).1.is_empty());
 }
 
+/// A store that holds `old` of a closed film and no room for another file, and the open film that wants to
+/// keep one.
+fn full_store(profile: &Profile) -> (StoredSubtitle, OpenSubtitleEdition) {
+    fs::write(&profile.source, [1; 10]).unwrap();
+    let old = profile.save(&profile.open(&film("old", "one")).0);
+    fs::write(&profile.source, [2; 10]).unwrap();
+    (old, profile.open(&film("new", "one")).0)
+}
+
+fn save_with_room_for_one(
+    profile: &Profile,
+    open: &OpenSubtitleEdition,
+) -> io::Result<Option<StoredSubtitle>> {
+    let (source, origin) = (&profile.source, SubtitleOrigin::Added);
+    let choices = &profile.choices;
+    choices.store_with_budget(open, source, origin, "eng", || true, 15)
+}
+
+#[test]
+fn a_file_that_cannot_be_written_removes_no_older_one() {
+    let profile = Profile::new();
+    let (old, open) = full_store(&profile);
+    // No file can take the place of a folder, whoever runs this.
+    let name = format!("{}.srt", sha256_hex(&[2; 10]));
+    let in_the_way = open.root.join(open.edition.key()).join(name);
+    fs::create_dir(&in_the_way).unwrap();
+    assert!(save_with_room_for_one(&profile, &open).is_err());
+    assert!(old.path.is_file(), "the older file made room for nothing");
+    let kept = profile.open(&film("old", "one")).1;
+    assert_eq!(kept.len(), 1, "its entry is gone");
+    assert_eq!(kept[0].id, old.id);
+    assert!(profile.open(&film("new", "one")).1.is_empty());
+
+    // The disk takes it now, and the limit holds.
+    fs::remove_dir(in_the_way).unwrap();
+    let new = save_with_room_for_one(&profile, &open).unwrap().unwrap();
+    assert!(new.path.is_file() && !old.path.exists());
+    assert_eq!(all_files(&profile), 1);
+    assert!(profile.open(&film("old", "one")).1.is_empty());
+}
+
+/// Something holds the older file for a moment. The new one is stored, and the shell has to hear of it.
+#[test]
+fn an_older_file_that_cannot_be_removed_now_goes_later() {
+    let profile = Profile::new();
+    let (old, open) = full_store(&profile);
+    let aside = profile.root.path().join("aside");
+    fs::rename(&old.path, &aside).unwrap();
+    fs::create_dir(&old.path).unwrap(); // which is not removed as a file
+    let new = save_with_room_for_one(&profile, &open).unwrap().unwrap();
+    assert!(new.path.is_file());
+    fs::remove_dir(&old.path).unwrap();
+    fs::rename(aside, &old.path).unwrap();
+    assert!(profile.open(&film("old", "one")).1.is_empty());
+    profile.choices.reconcile_stored_subtitles(false).unwrap();
+    assert!(!old.path.exists());
+    assert_eq!(profile.open(&film("new", "one")).1.len(), 1);
+}
+
+#[test]
+fn a_file_whose_entry_cannot_be_written_is_not_left_behind() {
+    let profile = Profile::new();
+    let store = profile.choices.file.clone().unwrap();
+    let (old, open) = full_store(&profile);
+    // The index has no room for one more entry, and the film that fills it is open.
+    let held = profile.open(&film("old", "one"));
+    let mut entries = read_store(&store, None).unwrap();
+    let left = (1 << 20) - serde_json::to_vec(&entries).unwrap().len() - 20;
+    let key = film("old", "one").key();
+    entries.get_mut(&key).unwrap()["unknown"] = "a".repeat(left).into();
+    persist_films(&store, &entries).unwrap();
+    let choices = &profile.choices;
+    let (source, origin) = (&profile.source, SubtitleOrigin::Added);
+    assert!(
+        choices
+            .store_subtitle(&open, source, origin, "eng", false)
+            .is_err()
+    );
+    assert!(old.path.is_file());
+    assert_eq!(
+        all_files(&profile),
+        1,
+        "the new file stays without an entry"
+    );
+    assert_eq!(read_store(&store, None).unwrap(), entries);
+    drop(held);
+}
+
+/// The player is stopped after one of the steps.
+#[test]
+fn a_stop_between_the_file_and_its_entry_or_the_removal_leaves_nothing() {
+    let profile = Profile::new();
+    let (old, open) = full_store(&profile);
+    // The new file is there, and its entry is not.
+    let name = format!("{}.srt", sha256_hex(&[2; 10]));
+    let folder = open.root.join(open.edition.key());
+    fs::write(folder.join(&name), [2; 10]).unwrap();
+    assert!(profile.open(&film("new", "one")).1.is_empty());
+    assert_eq!(profile.open(&film("old", "one")).1.len(), 1);
+    drop(open);
+    profile.choices.reconcile_stored_subtitles(false).unwrap();
+    assert!(!folder.join(name).exists());
+    assert!(old.path.is_file());
+
+    // The entry is there, and the older file has not been removed.
+    let (open, _) = profile.open(&film("new", "one"));
+    let bytes = fs::read(&old.path).unwrap();
+    let new = save_with_room_for_one(&profile, &open).unwrap().unwrap();
+    fs::create_dir_all(old.path.parent().unwrap()).unwrap();
+    fs::write(&old.path, bytes).unwrap();
+    assert!(profile.open(&film("old", "one")).1.is_empty());
+    profile.choices.reconcile_stored_subtitles(false).unwrap();
+    assert!(!old.path.exists());
+    assert!(new.path.is_file());
+}
+
 #[test]
 fn relaunch_discards_orphans_corrupt_and_missing_payloads() {
     let profile = Profile::new();
