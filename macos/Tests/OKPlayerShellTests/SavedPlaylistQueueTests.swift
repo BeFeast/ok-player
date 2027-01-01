@@ -52,7 +52,16 @@ final class SavedPlaylistQueueTests: XCTestCase {
         let captured = try SavedPlaylistQueue(playlist: queue, jellyfin: [concert], omitted: [0])
         XCTAssertEqual(captured.entries.map(\.label), ["Song", "Concert"])
         XCTAssertEqual(captured.entries.last, concert)
+        XCTAssertEqual(captured.saveNotice, "Saved to Playlists. 1 song omitted because Jellyfin has not checked it yet.")
         XCTAssertThrowsError(try SavedPlaylistQueue(playlist: queue, jellyfin: [concert], omitted: [2]))
+    }
+
+    func testQueueOfUncheckedSongsCannotBeSaved() {
+        let song = PlaylistEntry(source: MediaSource(kind: .url, location: "okpjellyfin://pending/Unavailable"),
+                                 title: "Pending")
+        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(items: [song]), jellyfin: [], omitted: [0])) {
+            XCTAssertEqual($0.localizedDescription, "No songs can be saved from this queue because Jellyfin has not checked them yet.")
+        }
     }
 
     func testAlbumCopyPreservesEditedMusicQueueAndRejectsBrokenOrIncompleteMappings() throws {

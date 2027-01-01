@@ -5,6 +5,7 @@ import Foundation
 struct SavedPlaylistQueue: Equatable {
     enum Failure: String, LocalizedError {
         case unavailable = "Open something in the player, then try again."
+        case uncheckedSongs = "No songs can be saved from this queue because Jellyfin has not checked them yet."
         case scanning = "Wait for Up Next to finish loading."
         case unsupported = "This queue includes a temporary stream. Save local media, YouTube videos or Jellyfin editions."
         case jellyfin = "Check your Jellyfin profile and the available editions, then try again."
@@ -20,6 +21,15 @@ struct SavedPlaylistQueue: Equatable {
     let entries: [SavedPlaylistEntry]
     let originalURL: String?
     let suggestedName: String
+    let omittedSongs: Int
+
+    var saveNotice: String {
+        switch omittedSongs {
+        case 0: return "Saved to Playlists"
+        case 1: return "Saved to Playlists. 1 song omitted because Jellyfin has not checked it yet."
+        default: return "Saved to Playlists. \(omittedSongs) songs omitted because Jellyfin has not checked them yet."
+        }
+    }
 
     /// Jellyfin replies contain only stable references, in the same order
     /// as the requested grants.
@@ -57,7 +67,10 @@ struct SavedPlaylistQueue: Equatable {
             }
         }
         let safeEntries = rows.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
-        guard let first = safeEntries.first else { throw Failure.unavailable }
+        guard let first = safeEntries.first else {
+            throw omittedIndices.isEmpty ? Failure.unavailable : Failure.uncheckedSongs
+        }
+        omittedSongs = omittedIndices.count
         entries = safeEntries
         originalURL = playlist.originalUrl
         suggestedName = first.label
@@ -69,6 +82,7 @@ struct SavedPlaylistQueue: Equatable {
         entries = tracks.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
         originalURL = nil
         suggestedName = album
+        omittedSongs = 0
     }
 
     /// Build one atomic command so an unavailable source never starts the

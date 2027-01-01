@@ -2658,7 +2658,10 @@ fn expired_sign_in_keeps_saved_queue_ownership_across_restart() {
     assert_ne!(current["playlistProfile"].as_str().unwrap(), profile);
     wait_for_saved_folders(&mut restarted);
     let rows = restarted.authorize_resume_pins(&[pin]).unwrap();
-    assert_eq!(direct_play_title(&rows[0]).as_deref(), Some("Harbour Morning"));
+    assert_eq!(
+        direct_play_title(&rows[0]).as_deref(),
+        Some("Harbour Morning")
+    );
 }
 
 #[test]

@@ -15,7 +15,13 @@ internal static class JellyfinRequests
     public const string Refused = "Check the Jellyfin request and try again.";
 
     public const string Credential = """{"action":"credential"}""";
-    public const string Logout = """{"action":"logout"}""";
+    public static string Logout(bool explicitSignOut = false, string? directory = null)
+    {
+        var request = new JsonObject { ["action"] = "logout", ["explicit"] = explicitSignOut };
+        if (explicitSignOut && directory is not null)
+            request["directory"] = directory;
+        return request.ToJsonString();
+    }
     public const string Resume = """{"action":"resume","browse":true}""";
     public const string Recent = """{"action":"recent","browse":true}""";
     public const string History = """{"action":"history"}""";

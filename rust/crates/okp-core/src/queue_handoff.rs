@@ -587,8 +587,9 @@ impl ShellQueueResume {
     }
 
     /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
-    pub fn forget_jellyfin_checkpoint(&mut self) {
-        if let Some(profile) = &self.profile
+    pub fn forget_jellyfin_checkpoint(&mut self, explicit_sign_out: bool) {
+        if explicit_sign_out
+            && let Some(profile) = &self.profile
             && let Err(error) = jellyfin::forget_viewers(profile)
         {
             eprintln!("Could not remove saved queue viewers: {}", error.kind());
@@ -1920,7 +1921,7 @@ mod tests {
         };
 
         side.set_private(true);
-        side.forget_jellyfin_checkpoint();
+        side.forget_jellyfin_checkpoint(true);
         if let Some(writer) = old_writer {
             release.send(()).unwrap();
             writer.join().unwrap();
@@ -2161,7 +2162,7 @@ mod tests {
         side.launch(Some(profile.path()), true, false, true);
         let viewers = profile.path().join("queue-resume-viewers.json");
         std::fs::write(&viewers, "{}").unwrap();
-        side.forget_jellyfin_checkpoint();
+        side.forget_jellyfin_checkpoint(true);
         assert!(!viewers.exists());
     }
 

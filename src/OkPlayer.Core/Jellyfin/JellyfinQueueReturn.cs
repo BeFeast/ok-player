@@ -1101,7 +1101,10 @@ public sealed class JellyfinQueueReturn(
         {
             var entries = await account.CapturePlaylistAsync(offered);
             for (int i = 0; i < offered.Count; i++)
-                names[offered[i]] = entries[i].Label;
+            {
+                if (entries[i] is { } entry)
+                    names[offered[i]] = entry.Label;
+            }
         }
         catch (JellyfinException e) when (e.Kind != JellyfinFailureKind.Expired)
         {

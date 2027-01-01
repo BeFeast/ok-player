@@ -172,7 +172,7 @@ public sealed class JellyfinRefusedTests : IDisposable
         var film = (await _player.ChildrenAsync(Films, Films, 0)).Entries.Single().Video!;
         var playback = (await _player.PlayAsync(film)).Playback!;
         var saved = await _player.CapturePlaylistAsync([playback.Stream]);
-        var playlist = await _player.PreparePlaylistAsync([.. saved.Select(entry => entry.Source)]);
+        var playlist = await _player.PreparePlaylistAsync([Assert.IsType<PlaylistEntry>(Assert.Single(saved)).Source]);
         await _player.ActivatePlaylistAsync(playlist);
         _player.Watch(playback);
         _player.Observe(1800, 7200, playing: true);

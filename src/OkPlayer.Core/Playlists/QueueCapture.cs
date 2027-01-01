@@ -29,6 +29,7 @@ internal static class QueueCapture
     internal const string TemporaryAddress = "A stream address may stop working, so it cannot be saved.";
     internal const string JellyfinGone = "Sign in to Jellyfin and open this title again to save it.";
     internal const string JellyfinSong = "Songs from Jellyfin cannot be saved in a playlist here yet.";
+    internal const string JellyfinUncheckedSong = "Jellyfin has not checked this song yet.";
     internal const string Refused = "Its path cannot be saved.";
 
     /// <exception cref="PlaylistProblem">Nothing can be saved now.</exception>
@@ -148,7 +149,12 @@ internal static class QueueCapture
             {
                 var entries = await jellyfin.CapturePlaylistAsync(some);
                 for (int i = 0; i < some.Count; i++)
-                    found[some[i]] = entries[i];
+                {
+                    if (entries[i] is { } entry)
+                        found[some[i]] = entry;
+                    else
+                        problems[some[i]] = JellyfinUncheckedSong;
+                }
                 return true;
             }
             catch (Exception e) when (e is JellyfinException or OperationCanceledException)

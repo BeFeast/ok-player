@@ -2525,7 +2525,9 @@ final class JellyfinLibrary {
         if discard, user == nil { accountEnds += 1 }
         reset()
         if discard { forgetSignIn() }
-        send(["action": "logout"]) { _ in }
+        var request: [String: Any] = ["action": "logout", "explicit": forgetMusic]
+        if forgetMusic, let viewingDirectory { request["directory"] = viewingDirectory.path }
+        send(request) { _ in }
     }
 
     /// `returns`: the same sign-in is still there, and is taken up again.

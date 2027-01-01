@@ -9,7 +9,10 @@ use crate::project_health;
 use crate::watch_activity::RemoteDismissals;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 use kept::Kept;
@@ -184,10 +187,10 @@ impl Viewing {
         Some(digest(&format!("display-preferences\0{identity}")))
     }
 
-    pub(super) fn forget_queue_viewers(&self) {
+    pub(super) fn forget_queue_viewers(&self, directory: Option<&Path>) {
         let folder = self.places.with(|kept| kept.folder.clone());
-        if let Some(folder) = folder
-            && let Err(error) = super::forget_viewers(&folder)
+        if let Some(folder) = folder.as_deref().or(directory)
+            && let Err(error) = super::forget_viewers(folder)
         {
             eprintln!("Could not remove saved queue viewers: {}", error.kind());
         }

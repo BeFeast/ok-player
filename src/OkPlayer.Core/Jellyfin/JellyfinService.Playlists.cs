@@ -30,15 +30,26 @@ public sealed partial class JellyfinService
     private bool PlaylistPlays => _viewing is { } viewing
         && viewing.PlaylistStreams.Count + viewing.SongStreams.Count > 0 && PlaylistInUse?.Invoke() == true;
 
-    /// <summary>What to save for streams the player was given, in the same order.</summary>
-    public async Task<IReadOnlyList<PlaylistEntry>> CapturePlaylistAsync(IReadOnlyCollection<string> streams)
+    /// <summary>What to save for each stream, in the same order. Null marks a song Jellyfin has yet to check.</summary>
+    public async Task<IReadOnlyList<PlaylistEntry?>> CapturePlaylistAsync(IReadOnlyCollection<string> streams)
     {
         var reply = await AskAsync(JellyfinRequests.CapturePlaylist(streams),
             PlaylistJson.Default.JellyfinCapturedReply);
         var entries = reply.PlaylistEntries;
-        return reply.PlaylistOmitted is not { Count: > 0 } && entries.Count == streams.Count
-            && entries.All(entry => entry.Source is PlaylistSource.Jellyfin)
-            ? entries : throw Unreadable();
+        var omitted = (reply.PlaylistOmitted ?? []).ToHashSet();
+        if (omitted.Count != (reply.PlaylistOmitted?.Count ?? 0)
+            || omitted.Any(index => index < 0 || index >= streams.Count)
+            || entries.Count != streams.Count - omitted.Count
+            || entries.Any(entry => entry.Source is not PlaylistSource.Jellyfin))
+            throw Unreadable();
+
+        var slots = new PlaylistEntry?[streams.Count];
+        for (int slot = 0, entry = 0; slot < slots.Length; slot++)
+        {
+            if (!omitted.Contains(slot))
+                slots[slot] = entries[entry++];
+        }
+        return slots;
     }
 
     /// <summary>Ask the server for titles of a saved playlist.</summary>

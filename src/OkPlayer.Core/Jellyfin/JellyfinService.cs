@@ -154,7 +154,24 @@ public sealed partial class JellyfinService(
     {
         bool forget = _session is { Saved: true } || !isPrivate();
         Notice = null;
-        Close(logout: true);
+        if (_session is null && history is not null)
+        {
+            await Retiring;
+            await Task.Run(() =>
+            {
+                try
+                {
+                    using var transport = connect();
+                    transport.Request(JellyfinRequests.Logout(true, history.Directory));
+                }
+                catch (Exception e)
+                {
+                    log($"jellyfin: logout failed ({e.GetType().Name})");
+                }
+            });
+        }
+        else
+            Close(logout: true, explicitSignOut: true);
         log("jellyfin: signed out");
         if (forget && !await Task.Run(store.Forget))
             throw new JellyfinException(JellyfinFailureKind.Failed,
@@ -594,7 +611,7 @@ public sealed partial class JellyfinService(
     }
 
     /// <summary>Leave the session. A request still running finishes first, on its own.</summary>
-    private void Close(bool logout)
+    private void Close(bool logout, bool explicitSignOut = false)
     {
         if (_session is not { } session)
             return;
@@ -609,7 +626,7 @@ public sealed partial class JellyfinService(
         Retiring = retired.Task;
         session.Places.Post(() =>
         {
-            string request = JellyfinRequests.Logout;
+            string request = JellyfinRequests.Logout(explicitSignOut, history?.Directory);
             try
             {
                 if (logout && session.Transport.Ahead(request)?.Ask is { } ask)

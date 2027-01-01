@@ -375,7 +375,11 @@ enum Action {
         #[serde(default)]
         folder: Vec<Uuid>,
     },
-    Logout,
+    Logout {
+        #[serde(default)]
+        explicit: bool,
+        directory: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Default)]
@@ -417,7 +421,7 @@ impl Action {
                 | Self::Connect { .. }
                 | Self::Login { .. }
                 | Self::Disconnect
-                | Self::Logout
+                | Self::Logout { .. }
                 | Self::ClearViewing
                 | Self::RetainViewing { .. }
         )
@@ -427,7 +431,7 @@ impl Action {
     fn changes_the_account(&self) -> bool {
         matches!(
             self,
-            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout
+            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout { .. }
         )
     }
 }
@@ -829,8 +833,13 @@ impl Jellyfin {
                 self.session = Session::SignedOut;
                 Ok(json!({}))
             }
-            Action::Logout => {
-                self.viewing.forget_queue_viewers();
+            Action::Logout {
+                explicit,
+                directory,
+            } => {
+                if explicit {
+                    self.viewing.forget_queue_viewers(directory.as_deref());
+                }
                 self.logout();
                 Ok(json!({}))
             }

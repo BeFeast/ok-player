@@ -293,7 +293,7 @@ impl State {
                 parked,
             } => shell.give_back(item(row), position, parked),
             Request::LetGo => shell.let_go(),
-            Request::SignOut => shell.forget_jellyfin_checkpoint(),
+            Request::SignOut => shell.forget_jellyfin_checkpoint(false),
             Request::DiscardHeld => shell.discard_held(),
             Request::DiscardHeldWaiting => shell.discard_held_waiting(),
             Request::SetPrivate { private } => {

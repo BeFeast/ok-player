@@ -146,13 +146,13 @@ impl RequestQueue {
     /// The account of `client` is left. What it still has to save is saved, what it only
     /// wanted to read is dropped, and it signs out in its turn. The next request, usually
     /// another sign-in, does not wait for the old server to answer that.
-    pub(crate) fn sign_out(self: &Rc<Self>, client: Client) {
+    pub(crate) fn sign_out(self: &Rc<Self>, client: Client, explicit: bool) {
         self.jobs
             .borrow_mut()
             .retain(|job| job.saves || !Arc::ptr_eq(&job.client, &client));
         self.start(Job {
             private: self.private.get(),
-            prepared: self.prepare(&client, json!({"action":"logout"})),
+            prepared: self.prepare(&client, json!({"action":"logout","explicit":explicit})),
             client,
             saves: false,
             wanted: Box::new(|| true),

@@ -2159,7 +2159,7 @@ impl LibrarySurface {
                     // From Home or Music nobody sees the page that says so.
                     let asked = me.returning.borrow().is_some() || me.plays_asked.get() > 0;
                     let pending = me.incoming.take().filter(|open| me.is_last(open.choice));
-                    me.leave_account(true);
+                    me.leave_account(true, false);
                     let message = "Your Jellyfin sign-in has expired. Sign in again.";
                     me.set_notice(Some(message));
                     if asked {
@@ -2355,7 +2355,7 @@ impl LibrarySurface {
     fn begin_attempt(&self) {
         // Login and Quick Connect both retire any previous sign-in in the core.
         if self.is_signed_in() {
-            self.sign_out();
+            self.leave_account(false, false);
         }
         self.epoch.set(self.epoch.get() + 1);
         self.set_busy(true);
@@ -2619,17 +2619,17 @@ impl LibrarySurface {
     }
 
     fn sign_out(&self) {
-        self.leave_account(false);
+        self.leave_account(false, true);
     }
 
     /// After an expired sign-in a film parked by a song waits for the same account.
-    fn leave_account(&self, expired: bool) {
+    fn leave_account(&self, expired: bool, explicit: bool) {
         // A private login has no persistent profile to verify a returning viewer.
         if !expired || self.state.borrow().private_session {
             self.state
                 .borrow_mut()
                 .queue_resume
-                .forget_jellyfin_checkpoint();
+                .forget_jellyfin_checkpoint(explicit);
         }
         self.epoch.set(self.epoch.get() + 1);
         // The place belongs to the account that opened the film: it is saved before the
@@ -2666,7 +2666,7 @@ impl LibrarySurface {
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
         self.show_filter("");
-        self.queue.sign_out(self.take_client());
+        self.queue.sign_out(self.take_client(), explicit);
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
@@ -4825,7 +4825,7 @@ impl LibrarySurface {
             self.state
                 .borrow_mut()
                 .queue_resume
-                .forget_jellyfin_checkpoint();
+                .forget_jellyfin_checkpoint(false);
             crate::music_lane::retire_jellyfin(&self.state);
         }
     }

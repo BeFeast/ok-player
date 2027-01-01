@@ -810,7 +810,7 @@ fn a_folder_opens_with_an_empty_filter_and_back_brings_the_text_back() {
 
         library.open_root("");
         type_in("Banshee");
-        library.leave_account(false);
+        library.sign_out();
         player.settle();
         assert_eq!(text(), "", "after signing out");
     });

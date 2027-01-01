@@ -132,7 +132,7 @@ private struct SignInScreen: View {
                 Text(code).font(.system(size: 110, weight: .semibold, design: .monospaced))
                     .tracking(16).foregroundStyle(Color(.focus))
                 Text("In Jellyfin, open your profile and enter this code under Quick Connect.")
-                Button("Cancel") { Task { await session.signOut() } }.systemLabel()
+                Button("Cancel") { Task { await session.signOut(explicit: false) } }.systemLabel()
             } else if let status = session.status {
                 ProgressView()
                 Text(status).font(.title3)
