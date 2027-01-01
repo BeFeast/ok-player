@@ -133,6 +133,23 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(place("Ada"), "{\"position\":300.0}")
     }
 
+    /// The places of somebody who was signed out before were put back by hand. They wait for that one.
+    func testADocumentThatIsPutBackWaitsForItsUser() async throws {
+        items.kept[TVUsers.single] = try JSONEncoder().encode(grant("Living Room"))
+        write(1200, "Living Room")
+        write(4000, "Ada")
+        let (session, _) = launch()
+        await session.start()
+        try await watch(session, to: 1300)
+        // tvOS may empty the caches before Ada comes.
+        try FileManager.default.removeItem(at: folder)
+        await session.addUser()
+        await session.pair()
+        XCTAssertEqual(session.user, "Ada")
+        XCTAssertEqual(place("Ada"), "{\"position\":4000.0}")
+        XCTAssertEqual(place("Living Room"), "{\"position\":1300.0}")
+    }
+
     func testSigningOutTakesThePlacesOfOneAndNotOfTheOther() async throws {
         let (session, users) = try await both()
         await session.signOut()
