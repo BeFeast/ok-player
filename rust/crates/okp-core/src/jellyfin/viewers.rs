@@ -29,6 +29,11 @@ pub(super) fn note(profile: &str, viewer: &str) {
     known().insert(profile.to_owned(), viewer.to_owned());
 }
 
+#[cfg(test)]
+pub(super) fn simulate_restart(profile: &str) {
+    known().remove(profile);
+}
+
 /// None when nobody has said whose it is, as for a queue of an earlier version.
 pub(super) fn viewer_of(profile: &str) -> Option<String> {
     known().get(profile).cloned()

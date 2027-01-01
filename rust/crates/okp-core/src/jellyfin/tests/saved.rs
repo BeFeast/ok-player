@@ -2625,6 +2625,43 @@ fn folder_check_recovers_saved_songs_and_keeps_pending_reason() {
 }
 
 #[test]
+fn expired_sign_in_keeps_saved_queue_ownership_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let item = Uuid::from_u128(0x7605);
+    server.add_video(item, SavedFolderServer::TRIPS, "Harbour Morning", "open");
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let original = request(&mut client, policy(&dir, false));
+    let profile = original["playlistProfile"].as_str().unwrap();
+    let pin = crate::queue_resume::JellyfinRef {
+        profile: profile.to_owned(),
+        item,
+        edition: "cut".to_owned(),
+    };
+    save_viewers(dir.path(), [profile].into_iter()).unwrap();
+
+    // The shell retires the expired sign-in through the same queue as Sign Out.
+    request(&mut client, json!({"action":"logout","explicit":false}));
+    drop(client);
+    assert!(dir.path().join("queue-resume-viewers.json").is_file());
+
+    viewers::simulate_restart(profile);
+    learn_viewers(dir.path());
+    let mut restarted = Jellyfin::default();
+    login(&mut restarted, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let current = request(&mut restarted, settings);
+    assert_ne!(current["playlistProfile"].as_str().unwrap(), profile);
+    wait_for_saved_folders(&mut restarted);
+    let rows = restarted.authorize_resume_pins(&[pin]).unwrap();
+    assert_eq!(direct_play_title(&rows[0]).as_deref(), Some("Harbour Morning"));
+}
+
+#[test]
 fn jellyfin_logout_removes_saved_viewers_from_the_viewing_folder() {
     let dir = tempfile::tempdir().unwrap();
     let server = SavedFolderServer::start();
@@ -2635,7 +2672,7 @@ fn jellyfin_logout_removes_saved_viewers_from_the_viewing_folder() {
     let viewers = dir.path().join("queue-resume-viewers.json");
     std::fs::write(&viewers, "{}").unwrap();
     request(&mut client, policy(&dir, true));
-    request(&mut client, json!({"action":"logout"}));
+    request(&mut client, json!({"action":"logout","explicit":true}));
     assert!(!viewers.exists());
 }
 

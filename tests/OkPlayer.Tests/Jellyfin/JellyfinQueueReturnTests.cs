@@ -97,6 +97,18 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         return _core.Kept;
     }
 
+    [Fact]
+    public Task A_missing_capture_name_does_not_hide_the_next_name() => Ui.RunAsync(async () =>
+    {
+        Server["captureplaylist"] = _ =>
+            $$$"""{"playlistOmitted":[0],"playlistEntries":[{"label":"Later film","source":{"kind":"jellyfin","profile":"{{{Mine}}}","item":"{{{Item(2)}}}","edition":"e1"}}]}""";
+
+        await StartedAsync();
+
+        Assert.Equal("Jellyfin title", _titles.TitleOf(_player.Shown));
+        Assert.Equal("Later film", _titles.TitleOf(_player.Queue!.Items[2]));
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
