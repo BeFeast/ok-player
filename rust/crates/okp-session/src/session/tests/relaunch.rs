@@ -169,6 +169,11 @@ fn press(seconds_ago: u64) -> Command {
     }
 }
 
+/// The engine has loaded the film and shows its first picture.
+fn loaded_and_shown() -> Vec<MpvEvent> {
+    vec![file_loaded(), MpvEvent::PlaybackRestart { path: None }]
+}
+
 /// The film comes back at `at`, after `first` and whatever `meanwhile` does, and plays or not.
 fn comes_back(first: &[Command], meanwhile: &[Command], at: f64) -> Status {
     let dir = tempfile::tempdir().unwrap();
@@ -189,7 +194,7 @@ fn comes_back(first: &[Command], meanwhile: &[Command], at: f64) -> Status {
             state.playback.time_pos = Some(at);
             state.playback.duration = Some(180.0);
         },
-        vec![file_loaded()],
+        loaded_and_shown(),
     );
     assert!(wait_for(|| lock(&session.shared.state)
         .relaunch
@@ -216,6 +221,49 @@ fn a_film_that_played_before_an_update_goes_on_once_at_its_place() {
     assert_eq!(comes_back(&[press(5), links], &[], 77.0), Status::Playing);
 }
 
+/// Loaded, and the engine has not arrived at the place yet: a Play now could leave the film standing.
+#[test]
+fn a_film_goes_on_only_when_the_engine_shows_its_picture_and_not_after_the_time_is_over() {
+    for (pressed, wait, plays) in [(5, 0, true), (59, 2, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        queue_resume::save(dir.path(), &fixture(dir.path())).unwrap();
+        play_on::leave_mark(dir.path()).unwrap();
+        let (session, engine) = session_at(dir.path());
+        assert_eq!(
+            session.dispatch(&press(pressed)),
+            DispatchResult::Applied {}
+        );
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        let asked = || {
+            lock(&engine.forwarded)
+                .iter()
+                .any(|(command, _)| *command == Command::SetPaused { paused: false })
+        };
+        engine.publish(
+            |state| {
+                state.playback.paused = true;
+                state.playback.time_pos = Some(77.0);
+                state.playback.duration = Some(180.0);
+            },
+            vec![file_loaded()],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Paused));
+        publish_and_settle(&engine, |_| {});
+        assert!(!asked(), "before the picture");
+        thread::sleep(Duration::from_secs(wait));
+        engine.publish(|_| {}, vec![MpvEvent::PlaybackRestart { path: None }]);
+        assert!(wait_for(|| lock(&session.shared.state)
+            .relaunch
+            .restoring
+            .is_none()));
+        assert_eq!(asked(), plays);
+        if !plays {
+            assert_eq!(session.snapshot().status, Status::Paused);
+        }
+    }
+}
+
 /// Where the next launch finds a film that has played from 77 to 120 after it came back.
 fn place_after_it_played(first: Option<Command>, then: Option<Command>) -> f64 {
     let dir = tempfile::tempdir().unwrap();
@@ -238,7 +286,7 @@ fn place_after_it_played(first: Option<Command>, then: Option<Command>) -> f64 {
             events,
         );
     };
-    show(true, 77.0, vec![file_loaded()]);
+    show(true, 77.0, loaded_and_shown());
     assert!(wait_for(|| lock(&session.shared.state)
         .relaunch
         .restoring
@@ -357,7 +405,7 @@ fn a_film_at_its_start_or_near_its_end_stays_paused() {
                 state.playback.time_pos = Some(at);
                 state.playback.duration = Some(180.0);
             },
-            vec![file_loaded()],
+            loaded_and_shown(),
         );
         assert!(wait_for(|| lock(&session.shared.state)
             .relaunch
