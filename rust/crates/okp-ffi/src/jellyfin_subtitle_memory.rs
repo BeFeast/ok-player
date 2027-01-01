@@ -587,17 +587,23 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
+            // The same film goes on: nothing but the store itself can end the call.
             let mut wire = observe();
-            wire["now"]["playback"]["private_session"] = json!(true);
-            let observation = memory.ask(&wire);
-            assert!(observation["actions"].is_array());
+            wire["now"]["film"] = json!({"known": memory.ask(&json!({
+                "operation":"film_key", "account":"a", "item":"i", "edition":"e",
+            }))});
+            assert!(memory.ask(&wire)["actions"].is_array());
             assert!(
                 !work.is_finished(),
                 "observation waited for the storage call"
             );
-            drop(locked);
-            work.join().unwrap();
+            assert!(handle.opening.lock().unwrap().is_some());
+            // A private session ends the call, and the store is still busy.
+            wire["now"]["playback"]["private_session"] = json!(true);
+            assert!(memory.ask(&wire)["actions"].is_array());
             assert!(handle.opening.lock().unwrap().is_none());
+            work.join().unwrap();
+            drop(locked);
         });
     }
 
