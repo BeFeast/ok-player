@@ -12509,6 +12509,40 @@ mod tests {
     }
 
     #[test]
+    fn pause_during_opening_reaches_the_engine_and_play_works_after_load() {
+        let (session, engine) = fake_session();
+        let opening = open("/media/next.mkv");
+        assert!(matches!(
+            session.dispatch(&opening),
+            DispatchResult::Accepted { .. }
+        ));
+        let pause = Command::SetPaused { paused: true };
+        assert!(matches!(
+            session.dispatch(&pause),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(session.snapshot().status, Status::Opening);
+        assert_eq!(engine.forwarded(), vec![opening, pause]);
+
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(10.0);
+                observation.playback.paused = true;
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Paused));
+        let play = Command::SetPaused { paused: false };
+        assert!(matches!(
+            session.dispatch(&play),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(engine.forwarded().last(), Some(&play));
+    }
+
+    #[test]
     fn video_click_dispatches_before_return_and_restores_either_state_on_double_click() {
         let (session, engine) = fake_session();
         session.dispatch(&open("/media/clip.mp4"));

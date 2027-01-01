@@ -560,14 +560,16 @@ impl PlayerMachine {
             } else {
                 PlaybackStatus::Playing
             };
-            let outcome = self.accept();
-            if let CommandOutcome::Accepted { request_id } = outcome {
-                self.pause_request = Some(PauseRequest { request_id, paused });
-            }
-            outcome
-        } else {
-            CommandOutcome::Rejected(RejectReason::NoActiveMedia)
+        } else if !(paused && self.snapshot.status == PlaybackStatus::Opening) {
+            return CommandOutcome::Rejected(RejectReason::NoActiveMedia);
         }
+        // An explicit Pause can reach the engine during a load. The media is
+        // still opening until the engine reports it loaded.
+        let outcome = self.accept();
+        if let CommandOutcome::Accepted { request_id } = outcome {
+            self.pause_request = Some(PauseRequest { request_id, paused });
+        }
+        outcome
     }
 
     fn accept(&mut self) -> CommandOutcome {
