@@ -221,6 +221,25 @@ public static class JellyfinMedia
         }
     }
 
+    /// <summary>Poll the intro offer or ask for its exact seek target after a press. This does not wait for the server.</summary>
+    public static unsafe double? SkipIntro(string location, double seconds, double length, bool pressed)
+    {
+        OkpCore.EnsureLoaded();
+        return SkipIntro(location, seconds, length, pressed, NativeMethods.okp_jellyfin_skip_intro);
+    }
+
+    internal unsafe delegate double SkipIntroCall(byte* location, double seconds, double length, bool pressed);
+
+    internal static unsafe double? SkipIntro(
+        string location, double seconds, double length, bool pressed, SkipIntroCall call)
+    {
+        fixed (byte* text = Utf8Text.Encode(location, nameof(location)))
+        {
+            double target = call(text, seconds, length, pressed);
+            return target >= 0 ? target : null;
+        }
+    }
+
     /// <summary>The first preview frame of a chapter: <see cref="FrameWidth"/> by <see cref="FrameHeight"/>
     /// pixels, four bytes each in the order B, G, R, unused.</summary>
     /// <param name="start">Seconds.</param>

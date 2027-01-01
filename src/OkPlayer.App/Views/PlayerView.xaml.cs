@@ -8,7 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using OkPlayer.Core;
+using OkPlayer.Core.Jellyfin;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
@@ -157,6 +157,16 @@ public sealed partial class PlayerView : UserControl
             path => _history.VideoLabel(path));
         _posters = NewPosters();
         InitializeComponent();
+        _skipIntroClickShield = DispatcherQueue.CreateTimer();
+        _skipIntroClickShield.IsRepeating = false;
+        _skipIntroClickShield.Tick += (_, _) =>
+        {
+            _skipIntroClickShield.Stop();
+            UpdateSkipIntro();
+        };
+        _skipIntroPoll = DispatcherQueue.CreateTimer();
+        _skipIntroPoll.Interval = TimeSpan.FromMilliseconds(300);
+        _skipIntroPoll.Tick += (_, _) => UpdateSkipIntro();
         _songCover = new(song => OkPlayer.App.Services.CoverArtService.GetAsync(song),
             OkPlayer.App.Services.CoverArtService.RenewAsync, DecodeCoverAsync, ShowSongCover);
         WirePosters();
@@ -266,6 +276,8 @@ public sealed partial class PlayerView : UserControl
         _opens.NextGeneration();
         _previewToken++;
         _saveTimer.Stop();
+        _skipIntroPoll.Stop();
+        _skipIntroClickShield.Stop();
         _idleTimer.Stop();
         _toastTimer.Stop();
         _loadWatchdog.Stop();
@@ -359,6 +371,7 @@ public sealed partial class PlayerView : UserControl
         if (_viewUnloaded) return;
         Focus(FocusState.Programmatic);
         SyncSubDelayBox(force: true);
+        _skipIntroPoll.Start();
         ApplyMediaPresence();
         ShowFileNotices();
     }
@@ -400,6 +413,7 @@ public sealed partial class PlayerView : UserControl
         bool onVideo = page == OkPlayer.Core.PlayerPage.Video;
         ApplyAudioSurface(onVideo); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
         ApplyCaptionPalette(OnDark(page)); // white caption glyphs over video; theme-aware on the welcome shell
+        UpdateSkipIntro();
         MediaPresenceChanged?.Invoke(this, has);
         if (onVideo)
         {
@@ -711,6 +725,8 @@ public sealed partial class PlayerView : UserControl
         else if (e.PropertyName == nameof(PlayerViewModel.Position))
         {
             FollowLyrics();
+            if (SkipIntroLocation is not null)
+                UpdateSkipIntro();
             if (Vm.HasMedia) // else it is the playhead of the previous file
             {
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
@@ -1029,7 +1045,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (_historyOpen)
+        if (e.Handled || _historyOpen)
             return; // History owns the keyboard while open (its own search box / Esc handling)
         if (_subtitleFlyoutOpen)
             return; // Subtitle flyout owns track-list scrolling and delay-field editing while open
@@ -1041,6 +1057,15 @@ public sealed partial class PlayerView : UserControl
             ? null
             : ShortcutModel.ActionForKey(_shortcutBindings, keyName, modifiers);
         bool handled = action is not null && DispatchShortcut(action.Value);
+        if (SkipIntroOffer.AcceptsReturn(keyName, modifiers, action,
+            XamlRoot is { } root && ReferenceEquals(FocusManager.GetFocusedElement(root), this)))
+        {
+            if (!e.KeyStatus.WasKeyDown && TrySkipIntro())
+            {
+                e.Handled = true;
+                return;
+            }
+        }
 
         // Clipboard-open remains a shell affordance rather than a bindable player action. A user binding wins
         // when it claims Ctrl+V; otherwise the legacy paste behavior stays available without a competing WinUI

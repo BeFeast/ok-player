@@ -812,14 +812,16 @@ public partial class PlayerViewModel : ObservableObject
 
     /// <summary>Seek to an absolute time in seconds (mpv clamps to the media bounds). Unlike
     /// <see cref="SeekToFraction"/> this needs no known duration, so it's safe before/while duration settles.</summary>
-    public void SeekToSeconds(double seconds)
+    public void SeekToSeconds(double seconds) => SeekToSeconds(seconds, exact: false);
+
+    public void SeekToSeconds(double seconds, bool exact)
     {
         if (_engine is null)
             return;
         double s = System.Math.Max(0, seconds);
         Position = s;
         _awaitingSeek = true;
-        if (!SeekCmd("seek", Inv(s), "absolute"))
+        if (!SeekCmd("seek", Inv(s), exact ? "absolute+exact" : "absolute"))
             _awaitingSeek = false; // submit rejected up front
     }
 

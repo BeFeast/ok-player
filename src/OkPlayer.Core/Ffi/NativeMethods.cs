@@ -160,6 +160,11 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial double okp_jellyfin_skip_intro(
+        byte* location, double seconds, double length, [MarshalAs(UnmanagedType.U1)] bool pressed);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static unsafe partial bool okp_jellyfin_chapter_frame(
         byte* location, double start, double end, byte* pixels, nuint capacity);

@@ -1409,6 +1409,17 @@
         <views:InFocusPanel x:Name="InFocusHost" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
                             Width="302" MaxHeight="560" Margin="0,52,14,100" />
 
+        <Button x:Name="SkipIntroButton" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                Width="126" Height="40" CornerRadius="12" Padding="12,0" HorizontalContentAlignment="Center"
+                RequestedTheme="Dark" Background="#E0161619" BorderBrush="{StaticResource OkOverVideoHairlineBrush}"
+                Foreground="{StaticResource OkOverVideoTextBrush}" AllowFocusOnInteraction="False" IsTabStop="False"
+                AutomationProperties.Name="Skip intro" Click="OnSkipIntroClick" DoubleTapped="OnSkipIntroDoubleTapped">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <SymbolIcon Symbol="Next" Width="16" Height="16" />
+                <TextBlock Text="Skip intro" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+            </StackPanel>
+        </Button>
+
         <!-- Shown while a file/URL is opening (until file-loaded or an error). Critical for slow network
              sources, which would otherwise sit on the welcome screen with no feedback. -->
         <Grid x:Name="LoadingOverlay" Visibility="Collapsed" Background="#CC000000">
