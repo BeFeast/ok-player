@@ -29,7 +29,8 @@ private final class Service: URLProtocol {
 }
 
 final class HomeOpenerTests: XCTestCase {
-    private let token = "abcDEF0123456789-._~+/="
+    /// Made up, with every kind of sign that is allowed.
+    private let token = "aaaaAAAAaaaaAAAA0-._~+/="
     private let tv = RememberedPlayer(id: "tv-1", name: "Living Room", platform: "tvos")
     private let mac = RememberedPlayer(id: "mac-1", name: "Desk", platform: "macos")
 
@@ -57,7 +58,7 @@ final class HomeOpenerTests: XCTestCase {
             link(url: "http%3A%2F%2Fopen.example%2F"), link(url: "https%3A%2F%2F"), link(url: ""), link(url: "open.example"),
             link(url: "https%3A%2F%2Fuser%3Apass%40open.example%2F"), link(url: "https%3A%2F%2Fopen.example%2F%23part"),
             link(url: "https%3A%2F%2Fopen.example%2F" + String(repeating: "a", count: 2048)),
-            link(token: ""), link(token: "short"), link(token: "abcDEF0123456789%0D%0AX"), link(token: "abcDEF0123456789%20x"),
+            link(token: ""), link(token: "short"), link(token: "aaaaAAAAaaaaAAAA%0D%0AX"), link(token: "aaaaAAAAaaaaAAAA%20x"),
             link(token: String(repeating: "a", count: 513)),
             link(more: "&extra=1"), link(more: "&token=" + token), link(more: "#part"),
             "okplayerremote://opener?player=tv-1&url=https%3A%2F%2Fopen.example", "okplayerremote://opener",
@@ -71,7 +72,7 @@ final class HomeOpenerTests: XCTestCase {
         let offer = try read(link()).get()
         var dumped = ""
         dump(offer, to: &dumped)
-        for text in ["\(offer)", String(reflecting: offer), dumped, OpenerOffer.Refusal.malformed.message] { XCTAssertFalse(text.contains("abcDEF"), text) }
+        for text in ["\(offer)", String(reflecting: offer), dumped, OpenerOffer.Refusal.malformed.message] { XCTAssertFalse(text.contains("aaAA"), text) }
     }
 
     // MARK: The store
@@ -93,7 +94,7 @@ final class HomeOpenerTests: XCTestCase {
         items.isLocked = true
         XCTAssertFalse(openers.save(offer), "a store that kept nothing is no success")
         items.isLocked = false
-        items.values["tv-1.opener"] = Data(#"{"url":"http://open.example","token":"abcDEF0123456789"}"#.utf8)
+        items.values["tv-1.opener"] = Data(#"{"url":"http://open.example","token":"aaaaAAAAaaaaAAAA"}"#.utf8)
         XCTAssertNil(openers.opener(for: "tv-1"), "what was stored has to keep the rules as well")
     }
 
