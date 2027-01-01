@@ -264,6 +264,7 @@ struct LibraryScreen: View {
                     }
                 }
                 .frame(width: 511)
+                .focusSection()
             }
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
@@ -285,6 +286,16 @@ struct LibraryScreen: View {
                         // The rows are gone, and the focus would jump to the libraries.
                         .focusable(left == .loading)
                         .focused($focus, equals: .loading)
+                        .onMoveCommand { direction in
+                            // While the grid is empty there may be no library
+                            // aligned with the loading indicator.
+                            if direction == .left, let root = session.path.first {
+                                arrived = true
+                                focus = .library(root.id)
+                            } else if direction == .up, session.path.count > 1 {
+                                focus = .back
+                            }
+                        }
                         .onChange(of: left, initial: true) { _, left in
                             if left == .loading { focus = .loading }
                         }
