@@ -36,6 +36,7 @@ final class HouseholdTests: XCTestCase {
     private var signsIn = "Ada"
     private var pairs = true
     private var inCore: String?
+    private var now = ContinuousClock.now
     /// An older core does not name the document.
     private var namesDocuments = true
 
@@ -58,7 +59,7 @@ final class HouseholdTests: XCTestCase {
         inCore = nil
         let users = TVUsers(items: items, isShared: true, handedOver: handedOver)
         let device = TVDevice(places: TVPlaces(directory: folder, copy: copy))
-        return (TVSession(store: users, address: "https://example.org", device: device, waitForPoll: {}) { [self] request in
+        let session = TVSession(store: users, address: "https://example.org", device: device, waitForPoll: {}) { [self] request in
             asked.append(request)
             switch request["action"] as? String {
             case "connect":
@@ -82,7 +83,9 @@ final class HouseholdTests: XCTestCase {
                 return TVReply()
             default: return TVReply()
             }
-        }, users)
+        }
+        session.clock = { [self] in now }
+        return (session, users)
     }
 
     private func watch(_ session: TVSession, to position: Double) async throws {
@@ -224,5 +227,165 @@ final class HouseholdTests: XCTestCase {
         await session.use(users.list[0].id)
         XCTAssertEqual(session.user, "Living Room")
         XCTAssertEqual(session.connectivity.source, .keychain)
+    }
+
+    // MARK: Somebody from a phone
+
+    private let phone = "phone-of-ada", other = "another-phone"
+
+    private func brought() -> PhoneJoin {
+        PhoneJoin(phone: phone, id: "", name: "Ada", server: "https://example.org", credential: credential("Ada"))
+    }
+
+    /// The Living Room watches, and the phone of Ada has brought her account.
+    private func home() async throws -> (TVSession, TVUsers, TVHousehold, ada: String) {
+        items.kept[TVUsers.single] = try JSONEncoder().encode(grant("Living Room"))
+        let (session, users) = launch()
+        await session.start()
+        let household = TVHousehold(session: session)
+        household.join(brought())
+        return (session, users, household, try XCTUnwrap(users.list.last?.id))
+    }
+
+    /// A film on the screen with a picture.
+    private func open(_ session: TVSession) async throws -> (TVPresentation, Player) {
+        await session.playChosen("film", from: 0, wanted: { true }) { XCTFail($0) }
+        let request = try XCTUnwrap(session.presentation)
+        _ = await session.stream(request)
+        let player = Player()
+        session.attach(player, for: request)
+        session.reached(.picture, request)
+        session.report(request, phase: .playing, seconds: 1, hasVideo: true)
+        return (request, player)
+    }
+
+    func testAnAccountThatAPhoneBringsDisturbsNobodyAndBelongsToThatPhone() async throws {
+        let (session, users, _, ada) = try await home()
+        XCTAssertEqual(session.user, "Living Room")
+        XCTAssertEqual(actions("disconnect") + actions("logout"), 0)
+        XCTAssertEqual(users.primary?.name, "Living Room")
+        let told = session.remoteState().users
+        XCTAssertEqual(told.map(\.name), ["Living Room", "Ada"])
+        XCTAssertEqual(told.map(\.household), [true, false])
+        XCTAssertEqual(told.map(\.current), [true, false])
+        XCTAssertEqual(told.map(\.phones), [[], [phone]])
+        XCTAssertEqual(users.phones(of: ada), [phone])
+    }
+
+    func testAfterTheirFilmTheHouseholdHasItsOwnLibraryAgain() async throws {
+        write(1200, "Living Room")
+        let (session, _, household, ada) = try await home()
+        await household.use(ada)
+        XCTAssertEqual(session.user, "Ada")
+        XCTAssertEqual(session.remoteState().users.map(\.current), [false, true])
+        let (request, player) = try await open(session)
+        await household.look()
+        player.position = 700
+        session.rememberPlace(request)
+        now += .seconds(3600)
+        await household.look()
+        XCTAssertEqual(session.user, "Ada", "a film lasts as long as it does")
+
+        session.closeVideo(request, phase: .ended)
+        await household.look()
+        now += .seconds(2)
+        await household.look()
+        XCTAssertEqual(session.user, "Ada", "another one may follow")
+        now += .seconds(3)
+        await household.look()
+        XCTAssertEqual(session.user, "Living Room")
+        XCTAssertNil(household.guest)
+        XCTAssertNotNil(place("Ada"), "her place is hers")
+        XCTAssertEqual(place("Living Room"), "{\"position\":1200.0}")
+    }
+
+    func testStopAndAFailureEndTheVisitToo() async throws {
+        let (session, _, household, ada) = try await home()
+        await household.use(ada)
+        _ = try await open(session)
+        await household.look()
+        XCTAssertTrue(session.stop())
+        await household.look()
+        now += .seconds(5)
+        await household.look()
+        XCTAssertEqual(session.user, "Living Room")
+
+        await household.use(ada)
+        let (request, _) = try await open(session)
+        session.reportFailure(request, at: .player)
+        await household.look()
+        now += .seconds(20)
+        await household.look()
+        XCTAssertEqual(session.user, "Ada", "somebody may press Try Again")
+        now += .seconds(20)
+        await household.look()
+        XCTAssertEqual(session.user, "Living Room")
+        XCTAssertNil(session.presentation)
+    }
+
+    func testAGuestWhoChoosesNothingDoesNotStay() async throws {
+        let (session, _, household, ada) = try await home()
+        await household.use(ada)
+        now += .seconds(500)
+        await household.look()
+        XCTAssertEqual(session.user, "Ada")
+        now += .seconds(110)
+        await household.look()
+        XCTAssertEqual(session.user, "Living Room")
+    }
+
+    func testAChoiceOnTheTVItselfIsNoVisit() async throws {
+        let (session, users, household, ada) = try await home()
+        household.viewerChose()
+        await session.use(ada)
+        now += .seconds(600)
+        await household.look()
+        XCTAssertEqual(session.user, "Ada")
+        // The next start belongs to the household all the same.
+        let (later, _) = launch()
+        await later.start()
+        XCTAssertEqual(later.user, "Living Room")
+        XCTAssertEqual(users.list.count, 2)
+    }
+
+    func testAnAccountGoesWithTheLastOfItsPhones() async throws {
+        let (session, users, household, ada) = try await home()
+        var second = brought()
+        second.phone = other
+        household.join(second)
+        XCTAssertEqual(users.list.count, 2, "it is the same account")
+        await household.forget(phone: phone)
+        XCTAssertEqual(users.phones(of: ada), [other])
+        await household.use(ada)
+        _ = try await open(session)
+        await household.forget(phone: other)
+        XCTAssertEqual(session.user, "Living Room")
+        XCTAssertEqual(users.list.map(\.name), ["Living Room"])
+    }
+
+    /// An account that was added on the TV itself stays when a phone goes that has it too.
+    func testAnAccountOfTheTVOutlivesAPhone() async throws {
+        let (_, users) = try await both()
+        try users.join(grant("Ada"), name: "Ada", phone: phone)
+        XCTAssertEqual(try users.forget(phone: phone), [])
+        XCTAssertEqual(users.list.map(\.name), ["Living Room", "Ada"])
+    }
+
+    /// The app was updated under a film of Ada.
+    func testTheFilmOfAGuestComesBackAfterAnUpdateAndThenTheHousehold() async throws {
+        _ = try await home()
+        let (session, users) = launch()
+        await session.start()
+        XCTAssertEqual(session.user, "Living Room")
+        let household = TVHousehold(session: session)
+        await household.comesBack(try XCTUnwrap(users.list.last?.id))
+        XCTAssertEqual(session.user, "Ada")
+        let (request, _) = try await open(session)
+        await household.look()
+        session.closeVideo(request)
+        await household.look()
+        now += .seconds(5)
+        await household.look()
+        XCTAssertEqual(session.user, "Living Room")
     }
 }

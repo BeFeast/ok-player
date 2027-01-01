@@ -28,6 +28,10 @@ final class TVUsers: TVStore {
         var grant: TVGrant
         /// The file with their places, once the core has said it.
         var document: String?
+        /// The phones of this one, by their ids. Nil: somebody signed in on the device itself.
+        var phones: [String]?
+        /// A phone has brought the sign-in, and it goes with the last of them.
+        var isBrought: Bool?
     }
     private struct Book: Codable {
         var version = 1
@@ -135,6 +139,42 @@ final class TVUsers: TVStore {
         try write(book)
     }
 
+    /// A phone has brought the sign-in of its owner. Nothing changes for whoever watches now.
+    func join(_ grant: TVGrant, name: String, phone: String) throws {
+        var book = try open()
+        let id = Self.id(of: grant) ?? UUID().uuidString
+        let index = book.users.firstIndex { $0.id == id } ?? book.users.endIndex
+        if index == book.users.endIndex { book.users.append(Entry(id: id, name: name, grant: grant, isBrought: true)) }
+        book.users[index].name = name
+        book.users[index].grant = grant
+        book.users[index].phones = (book.users[index].phones ?? []).filter { $0 != phone } + [phone]
+        try write(book)
+    }
+
+    func phones(of id: String) -> [String] { book?.users.first { $0.id == id }?.phones ?? [] }
+
+    /// This phone is not paired any more. Returns those who came with it and have no other one.
+    func forget(phone: String) throws -> [String] {
+        var book = try open()
+        for index in book.users.indices { book.users[index].phones?.removeAll { $0 == phone } }
+        let gone = book.users.filter { $0.isBrought == true && $0.phones?.isEmpty != false }.map(\.id)
+        // The one in use leaves when they have watched.
+        book.users.removeAll { gone.contains($0.id) && $0.id != book.current }
+        try write(book)
+        return gone
+    }
+
+    func isLeftBehind(_ id: String) -> Bool {
+        book?.users.contains { $0.id == id && $0.isBrought == true && $0.phones?.isEmpty != false } == true
+    }
+
+    func remove(_ id: String) throws {
+        var book = try open()
+        guard id != book.current else { return }
+        book.users.removeAll { $0.id == id }
+        try write(book)
+    }
+
     func startWith(_ id: String) throws {
         var book = try open()
         guard book.users.contains(where: { $0.id == id }) else { return }
@@ -190,7 +230,8 @@ final class TVUsers: TVStore {
     }
 
     private static func primary(of book: Book) -> String? {
-        (book.users.first { $0.id == book.primary } ?? book.users.first)?.id
+        let own = book.users.first { $0.id == book.primary } ?? book.users.first { $0.isBrought != true }
+        return own?.id
     }
 
     /// The same account of the same server has the same id, whatever its token.

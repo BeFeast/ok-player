@@ -16,6 +16,7 @@ final class TVRemoteModel {
     fileprivate(set) var pairing: Pairing?
     @ObservationIgnored private let control = RemoteControl()
     @ObservationIgnored private var player: TVRemotePlayer?
+    @ObservationIgnored private var household: TVHousehold?
     @ObservationIgnored private var vault: TVRemoteVault?
     @ObservationIgnored private var cancel: () -> Void = {}
 
@@ -25,13 +26,14 @@ final class TVRemoteModel {
         func close() { onClose() }
     }
 
-    func connect(_ session: TVSession, connection: TVConnection) {
+    func connect(_ session: TVSession, household: TVHousehold, connection: TVConnection) {
         guard player == nil,
               let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
-        let player = TVRemotePlayer(session: session, share: connection.share)
+        let player = TVRemotePlayer(session: session, household: household, share: connection.share)
         let vault = TVRemoteVault(directory: caches.appendingPathComponent("PhoneRemote", isDirectory: true),
                                   store: TVRemoteKeychain())
         self.player = player
+        self.household = household
         self.vault = vault
         control.player = player
         control.onChange = { [weak self] in MainActor.assumeIsolated { self?.refresh() } }
@@ -46,7 +48,7 @@ final class TVRemoteModel {
         options.port = UInt16(clamping: UserDefaults.standard.integer(forKey: "OKPTestPort"))
         #endif
         options.platform = "tvos"
-        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false, tracks: true)
+        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false, tracks: true, users: true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         control.connect(configDirectory: vault.directory, cacheDirectory: caches, version: version ?? "0.0.0",
                         options: options)
@@ -80,7 +82,11 @@ final class TVRemoteModel {
         vault?.keep()
         if enabled != control.settings.enabled { enabled = control.settings.enabled }
         let list = control.phones
-        if phones != list { phones = list }
+        if phones != list {
+            let gone = phones.filter { old in !list.contains { $0.id == old.id } }
+            phones = list
+            for phone in gone { Task { [household] in await household?.forget(phone: phone.id) } }
+        }
         let text = Self.text(control.status)
         if status != text { status = text }
     }

@@ -37,7 +37,7 @@ final class TVUpdateController {
     private var now: Int { Int(Date().timeIntervalSince1970) }
     private var active: Bool { UIApplication.shared.applicationState == .active }
 
-    func start(_ session: TVSession) {
+    func start(_ session: TVSession, household: TVHousehold) {
         guard worker == nil, box.installed > 0 else { return }
         let place = box.take()
         try? box.create()
@@ -45,7 +45,7 @@ final class TVUpdateController {
         updateTrace("start build=\(box.installed) place=\(place != nil) signedIn=\(session.user != nil) opens=\(session.opens)")
         #endif
         worker = Task {
-            if let place { await restore(place, session: session) }
+            if let place { await restore(place, session: session, household: household) }
             while !Task.isCancelled {
                 if active, !session.asleep, !(session.privateSession && session.presentation != nil),
                    let request = try? box.next(at: now) {
@@ -150,7 +150,8 @@ final class TVUpdateController {
             guard let account = accountKey(session), let revision = session.fileRevision,
                   session.place.isFinite, session.place >= 0 else { throw TVFailure.storage }
             place = TVUpdatePlace(id: request.id, build: request.build, at: stamp,
-                                  account: account, item: item, revision: revision, position: session.place)
+                                  account: account, item: item, revision: revision, position: session.place,
+                                  user: session.users?.currentID == session.users?.primaryID ? nil : session.users?.currentID)
         }
         try box.save(place)
         defer { try? box.save(nil) }
@@ -169,13 +170,14 @@ final class TVUpdateController {
         return Data(SHA256.hash(data: identity)).base64EncodedString()
     }
 
-    private func restore(_ place: TVUpdatePlace, session: TVSession) async {
+    private func restore(_ place: TVUpdatePlace, session: TVSession, household: TVHousehold) async {
         let process = ProcessInfo.processInfo
         let launch = process.environment["OKP_UPDATE_ID"].flatMap { UUID(uuidString: $0) }
         #if OKP_UPDATE_TEST && targetEnvironment(simulator)
         updateTrace("restore active=\(active) id=\(launch == place.id) build=\(box.installed == place.build) account=\(accountKey(session) == place.account) age=\(now - place.at) asleep=\(session.asleep)")
         #endif
         guard place.at > 0, launch == place.id, box.installed == place.build else { return }
+        if let user = place.user { await household.comesBack(user) }
         let mayPlay = process.arguments.contains("--play-on=\(place.at)")
         await session.restoreUpdate(item: place.item, position: place.position, wanted: {
             okp_update_fresh(UInt64(place.at))

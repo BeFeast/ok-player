@@ -13,6 +13,7 @@ private extension Color {
 @MainActor
 struct OKPlayerTV: App {
     @State private var session: TVSession
+    @State private var household: TVHousehold
     @State private var confirmingSignOut = false
     @State private var libraries = false
     @FocusState private var libraryButtonFocused: Bool
@@ -31,9 +32,11 @@ struct OKPlayerTV: App {
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         let users = TVUsers(items: TVKeychainItems(service: "com.befeast.okplayer.tv.jellyfin"), isShared: true, handedOver: TVEnrollment().take)
-        _session = State(initialValue: TVSession(store: users, address: config?["Server"] ?? "",
+        let session = TVSession(store: users, address: config?["Server"] ?? "",
                                                device: TVDevice(places: Self.places(), opensHome: true), recordPlayback: TVReceipt.record,
-                                               send: connection.send))
+                                               send: connection.send)
+        _session = State(initialValue: session)
+        _household = State(initialValue: TVHousehold(session: session))
     }
 
     private static func places() -> TVPlaces {
@@ -99,8 +102,8 @@ struct OKPlayerTV: App {
             }
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
-                remote.connect(session, connection: connection)
-                defer { updates.start(session) }
+                remote.connect(session, household: household, connection: connection)
+                defer { updates.start(session, household: household) }
                 #if targetEnvironment(simulator)
                 if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {
                     session.address = server
@@ -151,6 +154,7 @@ struct OKPlayerTV: App {
     /// Somebody else watches from now on. Home begins anew with their libraries.
     private func change(_ work: @escaping () async -> Void) {
         session.cancelUpdateRestore()
+        household.viewerChose()
         libraries = false
         Task { await work() }
     }
