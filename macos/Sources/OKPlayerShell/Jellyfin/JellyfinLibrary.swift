@@ -1729,6 +1729,7 @@ final class JellyfinLibrary {
         if let current = folders.first, current !== root { savePath() }
         savedPaths[ObjectIdentifier(root.node)] = nil
         folders = path
+        newsOwed += path // nobody named them while they were closed
     }
 
     @ObservationIgnored private weak var musicClient: SessionClient?
@@ -1800,6 +1801,7 @@ final class JellyfinLibrary {
             guard reply.error == nil, let entries = reply.entries,
                   reply.nextOffset.map({ $0 > offset }) ?? true else { return }
             page.append(entries)
+            page.since = reply.news
             page.nextOffset = reply.nextOffset
             if path.count < album.path.count,
                let child = entries.first(where: { $0.folder && $0.id == album.path[path.count] }) {
@@ -1878,6 +1880,7 @@ final class JellyfinLibrary {
         let playing = musicSession.playing?.node === node ? trackLists[ObjectIdentifier(node)] : nil
         if let playing, playing.dropLast().elementsEqual(folders, by: { $0 === $1 }), let list = playing.last {
             folders.append(list)
+            newsOwed.append(list) // nobody named it while it was closed
             return
         }
         let root = folders.first?.node ?? node
@@ -1917,16 +1920,15 @@ final class JellyfinLibrary {
     }
 
     /// Look for the text of the filter in the folders below the page. Without `again` once for each
-    /// text. `keeping`: what is listed stays until the answer is there.
-    func find(in page: JellyfinDirectory, again: Bool = false, keeping: Bool = false) {
+    /// text.
+    func find(in page: JellyfinDirectory, again: Bool = false) {
         let term = page.term
         guard findsBelow(page), term.count > 1, again || page.currentFound == nil,
               let root = folders.first else { return }
         if searchedPage !== page { searchedPage?.found = nil }
         searchedPage = page
         findTurn += 1
-        let keeps = keeping && page.currentFound.map { !$0.searching && $0.error == nil } == true
-        if !keeps { page.found = JellyfinFound(query: term) }
+        page.found = JellyfinFound(query: term)
         send(["action": "find", "root": root.node.id, "parent": page.node.id, "query": term]) {
             [weak self, weak page, epoch = account, turn = findTurn] reply in
             guard let self, account == epoch else { return }
@@ -1946,7 +1948,7 @@ final class JellyfinLibrary {
     private func findAgain() {
         guard let page = searchedPage else { return }
         if findsBelow(page), page.currentFound != nil {
-            find(in: page, again: true, keeping: true)
+            find(in: page, again: true)
         } else {
             page.found = nil // it is looked for again when the page is back, or has been listed
         }
@@ -2415,10 +2417,16 @@ final class JellyfinLibrary {
             cachedFilter = nil // the movies as they were
             if onMovieShelf && !indexed && !fetchingMovies {
                 // The core has the films from before, and leaves out what is hidden now.
-                if moviesBehind { project(quietly: true) }
+                if hasMovieRows { project(quietly: true) }
                 loadMovies()
             } else if searchTerm.isEmpty { project() } else { searchAgain(without: true) }
             findAgain()
+            if let selectedTitle, !similar.isEmpty {
+                let before = similar
+                similar = []
+                offered.removeAll(where: before.contains)
+                loadSimilar(selectedTitle)
+            }
         }
         guard reply.refill == true, filledSet != set else { return }
         filledSet = set
@@ -2450,6 +2458,8 @@ final class JellyfinLibrary {
     @ObservationIgnored private var moviesWait = false
     /// All films are read again behind those on screen.
     @ObservationIgnored private var moviesBehind = false
+    /// What was said about a page of films that did not come.
+    @ObservationIgnored private var moviesProblem: String?
     /// The viewer asked Tonight for others meanwhile.
     @ObservationIgnored private var tonightOwed = false
     /// A whole list of films is on its way from the core.
@@ -2480,7 +2490,8 @@ final class JellyfinLibrary {
     }
 
     private func isBusy(_ page: JellyfinDirectory) -> Bool {
-        page.loading || page.renewing || musicSession.uses(page.node)
+        // A start that still waits for the end of its list counts nothing yet, and takes what is new along.
+        page.loading || page.renewing || (musicSession.uses(page.node) && !musicSession.awaits(page))
     }
 
     /// Take what the core has read since. No list is cleared for that, so the place, the filter and the
@@ -2618,7 +2629,7 @@ final class JellyfinLibrary {
 
     /// The same search once more. What is listed stays until the answer is there, or when it fails.
     /// `without`: one of these titles can be hidden now, so none is shown before the core says so.
-    private func searchAgain(without: Bool = false) {
+    private func searchAgain(without: Bool = false, last: Bool = false) {
         if without {
             guard !loading else { return } // it is on its way, and was sent after that
             results = []
@@ -2630,7 +2641,17 @@ final class JellyfinLibrary {
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             guard current == browsing, loading == without else { return }
             if without { loading = false }
-            if let items = reply.items { results = items } else if without { problem = reply.error }
+            if let items = reply.items {
+                results = items
+                if last { problem = nil }
+            } else if without {
+                problem = reply.error
+                guard !last else { return }
+                later(Self.rereadPause) { [weak self] in
+                    guard let self, epoch == account, current == browsing else { return }
+                    searchAgain(without: true, last: true)
+                }
+            }
         }
     }
 
@@ -2674,22 +2695,21 @@ final class JellyfinLibrary {
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if reply.missing != nil {
                 folderStatus = "later"
-                if onMovieShelf { loading = false }
-                if moviesBehind { loadMoviesLater() }
+                if moviesBehind { loadMoviesLater() } else if onMovieShelf { loading = false }
                 return
             }
             guard reply.error == nil, let rows = reply.items, let received = reply.page,
                   received.offset == offset,
                   received.next.map({ $0 > offset && received.last > offset }) ?? true else {
-                if onMovieShelf {
-                    loading = false
-                    if !moviesBehind || results.isEmpty {
-                        problem = reply.error ?? "Unexpected movie page. Refresh the library."
-                    }
+                if onMovieShelf, !moviesBehind || results.isEmpty {
+                    problem = reply.error ?? "Unexpected movie page. Refresh the library."
+                    moviesProblem = problem
                 }
-                if moviesBehind { loadMoviesLater() }
+                if moviesBehind { loadMoviesLater() } else if onMovieShelf { loading = false }
                 return
             }
+            if problem != nil, problem == moviesProblem { problem = nil }
+            moviesProblem = nil
             page = received
             hasMovieRows = hasMovieRows || !rows.isEmpty
             indexed = received.next == nil
@@ -2828,7 +2848,8 @@ final class JellyfinLibrary {
                 if scope == .all { genreCounts = reply.genreCounts ?? genreCounts }
                 return
             }
-            loading = fetchingMovies && !moviesBehind
+            // While they are read again this is a part of them.
+            loading = fetchingMovies || moviesBehind
             if failed(reply) { return }
             genres = reply.genres ?? []
             years = reply.years ?? []
@@ -3091,6 +3112,7 @@ final class JellyfinLibrary {
         newsSeen = 0
         newsOwed = []
         moviesBehind = false
+        moviesProblem = nil
         tonightOwed = false
         arranging = false
         newsPages = []

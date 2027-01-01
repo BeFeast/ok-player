@@ -13,10 +13,13 @@ final class JellyfinNewsTests: XCTestCase {
     private var home = JellyfinHome(continuing: [], recent: [])
     private var root: JellyfinNode!
     private var viewing = false
+    private var profile: String?
     private var history: [JellyfinTitle] = []
     private let decoder = Decoder()
 
-    private final class Decoder: MusicDecoding {
+    private final class Decoder: MusicResuming {
+        func freeze() -> MusicFreeze { .reply(nil) }
+        func openPaused(_ stream: String, index: Int, count: Int, position: Double, volume: Double) { opened.append(index) }
         private(set) var opened: [Int] = []
         private(set) var stops = 0
         private var replies: [(MusicSnapshot?) -> Void] = []
@@ -24,6 +27,13 @@ final class JellyfinNewsTests: XCTestCase {
         func stop(_ completion: @escaping () -> Void) { stops += 1; completion() }
         func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) { replies.append(reply) }
         func discard(_ stream: String) {}
+
+        func isReady(_ index: Int, of count: Int) throws {
+            let reply = try XCTUnwrap(replies.last)
+            replies = []
+            reply(MusicSnapshot(index: index, next: nil, position: 5, paused: true, failed: false, finished: false,
+                                codec: "flac", order: Array(0..<count)))
+        }
 
         func plays(_ index: Int, of count: Int, next: Int?) throws {
             // The commands before it are of a song that is over.
@@ -40,7 +50,7 @@ final class JellyfinNewsTests: XCTestCase {
             if holds.contains(action) { held[action, default: []].append(reply); return }
             switch action {
             case "login": reply(JellyfinReply(user: "Viewer"))
-            case "visibility": reply(JellyfinReply(libraries: [root], viewing: viewing))
+            case "visibility": reply(JellyfinReply(libraries: [root], viewing: viewing, playlistProfile: profile))
             case "history": reply(JellyfinReply(items: history))
             case "playmusic": reply(JellyfinReply(stream: "okpjellyfin://" + (request["id"] as? String ?? "")))
             case "recent": reply(JellyfinReply(items: [], home: home))
@@ -455,6 +465,101 @@ final class JellyfinNewsTests: XCTestCase {
         }
     }
 
+    /// The list has more pages, and the news move the place where the next one begins.
+    func testAStartTakesTheNewsOfItsListAlong() throws {
+        try connect()
+        let songs = try [song("a"), song("b")]
+        let page = try openLibrary(songs, next: 2)
+        look(2)
+        library.playTracks(in: page, from: songs[1])
+        XCTAssertEqual(count("children"), 1)
+        try answer("news", news(2, added: [.init(after: nil, entry: song("0"))], next: 3))
+        XCTAssertEqual(last("children")?["offset"] as? Int, 3)
+        try list([song("c")], news: 2)
+        XCTAssertNil(library.musicSession.error)
+        XCTAssertEqual(decoder.opened, [2])
+        XCTAssertEqual(library.musicTrack?.id, "b")
+        XCTAssertEqual(library.musicQueue.map(\.id), ["0", "a", "b", "c"])
+    }
+
+    func testAStartWaitsWhenItsListHasToBeReadAgain() throws {
+        try connect()
+        let songs = try [song("a"), song("b")]
+        let page = try openLibrary(songs, next: 2)
+        look(2)
+        library.playTracks(in: page, from: songs[1])
+        try answer("news", news(2, added: [.init(after: "nobody", entry: song("0"))], next: 3))
+        XCTAssertEqual(last("children")?["offset"] as? Int, 0)
+        try list([song("0"), song("a"), song("b"), song("c")], news: 2)
+        XCTAssertNil(library.musicSession.error)
+        XCTAssertEqual(decoder.opened, [2])
+        XCTAssertEqual(library.musicTrack?.id, "b")
+    }
+
+    func testAListThatWasClosedWhileItPlayedCatchesUpAfterTheMusic() throws {
+        try connect()
+        let road = try node("road", folder: true)
+        _ = try openLibrary([road])
+        library.openFolder(road)
+        let songs = try [song("a"), song("b")]
+        try list(songs, news: 1)
+        let page = try XCTUnwrap(library.directory)
+        library.playTracks(in: page, from: nil)
+        library.backToParent()
+        look(2)
+        XCTAssertEqual(namedFolders(), 1, "the library")
+        var nothing = JellyfinReply()
+        nothing.news = 2
+        try answer("news", nothing)
+        library.openFolder(road)
+        XCTAssertTrue(library.directory === page)
+        library.lookForNews()
+        XCTAssertEqual(count("news"), 1, "it plays")
+        library.musicSession.stop()
+        library.lookForNews()
+        XCTAssertEqual(count("news"), 2)
+        XCTAssertEqual(namedFolders(), 2)
+    }
+
+    /// The queue came back with the player. Its list and the library around it follow the server as well.
+    @MainActor
+    func testAListThatCameBackWithThePlayerTakesNews() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                   dataDir: folder.appendingPathComponent("data").path, configDir: folder.path,
+                                   cacheDir: folder.appendingPathComponent("cache").path, hwdec: "no",
+                                   mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        let ids = (1...4).map { String(repeating: String($0), count: 32) }
+        let account = String(repeating: "a", count: 64)
+        let album = AlbumReturn(profile: account, path: Array(ids.prefix(2)), songs: Array(ids.suffix(2)), index: 1,
+                                position: 5, parked: false, canReturn: false)
+        try JSONEncoder().encode(album).write(to: folder.appendingPathComponent("album-resume.json"))
+        let client = try SessionClient(config: config)
+        defer { client.close() }
+        (viewing, profile) = (true, account)
+        root = try node(ids[0], folder: true)
+        library.connectMusicRecovery(client)
+        library.connect(password: "fixture")
+        try list([node(ids[1], folder: true)], news: 1)
+        try list([song(ids[2]), song(ids[3])], news: 1)
+        XCTAssertEqual(decoder.opened, [1])
+        try decoder.isReady(1, of: 2)
+        XCTAssertEqual(library.musicTrack?.id, ids[3])
+        library.openAlbum(try XCTUnwrap(library.musicAlbum))
+        XCTAssertEqual(library.folders.map(\.node.id), Array(ids.prefix(2)))
+
+        look(2)
+        XCTAssertEqual(namedFolders(), 1, "the library, and not the list that plays")
+        var nothing = JellyfinReply()
+        nothing.news = 2
+        try answer("news", nothing)
+        library.musicSession.stop()
+        library.lookForNews()
+        XCTAssertEqual(namedFolders(), 2)
+    }
+
     /// Play was pressed while the list is read again, and it has no more pages afterwards.
     func testAStartDuringTheReadingOfItsListGoesOn() throws {
         try connect()
@@ -593,6 +698,103 @@ final class JellyfinNewsTests: XCTestCase {
         let before = library.gridOrder
         library.minutes += 30
         XCTAssertNotEqual(library.gridOrder, before)
+    }
+
+    /// The core knows only the films that it has read again so far.
+    func testAPartOfTheFilmsIsNotShownAsAllOfThem() throws {
+        films = [film("ant"), film("cat")]
+        try connect()
+        library.show(.movies)
+        holds.insert("movies")
+        look(2)
+        try answer("news", moviesNews(2, anew: true))
+        films = [film("ant")]
+        try answer("movies", movies(["ant"], total: 3, next: 1))
+        XCTAssertFalse(library.loading, "all of them are on screen")
+        library.selectOrder(.title)
+        XCTAssertEqual(library.items.map(\.id), ["ant"])
+        XCTAssertTrue(library.loading)
+        try answer("movies", JellyfinReply(error: "Away"))
+        XCTAssertTrue(library.loading, "still a part")
+        films = [film("ant"), film("bee"), film("cat")]
+        try XCTUnwrap(later.last).work()
+        try answer("movies", movies(["ant", "bee", "cat"], total: 3))
+        XCTAssertEqual(library.items.map(\.id), ["ant", "bee", "cat"])
+        XCTAssertFalse(library.loading)
+    }
+
+    func testTheMessageAboutTheFilmsGoesWhenTheyCome() throws {
+        films = [film("ant")]
+        try connect()
+        library.show(.movies)
+        library.show(.home)
+        holds.insert("movies")
+        look(2)
+        try answer("news", moviesNews(2, anew: true))
+        library.show(.tonight)
+        try answer("movies", JellyfinReply(error: "Away"))
+        XCTAssertEqual(library.problem, "Away")
+        try XCTUnwrap(later.last).work()
+        try answer("movies", movies(["ant"], total: 1))
+        XCTAssertEqual(library.items.map(\.id), ["ant"])
+        XCTAssertNil(library.problem)
+    }
+
+    func testAHiddenFilmLeavesMoviesThatAreNotReadToTheirEnd() throws {
+        try connect()
+        holds.insert("movies")
+        library.show(.movies)
+        films = [film("ant"), film("asp")]
+        try answer("movies", movies(["ant", "asp"], total: 9, next: 2))
+        try answer("movies", JellyfinReply(error: "Away"))
+        XCTAssertEqual(library.items.map(\.id), ["ant", "asp"])
+        look(2)
+        var hides = JellyfinReply()
+        hides.news = 2
+        hides.hiddenSet = 3
+        films = [film("ant")]
+        try answer("news", hides)
+        XCTAssertEqual(library.items.map(\.id), ["ant"])
+    }
+
+    func testAHiddenFilmLeavesThePageOfAnotherOne() throws {
+        films = [film("ant")]
+        try connect()
+        library.show(.movies)
+        holds.insert("similar")
+        library.selection = film("ant")
+        library.loadSimilar(film("ant"))
+        try answer("similar", JellyfinReply(items: [film("asp"), film("bee")]))
+        XCTAssertEqual(library.similar.map(\.id), ["asp", "bee"])
+        look(2)
+        var hides = JellyfinReply()
+        hides.news = 2
+        hides.hiddenSet = 3
+        try answer("news", hides)
+        XCTAssertTrue(library.similar.isEmpty)
+        XCTAssertEqual(library.selection?.id, "ant", "the open page stays")
+        try answer("similar", JellyfinReply(items: [film("bee")]))
+        XCTAssertEqual(library.similar.map(\.id), ["bee"])
+    }
+
+    func testASearchThatFailedAfterAHidingIsTriedOnceMore() throws {
+        try connect()
+        holds.insert("search")
+        library.query = "a"
+        library.search()
+        try answer("search", JellyfinReply(items: [film("ant"), film("asp")]))
+        look(2)
+        var hides = JellyfinReply()
+        hides.news = 2
+        hides.hiddenSet = 3
+        try answer("news", hides)
+        try answer("search", JellyfinReply(error: "Away"))
+        XCTAssertEqual(later.map { $0.delay }, [JellyfinLibrary.rereadPause])
+        later.first?.work()
+        try answer("search", JellyfinReply(items: [film("ant")]))
+        XCTAssertEqual(library.items.map(\.id), ["ant"])
+        XCTAssertNil(library.problem)
+        XCTAssertEqual(later.count, 1)
     }
 
     /// A title that is hidden now leaves an open search at once, also when the server does not answer.
