@@ -4568,6 +4568,85 @@ fn private_jellyfin_sign_out_returns_the_local_queue() {
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn private_1899_sign_out_leaves_the_youtube_page_waiting_for_play() {
+    use okp_core::queue_resume::{self, Slot};
+
+    on_gtk_thread(|| {
+        let server = server();
+        for exits_private in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let stream = PlaylistItem::Url(player.open(FILM));
+            player.until("the Jellyfin film plays", || {
+                player.playback().time_pos.is_some_and(|time| time > 60.2)
+            });
+            let local = folder.path().join("first.wav");
+            fs::write(&local, wav(5)).unwrap();
+            let kept = [
+                PlaylistItem::Local(local),
+                PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".into()),
+            ];
+            {
+                let list = Playlist::from_items(
+                    vec![kept[0].clone(), stream.clone(), kept[1].clone()],
+                    Some(&stream),
+                    false,
+                );
+                let mut state = player.state.borrow_mut();
+                state.playlist.restore_public_local(list);
+                state.media_load_state = network_media::MediaLoadState::Playing;
+            }
+            assert!(crate::playback::switch_private_session(&player.state));
+            player.until("the public Jellyfin checkpoint is published", || {
+                player.document().exists()
+            });
+            player.library.sign_out();
+            player.until("the successor checkpoint is published", || {
+                queue_resume::latest(folder.path()) == Some(Slot::YouTube)
+            });
+            assert!(!player.document().exists());
+            let saved = queue_resume::waiting(folder.path(), Slot::YouTube)
+                .unwrap()
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.position, 0.0);
+            let mut restored = Playlist::default();
+            assert!(saved.restore_rows(&mut restored, Vec::new()));
+            assert_eq!(restored.items(), kept);
+            assert_eq!(restored.current_index(), Some(1));
+
+            let assert_waiting = |player: &Player| {
+                let state = player.state.borrow();
+                assert!(crate::queue_resume::page_waits(&state));
+                assert!(state.queue_resume.waits_for_play(&kept[1]));
+                assert_eq!(state.queue_resume.place_of(&kept[1]), Some(0.0));
+                assert_eq!(state.playlist.list().items(), kept);
+                assert_eq!(state.playlist.list().current_index(), Some(1));
+                assert!(!state.url_resolver.is_resolving());
+            };
+            if exits_private {
+                assert!(!crate::playback::switch_private_session(&player.state));
+                player.settle();
+                assert_waiting(&player);
+                player.close();
+            } else {
+                drop(player); // Relaunch from the checkpoint published during Private Session.
+            }
+            let restarted = Player::plain_start(folder.path());
+            restarted.until("the YouTube page waits after relaunch", || {
+                poll_queue_resume(&restarted.state);
+                crate::queue_resume::page_waits(&restarted.state.borrow())
+            });
+            assert_waiting(&restarted);
+        }
+    });
+}
+
 fn sign_out_from_playing_film(shuffled: bool) {
     on_gtk_thread(move || {
         use okp_core::playlist::{Playlist, RepeatMode};
