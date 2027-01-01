@@ -115,7 +115,13 @@ final class AppModel {
 
     /// An answer from Shortcuts. It may have started this app anew, and that is no reason to go there again.
     func receive(_ url: URL) {
-        if active { autoOpening.cancel() } else { autoOpening.leavesForShortcuts() }
+        if active {
+            // Shortcuts answered without taking the screen, so no return is due.
+            autoOpening.staysHere()
+            autoOpening.cancel()
+        } else {
+            autoOpening.leavesForShortcuts()
+        }
         tvLaunch.receive(url)
     }
 

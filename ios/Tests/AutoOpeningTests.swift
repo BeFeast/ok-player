@@ -87,8 +87,8 @@ final class AutoOpeningTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let then = Date(timeIntervalSince1970: 1_800_000_000)
-        OpeningMemory(defaults: defaults).attempted("tv", at: then)
-        let memory = OpeningMemory(defaults: defaults)
+        OpeningMemory(defaults: defaults, build: "12").attempted("tv", at: then)
+        let memory = OpeningMemory(defaults: defaults, build: "12")
         XCTAssertFalse(memory.opensItself("tv", at: then + 599), "also after the app was started anew")
         XCTAssertTrue(memory.opensItself("tv", at: then + 600))
         XCTAssertTrue(memory.opensItself("other", at: then))
@@ -141,17 +141,21 @@ final class AutoOpeningTests: XCTestCase {
         let name = "AutoOpeningTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
-        let memory = OpeningMemory(defaults: defaults)
+        let memory = OpeningMemory(defaults: defaults, build: "12")
         XCTAssertTrue(memory.opensItself("tv"))
         memory.shortcut(worked: false, for: "tv")
         XCTAssertFalse(memory.opensItself("tv"))
         XCTAssertTrue(memory.opensItself("other"))
-        XCTAssertFalse(OpeningMemory(defaults: defaults).opensItself("tv"), "it is known after a restart")
+        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv"), "it is known after a restart")
+        XCTAssertFalse(memory.opensItself("tv", at: Date() + 86_000))
+        XCTAssertTrue(memory.opensItself("tv", at: Date() + 86_500), "nobody has to press anything the next day")
+        XCTAssertTrue(OpeningMemory(defaults: defaults, build: "13").opensItself("tv"), "another build tries again")
+        memory.shortcut(worked: false, for: "tv")
         memory.shortcut(worked: true, for: "tv")
         XCTAssertTrue(memory.opensItself("tv"))
         memory.want(false, for: "tv")
         memory.shortcut(worked: true, for: "tv")
-        XCTAssertFalse(OpeningMemory(defaults: defaults).opensItself("tv"))
+        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv"))
     }
 
     func testHomeIsTheNetworkInWhichThePlayerWas() {

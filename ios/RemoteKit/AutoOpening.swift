@@ -115,16 +115,21 @@ public final class AutoOpening {
 @MainActor @Observable
 public final class OpeningMemory {
     private var manual: Set<String>
-    private var broken: Set<String>
+    private var broken: [String: Date]
+    /// The shortcut may have been made or mended meanwhile, and nobody has to press the button for that.
+    static let brokenFor: TimeInterval = 86_400
     /// So long it is quiet after every attempt, by itself or by the button, whatever came of it.
     static let pause: TimeInterval = 600
     private var tried: [String: Date]
     @ObservationIgnored private let defaults: UserDefaults
 
-    public init(defaults: UserDefaults = .standard) {
+    /// Another build of the app tries again at once.
+    public init(defaults: UserDefaults = .standard, build: String) {
         self.defaults = defaults
         manual = Set(defaults.stringArray(forKey: "tvOpenedByHand") ?? [])
-        broken = Set(defaults.stringArray(forKey: "tvShortcutFailed") ?? [])
+        broken = defaults.string(forKey: "tvShortcutFailedIn") == build ? defaults.dictionary(forKey: "tvShortcutFailed") as? [String: Date] ?? [:] : [:]
+        defaults.set(build, forKey: "tvShortcutFailedIn")
+        defaults.set(broken, forKey: "tvShortcutFailed")
         tried = defaults.dictionary(forKey: "tvOpeningTried") as? [String: Date] ?? [:]
     }
 
@@ -135,12 +140,14 @@ public final class OpeningMemory {
         defaults.set(manual.sorted(), forKey: "tvOpenedByHand")
     }
 
-    /// After a shortcut that did not work the app does not go to Shortcuts by itself, until the button has worked once.
-    public func isBroken(_ id: String) -> Bool { broken.contains(id) }
-    public func shortcut(worked: Bool, for id: String) {
-        guard worked == broken.contains(id) else { return }
-        if worked { broken.remove(id) } else { broken.insert(id) }
-        defaults.set(broken.sorted(), forKey: "tvShortcutFailed")
+    /// After a shortcut that did not work the app does not go to Shortcuts by itself for a day, or until the button has
+    /// worked once.
+    public func isBroken(_ id: String, at now: Date = Date()) -> Bool {
+        broken[id].map { abs(now.timeIntervalSince($0)) < Self.brokenFor } ?? false
+    }
+    public func shortcut(worked: Bool, for id: String, at now: Date = Date()) {
+        broken[id] = worked ? nil : now
+        defaults.set(broken, forKey: "tvShortcutFailed")
     }
 
     public func attempted(_ id: String, at now: Date = Date()) {
@@ -151,7 +158,7 @@ public final class OpeningMemory {
     public func opensItself(_ id: String, at now: Date = Date()) -> Bool {
         // A clock that was set back must not keep it quiet for long.
         let isResting = tried[id].map { abs(now.timeIntervalSince($0)) < Self.pause } ?? false
-        return isWanted(id) && !isBroken(id) && !isResting
+        return isWanted(id) && !isBroken(id, at: now) && !isResting
     }
     public func forget(_ id: String) {
         want(true, for: id)

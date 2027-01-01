@@ -292,7 +292,7 @@ private struct TVDestination: View {
         } footer: {
             if let tv = selected {
                 if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.memory.isBroken(tv.id) {
-                    Text("The shortcut did not work last time. \(tv.name) opens by itself again after the button has worked once.")
+                    Text("The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once.")
                 }
                 Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
             }
