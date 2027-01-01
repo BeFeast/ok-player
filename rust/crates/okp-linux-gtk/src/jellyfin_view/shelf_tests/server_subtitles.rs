@@ -79,6 +79,30 @@ fn retry(player: &Player) {
     film_has_loaded(player);
 }
 
+/// The private session ends, and the film was loaded again in it. So it comes back at its public place,
+/// paused and with another address (#1899), and the viewer presses Play.
+fn comes_back_after_private(player: &Player) {
+    let before = player.stream();
+    assert!(!crate::playback::switch_private_session(&player.state));
+    player.library.resume_queue(None);
+    player.settle();
+    after_polls(player, "the film is back with another address", || {
+        let state = player.state.borrow();
+        let open = state.current_url.as_deref();
+        open.is_some_and(|open| {
+            open != before && okp_core::jellyfin::is_saved_playlist_stream(open)
+        })
+    });
+    film_has_loaded(player);
+    let paused = || {
+        let state = player.state.borrow();
+        state.mpv.as_ref().unwrap().observed_playback_state().paused
+    };
+    assert!(paused(), "it waits for the viewer");
+    crate::mpris::set_playback_paused(&player.state, false);
+    after_polls(player, "it plays", || !paused());
+}
+
 fn song_and_back(player: &Player) {
     player.play_song("song.wav");
     film_has_loaded(player);
@@ -290,6 +314,40 @@ fn a_file_of_a_private_session_is_never_kept_for_the_film() {
             }
         });
     }
+}
+
+/// The same when the film was loaded again in the private session, and comes back anew after it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_of_a_private_session_is_not_kept_when_the_film_comes_back() {
+    on_gtk_thread(|| {
+        for load_again in [retry, song_and_back] {
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            let store = folder.path().join("jellyfin-subtitle-files");
+            after_polls(&player, "the store is open", || store.is_dir());
+            assert!(crate::playback::switch_private_session(&player.state));
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            wait_for_added_file(&player, &file);
+            load_again(&player);
+            comes_back_after_private(&player);
+            let since = Instant::now();
+            after_polls(&player, "a while", || {
+                since.elapsed() > Duration::from_secs(1)
+            });
+            assert_eq!(kept_copies(folder.path()), [""; 0]);
+            let index = fs::read_to_string(folder.path().join("jellyfin-subtitles.json"));
+            assert!(!index.unwrap_or_default().contains("kept"));
+        }
+    });
 }
 
 fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
@@ -602,7 +660,7 @@ fn a_file_that_was_on_its_way_comes_on_after_the_private_session_also_after_retr
         retry(&player);
         there(&player, &["heb"]);
         has(&player, None, None, "Russian is not there");
-        crate::playback::switch_private_session(&player.state);
+        comes_back_after_private(&player);
         there(&player, &["heb", "rus"]);
         has(&player, Some("rus"), None, "it is remembered");
     });
@@ -633,7 +691,7 @@ fn a_file_that_the_server_counts_anew_is_not_taken_for_another() {
             subtitles_of(&player).0 == ["rus"]
         });
         server.host.damaged_subtitles.lock().unwrap().clear();
-        crate::playback::switch_private_session(&player.state);
+        comes_back_after_private(&player);
         there(&player, &["rus", "eng", "heb"]);
         assert_eq!(subtitles_of(&player).0.len(), 3);
     });
@@ -889,7 +947,7 @@ fn a_file_that_could_not_be_read_comes_after_a_private_session_with_a_retry() {
         retry(&player);
         there(&player, &["heb"]);
         let before = asked(&server);
-        crate::playback::switch_private_session(&player.state);
+        comes_back_after_private(&player);
         has(&player, Some("rus"), None, "it is back");
         let lines = server.host.lines.lock().unwrap();
         let files = lines.iter().filter(|line| line.contains("/Subtitles/"));
