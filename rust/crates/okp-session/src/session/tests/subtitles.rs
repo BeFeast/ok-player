@@ -1191,8 +1191,8 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
         error: -12,
     };
     handle.publish(|obs| obs.tracks = tracks(true), vec![refused(ids[0])]);
-    handle.publish(|obs| obs.playback.volume = 42.0, vec![]);
-    assert!(wait_for(|| session.snapshot().volume == 42.0));
+    handle.publish(|obs| obs.playback.volume = Some(42.0), vec![]);
+    assert!(wait_for(|| session.snapshot().volume == Some(42.0)));
     let waits = || {
         lock(&session.shared.state)
             .pending_handoff_subtitles
@@ -1210,8 +1210,8 @@ fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
     let path = "/media/three.srt".to_owned();
     session.dispatch(&Command::AddSubtitle { path });
     lock(&session.shared.state).handoff_waits_for(Some(handoff()));
-    handle.publish(|obs| obs.playback.volume = 43.0, vec![]);
-    assert!(wait_for(|| session.snapshot().volume == 43.0));
+    handle.publish(|obs| obs.playback.volume = Some(43.0), vec![]);
+    assert!(wait_for(|| session.snapshot().volume == Some(43.0)));
     assert!(!waits(), "the file is of the handoff before");
 }
 
