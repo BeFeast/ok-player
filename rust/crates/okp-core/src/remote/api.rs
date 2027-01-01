@@ -1,6 +1,6 @@
 //! The routes and the checks in front of them. The rules of version 2 apply to a
 //! request that came over TLS, those of version 1 to any other.
-use super::catalogue::{Known, Node, no_picture};
+use super::catalogue::{Known, Node, TURN, no_picture};
 use super::http::{ApiError, Reply, Request};
 use super::pairing::{Offer, Pairing, StartError, StepError};
 use super::player::{current_picture, wait_for};
@@ -10,6 +10,7 @@ use super::{
     Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, SECURE_PROTOCOL_VERSION, address_kind,
     net, pairing,
 };
+use crate::jellyfin::in_turn;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use okp_pairing::{Exchange, PairingCode, PlayerPairing};
 use serde::de::DeserializeOwned;
@@ -18,13 +19,17 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Far longer than any item, and small enough for exact seconds.
 const MAX_SECONDS: f64 = 1_000_000.0;
 const MAX_PICTURE_FILE: u64 = 16 * 1024 * 1024;
 const PICTURE_SIDE: u32 = 640;
+const FOLDERS_WAIT: Duration = Duration::from_secs(8);
+const FOLDERS_POLL: Duration = Duration::from_millis(50);
+// RemoteFailure exposes the text of Jellyfin's folder-loading failure.
+const FOLDERS_LOADING: &str = "Jellyfin folders are still loading. Try again shortly.";
 
 /// The paired phone that sent this, if any. An error means a phone the player
 /// knows, whose signature is not for now. Every other reason to refuse looks the
@@ -147,9 +152,7 @@ pub(super) fn handle(
             let node = Node::parse(request.query("node")).ok_or_else(|| {
                 ApiError::new(404, "not_found", "This list is out of date. Open it again.")
             })?;
-            shared
-                .catalogue
-                .browse(host, node, cursor)
+            wait_for_folders(shared, || shared.catalogue.browse(host, node, cursor))
                 .map(|page| Reply::Json(200, page))
         }
         "/v1/search" => {
@@ -157,10 +160,13 @@ pub(super) fn handle(
             let (Some(source), Some(query)) = (request.query("source"), request.query("q")) else {
                 return Err(ApiError::bad_request());
             };
-            shared
-                .catalogue
-                .search(host, source, query, cursor)
-                .map(|page| Reply::Json(200, page))
+            let search = || shared.catalogue.search(host, source, query, cursor);
+            let page = if source == "jellyfin" {
+                wait_for_folders(shared, search)
+            } else {
+                search()
+            }?;
+            Ok(Reply::Json(200, page))
         }
         "/v1/artwork" => {
             only(request, "GET")?;
@@ -172,6 +178,37 @@ pub(super) fn handle(
         }
         _ => Err(unknown()),
     }
+}
+
+/// Each attempt uses Jellyfin's current visibility policy. The catalogue turn and client lock
+/// belong to the attempt, so the window and other phone requests can run between attempts.
+fn wait_for_folders<T>(
+    shared: &Shared,
+    mut request: impl FnMut() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let deadline = Instant::now() + FOLDERS_WAIT;
+    #[cfg(test)]
+    let test_deadline = shared.now() + FOLDERS_WAIT;
+    let remaining = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        #[cfg(test)]
+        let left = left.min(test_deadline.saturating_sub(shared.now()));
+        left
+    };
+
+    in_turn(TURN, || {
+        loop {
+            match request() {
+                Err(error) if error.status == 503 && error.message == FOLDERS_LOADING => {
+                    std::thread::sleep(FOLDERS_POLL.min(remaining()));
+                    if remaining().is_zero() || shared.stopping() || shared.host.private_session() {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+    })
 }
 
 fn unknown() -> ApiError {

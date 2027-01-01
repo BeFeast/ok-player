@@ -718,6 +718,16 @@ fn library_with(
     replies: Replies,
     viewing: &Value,
 ) -> (Arc<Mutex<Jellyfin>>, Calls) {
+    library_with_hook(hidden, roots, replies, viewing, |_| {})
+}
+
+fn library_with_hook(
+    hidden: &[u128],
+    roots: Vec<Value>,
+    replies: Replies,
+    viewing: &Value,
+    before_response: impl FnMut(&crate::jellyfin::tests::Request) + Send + 'static,
+) -> (Arc<Mutex<Jellyfin>>, Calls) {
     let login = json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
         "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
     let count = roots.len();
@@ -726,7 +736,7 @@ fn library_with(
         page(roots, count),
     ];
     all.extend(replies);
-    let (address, calls) = serve_with_hook(all, |_| {});
+    let (address, calls) = serve_with_hook(all, before_response);
     let mut client = Jellyfin::default();
     window(
         &mut client,
@@ -753,6 +763,93 @@ fn titles(page: &Value) -> Vec<&str> {
         .iter()
         .map(|item| item["title"].as_str().unwrap())
         .collect()
+}
+
+fn loading_movies(movies: Replies) -> (Player, String, std::sync::mpsc::Sender<()>, Calls) {
+    let (release, hold) = std::sync::mpsc::channel();
+    let mut replies = vec![page(
+        vec![row(0, 1, "Movies", "Folder"), row(1, 9, "Adult", "Folder")],
+        2,
+    )];
+    replies.extend(movies);
+    let (client, calls) = library_with_hook(
+        &[],
+        vec![root(1, "Movies", "movies")],
+        replies,
+        &Value::Null,
+        move |request| {
+            if request.line.contains("includeItemTypes=Folder") {
+                let _ = hold.recv_timeout(Duration::from_secs(4));
+            }
+        },
+    );
+    let (player, token) = Player::with_library(&client);
+    let folders = window(&mut client.lock().unwrap(), json!({"action":"folders"}));
+    assert_eq!(folders["folders"], "loading");
+    (player, token, release, calls)
+}
+
+const MOVIES: &str = "/v1/browse?node=jellyfin.movies";
+const FOLDERS_LOADING_MESSAGE: &str = "Jellyfin folders are still loading. Try again shortly.";
+
+#[test]
+fn startup_browse_waits_for_safe_movies_without_holding_up_state() {
+    let (player, token, release, calls) = loading_movies(vec![page(
+        vec![row(1, 11, "Open", "Movie"), row(9, 12, "Secret", "Movie")],
+        2,
+    )]);
+    std::thread::scope(|scope| {
+        let (send, answer) = std::sync::mpsc::channel();
+        let browse = || player.get(MOVIES, &token);
+        scope.spawn(move || send.send(browse()).unwrap());
+        let early = answer.recv_timeout(Duration::from_millis(150)).ok();
+        let start = Instant::now();
+        let state = player.get("/v1/state", &token);
+        let state_time = start.elapsed();
+        let top = player.get("/v1/browse", &token);
+        let was_waiting = early.is_none();
+        release.send(()).unwrap();
+
+        let response =
+            early.unwrap_or_else(|| answer.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(response.status, 200, "{}", response.json());
+        assert!(
+            was_waiting,
+            "browse answered before the folder list arrived"
+        );
+        assert!(state_time < Duration::from_secs(1), "{state_time:?}");
+        assert_eq!(state.status, 200);
+        assert_eq!(top.status, 200);
+        assert_eq!(titles(&response.json()), ["Open"]);
+    });
+    calls.join().unwrap();
+}
+
+#[test]
+fn startup_browse_keeps_the_loading_error_at_the_eight_second_cap() {
+    let (player, token, release, calls) = loading_movies(vec![]);
+    std::thread::scope(|scope| {
+        let (send, answer) = std::sync::mpsc::channel();
+        let player = &player;
+        let token = &token;
+        scope.spawn(move || send.send(player.get(MOVIES, token)).unwrap());
+        assert!(matches!(
+            answer.recv_timeout(Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        player.at(7);
+        assert!(matches!(
+            answer.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        player.at(8);
+        let response = answer.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.code(), "unavailable");
+        assert_eq!(response.json()["error"]["message"], FOLDERS_LOADING_MESSAGE);
+    });
+    release.send(()).unwrap();
+    calls.join().unwrap();
 }
 
 #[test]

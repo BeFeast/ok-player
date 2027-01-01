@@ -23,6 +23,7 @@ const MAX_CURSORS: usize = 256;
 /// Pages of photos that are read for one page of a phone.
 const MAX_PAGES_WITHOUT_ITEMS: usize = 40;
 
+#[derive(Clone, Copy)]
 pub(super) enum Node {
     Top,
     Continue,
@@ -66,7 +67,7 @@ fn folder_id(root: Uuid, parent: Uuid) -> String {
 }
 
 /// A phone gives up after 20 s, and the window waits for the same client all that time.
-const TURN: Duration = Duration::from_secs(16);
+pub(super) const TURN: Duration = Duration::from_secs(16);
 
 fn movies_id(library: Uuid) -> String {
     format!("jellyfin.movies.{}", library.simple())
