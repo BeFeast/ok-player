@@ -1,0 +1,169 @@
+import Foundation
+import Observation
+
+/// Somebody who has signed in on this device. The name is the one the server gave.
+struct TVUser: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
+/// The secure store of the device, by name.
+protocol TVSecretItems {
+    func read(_ name: String) throws -> Data?
+    func write(_ data: Data, _ name: String) throws
+    func delete(_ name: String) throws
+}
+
+/// Everybody who has signed in on this device, and the one who is in use. Each has a sign-in and libraries of
+/// their own. The names and the grants are in the secure store only.
+@Observable
+final class TVUsers: TVStore {
+    /// Where a version that knew one sign-in kept it.
+    static let single = "current"
+    static let all = "users"
+
+    private struct Entry: Codable {
+        let id: String
+        var name: String?
+        var grant: TVGrant
+    }
+    private struct Book: Codable {
+        var version = 1
+        var users: [Entry] = []
+        var current: String?
+    }
+
+    private(set) var list: [TVUser] = []
+    private(set) var currentID: String?
+    /// Somebody else is about to sign in. The one in use before stays chosen until that has worked.
+    private(set) var isAdding = false
+    @ObservationIgnored private(set) var source = TVGrantSource.none
+    @ObservationIgnored private let items: TVSecretItems
+    @ObservationIgnored private var book: Book?
+    /// The name of a sign-in that is not saved yet.
+    @ObservationIgnored private var name: String?
+
+    init(items: TVSecretItems) { self.items = items }
+
+    var current: TVUser? { isAdding ? nil : list.first { $0.id == currentID } }
+
+    // MARK: The sign-in in use, as the session asks for it
+
+    func load() throws -> TVGrant? {
+        source = .none
+        let book = try open()
+        guard !isAdding, let entry = book.users.first(where: { $0.id == book.current }) else { return nil }
+        source = .keychain
+        return entry.grant
+    }
+
+    /// Nil takes away the one in use, and nobody else.
+    func save(_ grant: TVGrant?) throws {
+        var book = try open()
+        if let grant {
+            let id = Self.id(of: grant) ?? (isAdding ? nil : book.current) ?? UUID().uuidString
+            if let index = book.users.firstIndex(where: { $0.id == id }) {
+                book.users[index].grant = grant
+                book.users[index].name = name ?? book.users[index].name
+            } else {
+                book.users.append(Entry(id: id, name: name, grant: grant))
+            }
+            book.current = id
+            (isAdding, name) = (false, nil)
+        } else {
+            name = nil
+            guard !isAdding else { return }
+            book.users.removeAll { $0.id == book.current }
+            book.current = nil
+        }
+        try write(book)
+    }
+
+    /// The server may have another name for somebody by now.
+    func signedIn(as name: String) {
+        self.name = name
+        guard !isAdding, var book, let index = book.users.firstIndex(where: { $0.id == book.current }) else { return }
+        guard book.users[index].name != name else { return }
+        book.users[index].name = name
+        // The next launch learns it again.
+        try? write(book)
+    }
+
+    // MARK: Changing over
+
+    func choose(_ id: String) throws {
+        var book = try open()
+        guard book.users.contains(where: { $0.id == id }) else { return }
+        (isAdding, name) = (false, nil)
+        book.current = id
+        try write(book)
+    }
+
+    func beginAdding() { (isAdding, name) = (true, nil) }
+    func cancelAdding() { (isAdding, name) = (false, nil) }
+
+    // MARK: The book
+
+    private func open() throws -> Book {
+        if let book { return book }
+        if let data = try items.read(Self.all) {
+            // One that cannot be read is never replaced.
+            let book = try JSONDecoder().decode(Book.self, from: data)
+            guard book.version == 1 else { throw TVFailure.storage }
+            // An update that was cut off after its copy leaves the first one behind.
+            try? items.delete(Self.single)
+            publish(book)
+            return book
+        }
+        guard let data = try items.read(Self.single) else {
+            let book = Book()
+            publish(book)
+            return book
+        }
+        let grant = try JSONDecoder().decode(TVGrant.self, from: data)
+        let id = Self.id(of: grant) ?? UUID().uuidString
+        let book = Book(users: [Entry(id: id, name: nil, grant: grant)], current: id)
+        // Without the copy the first one stays, and the next launch or change tries again.
+        do { try write(book) } catch { publish(book) }
+        return book
+    }
+
+    /// What was chosen counts for this launch, also when it could not be kept.
+    private func write(_ book: Book) throws {
+        publish(book)
+        let data = try JSONEncoder().encode(book)
+        try items.write(data, Self.all)
+        // The only sign-in goes when its copy is really there.
+        guard try items.read(Self.all) == data else { throw TVFailure.storage }
+        try? items.delete(Self.single)
+    }
+
+    private func publish(_ book: Book) {
+        self.book = book
+        list = book.users.map { TVUser(id: $0.id, name: $0.name ?? "Jellyfin user") }
+        currentID = book.current
+    }
+
+    /// The same account of the same server has the same id, whatever its token.
+    private static func id(of grant: TVGrant) -> String? {
+        guard let data = Data(base64Encoded: grant.credential),
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let server = (fields["server_id"] as? String).flatMap(UUID.init(any:)),
+              let user = (fields["user_id"] as? String).flatMap(UUID.init(any:)) else { return nil }
+        return "\(server.uuidString) \(user.uuidString)"
+    }
+}
+
+private extension UUID {
+    /// Servers write ids with or without hyphens.
+    init?(any text: String) {
+        let hex = Array(text.replacingOccurrences(of: "-", with: ""))
+        guard hex.count == 32 else { return nil }
+        let parts = [hex[0..<8], hex[8..<12], hex[12..<16], hex[16..<20], hex[20..<32]].map { String($0) }
+        self.init(uuidString: parts.joined(separator: "-"))
+    }
+}
+
+extension TVStore {
+    func signedIn(as name: String) {}
+}
