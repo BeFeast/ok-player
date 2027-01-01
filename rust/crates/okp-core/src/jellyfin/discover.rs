@@ -1002,6 +1002,9 @@ impl Catalogue {
     /// what the server provided. Never turn an offer into a viewing.
     fn grouped_shelf_items(&self, shelf: Shelf) -> Option<Value> {
         let page = self.pages.get(&shelf)?;
+        if self.doubted.contains(&shelf) {
+            return Some(Value::Array(Vec::new()));
+        }
         let history = self.pages.get(&Shelf::History);
         let identities: HashMap<&str, &MovieIdentity> = page
             .identities
@@ -1407,7 +1410,7 @@ impl Catalogue {
         let rows = self
             .pages
             .iter()
-            .filter(|(key, _)| matches!(key, Shelf::Movies(_)))
+            .filter(|(key, _)| matches!(key, Shelf::Movies(_)) && !self.doubted.contains(key))
             .flat_map(|(_, page)| &page.rows)
             .filter(|&row| !self.is_hidden(row) && seen.insert(&row["id"]))
             .map(|row| with_badge(row, badges.get(&row["id"]).copied()));

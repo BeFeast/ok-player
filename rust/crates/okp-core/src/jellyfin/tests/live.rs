@@ -1284,3 +1284,72 @@ fn a_library_that_is_closed_takes_its_titles_out_of_searches_and_of_all_films() 
         good(&mut client, json!({"action":"row","id":hex(1)}));
     }
 }
+
+/// The window has no list of folders so far, and the reading that learned the first one was given up.
+#[test]
+fn a_first_list_of_folders_that_nobody_told_is_told_with_the_next_news() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", DISK);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["Tags"] = json!(["Adult"]);
+    let Session::Ready(server) = &client.session else {
+        panic!("not signed in");
+    };
+    let server = Arc::clone(server);
+    let folders = Arc::clone(server.visibility().unwrap().folders());
+    // The first one may only wait for a question from before the folder was marked.
+    for _ in 0..2 {
+        folders
+            .refresh_in_turn(&server, Duration::from_secs(5))
+            .unwrap();
+    }
+    assert_ne!(folders.set(), 0);
+    client.libraries.lists.told_hidden(0); // signing in has told one
+    fake.world.no_titles.store(true, Ordering::SeqCst);
+    fake.say("ItemsUpdated", &[1]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert_eq!(reply["hiddenSet"], folders.set(), "{reply}");
+    assert!(!reply.to_string().contains(&hex(5)), "{reply}");
+}
+
+#[test]
+fn another_order_of_all_films_does_not_bring_a_closed_library_back() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"movies","browse":true}));
+    let sorted = json!({"action":"discover"});
+    let before = good(&mut client, sorted.clone());
+    assert!(before.to_string().contains("Anna"), "{before}");
+    closes(&fake, &mut client);
+    let after = request(&mut client, sorted.clone());
+    assert!(!after.to_string().contains("Anna"), "{after}");
+    // Open again, and read again.
+    fake.world.closed.store(false, Ordering::SeqCst);
+    good(&mut client, json!({"action":"movies","browse":true}));
+    assert!(good(&mut client, sorted).to_string().contains("Anna"));
+}
+
+#[test]
+fn history_does_not_bring_a_closed_library_back_to_a_search() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.tells_folders.store(true, Ordering::SeqCst);
+    let mut client = fake.client();
+    let found = json!({"action":"search","browse":true,"query":"Anna"});
+    good(&mut client, found.clone());
+    let history = json!({"action":"history"});
+    let before = request(&mut client, history.clone());
+    assert!(
+        before["searchItems"].to_string().contains("Anna"),
+        "{before}"
+    );
+    closes(&fake, &mut client);
+    let after = request(&mut client, history.clone());
+    assert_eq!(after["searchItems"], json!([]), "{after}");
+    // Open again, and searched again.
+    fake.world.closed.store(false, Ordering::SeqCst);
+    good(&mut client, found);
+    let again = request(&mut client, history);
+    assert!(again["searchItems"].to_string().contains("Anna"), "{again}");
+}

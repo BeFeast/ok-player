@@ -567,3 +567,84 @@ fn what_was_found_goes_at_once_when_the_poll_says_that_other_folders_hide() {
         player.until("the search again", || rows() == 10);
     });
 }
+
+/// The first list did not come, and a search showed what it could prove by itself.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_found_goes_at_once_with_the_first_list_of_folders() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.toolbar.filter.set_text("Film 1");
+        let library = &player.library;
+        let rows = || {
+            let model = library.model.borrow();
+            model.found.as_ref().map_or(0, |found| found.rows.len())
+        };
+        player.until("the search", || rows() == 10);
+        player.settle();
+        library.model.borrow_mut().hidden_set = 0;
+        library.follow_folders(library.shelf_turn.get(), false);
+        let left = Cell::new(usize::MAX);
+        player.until("the answer", || {
+            let told = library.model.borrow().hidden_set != 0;
+            if told {
+                left.set(rows());
+            }
+            told
+        });
+        assert_eq!(left.get(), 0);
+        player.until("the search again", || rows() == 10);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_cards_of_an_open_folder_stay_and_keep_the_focus_when_other_folders_hide() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let library = &player.library;
+        let window = gtk::Window::builder()
+            .default_width(1200)
+            .default_height(800)
+            .child(&library.page)
+            .build();
+        window.present();
+        player.settle();
+        for filter in ["", "Film 1"] {
+            library.toolbar.filter.set_text(filter);
+            let found = || {
+                let model = library.model.borrow();
+                model.found.as_ref().map_or(0, |found| found.rows.len())
+            };
+            let wanted = if filter.is_empty() { (20, 0) } else { (10, 10) };
+            player.until("the cards", || (cards(&player).len(), found()) == wanted);
+            player.settle();
+            let before = cards(&player);
+            let button = crate::tests::find_descendant::<gtk::Button>(before[3].upcast_ref());
+            assert!(button.expect("a card is a button").grab_focus());
+            let held = || {
+                let focus = gtk::prelude::GtkWindowExt::focus(&window);
+                focus.is_some_and(|it| it == before[3] || it.is_ancestor(&before[3]))
+            };
+            assert!(held(), "{filter:?}");
+            library.model.borrow_mut().hidden_set = 99; // another one than the client has
+            library.follow_folders(library.shelf_turn.get(), false);
+            player.until("the answer and the search after it", || {
+                assert!(cards(&player) == before, "{filter:?}: a card went");
+                assert!(held(), "{filter:?}: the focus went");
+                library.model.borrow().hidden_set != 99 && found() == wanted.1
+            });
+            player.settle();
+            assert!(cards(&player) == before && held(), "{filter:?}");
+        }
+        window.destroy();
+    });
+}

@@ -412,7 +412,6 @@ impl Lists {
             // A new film mostly comes in a new folder. In a marked one that is hidden as well, and
             // only a new list of the folders says so.
             let folders = visibility.folders();
-            let set = folders.set();
             folders.wait_in_flight(server, FOLDERS_WAIT);
             folders.refresh_in_turn(server, FOLDERS_WAIT)?;
             if folders.progress() != hidden_folders::Progress::Ready {
@@ -420,12 +419,7 @@ impl Lists {
             }
             // A reading that was given up can have learned of it, and told nobody.
             let mut state = desk.write()?;
-            let before = if state.told_set == 0 {
-                set
-            } else {
-                state.told_set
-            };
-            if folders.set() != before {
+            if folders.set() != state.told_set {
                 (state.hides_others, state.owes) = (true, true);
             }
         }

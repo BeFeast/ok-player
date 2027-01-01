@@ -3022,11 +3022,10 @@ impl LibrarySurface {
                 }
                 let before = std::mem::replace(&mut me.model.borrow_mut().hidden_set, set);
                 if before != set {
-                    // What was found can be in a folder that hides now. The first list hides nothing
-                    // that was not checked before.
-                    let found = before != 0 && me.model.borrow_mut().drop_found().is_some();
+                    // What was found can be in a folder that hides now, also by the first list.
+                    let found = me.model.borrow_mut().drop_found().is_some();
                     if found {
-                        me.render_grid();
+                        me.render_changes();
                     }
                     me.search_again();
                 }
@@ -3568,8 +3567,15 @@ impl LibrarySurface {
                 found.rows = rows.into_iter().map(found_entry).collect();
                 model.forget_covers(before);
             }
-            me.render_grid();
+            me.render_changes();
         });
+    }
+
+    /// Cards whose rows stay are not drawn anew, so they do not flicker and keep the focus.
+    fn render_changes(&self) {
+        self.live.patching.set(true);
+        self.render_grid();
+        self.live.patching.set(false);
     }
 
     fn render_grid(&self) {
