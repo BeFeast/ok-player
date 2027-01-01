@@ -63,6 +63,11 @@ struct TVReply: Decodable {
     var place: String?
     /// The file with the places of this account.
     var document: String?
+    /// Whether the server may hear of the places of this account, and whether that can be changed.
+    var sync: Bool?
+    var writable: Bool?
+    /// A no that could not be written. The core keeps to it until it ends.
+    var revokePending: Bool?
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
@@ -136,6 +141,9 @@ final class TVSession {
     /// Grows with every change of what may be shown. An answer to an older question is void.
     private(set) var policies = 0
     private(set) var privateSession = false
+    /// Whether the server hears of the places in films, as this user has chosen. Nil: there is no
+    /// choice, because this device tells no server or has nowhere to keep the answer.
+    private(set) var sharesPlaces: Bool?
     /// Somebody signed in, and that is not in the store yet.
     @ObservationIgnored private var unsaved = false
     private(set) var presentation: TVPresentation? {
@@ -410,6 +418,7 @@ final class TVSession {
         loaded = false
         choices = []
         allowed = nil
+        sharesPlaces = nil
         unsaved = false
         close()
         resetNavigation()
@@ -486,6 +495,7 @@ final class TVSession {
         }
         choices = result.choices ?? []
         if let document = result.document { store.keepsPlaces(in: document) }
+        sharesPlaces = device.places != nil && result.writable == true ? result.sync == true && result.revokePending != true : nil
         // The first load may have failed, and this is the one after it.
         if remember || unsaved, !address.lowercased().hasPrefix("http://") {
             status = "Saving this account…"
@@ -561,6 +571,22 @@ final class TVSession {
             warning = "Could not save the choice of libraries."
         }
         await refresh()
+    }
+
+    /// From now on. A film that is open is told of when it is opened again.
+    func setSharesPlaces(_ on: Bool) async {
+        guard let before = sharesPlaces, before != on else { return }
+        let current = epoch
+        warning = nil
+        sharesPlaces = on
+        let reply = await send(["action": "consent", "enabled": on])
+        // The answer is in the document. An older copy of that must not bring back the other one.
+        await device.places?.keep()
+        guard current == epoch else { return }
+        sharesPlaces = reply.sync == true && reply.revokePending != true
+        if reply.error != nil || sharesPlaces != on {
+            warning = "Could not save the choice about playback progress."
+        }
     }
 
     /// Nothing that is watched in a private session is kept, and nothing kept is shown.
@@ -820,12 +846,13 @@ extension TVSession {
     }
 
     /// Tell the core where the video is. Only a device that keeps places has a name for one.
-    func keepPlace(playing: Bool, stopped: Bool = false, finished: Bool = false) {
+    func keepPlace(playing: Bool, stopped: Bool = false, finished: Bool = false, away: Bool = false) {
         guard let keeper, let length, length > 0, opening.picture != nil else { return }
-        let sample: [String: Any] = [
+        var sample: [String: Any] = [
             "action": "observe", "stream": keeper, "position": finished ? length : min(place, length),
             "duration": length, "playing": playing, "stopped": stopped, "finished": finished,
         ]
+        if away { sample["away"] = true }
         let earlier = samples
         let copies = !playing || copied.duration(to: clock()) >= .seconds(60)
         if copies { copied = clock() }
@@ -865,6 +892,8 @@ extension TVSession {
         guard value != asleep else { return }
         asleep = value
         if value { afterUpdate = nil }
+        // What did not get through before the app left.
+        if !value, sharesPlaces == true { Task { [send] in _ = await send(["action": "shareplaces"]) } }
         guard value, let presentation else { return }
         rememberPlace(presentation)
         holds = true
@@ -1051,10 +1080,11 @@ extension TVSession {
                               streamCode: streamCode, opening: opening)
     }
 
-    func releaseStream(_ request: TVPresentation, finished: Bool = false) {
+    /// `closed`: the viewer is done with the film. Otherwise it opens again, as after a sleep or with another sound.
+    func releaseStream(_ request: TVPresentation, finished: Bool = false, closed: Bool = false) {
         guard presentation?.id == request.id, streamOwner == request.id else { return }
         streamOwner = nil
-        keepPlace(playing: false, stopped: true, finished: finished)
+        keepPlace(playing: false, stopped: true, finished: finished, away: !closed)
         keeper = nil
         length = nil
         let previous = stopping
@@ -1080,7 +1110,7 @@ extension TVSession {
 
     func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {
         guard presentation?.id == request.id else { return }
-        releaseStream(request, finished: phase == .ended)
+        releaseStream(request, finished: phase == .ended, closed: true)
         if playback.phase != .failed { playback.phase = phase }
         presentation = nil
     }

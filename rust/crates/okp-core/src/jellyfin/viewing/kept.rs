@@ -4,7 +4,7 @@
 //! the viewer is asked: a place has to reach the disk whatever else hangs. So nothing in this
 //! file knows a [`super::Server`], the state is reached only through [`Places::with`], and a
 //! debug build panics when a thread that holds the lock asks a server.
-use super::{Failure, ReportCancellation, store};
+use super::{Failure, ReportCancellation, share::Share, store};
 use crate::jellyfin::direct::same_file::SameFile;
 use crate::jellyfin::sign_out::{SignOut, Term};
 use crate::jellyfin::{Action, direct, films, refusal};
@@ -130,6 +130,10 @@ pub(in crate::jellyfin) struct Sample {
     pub(super) playing: bool,
     pub(super) finished: bool,
     pub(super) stopped: bool,
+    /// Only the stream ends, as when the app leaves the screen or another sound is chosen. The viewer
+    /// has not closed the film.
+    #[serde(default)]
+    pub(super) away: bool,
 }
 
 impl Sample {
@@ -273,6 +277,10 @@ pub(super) struct Playback {
     pub(super) guard: PreviewGuard,
     pub(super) main: f64,
     pub(super) last_save: Option<Instant>,
+    /// By the clock, when `main` was watched.
+    pub(super) saved_at: u64,
+    /// Its server hears of every pause, as from an Apple TV. Otherwise only of the end.
+    pub(super) at_pauses: bool,
     pub(super) was_playing: bool,
     pub(super) observed_playing: bool,
     /// Its address is that of a saved row, which ends with the content policy.
@@ -328,6 +336,8 @@ pub(super) struct Kept {
     waiting: Vec<Waiting>,
     /// Films whose last place is on disk, and whose server is to hear of it in the queue.
     owed: Vec<(u64, Playback)>,
+    /// What the server of an Apple TV is to hear, by film.
+    pub(super) shares: HashMap<Uuid, Share>,
     /// The number of the sample each place came from, by film and file.
     placed: HashMap<(Uuid, String), u64>,
 }
@@ -373,6 +383,7 @@ impl Kept {
         for playback in &mut self.active {
             playback.sync = false;
         }
+        self.shares.clear();
         match store::withdraw_consent(file) {
             Ok(()) => json!({"sync": false}),
             Err(error) => json!({"error": error.message(), "expired": false, "sync": false,
@@ -454,6 +465,28 @@ impl Kept {
         for (_, playback) in &mut self.owed {
             playback.sync = false;
         }
+        self.shares.clear();
+    }
+
+    /// After it was asked about without the lock. One that was dropped meanwhile stays so.
+    pub(super) fn keep_share(&mut self, item: Uuid, share: Share) {
+        if let Some(kept) = self.shares.get_mut(&item) {
+            *kept = share;
+        }
+    }
+
+    /// The film was opened on a device that tells its server of every pause. Those that are
+    /// closed are forgotten, unless a place of them still waits.
+    pub(super) fn begins_to_share(&mut self, playback: &mut Playback) {
+        let active = &self.active;
+        self.shares.retain(|item, share| {
+            share.waits() || *item == playback.item || active.iter().any(|open| open.item == *item)
+        });
+        let earlier = self.shares.remove(&playback.item);
+        if let Some(share) = Share::new(playback, earlier) {
+            self.shares.insert(playback.item, share);
+        }
+        playback.sync = self.shares.contains_key(&playback.item);
     }
 
     /// A sample as the shell makes it. It is written now when nothing has to be asked first and
@@ -618,6 +651,7 @@ impl Kept {
             }
             playback.main = position;
             playback.last_save = Some(now);
+            playback.saved_at = arrival.when;
             // The same film can be open at two addresses, and only one of them had to wait.
             let name = playback.file.name();
             let place = (playback.item, SameFile::key(&name).to_owned());
@@ -649,13 +683,13 @@ impl Kept {
             }
             reply["saved"] = true.into();
             if newest
-                && (sample.stopped || again)
+                && (sample.stopped || again || paused && playback.at_pauses)
                 && playback.sync
                 && profile.sync_enabled()
                 && !protected
                 && (position > 0.0 || sample.finished)
             {
-                if again {
+                if !sample.stopped {
                     self.active.push(playback.clone());
                 }
                 return Ok((reply, Some(playback)));

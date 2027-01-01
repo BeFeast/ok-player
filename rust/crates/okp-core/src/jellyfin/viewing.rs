@@ -2,6 +2,7 @@
 //! Only the signed-in server may map our stored IDs back to visible titles.
 mod kept;
 mod progress;
+mod share;
 mod store;
 
 use super::{Failure, ReportCancellation, Server, Visibility, discover, field};
@@ -115,6 +116,7 @@ impl Viewing {
         self.places.with(|kept| {
             if private {
                 kept.active.clear();
+                kept.shares.clear();
             }
             kept.active.retain_mut(|open| {
                 open.unproven = true;
