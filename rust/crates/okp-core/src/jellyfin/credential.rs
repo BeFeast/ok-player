@@ -54,6 +54,13 @@ impl Credential {
         })
     }
 
+    pub(super) fn account(&self) -> super::approval::Account {
+        super::approval::Account {
+            id: super::approval::account_id(self.server_id, self.user_id),
+            server: self.server.clone(),
+        }
+    }
+
     pub(super) fn export(&self) -> Result<Value, Failure> {
         let record = serde_json::to_vec(self).map_err(|_| Failure::InvalidReply)?;
         let encoded = STANDARD.encode(record);

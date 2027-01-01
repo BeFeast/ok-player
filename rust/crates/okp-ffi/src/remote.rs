@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use okp_core::jellyfin::Jellyfin;
 use okp_core::remote::{
-    self, Command, HostFeatures, HostState, PairingPrompt, PlayRequest, PlayerInfo, RemoteHost,
-    RemoteOptions, RemoteProfile, RemoteServer, YoutubeAccount,
+    self, Command, HostFeatures, HostState, JoinedUser, PairingPrompt, PlayRequest, PlayerInfo,
+    RemoteHost, RemoteOptions, RemoteProfile, RemoteServer, UseUser, YoutubeAccount,
 };
 use okp_core::settings_store::SettingsStore;
 use okp_core::youtube_access::WebCookie;
@@ -74,6 +74,8 @@ enum Event {
     Play(PlayRequest),
     ShowPairing(PairingPrompt),
     HidePairing { pairing_id: String },
+    JoinUser(JoinedUser),
+    UseUser(UseUser),
 }
 
 struct Wakeup {
@@ -180,6 +182,14 @@ impl RemoteHost for Host {
         lock(&self.shell.cookies)
             .clone()
             .map_or(YoutubeAccount::SignedOut, YoutubeAccount::Cookies)
+    }
+
+    fn join_user(&self, user: JoinedUser) {
+        self.send(Event::JoinUser(user));
+    }
+
+    fn use_user(&self, wanted: UseUser) {
+        self.send(Event::UseUser(wanted));
     }
 
     fn features(&self) -> HostFeatures {
@@ -305,7 +315,7 @@ impl OkpRemote {
 /// own, created on the first start), `name`, `platform`, `version`, and
 /// optionally `address` (every IPv4 interface by default) and `port` (if it is
 /// taken the system picks a free one) and `features` (`youtube`, `volume`,
-/// `fullscreen`, each true unless it says false). Nothing listens and nothing is written
+/// `fullscreen`, each true unless it says false, and `users`, which is false). Nothing listens and nothing is written
 /// until [`okp_remote_start`]. Null when the document is refused.
 ///
 /// # Safety

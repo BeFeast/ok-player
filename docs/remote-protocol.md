@@ -433,6 +433,28 @@ folders to open, then come films and episodes.
 its own library would, with the same history, tracks and rules. Later problems
 appear in `state`.
 
+## Accounts
+
+A player with the capability `users`, such as an Apple TV, has several Jellyfin accounts, one of them
+at a time. That of the household is open to every paired phone. Any other belongs to the phones that
+have brought it, and only they are told of it. These requests work over TLS only.
+
+| Request | What it does |
+|---|---|
+| `GET /v1/users` | `{"server":"https://…","users":[{"id","name","household","current"}],"busy":false}`. `busy`: somebody watches whom this phone may not see |
+| `POST /v1/users/approve` `{"code"}` | The household lets this phone in. The phone asks the `server` for a code of Quick Connect and sends the code here, never its secret |
+| `POST /v1/users/join` `{}` | `{"code"}`: the player asks for a code of its own. The phone approves it on the server with the account of its owner |
+| `POST /v1/users/join/finish` `{}` | After that: `{"user":{"id","name"}}`. 409 `not_approved` while it is not approved, 410 `code_expired` when there is none |
+| `POST /v1/users/use` `{"user"}` | 202. The account is open once `users` says `current` |
+
+Jellyfin takes a code for the account that approves it and for no other, so both devices end up with a
+sign-in of their own. Neither a password nor a token goes between them.
+
+An account that a phone has opened stays for one film. After its end, a stop, a failure or ten minutes
+without a film the player goes back to the household, and so it does with every start. `state` has `user`,
+the `id` of the account whose lists the phone gets now, or null. While the account is not one of its own,
+a phone gets 503 `unavailable` for lists, pictures and `play`, and `state` names no title.
+
 ## Version 1
 
 Plain HTTP. A phone that paired by it before version 2 goes on as it was: the same

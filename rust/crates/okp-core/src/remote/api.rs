@@ -7,8 +7,8 @@ use super::player::{current_picture, wait_for};
 use super::server::Shared;
 use super::signed::Signature;
 use super::{
-    Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, SECURE_PROTOCOL_VERSION, address_kind,
-    net, pairing,
+    Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, RemoteHost, SECURE_PROTOCOL_VERSION,
+    address_kind, net, pairing, users,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use okp_pairing::{Exchange, PairingCode, PlayerPairing};
@@ -136,7 +136,7 @@ pub(super) fn handle(
         }
         "/v1/state" => {
             only(request, "GET")?;
-            Ok(Reply::Json(200, shared.state()))
+            Ok(Reply::Json(200, users::state(shared, &phone)))
         }
         "/v1/command" => {
             only(request, "POST")?;
@@ -144,6 +144,7 @@ pub(super) fn handle(
         }
         "/v1/browse" => {
             only(request, "GET")?;
+            let host = &users::ForPhone::new(shared, &phone)?;
             let node = Node::parse(request.query("node")).ok_or_else(|| {
                 ApiError::new(404, "not_found", "This list is out of date. Open it again.")
             })?;
@@ -154,6 +155,7 @@ pub(super) fn handle(
         }
         "/v1/search" => {
             only(request, "GET")?;
+            let host = &users::ForPhone::new(shared, &phone)?;
             let (Some(source), Some(query)) = (request.query("source"), request.query("q")) else {
                 return Err(ApiError::bad_request());
             };
@@ -164,11 +166,25 @@ pub(super) fn handle(
         }
         "/v1/artwork" => {
             only(request, "GET")?;
-            artwork(shared, request.query("id").unwrap_or_default()).map(Reply::Jpeg)
+            let host = &users::ForPhone::new(shared, &phone)?;
+            artwork(shared, host, request.query("id").unwrap_or_default()).map(Reply::Jpeg)
         }
         "/v1/play" => {
             only(request, "POST")?;
-            play(shared, &phone, &body(request)?)
+            let host = &users::ForPhone::new(shared, &phone)?;
+            play(shared, host, &phone, &body(request)?)
+        }
+        // They name people and the address of their server.
+        path if path.starts_with("/v1/users") && request.secure && host.features().users => {
+            only(request, if path == "/v1/users" { "GET" } else { "POST" })?;
+            match path {
+                "/v1/users" => Ok(Reply::Json(200, users::list(shared, &phone))),
+                "/v1/users/approve" => users::approve(shared, &body(request)?),
+                "/v1/users/join" => users::join(shared, &phone),
+                "/v1/users/join/finish" => users::finish(shared, &phone),
+                "/v1/users/use" => users::change(shared, &phone, &body(request)?),
+                _ => Err(unknown()),
+            }
         }
         _ => Err(unknown()),
     }
@@ -493,7 +509,7 @@ fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, Api
         shared.host.command(command);
         wait_for(shared.host.as_ref(), command, &before, || shared.stopping());
     }
-    Ok(Reply::Json(200, shared.state()))
+    Ok(Reply::Json(200, users::state(shared, phone)))
 }
 
 #[derive(Deserialize)]
@@ -512,10 +528,14 @@ enum Start {
     Beginning,
 }
 
-fn play(shared: &Shared, phone: &str, body: &PlayBody) -> Result<Reply, ApiError> {
+fn play(
+    shared: &Shared,
+    host: &dyn RemoteHost,
+    phone: &str,
+    body: &PlayBody,
+) -> Result<Reply, ApiError> {
     let id = request_id(&body.id)?;
     if shared.player.begin(phone, id) {
-        let host = shared.host.as_ref();
         let chosen = shared
             .catalogue
             .choose(host, &body.item)
@@ -537,17 +557,17 @@ fn play(shared: &Shared, phone: &str, body: &PlayBody) -> Result<Reply, ApiError
             resume: body.start == Start::Resume,
         });
     }
-    Ok(Reply::Json(202, shared.state()))
+    Ok(Reply::Json(202, users::state(shared, phone)))
 }
 
-fn artwork(shared: &Shared, id: &str) -> Result<Vec<u8>, ApiError> {
+fn artwork(shared: &Shared, host: &dyn RemoteHost, id: &str) -> Result<Vec<u8>, ApiError> {
     if let Some(item) = id
         .strip_prefix("jellyfin.")
         .and_then(|item| Uuid::try_parse(item).ok())
     {
-        return shared.catalogue.artwork(shared.host.as_ref(), item);
+        return shared.catalogue.artwork(host, item);
     }
-    current_picture(&shared.host.state(), id)
+    current_picture(&host.state(), id)
         .and_then(|path| picture(&path))
         .ok_or_else(no_picture)
 }

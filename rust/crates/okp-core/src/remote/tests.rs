@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 mod local;
 pub(super) mod secure;
+mod users;
 
 pub(super) const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
 pub(super) const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
@@ -31,9 +32,17 @@ pub(super) struct Shell {
     jellyfin: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
     youtube: Mutex<YoutubeAccount>,
     features: Mutex<HostFeatures>,
+    joined: Mutex<Vec<JoinedUser>>,
+    wanted: Mutex<Vec<UseUser>>,
 }
 
 impl RemoteHost for Shell {
+    fn join_user(&self, user: JoinedUser) {
+        self.joined.lock().unwrap().push(user);
+    }
+    fn use_user(&self, wanted: UseUser) {
+        self.wanted.lock().unwrap().push(wanted);
+    }
     fn player(&self) -> PlayerInfo {
         PlayerInfo {
             name: "Desk".into(),
@@ -2277,6 +2286,7 @@ fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly
         youtube: false,
         volume: false,
         fullscreen: false,
+        users: false,
     };
     assert_eq!(
         capabilities(&player),
