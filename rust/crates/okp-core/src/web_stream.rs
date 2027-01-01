@@ -128,6 +128,16 @@ impl Landing {
         }
     }
 
+    /// A decoded landing supersedes the rollback point even before the clock advances again.
+    pub fn confirm(&mut self) {
+        self.waits = false;
+        self.from = None;
+        self.before = None;
+        if !self.asked {
+            self.target = None;
+        }
+    }
+
     /// Where the file was played before such a seek.
     #[must_use]
     pub fn before(&self) -> Option<f64> {

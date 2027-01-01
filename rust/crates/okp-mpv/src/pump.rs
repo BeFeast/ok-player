@@ -228,6 +228,7 @@ impl Snapshot {
         bytes: Option<[Option<i64>; 2]>,
         at_end: Option<&str>,
         settled: bool,
+        restarted: bool,
         now: Instant,
     ) -> bool {
         // At the end libmpv looks for a last picture, and its clock and place are those of that.
@@ -266,7 +267,28 @@ impl Snapshot {
         if searches || self.hold.stopped() {
             self.playback.time_pos = shown; // nobody has been where libmpv is now
         }
-        self.moves_to(playback.time_pos, settled && !astray, now);
+        // PlaybackRestart distinguishes a decoded landing from the target that time-pos can
+        // report while a seek is still waiting. For HTTP, a packet must have arrived too.
+        // A restart on the tail that libmpv plays after an interruption is not a landing.
+        // libmpv can report a packet from the old position after a failed seek, but
+        // by then it no longer reports the size of a stream that had one.
+        let landing = &self.web.landing;
+        let confirmed = restarted
+            && !landing.is_asked()
+            && at.zip(landing.target()).is_some_and(|(at, target)| {
+                self.is_near(at, target)
+                    && self.location.as_deref().is_some_and(|location| {
+                        if is_web_address(location) {
+                            bytes.is_some_and(|[read, size]| {
+                                read.is_some() && (size.is_some() || self.web.size.is_none())
+                            })
+                        } else {
+                            okp_core::jellyfin::is_direct_play(location)
+                                && (!self.broke_off() || !self.is_in_tail(at))
+                        }
+                    })
+            });
+        self.moves_to(playback.time_pos, settled && !astray, confirmed, now);
         let again = self.hold.is_over() && settled && self.run.is_some();
         if again {
             self.hold = Hold::Waits;
@@ -367,14 +389,17 @@ impl Snapshot {
     /// that this is the end, but takes that back, and a busy machine does not hear of it.
     fn is_on_course(&self, at: f64) -> bool {
         // A seek goes to a key picture, mostly the one before its target. In a short file that is near.
-        let short = self.length() / 10.0;
-        let near = |from| (-short.min(15.0)..=short.min(5.0)).contains(&(at - from));
-        near(self.course.unwrap_or(0.0))
+        self.is_near(at, self.course.unwrap_or(0.0))
             || match self.headed {
-                Some(Heading::To(target)) => near(target),
+                Some(Heading::To(target)) => self.is_near(at, target),
                 Some(Heading::Somewhere) => !self.is_in_tail(at),
                 None => false,
             }
+    }
+
+    fn is_near(&self, at: f64, target: f64) -> bool {
+        let short = self.length() / 10.0;
+        (-short.min(15.0)..=short.min(5.0)).contains(&(at - target))
     }
 
     /// Whether `at` is so near the end that libmpv can have gone there by itself.
@@ -396,7 +421,7 @@ impl Snapshot {
 
     /// Where the playhead is on this pass. `settled`: it is neither on its way nor at the end.
     /// From a stream that broke only a film that plays counts: what was read before still does.
-    fn moves_to(&mut self, at: Option<f64>, settled: bool, now: Instant) {
+    fn moves_to(&mut self, at: Option<f64>, settled: bool, confirmed: bool, now: Instant) {
         let Some(at) = at.filter(|_| settled) else {
             (self.clock, self.run) = (None, None);
             // The target of a seek. The end is none: libmpv goes there by itself.
@@ -442,8 +467,11 @@ impl Snapshot {
         // One step can also be the last picture that libmpv looks for at a false end. A web server that
         // was lost once can be so again, and then a seek arrives where nothing ever plays.
         let doubtful = self.broke_off() || self.web.lost;
-        if !doubtful || on_course && self.run.is_some_and(|(_, _, steps)| steps > 1) {
+        if confirmed || !doubtful || on_course && self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
+            if confirmed {
+                self.web.landing.confirm();
+            }
             if let Some(location) = &self.location {
                 let second = self.secondary_subtitle_id;
                 okp_core::jellyfin::played(location, at, &self.tracks, second);
@@ -1626,6 +1654,7 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_START_FILE => {
+                flags.restarted = false;
                 // That is of the file before.
                 read_ffmpeg(shared, &mut lifecycle);
                 lifecycle.loaded = None;
@@ -1693,11 +1722,13 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_SEEK => {
+                flags.restarted = false;
                 let mut snapshot = lock(&shared.snapshot);
                 let place = snapshot.place;
                 snapshot.web.landing.seeks(place);
             }
             ffi::MPV_EVENT_PLAYBACK_RESTART => {
+                flags.restarted = true;
                 if okp_core::open_trace::enabled() {
                     // Timestamp event receipt before the path lookup. The values
                     // are from the last published pass, not a synchronous poll.
@@ -1706,7 +1737,6 @@ fn drain_events(
                         CacheTrace::new(&snapshot.playback, &snapshot.playback_diagnostics)
                     };
                     previous.mark("mpv restart-previous");
-                    flags.restarted = true;
                 }
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
@@ -1729,6 +1759,7 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_END_FILE => {
+                flags.restarted = false;
                 read_ffmpeg(shared, &mut lifecycle);
                 let end_file = unsafe { event.data.cast::<ffi::mpv_event_end_file>().as_ref() };
                 let reason = end_file.map_or(EndFileReason::Unknown(event.error), |end_file| {
@@ -2223,6 +2254,7 @@ fn recompute(
             sized.then_some([read, size]),
             at_end.as_deref(),
             settled,
+            flags.restarted,
             Instant::now(),
         );
         let before = snapshot.playback_diagnostics.arriving().is_some();
@@ -2533,7 +2565,7 @@ mod tests {
         let now = Instant::now();
         let bytes = |read: i64| Some([Some(read), Some(1_000)]);
         let look = |snapshot: &mut Snapshot, seconds, read, end| {
-            snapshot.follow_clock(at(seconds), bytes(read), Some(end), end == "no", now);
+            snapshot.follow_clock(at(seconds), bytes(read), Some(end), end == "no", false, now);
             let web = snapshot.web;
             (
                 snapshot.playback.time_pos,
@@ -2589,7 +2621,7 @@ mod tests {
                     ..PlaybackState::default()
                 };
                 let now = start + Duration::from_millis(200) * step;
-                held |= snapshot.follow_clock(playback, None, Some("no"), true, now);
+                held |= snapshot.follow_clock(playback, None, Some("no"), true, false, now);
             }
             assert_eq!(held, again, "{end:?} {from}");
             if !again {
@@ -2633,7 +2665,7 @@ mod tests {
                 };
                 let now = start + Duration::from_millis(200) * step;
                 let bytes = Some([size, now_size]);
-                assert!(!snapshot.follow_clock(playback, bytes, Some("no"), true, now));
+                assert!(!snapshot.follow_clock(playback, bytes, Some("no"), true, false, now));
             }
             assert_eq!(snapshot.web.landing.target(), Some(240.0));
             let searched = snapshot.web.searches(Some(600.0), Some(600.0));
@@ -2756,7 +2788,7 @@ mod tests {
                     ..PlaybackState::default()
                 };
                 let now = start + Duration::from_millis(200) * step;
-                assert!(!snapshot.follow_clock(playback, bytes, Some("no"), true, now));
+                assert!(!snapshot.follow_clock(playback, bytes, Some("no"), true, false, now));
             }
             snapshot.ends_web(true, Some(600.0));
             assert_eq!((snapshot.web_end, snapshot.place), (end, place));
@@ -2837,6 +2869,149 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_jellyfin_seek_survives_a_server_drop() {
+        let location = "okpjellyfin://pump-confirmed-before-drop/Jellyfin.mkv";
+        let mut snapshot = Snapshot {
+            location: Some(location.to_owned()),
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let sample = |snapshot: &mut Snapshot, seconds, seeking, restarted, millis| {
+            let playback = PlaybackState {
+                time_pos: Some(seconds),
+                duration: Some(1800.0),
+                ..PlaybackState::default()
+            };
+            snapshot.seeks_now = seeking;
+            snapshot.follow_clock(
+                playback,
+                None,
+                Some("no"),
+                !seeking,
+                restarted,
+                start + Duration::from_millis(millis),
+            );
+        };
+        sample(&mut snapshot, 0.32, false, false, 0);
+        snapshot.seeks(&["seek", "20", "absolute+exact"], true, start);
+        snapshot.web.landing.seeks(snapshot.place);
+        sample(&mut snapshot, 20.0, true, false, 50);
+        assert_eq!(snapshot.told().time_pos, Some(20.0));
+
+        // The read fails before the pump can publish the pass with PlaybackRestart.
+        okp_core::jellyfin::stream_read(location, start, 5000, None);
+        sample(&mut snapshot, 20.0, false, true, 100);
+        assert!(snapshot.broke_off());
+        assert_eq!(snapshot.place, Some(20.0));
+    }
+
+    #[test]
+    fn a_web_seek_after_a_connection_loss_keeps_the_decoded_landing_for_retry() {
+        let mut snapshot = Snapshot {
+            location: Some("http://127.0.0.1/film".to_owned()),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let sample = |snapshot: &mut Snapshot, seconds, read, restarted, millis| {
+            snapshot.follow_clock(
+                PlaybackState {
+                    time_pos: Some(seconds),
+                    duration: Some(900.0),
+                    ..PlaybackState::default()
+                },
+                Some([Some(read), Some(100_000_000)]),
+                Some("no"),
+                true,
+                restarted,
+                start + Duration::from_millis(millis),
+            );
+        };
+        sample(&mut snapshot, 30.0, 3_000_000, false, 0);
+        snapshot.loses_connection();
+        assert!(snapshot.web.lost);
+        assert_eq!(snapshot.place, Some(30.0));
+
+        snapshot.seeks(&["seek", "120", "absolute+exact"], true, start);
+        assert!(snapshot.web.landing.seeks(snapshot.place));
+        sample(&mut snapshot, 120.0, 12_000_000, true, 50);
+
+        // The decoded picture is the last one. The clock never advances after the seek.
+        snapshot.ends_web(true, Some(900.0));
+        assert_eq!(snapshot.web_end, WebEnd::Lost);
+        assert_eq!(snapshot.place, Some(120.0));
+    }
+
+    #[test]
+    fn a_failed_web_seek_keeps_the_previous_confirmed_landing_for_history() {
+        let mut snapshot = Snapshot {
+            location: Some("http://127.0.0.1/film".to_owned()),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let sample = |snapshot: &mut Snapshot, seconds, seeking, read, restarted, millis| {
+            let playback = PlaybackState {
+                time_pos: Some(seconds),
+                duration: Some(900.0),
+                ..PlaybackState::default()
+            };
+            snapshot.seeks_now = seeking;
+            snapshot.follow_clock(
+                playback,
+                Some([read, Some(100_000_000)]),
+                Some("no"),
+                !seeking,
+                restarted,
+                start + Duration::from_millis(millis),
+            );
+        };
+        sample(&mut snapshot, 0.0, false, Some(100), false, 0);
+        snapshot.seeks(&["seek", "57", "absolute+exact"], true, start);
+        snapshot.web.landing.seeks(snapshot.place);
+        sample(&mut snapshot, 57.5, false, Some(6_000_000), true, 100);
+        assert_eq!(snapshot.told().time_pos, Some(57.5));
+        assert_eq!(snapshot.place, Some(57.5));
+
+        // There is no second clock tick between the restart and the next seek.
+        snapshot.seeks(
+            &["seek", "800", "absolute+exact"],
+            true,
+            start + Duration::from_millis(105),
+        );
+        snapshot.web.landing.seeks(snapshot.place);
+        // A failed seek can restart with a packet left over from the old position
+        // after the demuxer has stopped reporting the size.
+        let mut lost = snapshot.clone();
+        lost.loses_connection();
+        lost.follow_clock(
+            PlaybackState {
+                time_pos: Some(800.0),
+                duration: Some(900.0),
+                ..PlaybackState::default()
+            },
+            Some([Some(6_500_000), None]),
+            Some("no"),
+            true,
+            true,
+            start + Duration::from_millis(110),
+        );
+        lost.ends_web(true, Some(900.0));
+        assert_eq!(lost.web_end, WebEnd::Lost);
+        assert_eq!(lost.place, Some(57.5));
+
+        // Even a restart without a packet from the new place cannot confirm the seek.
+        sample(&mut snapshot, 800.0, false, None, true, 110);
+        snapshot
+            .web
+            .held(None, Some(100_000_000), Some(900.0), false);
+        snapshot.ends_web(true, Some(900.0));
+        assert_eq!(snapshot.web_end, WebEnd::Stopped);
+        // Session uses this position for History on a premature end.
+        assert_eq!(snapshot.place, Some(57.5));
+    }
+
+    #[test]
     fn a_seek_says_where_it_goes() {
         for (command, from, target) in [
             (
@@ -2903,7 +3078,7 @@ mod tests {
             };
             snapshot.web.landing.seeks(Some(60.0));
             assert!(snapshot.is_to_look(now), "{end:?}");
-            snapshot.follow_clock(playback, None, Some("no"), true, now);
+            snapshot.follow_clock(playback, None, Some("no"), true, false, now);
             assert_eq!(snapshot.playback.time_pos, Some(240.0), "{end:?}");
         }
         // Something else was loaded, it was stopped, or it plays: nothing to hold again.
@@ -2954,7 +3129,7 @@ mod tests {
                 paused,
                 ..PlaybackState::default()
             };
-            snapshot.follow_clock(playback, None, Some("yes"), false, at);
+            snapshot.follow_clock(playback, None, Some("yes"), false, false, at);
             let Hold::LetGo { since, .. } = snapshot.hold else {
                 panic!("{:?}", snapshot.hold);
             };
@@ -3286,14 +3461,19 @@ mod tests {
         };
         let start = Instant::now();
         let at = |millis: u64| start + Duration::from_millis(millis);
-        snapshot.moves_to(Some(3.0), true, at(0));
+        snapshot.moves_to(Some(3.0), true, false, at(0));
         snapshot.sought = Some(at(0));
         stream_read(location, at(1), 5000, None);
         snapshot.ends(true, at(10));
         snapshot.ends(false, at(16));
         stream_read(location, Instant::now(), 5000, Some(100));
         for step in 0..10_u64 {
-            snapshot.moves_to(Some(44.0 + step as f64 * 0.1), true, at(100 + step * 100));
+            snapshot.moves_to(
+                Some(44.0 + step as f64 * 0.1),
+                true,
+                false,
+                at(100 + step * 100),
+            );
         }
         assert!(snapshot.broke_off());
         assert_eq!(snapshot.place, Some(3.0));
@@ -3302,7 +3482,7 @@ mod tests {
         snapshot.sought = Some(Instant::now());
         std::thread::sleep(Duration::from_millis(5));
         stream_read(location, Instant::now(), 6000, Some(100));
-        snapshot.moves_to(Some(20.0), true, at(1200));
+        snapshot.moves_to(Some(20.0), true, false, at(1200));
         assert!(!snapshot.broke_off());
         assert_eq!(snapshot.place, Some(20.0));
     }
@@ -3333,7 +3513,12 @@ mod tests {
                 millis += 100;
                 snapshot.playback.time_pos = Some(at);
                 snapshot.seeks_now = !settled;
-                snapshot.moves_to(Some(at), settled, start + Duration::from_millis(millis));
+                snapshot.moves_to(
+                    Some(at),
+                    settled,
+                    false,
+                    start + Duration::from_millis(millis),
+                );
                 snapshot.told().time_pos
             };
             look(&mut snapshot, was, false);
@@ -3383,7 +3568,12 @@ mod tests {
         let mut look = move |snapshot: &mut Snapshot, at: f64, settled: bool, after: u64| {
             millis += after;
             snapshot.seeks_now = !settled;
-            snapshot.moves_to(Some(at), settled, start + Duration::from_millis(millis));
+            snapshot.moves_to(
+                Some(at),
+                settled,
+                false,
+                start + Duration::from_millis(millis),
+            );
             snapshot.place.unwrap()
         };
         assert_eq!(look(&mut snapshot, 180.0, true, 100), 180.0);
@@ -3539,12 +3729,17 @@ mod tests {
             ..Snapshot::default()
         };
         snapshot.seeks_now = true;
-        snapshot.moves_to(Some(40.0), false, Instant::now());
+        snapshot.moves_to(Some(40.0), false, false, Instant::now());
         stream_read(location, Instant::now(), 5000, None);
         stream_read(location, Instant::now(), 5000, Some(100));
         let read = Instant::now();
         let mut pass = |position: f64, millis: u64| {
-            snapshot.moves_to(Some(position), true, read + Duration::from_millis(millis));
+            snapshot.moves_to(
+                Some(position),
+                true,
+                false,
+                read + Duration::from_millis(millis),
+            );
             snapshot.broke_off()
         };
         // It plays for 0.4 s, looked at every 25 ms, and then stands still.
@@ -3575,6 +3770,7 @@ mod tests {
             snapshot.moves_to(
                 Some(position),
                 settled,
+                false,
                 now + Duration::from_millis(step * 100),
             );
             (snapshot.told().time_pos, snapshot.place)
