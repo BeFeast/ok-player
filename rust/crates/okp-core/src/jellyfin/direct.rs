@@ -859,6 +859,8 @@ struct Broken {
     /// asks for it again by itself, and as long as nothing comes that is all one read.
     began: Instant,
     failed: Instant,
+    /// When the bytes right before it came. None when the engine had gone somewhere else for it.
+    followed: Option<Instant>,
     /// The first and the last read that went well after it.
     first_well: Option<Instant>,
     well: Option<Instant>,
@@ -873,6 +875,12 @@ const MAX_BROKEN: usize = 32;
 /// So long a film has to play on from what had failed before the break is over.
 const PLAYS_ON: Duration = Duration::from_millis(500);
 
+/// Where the last read that went well ended at each address, and when.
+fn read_to() -> MutexGuard<'static, HashMap<String, (u64, Instant)>> {
+    static READ_TO: LazyLock<Mutex<HashMap<String, (u64, Instant)>>> = LazyLock::new(Mutex::default);
+    READ_TO.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn broken() -> MutexGuard<'static, VecDeque<Broken>> {
     BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -883,10 +891,12 @@ fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
     let now = Instant::now();
     let mut broken = broken();
     let Some(count) = count else {
+        let last = read_to().get(location).copied();
+        let follows = last.filter(|(end, _)| *end == offset).map(|(_, at)| at);
         let before = broken.iter().find(|it| it.location == location);
-        let began = before
+        let (began, followed) = before
             .filter(|it| it.first_well.is_none())
-            .map_or(began, |it| it.began);
+            .map_or((began, follows), |it| (it.began, it.followed));
         broken.retain(|it| it.location != location);
         if broken.len() == MAX_BROKEN {
             broken.pop_front();
@@ -896,12 +906,20 @@ fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
             offset,
             began,
             failed: now,
+            followed,
             first_well: None,
             well: None,
             resumed: None,
         });
         return;
     };
+    let end = (offset + count as u64, now);
+    let mut read_to = read_to();
+    match read_to.get_mut(location) {
+        Some(last) => *last = end,
+        None => drop(read_to.insert(location.to_owned(), end)),
+    }
+    drop(read_to);
     if let Some(it) = broken.iter_mut().find(|it| it.location == location) {
         it.first_well.get_or_insert(now);
         it.well = Some(now);
@@ -913,6 +931,7 @@ fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
 
 /// Nothing broke at `location`.
 fn forget(location: &str) {
+    read_to().remove(location);
     broken().retain(|it| it.location != location);
 }
 
@@ -969,6 +988,7 @@ impl Drop for Opening {
         let mut openings = openings();
         if openings.get(&self.location) == Some(&self.number) {
             openings.remove(&self.location);
+            read_to().remove(&self.location);
         }
     }
 }
@@ -980,6 +1000,17 @@ impl Drop for Opening {
 #[must_use]
 pub fn broke_off(location: &str) -> bool {
     broken().iter().any(|it| it.location == location)
+}
+
+/// Whether something had come from where the viewer had sought to, at `sought`, before the stream at
+/// `location` stopped there. libmpv says that a seek has arrived also when the first read of it failed.
+#[must_use]
+pub fn arrived_before_break(location: &str, sought: Option<Instant>) -> bool {
+    let broken = broken();
+    let it = broken.iter().find(|it| it.location == location);
+    it.and_then(|it| it.followed)
+        .zip(sought)
+        .is_some_and(|(came, sought)| came > sought)
 }
 
 /// The film at `location` has its playhead at a real place now. `sought`: the last seek of the

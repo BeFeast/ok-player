@@ -76,7 +76,8 @@ pub use direct::saved::{
 #[doc(hidden)]
 pub use direct::stream_read;
 pub use direct::{
-    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
+    AudioChoice, ClipSource, DirectStream, StagedClip, arrived_before_break, audio_choices,
+    awaits_opening, broke_off,
     cached_load_options, chosen_in_private, direct_play_title, discard_music_stream, goes_on,
     hold_break, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
     is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,

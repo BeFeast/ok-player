@@ -289,7 +289,12 @@ impl Snapshot {
                             })
                         } else {
                             okp_core::jellyfin::is_direct_play(location)
-                                && (!self.broke_off() || !self.is_in_tail(at))
+                                && (!self.broke_off()
+                                    || !self.is_in_tail(at)
+                                        && okp_core::jellyfin::arrived_before_break(
+                                            location,
+                                            self.sought,
+                                        ))
                         }
                     })
             });
@@ -3072,10 +3077,45 @@ mod tests {
         assert_eq!(snapshot.told().time_pos, Some(20.0));
 
         // The read fails before the pump can publish the pass with PlaybackRestart.
+        okp_core::jellyfin::stream_read(location, start, 4000, Some(1000));
         okp_core::jellyfin::stream_read(location, start, 5000, None);
         sample(&mut snapshot, 20.0, false, true, 100);
         assert!(snapshot.broke_off());
         assert_eq!(snapshot.place, Some(20.0));
+    }
+
+    /// libmpv says that the seek has arrived when the server has refused the first read of it too.
+    #[test]
+    fn a_jellyfin_seek_that_got_nothing_is_no_place() {
+        // What was on its way from the old place can still come after the press.
+        for late in [None, Some(3000)] {
+            let location = format!("okpjellyfin://pump-got-nothing-{late:?}/Jellyfin.mkv");
+            let start = Instant::now();
+            let mut snapshot = Snapshot {
+                location: Some(location.clone()),
+                ..Snapshot::default()
+            };
+            let sample = |snapshot: &mut Snapshot, seconds, restarted, millis| {
+                let playback = PlaybackState {
+                    time_pos: Some(seconds),
+                    duration: Some(1800.0),
+                    ..PlaybackState::default()
+                };
+                let now = start + Duration::from_millis(millis);
+                snapshot.follow_clock(playback, None, Some("no"), true, restarted, now);
+            };
+            okp_core::jellyfin::stream_read(&location, start, 2000, Some(1000));
+            sample(&mut snapshot, 40.0, false, 0);
+            assert_eq!(snapshot.place, Some(40.0));
+            snapshot.seeks(&["seek", "1500", "absolute+exact"], true, Instant::now());
+            snapshot.web.landing.seeks(snapshot.place);
+            if let Some(offset) = late {
+                okp_core::jellyfin::stream_read(&location, start, offset, Some(1000));
+            }
+            okp_core::jellyfin::stream_read(&location, start, 900_000, None);
+            sample(&mut snapshot, 1500.0, true, 100);
+            assert_eq!(snapshot.place, Some(40.0), "{late:?}");
+        }
     }
 
     #[test]
