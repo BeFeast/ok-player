@@ -5,6 +5,7 @@ struct TVHome: View {
     let session: TVSession
     let connection: TVConnection
     @Binding var libraries: Bool
+    let videoDismissals: Int
     let mayFocusFirstCard: () -> Bool
     let focusLibraries: () -> Void
     @State private var artwork: TVArtwork
@@ -20,9 +21,12 @@ struct TVHome: View {
     @State private var origin: String?
     @FocusState private var focus: String?
     @Namespace private var homeScope
+    @Environment(\.resetFocus) private var resetHomeFocus
+    @State private var restoreKey: String?
 
-    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>,
+    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>, videoDismissals: Int,
          mayFocusFirstCard: @escaping () -> Bool, focusLibraries: @escaping () -> Void) {
+        self.videoDismissals = videoDismissals
         self.mayFocusFirstCard = mayFocusFirstCard
         self.focusLibraries = focusLibraries
         self.session = session
@@ -57,13 +61,26 @@ struct TVHome: View {
             await load()
         }
         .onChange(of: session.presentation?.id) { old, new in
-            if old != nil && new == nil {
-                revision += 1
-                if details != nil { focus = "play" }
-                else if !libraries { focus = origin }
-            }
+            // Refresh immediately, but the cover owns focus until onDismiss.
+            if old != nil && new == nil { revision += 1 }
+            if new != nil { restoreKey = nil }
         }
-        .onChange(of: libraries) { _, _ in details = nil }
+        .onChange(of: videoDismissals) { _, _ in
+            guard session.presentation == nil else { return }
+            if details != nil { focus = "play" }
+            else if !libraries { restoreKey = origin }
+        }
+        .task(id: restoreKey) {
+            guard let key = restoreKey else { return }
+            defer { if !Task.isCancelled && restoreKey == key { restoreKey = nil } }
+            // Let the new row enter the focus engine before requesting its button.
+            await Task.yield()
+            guard !Task.isCancelled, restoreKey == key, origin == key,
+                  !libraries, details == nil, session.presentation == nil else { return }
+            resetHomeFocus(in: homeScope)
+            focus = key
+        }
+        .onChange(of: libraries) { _, _ in details = nil; restoreKey = nil }
     }
 
     private var home: some View {
@@ -80,6 +97,7 @@ struct TVHome: View {
                             .font(.headline)
                     }
                     .systemLabel()
+                    .focused($focus, equals: "hero")
                     .onMoveCommand { direction in
                         // The library button is diagonally above Play, outside its focus beam.
                         switch direction {
@@ -163,7 +181,8 @@ struct TVHome: View {
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
                         .focused($focus, equals: key)
-                        .prefersDefaultFocus(card.id == cards.first?.id && (wide || continuing.isEmpty), in: homeScope)
+                        .prefersDefaultFocus(origin.map { $0 == key } ??
+                            (card.id == cards.first?.id && (wide || continuing.isEmpty)), in: homeScope)
                         .onChange(of: focus == key) { _, active in
                             if active { selected = card; origin = key }
                         }
@@ -284,12 +303,13 @@ struct TVHome: View {
         continuing = shelves.continuing
         recent = shelves.recent
         if let card = details { details = shelves.details(for: card) }
-        selected = shelves.banner(for: selected?.id)
+        selected = origin.flatMap { shelves.returnCard(for: $0) } ?? shelves.banner(for: selected?.id)
         if let selected, !libraries, origin != nil {
             let key = (rows.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
             if origin != key {
+                let wasOnCard = focus == origin || focus == nil
                 origin = key
-                if details == nil { focus = key }
+                if details == nil && wasOnCard { restoreKey = key }
             }
         }
     }

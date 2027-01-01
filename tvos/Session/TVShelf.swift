@@ -89,6 +89,18 @@ struct TVShelves {
         continuing.first { $0.id == id } ?? recent.first { $0.id == id } ?? continuing.first ?? recent.first
     }
 
+    /// Stay in the original row when a finished film moves back to Recently Added.
+    func returnCard(for key: String) -> TVCard? {
+        let wide = key.hasPrefix("continue:")
+        let row = wide ? continuing : recent
+        let other = wide ? recent : continuing
+        let prefix = wide ? "continue:" : "recent:"
+        if let same = row.first(where: { prefix + $0.id == key }) { return same }
+        // A newly paused film can move from Recently Added to Continue Watching.
+        if !wide, let moved = other.first(where: { prefix + $0.id == key }) { return moved }
+        return row.first ?? other.first
+    }
+
     func details(for card: TVCard) -> TVCard {
         let entry = continuing.first { $0.id == card.id } ?? recent.first { $0.id == card.id }
         return card.refreshed(with: entry, finished: removed.contains(card.id))

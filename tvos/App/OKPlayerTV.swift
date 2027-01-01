@@ -17,6 +17,7 @@ struct OKPlayerTV: App {
     @State private var libraries = false
     @FocusState private var libraryButtonFocused: Bool
     @State private var waitingForFirstCard = false
+    @State private var videoDismissals = 0
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -57,6 +58,7 @@ struct OKPlayerTV: App {
                         Spacer()
                     } else {
                         TVHome(session: session, connection: connection, libraries: $libraries,
+                               videoDismissals: videoDismissals,
                                mayFocusFirstCard: { waitingForFirstCard && libraryButtonFocused }) {
                             libraryButtonFocused = true
                         }
@@ -113,7 +115,7 @@ struct OKPlayerTV: App {
             // One cover for all videos: one that replaces another swaps inside it.
             .fullScreenCover(isPresented: Binding(get: { session.presentation != nil }, set: { shown in
                 if !shown, let current = session.presentation { session.closeVideo(current) }
-            })) {
+            }), onDismiss: { videoDismissals += 1 }) {
                 if let request = session.presentation {
                     TVVideoScreen(session: session, request: request)
                         .id(request.id)

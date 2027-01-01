@@ -78,3 +78,29 @@ final class ShelfTests: XCTestCase {
         XCTAssertTrue(latest.details(for: other).resume)
     }
 }
+
+extension ShelfTests {
+    func testReturnKeepsTheCardEvenWhenItIsNotFirst() {
+        let first = TVCard(id: "a", title: "A")
+        let origin = TVCard(id: "b", title: "B")
+        let page = TVShelves(previous: ["b"], continuing: [first, origin], recent: [])
+        XCTAssertEqual(page.returnCard(for: "continue:b"), origin)
+        XCTAssertEqual(page.returnCard(for: "recent:b"), origin)
+    }
+
+    func testReturnAfterFinishingStaysOnTheFirstRemainingContinueCard() {
+        let finished = TVCard(id: "a", title: "A")
+        let next = TVCard(id: "b", title: "B")
+        let page = TVShelves(previous: ["a", "b"], continuing: [next], recent: [finished])
+        XCTAssertEqual(page.returnCard(for: "continue:a"), next)
+        XCTAssertEqual(page.returnCard(for: "recent:a"), finished)
+    }
+
+    func testReturnFallsThroughToTheFirstCardWhenTheRowEmpties() {
+        let first = TVCard(id: "b", title: "B")
+        let finished = TVCard(id: "a", title: "A")
+        let page = TVShelves(previous: ["a"], continuing: [], recent: [first, finished])
+        XCTAssertEqual(page.returnCard(for: "continue:a"), first)
+        XCTAssertNil(TVShelves(previous: ["a"], continuing: [], recent: []).returnCard(for: "continue:a"))
+    }
+}
