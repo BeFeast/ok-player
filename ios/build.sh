@@ -11,6 +11,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p Generated
+# Cheap, and neither `swift test` nor the long build says it so plainly.
+python3 ../scripts/check-iphone-type-names.py
 
 # One framework for the Mac (tests), the phone and its simulator. The app also plays its own library
 # with rust/crates/okp-ffi, which has all of okp-pairing inside. A second copy beside it would define

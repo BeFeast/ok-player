@@ -105,6 +105,12 @@ jobs:
           python3 scripts/check-source-grep-tests.py --root .
           ${{ github.event_name == 'pull_request' && '--require-base-ref' || '' }}
 
+      # CI does not build the iPhone app, and its own tests do not show this.
+      - name: No type of the iPhone app hides one of its library
+        run: |
+          python3 -B scripts/tests/check-iphone-type-names.Tests.py
+          python3 -B scripts/check-iphone-type-names.py --root .
+
       # Main writes the Cargo cache, one entry per runner and lock file. A main run on a
       # runner without the entry must build in full to write it, whatever else is known.
       - name: Does this runner have the Cargo cache for this lock file?
