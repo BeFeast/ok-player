@@ -9,6 +9,7 @@
 
 mod api;
 mod catalogue;
+mod episodes;
 mod http;
 mod local;
 mod net;
@@ -92,7 +93,7 @@ pub trait RemoteHost: Send + Sync + 'static {
     }
 }
 
-/// A computer has all but the tracks. A phone neither sees nor reaches what is false.
+/// A computer has the first three. A phone neither sees nor reaches what is false.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostFeatures {
@@ -104,6 +105,11 @@ pub struct HostFeatures {
     pub tracks: bool,
     /// It names its accounts in [`HostState::users`] and changes between them.
     pub users: bool,
+    /// It says in [`HostState::skip_intro`] when it shows that button, and takes a press of it.
+    pub skip_intro: bool,
+    /// It plays one thing at a time and knows no neighbours of it. The server finds the other episodes
+    /// of a show by [`HostState::item`], and a step to one reaches the shell as a [`PlayRequest`].
+    pub episodes: bool,
 }
 
 impl Default for HostFeatures {
@@ -114,6 +120,8 @@ impl Default for HostFeatures {
             fullscreen: true,
             tracks: false,
             users: false,
+            skip_intro: false,
+            episodes: false,
         }
     }
 }
@@ -125,6 +133,7 @@ impl HostFeatures {
             Command::Volume(_) | Command::Mute(_) => self.volume,
             Command::Fullscreen(_) => self.fullscreen,
             Command::Track(_) => self.tracks,
+            Command::SkipIntro(_) => self.skip_intro,
             _ => true,
         }
     }
@@ -135,6 +144,8 @@ impl HostFeatures {
         list.extend(self.fullscreen.then_some("fullscreen"));
         list.extend(self.tracks.then_some("tracks"));
         list.extend(self.users.then_some("users"));
+        list.extend(self.skip_intro.then_some("skip_intro"));
+        list.extend(self.episodes.then_some("episodes"));
         list
     }
 }
@@ -186,6 +197,8 @@ pub struct HostState {
     pub can_previous: bool,
     /// Of what plays, if the shell names them.
     pub tracks: Option<PlayingTracks>,
+    /// "Skip intro" is on the screen now. Another id each time it comes.
+    pub skip_intro: Option<TrackId>,
     /// One plain sentence for `Error`.
     pub message: Option<String>,
     /// The last [`PlayRequest`] that failed before anything was opened.
@@ -248,6 +261,8 @@ pub enum Command {
     Fullscreen(bool),
     /// A sound or subtitles from [`HostState::tracks`], "Off" among them.
     Track(TrackId),
+    /// Press the button of [`HostState::skip_intro`], if it is still that one.
+    SkipIntro(TrackId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

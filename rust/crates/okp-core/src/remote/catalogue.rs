@@ -1,5 +1,6 @@
 //! What a phone can browse: nodes over the player's Jellyfin session and the
 //! YouTube manager's read-only client. Ids are opaque to the phone.
+use super::episodes::Episode;
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
 use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage, collections_missing};
@@ -40,6 +41,8 @@ pub(super) enum Node {
         root: Uuid,
         parent: Uuid,
     },
+    /// All episodes of the show that this one is of.
+    Episodes(Uuid),
     Subscriptions,
 }
 
@@ -60,6 +63,10 @@ impl Node {
             _ if text.starts_with("jellyfin.movies.") => {
                 let library = text.strip_prefix("jellyfin.movies.")?;
                 Self::Movies(Some(Uuid::try_parse(library).ok()?))
+            }
+            _ if text.starts_with("jellyfin.episodes.") => {
+                let item = text.strip_prefix("jellyfin.episodes.")?;
+                Self::Episodes(Uuid::try_parse(item).ok()?)
             }
             _ => {
                 let (root, parent) = text.strip_prefix("jellyfin.folder.")?.split_once('.')?;
@@ -193,9 +200,49 @@ impl RemoteCatalogue {
                     .map_or_else(|| "Jellyfin".to_owned(), |known| known.title);
                 self.folder(host, &title, root, parent, cursor)
             }
+            Node::Episodes(item) => self.show_of(host, item, None),
             Node::Subscriptions if !host.features().youtube => Err(stale()),
             Node::Subscriptions => self.subscriptions(host, cursor),
         }
+    }
+
+    /// `account`: whose library it has to be, if that is known.
+    fn show_of(
+        &self,
+        host: &dyn RemoteHost,
+        item: Uuid,
+        account: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let (name, page) = self.jellyfin(host, |client| {
+            let open = client.account().map(|open| open.id);
+            if account.is_some() && account != open.as_deref() {
+                return Err(RemoteFailure::SignedOut); // it changes just now
+            }
+            client.remote_episodes(item)
+        })?;
+        let episodes = page.rows.iter().filter_map(|row| {
+            let mut episode = video(row, true)?;
+            if let Some(season) = row["season"].as_u64() {
+                episode["season"] = season.into();
+            }
+            Some(episode)
+        });
+        let title = name.as_deref().unwrap_or("Episodes");
+        Ok(self.page(title, "videos", episodes.collect(), None))
+    }
+
+    /// The same list as ids with their seasons. Empty for what is no episode.
+    pub(super) fn episodes(
+        &self,
+        host: &dyn RemoteHost,
+        item: Uuid,
+        account: Option<&str>,
+    ) -> Result<Vec<Episode>, ApiError> {
+        let page = self.show_of(host, item, account)?;
+        let items = page["items"].as_array().into_iter().flatten();
+        let episode =
+            |item: &Value| Some((item["id"].as_str()?.to_owned(), item["season"].as_u64()));
+        Ok(items.filter_map(episode).collect())
     }
 
     /// Each row is a folder of its own, so a slow one holds up no other.

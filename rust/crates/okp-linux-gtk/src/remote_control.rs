@@ -659,8 +659,8 @@ fn run_command(
             }
             return;
         }
-        // This player does not name its tracks to a phone yet, so none can ask for one.
-        RemoteCommand::Track(_) => return,
+        // This player names neither its tracks nor that button to a phone yet, so none can ask.
+        RemoteCommand::Track(_) | RemoteCommand::SkipIntro(_) => return,
     };
     handle_mpris_command(window, state, status_toast, mpris);
 }

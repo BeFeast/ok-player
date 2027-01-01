@@ -337,6 +337,10 @@ not read the list shows a control without effect and no error.
 `tracks` says that the player names its sounds and subtitles in the state and changes
 them. A phone shows these lists only for a player that has it.
 
+`skip_intro` says that the player tells when "Skip intro" is on its screen and takes a press
+of it. `episodes` says that it finds the other episodes of a show. Without them a phone
+offers neither.
+
 ## `GET /v1/state`
 
 ```json
@@ -370,6 +374,21 @@ chosen. "Off" is a row like any other, and without subtitles the list is empty. 
 16 hex digits, and belongs to one film: a command that comes after the next film has
 opened finds no such track and changes nothing.
 
+With `skip_intro` among the capabilities the state has `"skip_intro":"00c1…"` while the button
+is on the screen of the player: an opaque id, 16 hex digits, another one each time it comes. A
+press that names a button which has gone changes nothing.
+
+With `episodes` the state has the show while an episode plays, whoever began it and wherever:
+
+```json
+"episodes":{"node":"jellyfin.episodes.…","current":"jellyfin.video.…"}
+```
+
+`node` lists all its episodes, and `current` is the `id` of the one that plays. An item of that list has its
+`season`, 0 for specials. `can.next` and `can.previous` then say whether there is an episode after
+or before it. They go over the end of a season and leave out specials. It takes a moment
+until the player has found them, and a film has none.
+
 ## `POST /v1/command`
 
 `{"id":"<uuid>","action":"seek","value":120}` → 200 with the state. A repeated
@@ -385,6 +404,7 @@ reply usually shows it.
 | `volume` | 0 to 100 |
 | `mute`, `fullscreen` | boolean |
 | `track` | the `id` of a row in `tracks` |
+| `skip_intro` | the id in `skip_intro` |
 
 ## `GET /v1/browse?node=…&cursor=…`
 

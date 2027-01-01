@@ -2,6 +2,7 @@
 use super::catalogue::{
     Known, RemoteCatalogue, jellyfin_video_id, library_artwork, youtube_video_id,
 };
+use super::episodes::Around;
 use super::{Command, FailedPlay, HostState, PlaybackStatus, RemoteHost};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -88,6 +89,7 @@ impl Player {
     pub(super) fn state(
         &self,
         state: &HostState,
+        around: Option<&Around>,
         catalogue: &RemoteCatalogue,
         now: Duration,
     ) -> Value {
@@ -121,14 +123,26 @@ impl Player {
         }
 
         let mut view = describe(state, catalogue);
+        if let Some(around) = around {
+            view["can"]["next"] = around.next.is_some().into();
+            view["can"]["previous"] = around.previous.is_some().into();
+            if let Some(node) = around.node.as_ref().filter(|_| !view["item"].is_null()) {
+                view["episodes"] = json!({"node":node,"current":around.current});
+            }
+        }
         if let Some(opening) = &tracked.opening {
             view["status"] = json!(PlaybackStatus::Opening);
             view["item"] = item(&opening.known);
             view["position"] = 0.0.into();
             view["duration"] = Value::Null;
             view["can"]["seek"] = false.into();
+            if around.is_some() {
+                view["can"] = json!({"seek":false,"next":false,"previous":false});
+            }
             if let Some(view) = view.as_object_mut() {
-                view.remove("tracks"); // of what played before
+                for of_before in ["tracks", "skip_intro", "episodes"] {
+                    view.remove(of_before);
+                }
             }
         } else if let Some(failure) = &tracked.failure {
             // Whatever still plays keeps playing. Only an idle player shows
@@ -185,7 +199,17 @@ fn describe(state: &HostState, catalogue: &RemoteCatalogue) -> Value {
     if let Some(tracks) = state.tracks.as_ref().filter(|_| !shown_nothing(state)) {
         view["tracks"] = json!(tracks);
     }
+    if let Some(button) = state.skip_intro.filter(|_| is_loaded(state)) {
+        view["skip_intro"] = json!(button);
+    }
     view
+}
+
+fn is_loaded(state: &HostState) -> bool {
+    matches!(
+        state.status,
+        PlaybackStatus::Playing | PlaybackStatus::Paused
+    )
 }
 
 fn shown_nothing(state: &HostState) -> bool {
@@ -277,10 +301,7 @@ pub(super) fn wait_for(
 }
 
 pub(super) fn can_apply(command: Command, state: &HostState) -> bool {
-    let loaded = matches!(
-        state.status,
-        PlaybackStatus::Playing | PlaybackStatus::Paused
-    );
+    let loaded = is_loaded(state);
     match command {
         Command::Play | Command::Pause | Command::Toggle => loaded,
         Command::Seek(_) | Command::Skip(_) => loaded && state.can_seek,
@@ -288,6 +309,7 @@ pub(super) fn can_apply(command: Command, state: &HostState) -> bool {
         Command::Next => state.can_next,
         Command::Previous => state.can_previous,
         Command::Track(id) => state.tracks.as_ref().is_some_and(|tracks| tracks.has(id)),
+        Command::SkipIntro(button) => loaded && state.skip_intro == Some(button),
         Command::Volume(_) | Command::Mute(_) | Command::Fullscreen(_) => true,
     }
 }
@@ -309,5 +331,6 @@ fn applied(command: Command, before: &HostState, now: &HostState) -> bool {
         Command::Mute(muted) => now.muted == muted,
         Command::Fullscreen(fullscreen) => now.fullscreen == fullscreen,
         Command::Track(id) => now.tracks.as_ref().is_none_or(|tracks| tracks.answers(id)),
+        Command::SkipIntro(button) => now.skip_intro != Some(button),
     }
 }

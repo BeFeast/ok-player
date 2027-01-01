@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 
+mod episodes;
 mod home;
 mod shares;
 
@@ -220,6 +221,12 @@ impl Server {
                     .cloned()
                     .collect(),
             );
+        }
+        if let Some(item) = line.split("/Items/").nth(1)
+            && item.get(32..33) == Some(" ")
+        {
+            let title = titles.iter().find(|title| title["Id"] == item[..32]);
+            return title.cloned().unwrap_or_else(|| json!({}));
         }
         if let Some(ids) = line.split("/Items?ids=").nth(1) {
             let ids = ids.split('&').next().unwrap();

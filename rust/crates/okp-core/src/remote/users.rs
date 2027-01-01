@@ -117,6 +117,11 @@ impl RemoteHost for ForPhone {
     }
 }
 
+/// The neighbours come from the library, and with them a phone would choose in it.
+fn host_steps(shared: &Shared) -> bool {
+    shared.host.features().episodes
+}
+
 /// The state without what it says about a library that this phone may not see. `user` tells the phone
 /// whose lists it gets now.
 pub(super) fn state(shared: &Shared, phone: &str) -> Value {
@@ -133,8 +138,13 @@ pub(super) fn state(shared: &Shared, phone: &str) -> Value {
             view["item"] = json!({"title":"OK Player","subtitle":null,"artwork":null});
         }
         view["message"] = Value::Null;
+        if host_steps(shared) {
+            view["can"]["next"] = false.into();
+            view["can"]["previous"] = false.into();
+        }
         if let Some(view) = view.as_object_mut() {
             view.remove("tracks");
+            view.remove("episodes");
         }
     }
     view

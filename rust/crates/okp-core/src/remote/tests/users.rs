@@ -7,6 +7,7 @@ const SERVER: u128 = 22;
 const HOUSE: (&str, u128) = ("House", 21);
 const ADA: (&str, u128) = ("Ada", 23);
 const FILM: u128 = 11;
+const EPISODE: u128 = 31;
 const THIRD: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c03";
 
 /// Each code with the account that has approved it.
@@ -28,6 +29,12 @@ fn login(name: &str) -> Value {
 fn id((_, user): (&str, u128)) -> String {
     let (server, user) = (Uuid::from_u128(SERVER), Uuid::from_u128(user));
     format!("{server} {user}").to_uppercase()
+}
+
+fn episode(n: u128) -> Value {
+    let mut episode = row(1, n, &format!("Episode {n}"), "Episode");
+    (episode["SeriesId"], episode["ParentIndexNumber"]) = (hex(300).into(), 1.into());
+    episode
 }
 
 impl Server {
@@ -106,6 +113,10 @@ impl Server {
             login(token)["User"].clone()
         } else if line.contains("/UserViews") {
             list(vec![root(1, "Movies", "movies")])
+        } else if line.contains("/Shows/") {
+            list([EPISODE, EPISODE + 1].map(episode).to_vec())
+        } else if line.contains(&format!("/Items/{} ", hex(EPISODE))) {
+            episode(EPISODE)
         } else if line.contains("/Items") {
             list(vec![row(1, FILM, &format!("Film of {token}"), "Movie")])
         } else {
@@ -373,4 +384,34 @@ fn a_phone_changes_to_an_account_of_its_own() {
     home.player.shell.state.lock().unwrap().status = PlaybackStatus::Idle;
     assert_eq!(wants(OTHER, HOUSE).status, 202);
     assert_eq!(wanted().len(), 2);
+}
+
+/// The neighbours of an episode name what somebody watches.
+#[test]
+fn a_phone_that_may_not_see_the_library_takes_no_step_in_it() {
+    let home = Home::new();
+    home.opens(ADA);
+    home.says(ADA);
+    home.player.shell.features.lock().unwrap().episodes = true;
+    {
+        let mut state = home.player.shell.state.lock().unwrap();
+        state.status = PlaybackStatus::Playing;
+        state.item = Some(hex(EPISODE));
+    }
+    let own = (0..400).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        let state = home.get(CLIENT, "/v1/state").json();
+        (state["can"]["next"] == true).then_some(state)
+    });
+    assert!(own.expect("her own phone can")["episodes"]["node"].is_string());
+    let strange = home.get(OTHER, "/v1/state").json();
+    assert_eq!(strange["can"]["next"], false);
+    assert!(strange.get("episodes").is_none(), "{strange}");
+    let next = json!({"id":"n","action":"next"});
+    assert_eq!(home.ask(OTHER, "POST", "/v1/command", &next).status, 503);
+    let list = format!("/v1/browse?node=jellyfin.episodes.{}", hex(EPISODE));
+    assert_eq!(home.get(OTHER, &list).status, 503);
+    assert!(home.player.shell.plays.lock().unwrap().is_empty());
+    assert_eq!(home.ask(CLIENT, "POST", "/v1/command", &next).status, 200);
+    assert_eq!(home.player.shell.plays.lock().unwrap().len(), 1);
 }

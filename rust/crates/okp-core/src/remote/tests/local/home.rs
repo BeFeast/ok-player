@@ -20,7 +20,9 @@ pub(super) fn next_up<'a>(titles: impl Iterator<Item = &'a Value>) -> Vec<Value>
 }
 
 pub(super) fn from_episode(line: &str, titles: &[Value]) -> Vec<Value> {
-    let start = line.split("startItemId=").nth(1).unwrap();
+    let Some(start) = line.split("startItemId=").nth(1) else {
+        return episodes::of_show(line, titles);
+    };
     let at = titles.iter().position(|row| row["Id"] == start[..32]);
     let Some(at) = at else { return Vec::new() };
     let show = &titles[at]["SeriesId"];
@@ -45,7 +47,7 @@ fn came(mut title: Value, day: u32) -> Value {
     title
 }
 
-fn episode(n: u128, show: u128, number: u32, name: &str) -> Value {
+pub(super) fn episode(n: u128, show: u128, number: u32, name: &str) -> Value {
     let mut row = came(row(3, n, name, "Episode"), number);
     row["SeriesId"] = hex(show).into();
     row["SeriesName"] = format!("Show {show}").into();
