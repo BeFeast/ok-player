@@ -348,8 +348,15 @@ final class JellyfinMusicSession {
         loading = true
         pending = (grid, page, song)
         starting = (grid, page)
+        // While the list is read again the core does not grant all of its songs.
         if page.nextOffset != nil { library.loadMore(page) }
-        else { ready(page, library: library) }
+        else if !page.renewing { ready(page, library: library) }
+    }
+
+    /// Whether the music plays from this list, or is about to. The core grants its songs by the rows that it
+    /// has read, and the decoder counts them, so the list stays as it is until the music is over.
+    func uses(_ list: JellyfinNode) -> Bool {
+        [playing, pending?.1, loading ? starting?.page : nil].contains { $0?.node.id == list.id }
     }
 
     /// Whether a start is waiting for every page of this list to arrive.
@@ -369,13 +376,16 @@ final class JellyfinMusicSession {
             songs.nextOffset = nil
             queue = songs
         }
-        guard page.error == nil, page.nextOffset == nil, let first = song ?? queue.entries.first,
-              let index = queue.entries.firstIndex(where: { $0 === first }) else {
+        // The chosen row can be a new object by now: the list was read again while the start waited.
+        guard page.error == nil, page.nextOffset == nil,
+              let index = song.map({ song in queue.entries.firstIndex { $0.id == song.id } }) ?? queue.entries.indices.first
+        else {
             loading = false
             error = page.error ?? "This album has no available songs."
             endClosed()
             return
         }
+        let first = queue.entries[index]
         library.requestSong(root: grid, album: queue.node, track: first) {
             [weak self, weak library, token = request] reply in
             guard let self else { return }

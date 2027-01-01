@@ -854,6 +854,11 @@ pub(crate) fn settings_subtitle_snapshot(
         .into_iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .collect::<Vec<_>>();
+    let served = served_labels(state, &tracks);
+    let base_label = |track: &Track| {
+        let served = served.get(&track.id).filter(|_| !track.external);
+        served.cloned().unwrap_or_else(|| track_base_label(track))
+    };
     let secondary_id = read_secondary_subtitle_id(state);
     // Exclude the secondary track from the primary readout: mpv reports it as
     // selected too, so `find(selected)` could otherwise name the secondary as
@@ -863,7 +868,7 @@ pub(crate) fn settings_subtitle_snapshot(
         .find(|track| {
             okp_core::subtitle_tracks::is_primary_subtitle(track.id, track.selected, secondary_id)
         })
-        .map(track_base_label)
+        .map(base_label)
         .unwrap_or_else(|| {
             if has_media {
                 "Off".to_owned()
@@ -873,7 +878,7 @@ pub(crate) fn settings_subtitle_snapshot(
         });
     let secondary = secondary_id
         .and_then(|id| tracks.iter().find(|track| track.id == id))
-        .map(track_base_label)
+        .map(base_label)
         .unwrap_or_else(|| {
             if has_media {
                 "Off".to_owned()
@@ -938,7 +943,7 @@ pub(crate) fn settings_subtitle_track_section(
     if tracks.is_empty() {
         section.append(&settings_empty_state("No subtitle tracks"));
     } else {
-        let labels = track_labels(&tracks);
+        let labels = track_labels(&tracks, &served_labels(&state, &tracks));
         for (track, label) in tracks.into_iter().zip(labels) {
             let button = settings_track_button(&label, selected_id == Some(track.id));
             connect_settings_subtitle_track_button(
@@ -991,7 +996,7 @@ pub(crate) fn settings_audio_track_section(
     if tracks.is_empty() {
         section.append(&settings_empty_state("No audio tracks"));
     } else {
-        let labels = track_labels(&tracks);
+        let labels = track_labels(&tracks, &served_labels(&state, &tracks));
         for (track, label) in tracks.into_iter().zip(labels) {
             let button = settings_track_button(&label, selected_id == Some(track.id));
             connect_settings_audio_track_button(

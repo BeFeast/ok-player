@@ -56,7 +56,7 @@ impl GuestPlayer {
         Self {
             inner: Arc::new(GuestInner {
                 origin,
-                agent: ureq::Agent::new_with_config(
+                agent: crate::web_agent::agent(
                     ureq::Agent::config_builder()
                         .timeout_global(Some(Duration::from_millis(1_200)))
                         .timeout_connect(Some(Duration::from_millis(800)))
