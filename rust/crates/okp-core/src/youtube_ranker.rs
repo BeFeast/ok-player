@@ -11,7 +11,7 @@
 //! [`InterestProfileSource`] (topics from a notes vault). Both default to
 //! no-ops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,8 @@ pub struct FeedQuery {
     pub sort: SortMode,
     /// Local filter over the current feed (title or channel name).
     pub text_filter: Option<String>,
+    /// Videos that a service of the viewer's own keeps away, as a hidden word does.
+    pub unwanted: BTreeSet<String>,
 }
 
 impl FeedQuery {
@@ -135,6 +137,7 @@ impl FeedQuery {
             duration: prefs.duration_filter,
             sort: prefs.sort_mode,
             text_filter: None,
+            unwanted: BTreeSet::new(),
         }
     }
 }
@@ -964,6 +967,7 @@ pub fn run_query(
                 .hidden_videos
                 .get(&video.video_id)
                 .is_some_and(|m| m.hidden)
+                || query.unwanted.contains(&video.video_id)
             {
                 result.hidden.video += 1;
                 continue;

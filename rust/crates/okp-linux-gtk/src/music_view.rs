@@ -3256,7 +3256,8 @@ mod tests {
             let music = &surface.music;
             let folder = tempfile::tempdir().unwrap();
             for album in 0..14 {
-                let name = format!("Satriani, Vai and Petrucci - An album with a long name, {album}");
+                let name =
+                    format!("Satriani, Vai and Petrucci - An album with a long name, {album}");
                 let album = folder.path().join(name);
                 std::fs::create_dir(&album).unwrap();
                 for song in 1..12 {
@@ -3281,8 +3282,10 @@ mod tests {
             assert_eq!(music.grid_pane.width() + detail, window_width);
             let columns = music.grid_key.borrow().as_ref().unwrap().columns;
             assert!(columns >= 5, "{columns} covers in a row");
-            let buttons =
-                crate::tests::descendants_with_class(music.detail_pane.upcast_ref(), "okp-music-cta-row");
+            let buttons = crate::tests::descendants_with_class(
+                music.detail_pane.upcast_ref(),
+                "okp-music-cta-row",
+            );
             let place = buttons[0].compute_bounds(&music.detail_pane).unwrap();
             assert!(place.x() + place.width() <= detail as f32, "{place:?}");
             music.set_queue_open(true);

@@ -71,7 +71,7 @@ fn suggestions_come_in_the_order_of_the_service_with_what_it_says_of_them() {
         Duration::ZERO,
         vec![ok(&json!({"v": 1, "items": [full, item(ONE)], "more": 1}))],
     );
-    let suggestions = ask(&service, &[]).unwrap();
+    let suggestions = ask(&service, &[]).unwrap().suggestions;
     assert_eq!(ids(&suggestions), [TWO, ONE]);
     let first = &suggestions[0];
     assert_eq!(first.title.as_deref(), Some("A title"));
@@ -107,10 +107,10 @@ fn what_is_broken_in_a_reply_is_left_out() {
         item(ONE),
     ];
     let reply = json!({"v": 1, "items": bad}).to_string();
-    assert_eq!(ids(&parse(reply.as_bytes()).unwrap()), [ONE]);
+    assert_eq!(ids(&parse(reply.as_bytes()).unwrap().suggestions), [ONE]);
     let odd = json!({"v": 1, "items": [{"id": ONE, "score": 1, "reason": "x", "step": 21, "seconds": 604801,
         "goal": 7, "learn": "", "vote": "maybe"}]});
-    let odd = &parse(odd.to_string().as_bytes()).unwrap()[0];
+    let odd = &parse(odd.to_string().as_bytes()).unwrap().suggestions[0];
     assert_eq!(
         (odd.step, &odd.goal, &odd.learn, odd.vote),
         (None, &None, &None, None)
@@ -118,7 +118,7 @@ fn what_is_broken_in_a_reply_is_left_out() {
     assert_eq!(odd.seconds, None);
     let many: Vec<_> = (0..40).map(|i| item(&format!("video{i:06}"))).collect();
     let many = json!({"v": 1, "items": many}).to_string();
-    assert_eq!(parse(many.as_bytes()).unwrap().len(), 20);
+    assert_eq!(parse(many.as_bytes()).unwrap().suggestions.len(), 20);
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn a_service_that_does_not_answer_well_suggests_nothing() {
         vec![http("200 OK", "application/json", &good)],
     );
     assert_eq!(
-        ids(&ask(&good, &[]).unwrap()),
+        ids(&ask(&good, &[]).unwrap().suggestions),
         [ONE],
         "the same one is taken"
     );
@@ -232,7 +232,7 @@ fn a_service_without_votes_is_not_told_for_ever() {
 #[test]
 fn only_its_own_suggestions_are_told_as_watched() {
     let (service, requests) = service(Duration::ZERO, vec![ok(&json!({"v": 1, "items": []}))]);
-    assert_eq!(ask(&service, &[ONE.to_owned()]), Some(Vec::new()));
+    assert_eq!(ask(&service, &[ONE.to_owned()]), Some(Reply::default()));
     assert!(
         requests
             .recv()
