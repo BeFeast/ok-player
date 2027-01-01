@@ -1133,7 +1133,7 @@ impl SessionHistory {
                     text: crate::status::resumed_notice(position),
                 });
             }
-            current.title = title.unwrap_or(HistoryTitleUpdate::Preserve);
+            current.title = title.clone().unwrap_or(HistoryTitleUpdate::Preserve);
             let list_now = matches!(current.source, PlaylistItem::Url(_))
                 || current.played_before_load && !self.store.knows(&current.source);
             if list_now {
@@ -1146,12 +1146,16 @@ impl SessionHistory {
             let choices = std::mem::take(&mut current.choices);
             self.store
                 .record_source_preferences(&current.source, choices, private_session);
-            if list_now {
-                self.flush(queue);
-            } else if self.store.is_dirty() {
-                self.unsaved_since.get_or_insert(now);
+            // A short load can close in this same report. Record the end for
+            // this source before the playlist opens the next one.
+            if status != PlaybackStatus::Ended {
+                if list_now {
+                    self.flush(queue);
+                } else if self.store.is_dirty() {
+                    self.unsaved_since.get_or_insert(now);
+                }
+                return followed;
             }
-            return followed;
         }
         if !current.loaded || current.awaiting_play || current.ended {
             return followed;

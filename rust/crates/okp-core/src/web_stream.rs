@@ -33,6 +33,13 @@ pub fn is_web_address(location: &str) -> bool {
 #[must_use]
 pub fn is_lost_connection(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
+    if let Some((_, response)) = line.split_once("http error ")
+        && let Some(status) = response.split(|c: char| !c.is_ascii_digit()).next()
+        && let Ok(status) = status.parse::<u16>()
+    {
+        // A range probe beyond the end of a complete file may return 416.
+        return (400..600).contains(&status) && status != 416;
+    }
     (line.contains("http") || line.contains("curl"))
         && [
             "ends prematurely",
@@ -232,9 +239,10 @@ impl LastSeen {
 
     /// Whether the end was reached. In doubt it was: a card at an honest end is worse than none.
     ///
-    /// It was not when a read failed, a real part of the file never came, and more than the last seconds
-    /// were left to play. Nor when nothing came after a seek, nothing played since, and that seek was to
-    /// go to a known place, with more than the last seconds left there.
+    /// A read failure during an unfinished seek before the tail takes precedence
+    /// over the old clock and byte count. Otherwise, a failed read needs evidence
+    /// of both missing data and playback time. A seek that produced no data can
+    /// also be recognized without a log message.
     #[must_use]
     pub fn end(&self) -> WebEnd {
         let unread = self.size.zip(self.read).is_some_and(|(size, read)| {
@@ -244,9 +252,12 @@ impl LastSeen {
             let left = self.duration.zip(at);
             left.is_some_and(|(length, at)| length - at > TAIL_SECONDS)
         };
-        if self.lost && unread && far(self.position) {
+        // After an unlanded seek, the clock and byte count can still describe
+        // the data from before the seek, including a previously cached tail.
+        let unlanded = far(self.landing.target());
+        if self.lost && (unlanded || unread && far(self.position)) {
             WebEnd::Lost
-        } else if self.nothing_came && far(self.landing.target()) {
+        } else if self.nothing_came && unlanded {
             WebEnd::Stopped
         } else {
             WebEnd::Whole
@@ -588,6 +599,9 @@ mod tests {
         for line in [
             "ffmpeg: http: Stream ends prematurely at 84363, should be 166064",
             "ffmpeg: http: Will reconnect at 84363 in 1 second(s), error=End of file.",
+            "[ffmpeg] http: HTTP error 404 Not Found",
+            "curl: HTTP error 502",
+            "ffmpeg: http: HTTP error 503 Busy",
             "curl: transfer failed: Failure when receiving data from the peer",
             "curl: Failure when receiving data from the peer, retrying (#1) from 84363",
         ] {
@@ -596,7 +610,6 @@ mod tests {
         for line in [
             "ffmpeg/audio: flac: invalid residual",
             "curl: HTTP error 416",
-            "curl: HTTP error 502",
             "ffmpeg/demuxer: matroska,webm: File ended prematurely at pos. 1000",
         ] {
             assert!(!is_lost_connection(line), "{line}");
