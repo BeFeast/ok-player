@@ -287,11 +287,14 @@ fn a_server_that_is_busy_is_asked_again_after_a_while() {
 fn an_episode_of_a_hidden_library_is_neither_named_nor_reached() {
     let mut there = titles_there();
     // The server gathers the show from two libraries.
-    // Nobody asks about the second one, and what lies beside it says nothing for it.
+    // Nobody asks about the second one, and what lies beside it says nothing for it. Both are in
+    // a folder of the library, so they do not name the hidden library themselves.
+    let folder = 80;
+    there.push(row(4, folder, "Season 2", "Season"));
     for (number, name) in [(1, "Hidden"), (2, "Hidden too")] {
         let item = THIRD + u128::from(number);
         let mut hidden = in_season(episode(item, SHOW, number + 1, name), 2);
-        hidden["ParentId"] = hex(4).into();
+        hidden["ParentId"] = hex(folder).into();
         there.push(hidden);
     }
     let mut libraries = films();
