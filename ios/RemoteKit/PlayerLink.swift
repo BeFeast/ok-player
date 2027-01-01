@@ -251,7 +251,7 @@ public final class PlayerLink {
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil
-        lists.stop()
+        lists.connected()
         connections += 1
         phase = .connected
         return client

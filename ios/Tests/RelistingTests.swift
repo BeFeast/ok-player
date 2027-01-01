@@ -12,6 +12,9 @@ private final class Shelves {
     var pause: Duration = .zero
     /// How many lists it answers with a refusal, and with which.
     var notReady = 0
+    /// How many titles it refuses because it has not signed in yet.
+    var closed = 0
+    private(set) var opened = 0
     var reason = "Jellyfin folders are still loading. Try again shortly."
 
     func startsAgain() {
@@ -26,14 +29,13 @@ private final class Shelves {
     func browse(_ list: Relisting.List, _ cursor: String?) async throws -> BrowsePage {
         pages.append("\(Self.name(list)) \(cursor ?? "-")")
         try await Task.sleep(for: pause)
+        if case .folder("season") = list, !listed.contains("season") { throw Self.refusal }
         try ready()
         switch list {
         case .folder(nil): return offer([BrowseItem(id: "shows", kind: .folder, title: "Shows"), BrowseItem(id: "movies", kind: .folder, title: "Movies")])
         // It names the folder it was opened from too.
         case .folder("shows"): return offer([BrowseItem(id: "season", kind: .folder, title: "Season"), BrowseItem(id: "shows", kind: .folder, title: "Shows")])
-        case .folder("season"):
-            guard listed.contains("season") else { throw Self.refusal }
-            return offer([film(100)])
+        case .folder("season"): return offer([film(100)])
         case .folder, .search:
             let first = Int(cursor ?? "0")!
             let films = (first..<first + Self.perPage).map(film)
@@ -43,6 +45,11 @@ private final class Shelves {
 
     func open(_ key: String) async throws -> String {
         try await Task.sleep(for: pause)
+        opened += 1
+        if closed > 0 {
+            closed -= 1
+            throw PlayerFault(status: 503, code: "unavailable", message: "Sign in to Jellyfin on the player.")
+        }
         guard listed.contains(key), !bare.contains(key) else { throw Self.refusal }
         return key
     }
@@ -68,11 +75,14 @@ private final class Shelves {
     private static let refusal = PlayerFault(status: 404, code: "not_found", message: "This list is out of date. Open it again.")
 }
 
+private final class Moment: @unchecked Sendable { var now: TimeInterval = 100 }
+
 @MainActor
 final class RelistingTests: XCTestCase {
+    private let moment = Moment()
     private let player = Shelves()
     /// A second takes ten milliseconds.
-    private let lists = Relisting(sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 10))) })
+    private lazy var lists = Relisting(sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 10))) }, now: { [moment] in moment.now })
     private let turns = Turns(2)
 
     private func browse(_ list: Relisting.List, _ cursor: String? = nil) async throws -> BrowsePage {
@@ -136,6 +146,38 @@ final class RelistingTests: XCTestCase {
             XCTAssertEqual(player.pages, ["movies -"])
             player.notReady = 0
         }
+    }
+
+    func testCoversWaitForAPlayerThatHasNotSignedInYetAfterANewConnection() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        lists.connected()
+        player.closed = page.items.count + 1
+        player.notReady = 1
+        player.reason = "Sign in to Jellyfin on the player."
+        let came = await covers(page.items)
+        XCTAssertEqual(came, page.items.compactMap(\.artwork))
+    }
+
+    func testThatAnswerIsFinalOnceThePlayerHadItsTime() async throws {
+        let page = try await browse(.folder("movies"))
+        lists.connected()
+        moment.now += Relisting.waits.reduce(0, +)
+        player.closed = .max
+        let came = await covers(page.items)
+        XCTAssertEqual(came, [])
+        XCTAssertEqual(player.opened, page.items.count)
+    }
+
+    func testAFolderInAFolderHasNoMoreTimeThanOne() async throws {
+        _ = try await browse(.folder(nil))
+        _ = try await browse(.folder("shows"))
+        let season = try await browse(.folder("season"))
+        player.startsAgain()
+        player.notReady = .max
+        let came = await covers(season.items)
+        XCTAssertEqual(came, [])
+        XCTAssertEqual(player.pages.filter { $0 == "shows -" }.count, Relisting.waits.count + 1)
     }
 
     func testWaitingCoversLeaveTheTurnsToOthers() async throws {
