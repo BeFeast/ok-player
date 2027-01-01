@@ -11,7 +11,7 @@ import Foundation
     /// Nil when this launch asks for nothing.
     public init?(environment: [String: String]) {
         address = environment["OKP_PAIR_ADDRESS"].flatMap(TypedAddress.parse)
-        switch environment["OKP_REMOTE_CHECK"] {
+        switch environment["OKP_PAIR_CHECK"] {
         case "play": check = .play
         case "pause": check = .pause
         default: check = nil

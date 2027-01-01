@@ -5,9 +5,9 @@ import XCTest
 final class SetupTests: XCTestCase {
     @MainActor func testALaunchWithoutTheVariablesAsksForNothing() {
         XCTAssertNil(RemoteSetup(environment: [:]))
-        XCTAssertNil(RemoteSetup(environment: ["OKP_PAIR_ADDRESS": "not an address", "OKP_REMOTE_CHECK": "stop"]))
+        XCTAssertNil(RemoteSetup(environment: ["OKP_PAIR_ADDRESS": "not an address", "OKP_PAIR_CHECK": "stop"]))
         XCTAssertEqual(RemoteSetup(environment: ["OKP_PAIR_ADDRESS": "192.0.2.10:1"])?.address?.port, 1)
-        XCTAssertEqual(RemoteSetup(environment: ["OKP_REMOTE_CHECK": "pause"])?.check, .pause)
+        XCTAssertEqual(RemoteSetup(environment: ["OKP_PAIR_CHECK": "pause"])?.check, .pause)
     }
 
     @MainActor func testTheCheckSendsOneCommandAndSaysWhatCameBack() async {
