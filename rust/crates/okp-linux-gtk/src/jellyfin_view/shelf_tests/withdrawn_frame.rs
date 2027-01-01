@@ -152,7 +152,10 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
             .is_none_or(okp_core::jellyfin::is_resume_placeholder)
     );
     // No GTK tick, libmpv event drain, or Jellyfin reply between withdrawal and this check.
-    assert!(cover.widget().is_visible(), "the withdrawn frame is still visible");
+    assert!(
+        cover.widget().is_visible(),
+        "the withdrawn frame is still visible"
+    );
     player.until("the canvas is blank", || {
         canvas_pixel(&window, &root).is_some_and(|pixel| pixel < 0x101010)
     });
@@ -179,7 +182,10 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
         let state = state.borrow();
         state.presented_generation == Some(state.source_generation)
     });
-    assert!(cover.widget().is_visible(), "audio must not reveal the old frame");
+    assert!(
+        cover.widget().is_visible(),
+        "audio must not reveal the old frame"
+    );
 
     let next = folder.path().join("next.mkv");
     fs::write(&next, bright_film(5)).unwrap();

@@ -2904,9 +2904,9 @@ mod tests {
             location: Some("http://localhost/film.mp4".into()),
             ..Snapshot::default()
         };
-        snapshot.moves_to(Some(60.0), true, now);
+        snapshot.moves_to(Some(60.0), true, false, now);
         snapshot.reads_network_log("ffmpeg: http: HTTP error 404 Not Found");
-        snapshot.moves_to(Some(199.5), true, now + Duration::from_millis(50));
+        snapshot.moves_to(Some(199.5), true, false, now + Duration::from_millis(50));
         assert_eq!(snapshot.place, Some(199.5));
     }
 

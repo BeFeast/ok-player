@@ -179,11 +179,7 @@ impl Jellyfin {
 
     /// The same for a request of a private session: see [`Self::request_in_session`].
     #[must_use]
-    pub fn shared_request_in_session(
-        client: &Mutex<Self>,
-        request: &[u8],
-        private: bool,
-    ) -> Value {
+    pub fn shared_request_in_session(client: &Mutex<Self>, request: &[u8], private: bool) -> Value {
         let Ok(mut session) = client.lock() else {
             return refusal(&Failure::Unavailable);
         };
