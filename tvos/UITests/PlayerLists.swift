@@ -52,12 +52,19 @@ extension XCTestCase {
         XCTFail("no list \(name) with \(row), the focus went over \(seen)", line: line)
     }
 
-    /// `rows` of the open list from the top. A track that loads has more behind its name.
+    /// The one of `rows` that has the focus. A row that is on, or loads, says more than its name, and one name can
+    /// be the beginning of another.
+    private func focused(_ rows: [String], in app: XCUIApplication) -> String? {
+        let label = focus(in: app)
+        return rows.filter { label.contains($0) }.max { $0.count < $1.count }
+    }
+
+    /// `rows` of the open list from the top.
     func chooseRow(_ row: String, of rows: [String], in app: XCUIApplication, line: UInt = #line) {
         for name in rows { XCTAssertTrue(shows(name, in: app), name, line: line) }
-        for _ in rows where focus(in: app) != rows[0] { step(.up, in: app) }
-        for _ in rows where focus(in: app) != row { step(.down, in: app) }
-        XCTAssertEqual(focus(in: app), row, line: line)
+        for _ in rows where focused(rows, in: app) != rows[0] { step(.up, in: app) }
+        for _ in rows where focused(rows, in: app) != row { step(.down, in: app) }
+        XCTAssertEqual(focused(rows, in: app), row, "the focus is on \(focus(in: app))", line: line)
         pressRemote(.select)
     }
 
