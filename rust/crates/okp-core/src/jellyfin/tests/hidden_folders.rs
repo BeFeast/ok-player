@@ -283,7 +283,11 @@ impl World {
             roots
         } else if path.contains(FOLDERS) {
             let number = |name| query(name).unwrap().parse().unwrap();
-            return self.folder_list(number("startIndex"), number("limit"));
+            return self.folder_list(
+                &query("includeItemTypes").unwrap(),
+                number("startIndex"),
+                number("limit"),
+            );
         } else if let Some((_, item)) = path
             .strip_suffix("/Ancestors")
             .and_then(|path| path.rsplit_once('/'))
@@ -398,8 +402,15 @@ impl World {
         (200, reply.to_string().into_bytes(), "")
     }
 
-    fn folder_list(&self, start: usize, limit: usize) -> (u16, Vec<u8>, &'static str) {
-        let mut rows = self.folders.lock().unwrap().clone();
+    fn folder_list(&self, types: &str, start: usize, limit: usize) -> (u16, Vec<u8>, &'static str) {
+        let mut rows: Vec<_> = self
+            .folders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| types.split(',').any(|kind| row["Type"] == kind))
+            .cloned()
+            .collect();
         self.told.fetch_add(1, Ordering::SeqCst);
         let list = self.list.lock().unwrap();
         let list = self
@@ -1571,6 +1582,27 @@ fn flattened_library_never_probes_another_allowed_root_as_a_child() {
         json!({"action":"children","root":hex(SHOWS),"parent":hex(SHOWS),"offset":0}),
     );
     assert!(shows["entries"].is_array(), "{shows}");
+}
+
+#[test]
+fn music_library_hides_albums_under_artists_in_hidden_folders() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let (music, hidden_artist, open_artist, hidden_album, open_album) =
+        (0xa3, 0x501, 0x502, 0x601, 0x602);
+    fake.world.folders.lock().unwrap().extend([
+        json!({"Id":hex(hidden_artist),"ParentId":hex(BEACH),"Type":"MusicArtist","Name":"Hidden Artist"}),
+        json!({"Id":hex(open_artist),"ParentId":hex(TRIPS),"Type":"MusicArtist","Name":"Open Artist"}),
+        json!({"Id":hex(hidden_album),"ParentId":hex(hidden_artist),"Type":"MusicAlbum","Name":"Hidden Album"}),
+        json!({"Id":hex(open_album),"ParentId":hex(open_artist),"Type":"MusicAlbum","Name":"Open Album"}),
+    ]);
+    let mut client = fake.client(&dir);
+    let ready = settled(&mut client);
+    assert_eq!(ready["hiddenSet"], 1, "{ready}");
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(music),"parent":hex(music),"offset":0,"music":true}),
+    );
+    assert_eq!(ids(&page["entries"]), [open_album], "{page}");
 }
 
 #[test]
