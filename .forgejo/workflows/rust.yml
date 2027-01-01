@@ -156,6 +156,7 @@ jobs:
       # signed updater, the whole Linux shell, the mpv and session crates, and the geometry of
       # the core. Any file of the shell can change what a scene draws, and a list of them was
       # missing some (#739).
+      # The scripts/ rule includes smoke-linux-song-to-film.sh and its helpers.
       # Other changes get their smokes on main. A title or body edit changes nothing they
       # cover, so it starts none; main looks past that skip at the head's real result.
       - name: Does the change touch what the smokes cover?
@@ -481,6 +482,12 @@ jobs:
       - name: Toast behaviour under a virtual display
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-toast-behaviour.sh
+
+      - name: Opening a film after a song clears the lyrics screen
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: >-
+          ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-song-to-film.sh
+          "$PWD/rust/target/debug/okp-linux-gtk" 5 "$RUNNER_TEMP/song-to-film"
 
       - name: Window geometry diagnostic under a virtual display
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}

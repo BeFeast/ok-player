@@ -145,6 +145,12 @@ class LinuxSmokes(unittest.TestCase):
         self.assertIn(HANDOFF, self.packaging.calls)
         self.assertIn(WEB, self.packaging.calls)
 
+    def test_song_to_film_runs_five_rounds(self):
+        self.assertIn(
+            "smoke-linux-song-to-film.sh ./rust/target/debug/okp-linux-gtk 5 ./song-to-film",
+            self.green.calls,
+        )
+
     def test_a_check_runs_in_one_of_the_two_jobs(self):
         both = set(self.green.calls) & set(self.packaging.calls)
         self.assertEqual({call.split()[0] for call in both}, {PACKAGES, "curl"}, "only the setup is shared")

@@ -148,7 +148,8 @@ class Steps(unittest.TestCase):
                 "rust/crates/okp-linux-gtk/icons/okp-go-up-symbolic.svg",
                 "rust/crates/okp-core/src/interaction_geometry.rs",
                 "rust/crates/okp-core/src/settings_geometry.rs",
-                "scripts/scenes/linux.toml", "scripts/scenes/baselines/linux/osc-floor.png"):
+                "scripts/scenes/linux.toml", "scripts/scenes/baselines/linux/osc-floor.png",
+                "scripts/smoke-linux-song-to-film.sh"):
             with self.subTest(path):
                 self.assertTrue(self.smokes_run_for("README.md", path))
         self.assertFalse(self.smokes_run_for(

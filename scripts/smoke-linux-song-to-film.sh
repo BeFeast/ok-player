@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 # Open local media through the second-instance command line, with the pointer untouched.
+# Usage: smoke-linux-song-to-film.sh PLAYER [ROUNDS [EVIDENCE_DIRECTORY]]
 # The Wayland failure is covered separately by the empty GTK snapshot regression.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="$(realpath "${1:?Expected the Linux player binary}")"
-OUT="$(realpath -m "${2:?Expected a new evidence directory}")"
+ROUNDS="${2:-20}"
+if [[ ! "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || ! [ "$ROUNDS" -gt 0 ] 2>/dev/null; then
+  echo "Expected a positive round count, got: $ROUNDS" >&2
+  exit 64
+fi
 for tool in ffmpeg xvfb-run dbus-run-session xdotool import awk timeout; do
   command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 127; }
 done
-mkdir "$OUT"
+if [[ -n "${3:-}" ]]; then
+  OUT="$(realpath -m "$3")"
+  mkdir "$OUT"
+else
+  OUT="$(mktemp -d -t okp-song-to-film.XXXXXX)"
+fi
+printf 'Evidence directory: %s\n' "$OUT"
 
 for colour in red lime; do
   ffmpeg -nostdin -hide_banner -loglevel error     -f lavfi -i "color=$colour:s=320x180:r=12:d=60" -threads 1 -an -c:v ffv1 "$OUT/$colour.mkv"
@@ -18,11 +29,12 @@ ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=duration=60' \
   -metadata title='Practice song' -metadata artist='Practice artist' -c:a flac "$OUT/song.flac"
 
 if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT" "$ROOT/scripts/smoke-wait.sh" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT" "$ROOT/scripts/smoke-wait.sh" "$ROUNDS" \
   >"$OUT/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 player="$1" out="$2"
 source "$3"
+rounds="$4"
 export GDK_BACKEND=x11 GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1 GTK_A11Y=none
 export OKP_DISABLE_MPRIS=1 OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_INTERACTIONS=1
@@ -70,7 +82,7 @@ chrome_hidden() {
 }
 
 smoke_wait 'first red film' "$pid" film_visible red
-for run in {1..20}; do
+for ((run = 1; run <= rounds; run++)); do
   first_line=$(( $(wc -l <"$log") + 1 ))
   timeout 15 "$player" "$out/song.flac" >>"$out/opens.log" 2>&1
   smoke_wait "run $run: missing lyrics rendered" "$pid" missing_lyrics_since_open
