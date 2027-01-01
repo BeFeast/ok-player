@@ -119,7 +119,8 @@ pub use subtitle_memory::{
     SubtitlePlayback,
 };
 pub use subtitles::{
-    has_subtitle_audio, page_subtitle_language, page_subtitle_title, subtitle_as_written, subtitles,
+    has_subtitle_audio, inside_subtitle_labels, page_subtitle_language, page_subtitle_title,
+    subtitle_as_written, subtitles,
 };
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 
@@ -145,6 +146,9 @@ enum Action {
         hint: Option<String>,
         #[serde(default, deserialize_with = "lan::optional_route")]
         route: Option<lan::PreferredRoute>,
+        /// The viewer who leaves does not wait for this server: see [`SignOut`].
+        #[serde(default)]
+        gives_way: bool,
     },
     Disconnect,
     Login {
@@ -847,12 +851,21 @@ impl Jellyfin {
                 credential,
                 hint,
                 route,
+                gives_way,
             } => {
                 if !matches!(self.session, Session::SignedOut) {
                     return Err(Failure::InvalidRequest);
                 }
-                let (mut server, grant, login) =
-                    credential::Credential::restore(&server, &credential, route, hint.as_deref())?;
+                let restore = move || {
+                    credential::Credential::restore(&server, &credential, route, hint.as_deref())
+                };
+                let (mut server, grant, login) = if gives_way {
+                    self.term
+                        .unless_left(restore)
+                        .ok_or(Failure::Unavailable)??
+                } else {
+                    restore()?
+                };
                 server.term = self.term.clone();
                 self.activate(server, &login, Some(grant), Scope::AwaitingPolicy)
             }

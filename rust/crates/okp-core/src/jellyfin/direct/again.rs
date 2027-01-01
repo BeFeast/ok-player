@@ -246,7 +246,7 @@ impl Film {
         {
             entry.initial.file = Some(file);
             entry.initial.chosen = Some(page.at(path.clone()));
-            entry.subtitles.retain(|it| it.index != page.index);
+            entry.subtitles.beside.retain(|it| it.index != page.index);
         }
     }
 

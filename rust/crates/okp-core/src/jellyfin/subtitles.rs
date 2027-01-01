@@ -4,6 +4,7 @@
 
 use super::{Failure, Server};
 use crate::subtitle_kind::{SubtitleKind, kind_of};
+use crate::subtitle_sidecars::Language;
 use crate::track_label::{self, ServerSubtitleRow};
 use crate::{srt, subtitle_format};
 use serde::Serialize;
@@ -25,6 +26,31 @@ pub(super) struct Track {
     /// The file has a layout of its own, which an ASS reader can keep.
     #[serde(skip)]
     styled: bool,
+}
+
+/// A subtitle inside the file of the film.
+pub(super) struct Inside {
+    language: Option<String>,
+    /// What the page of the film says for it, with the format.
+    label: String,
+}
+
+/// The subtitles of one edition.
+#[derive(Default)]
+pub(super) struct Listed {
+    /// The files that the server can give.
+    pub(super) beside: Vec<Track>,
+    /// In the order of the file, as libmpv counts them.
+    pub(super) inside: Vec<Inside>,
+}
+
+impl Listed {
+    pub(super) fn of(streams: &Value) -> Self {
+        Self {
+            beside: tracks(streams),
+            inside: inside(streams),
+        }
+    }
 }
 
 /// The names Jellyfin has for the text files that it can give as SRT.
@@ -134,6 +160,57 @@ pub(super) fn names(streams: &Value) -> HashMap<i32, (String, Option<&'static st
         .collect()
 }
 
+/// A name as the lists show it.
+pub(super) fn label((name, format): &(String, Option<&'static str>)) -> String {
+    format.map_or_else(|| name.clone(), |format| format!("{name} · {format}"))
+}
+
+fn inside(streams: &Value) -> Vec<Inside> {
+    let names = names(streams);
+    let rows = streams.as_array().into_iter().flatten();
+    let mut inside: Vec<_> = rows
+        .filter(|row| row["Type"] == "Subtitle" && row["IsExternal"] != true)
+        .filter_map(|row| {
+            let index = i32::try_from(row["Index"].as_u64()?).ok()?;
+            let inside = Inside {
+                language: language(row).map(str::to_owned),
+                label: label(names.get(&index)?),
+            };
+            Some((index, inside))
+        })
+        .collect();
+    inside.sort_by_key(|(index, _)| *index);
+    inside.into_iter().map(|(_, inside)| inside).collect()
+}
+
+/// What the page of the film in `location` says for the subtitles inside it, by the number that
+/// libmpv has for them (#1881). `tracks` are all those that the engine found inside, with their
+/// languages. Empty for any other film, and when the server does not describe the same tracks: a
+/// wrong name is worse than the one that the file gives.
+#[must_use]
+pub fn inside_subtitle_labels(
+    location: &str,
+    tracks: &[(i64, Option<&str>)],
+) -> HashMap<i64, String> {
+    let Some(source) = current(location) else {
+        return HashMap::new();
+    };
+    let inside = &source.listed.inside;
+    let mut tracks = tracks.to_vec();
+    tracks.sort_unstable_by_key(|(id, _)| *id);
+    let known = |code: Option<&str>| code.and_then(Language::of_code).map(Language::name);
+    let same = tracks.len() == inside.len()
+        && tracks.iter().zip(inside).zip(1..).all(|((track, it), id)| {
+            let (engine, server) = (known(track.1), known(it.language.as_deref()));
+            track.0 == id && (engine.is_none() || server.is_none() || engine == server)
+        });
+    if !same {
+        return HashMap::new();
+    }
+    let labels = inside.iter().map(|it| it.label.clone());
+    tracks.iter().map(|(id, _)| *id).zip(labels).collect()
+}
+
 pub(super) fn tracks(streams: &Value) -> Vec<Track> {
     let names = names(streams);
     let Some(streams) = streams.as_array() else {
@@ -179,7 +256,7 @@ struct Source {
     item: Uuid,
     version: String,
     main_length: Option<u64>,
-    tracks: Vec<Track>,
+    listed: Listed,
     chosen: Option<Chosen>,
 }
 
@@ -212,7 +289,7 @@ impl SubtitleLease {
         item: Uuid,
         version: &str,
         main_length: Option<u64>,
-        tracks: Vec<Track>,
+        listed: Listed,
         chosen: Option<Chosen>,
     ) -> Self {
         let source = Arc::new(Source {
@@ -220,7 +297,7 @@ impl SubtitleLease {
             item,
             version: version.to_owned(),
             main_length,
-            tracks,
+            listed,
             chosen,
         });
         sources()
@@ -389,7 +466,11 @@ fn answer(
     let source = current(location)?;
     let server = source.server.upgrade().filter(|s| !s.stopped())?;
     let reply = if let Some(index) = index {
-        let track = source.tracks.iter().find(|track| track.index == index)?;
+        let track = source
+            .listed
+            .beside
+            .iter()
+            .find(|track| track.index == index)?;
         let still_reading = || as_written.is_some_and(|go| go()) && is_current(location, &source);
         let styled = as_written.map(|_| &still_reading as &dyn Fn() -> bool);
         match track.read(&server, source.item, &source.version, styled) {
@@ -413,7 +494,7 @@ fn answer(
     } else {
         // The film and the edition by names of their own, the same however it was opened.
         let mut reply = json!({
-            "tracks": source.tracks,
+            "tracks": source.listed.beside,
             "item": source.item.simple().to_string(),
             "edition": super::viewing::digest(&format!("edition\0{}", source.version)),
         });
