@@ -2703,6 +2703,20 @@ mod tests {
         assert_eq!(whole.web_end, WebEnd::Whole);
     }
 
+    #[test]
+    fn issue_1975_http_refusal_after_end_file_preserves_the_place() {
+        let mut snapshot = looked_at_too_early();
+        snapshot.web.landing.asks(Some(140.0));
+        snapshot.web.landing.seeks(Some(60.0));
+        snapshot.ends_web(true, None);
+        let refusal = "[ffmpeg] http: HTTP error 404 Not Found";
+        if is_lost_connection(refusal) {
+            snapshot.loses_connection();
+        }
+        assert_eq!(snapshot.web_end, WebEnd::Lost);
+        assert_eq!(snapshot.place, Some(60.0));
+    }
+
     /// The look came so early that the file still had its size.
     #[test]
     fn a_refusal_that_is_known_only_after_the_look_counts() {
