@@ -258,10 +258,7 @@ private struct TVDestination: View {
                     .accessibilityIdentifier("open-automatically")
             }
             if let tv = selected {
-                TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
-                                                          set: { launch.setName($0, for: tv.id) }))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                // With a service the viewer needs no shortcut.
                 if let opener = launch.openers.opener(for: tv.id) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -276,6 +273,11 @@ private struct TVDestination: View {
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("remove-opener")
                     }
+                } else {
+                    TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
+                                                              set: { launch.setName($0, for: tv.id) }))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
                 }
             }
         } header: {
@@ -287,7 +289,11 @@ private struct TVDestination: View {
                          ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
                          : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
                 }
-                Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+                if launch.openers.opener(for: tv.id) == nil {
+                    Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+                } else {
+                    Text("The TV uses its own library and resume position.")
+                }
             }
         }
         .listRowBackground(Color(.surface))
