@@ -4,6 +4,7 @@ use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::url_start::{UrlStart, split_start_time};
 use okp_core::web_stream::WebEnd;
 use okp_session::history::EngineReport;
+use okp_session::url_resolve::{SignedMetadataLoad, SignedMetadataStatus, SignedOpenMetadata};
 
 pub(crate) const fn select_codec_environment(
     native_fedora_rpm: bool,
@@ -1530,6 +1531,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
     }
     let Some(mut completion) = completion else {
         apply_guest_metadata(state);
+        apply_signed_metadata(&mut state.borrow_mut());
         return None;
     };
     let recovering = {
@@ -1567,10 +1569,15 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 Ok(())
             });
             state.resolved_playback = playback;
+            if matches!(result, Some(Ok(()))) {
+                state.current_engine_entry = state.resolved_playback.active_entry();
+                state.pending_signed_metadata =
+                    completion.bind_signed_metadata(signed_metadata_load(&state));
+            }
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
-                state.current_engine_entry = state.resolved_playback.active_entry();
+                state.engine_title_is_display_only = resolved.display_only_title().is_some();
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
@@ -1650,49 +1657,100 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     }
     apply_guest_metadata(state);
+    apply_signed_metadata(&mut state.borrow_mut());
     av1_notice
 }
 
+fn signed_metadata_load(state: &PlayerState) -> SignedMetadataLoad {
+    SignedMetadataLoad {
+        source_generation: state.source_generation,
+        engine_entry: state.current_engine_entry,
+        private_switches: state.private_switches,
+        private: state.private_session || state.playlist.is_kept_from_next_start(),
+    }
+}
+
+fn apply_signed_metadata(player: &mut PlayerState) {
+    use network_media::MediaLoadState;
+    let load = signed_metadata_load(player);
+    let readiness = match player.media_load_state {
+        MediaLoadState::Loading => SignedMetadataStatus::Opening,
+        MediaLoadState::Playing => SignedMetadataStatus::Loaded,
+        MediaLoadState::Failed | MediaLoadState::Idle => SignedMetadataStatus::Discard,
+    };
+    if let Some(mut metadata) =
+        SignedOpenMetadata::poll(&mut player.pending_signed_metadata, load, readiness)
+        && player.current_url.as_deref() == Some(metadata.original_url.as_str())
+    {
+        if let Some(title) = &metadata.title {
+            player
+                .history
+                .enrich_current_url_title(&metadata.original_url, title);
+            player
+                .playlist
+                .set_url_title(metadata.original_url.clone(), title.clone());
+        }
+        if player
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| !mpv.observed_chapters().is_empty())
+        {
+            metadata.chapters.clear();
+        }
+        if player.storyboard.is_some() {
+            metadata.storyboard = None;
+        }
+        apply_url_metadata(player, *metadata);
+    }
+}
+
 fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
-    let guest_metadata = state.borrow_mut().url_resolver.take_guest_metadata();
-    if let Some(metadata) = guest_metadata {
-        let mut player = state.borrow_mut();
-        if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
-            if !metadata.chapters.is_empty()
-                && let Some(mpv) = player.mpv.as_ref()
-            {
-                let chapters: Vec<_> = metadata
-                    .chapters
-                    .iter()
-                    .map(|chapter| (chapter.start, chapter.title.as_deref()))
-                    .collect();
-                let _ = mpv.set_chapters(&chapters);
-            }
-            if let Some(title) = metadata.title {
-                player.resolved_url_title = Some(title);
-            }
-            if let Some(full) = metadata.youtube {
-                if let Some(current) = &mut player.resolved_youtube {
-                    current.update_details(full);
-                } else {
-                    player.resolved_youtube = Some(full);
-                }
-            }
-            if let Some(storyboard) = metadata.storyboard {
-                if let Some(cancel) = player.storyboard_cancel.take() {
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
-                }
-                player.storyboard = Some(storyboard);
-                player.storyboard_fetch_started = false;
-            }
-            if metadata.storyboard_timeline.is_some() {
-                player.storyboard_timeline = metadata.storyboard_timeline;
-            }
-            let private = player.private_session;
-            let (url, thumbnail) = (&metadata.original_url, metadata.thumbnail_url.as_deref());
-            store_thumbnail(&mut player, url, thumbnail, private);
+    let mut player = state.borrow_mut();
+    if let Some(metadata) = player.url_resolver.take_guest_metadata() {
+        apply_url_metadata(&mut player, metadata);
+    }
+}
+
+fn apply_url_metadata(
+    player: &mut PlayerState,
+    metadata: okp_core::url_resolver::ResolvedUrlStream,
+) {
+    if player.current_url.as_deref() != Some(metadata.original_url.as_str()) {
+        return;
+    }
+    if !metadata.chapters.is_empty()
+        && let Some(mpv) = player.mpv.as_ref()
+    {
+        let chapters: Vec<_> = metadata
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.start, chapter.title.as_deref()))
+            .collect();
+        let _ = mpv.set_chapters(&chapters);
+    }
+    if let Some(title) = metadata.title {
+        player.resolved_url_title = Some(title);
+    }
+    if let Some(full) = metadata.youtube {
+        if let Some(current) = &mut player.resolved_youtube {
+            current.update_details(full);
+        } else {
+            player.resolved_youtube = Some(full);
         }
     }
+    if let Some(storyboard) = metadata.storyboard {
+        if let Some(cancel) = player.storyboard_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        player.storyboard = Some(storyboard);
+        player.storyboard_fetch_started = false;
+    }
+    if metadata.storyboard_timeline.is_some() {
+        player.storyboard_timeline = metadata.storyboard_timeline;
+    }
+    let private = player.private_session;
+    let (url, thumbnail) = (&metadata.original_url, metadata.thumbnail_url.as_deref());
+    store_thumbnail(player, url, thumbnail, private);
 }
 
 fn fail_url_resolution(
@@ -2905,6 +2963,8 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
+    state.engine_title_is_display_only = false;
+    state.pending_signed_metadata = None;
     state.resolved_youtube = None;
     state.resolved_web_page = None;
     reset_storyboard_state(state);
@@ -3239,10 +3299,9 @@ fn history_title_update(
                 .filter(|title| !title.trim().is_empty())
                 .map(str::to_owned)
                 .or_else(|| {
-                    state
-                        .mpv
-                        .as_ref()
-                        .and_then(Mpv::observed_media_info)
+                    (!state.engine_title_is_display_only)
+                        .then(|| state.mpv.as_ref().and_then(Mpv::observed_media_info))
+                        .flatten()
                         .map(|info| info.title)
                         .filter(|title| !title.trim().is_empty())
                 });

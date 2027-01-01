@@ -279,6 +279,10 @@ impl HistoryStore {
         self.0.retry_read();
     }
 
+    pub(crate) fn enrich_current_url_title(&mut self, url: &str, title: &str) {
+        self.0.enrich_current_url_title(url, title);
+    }
+
     /// Saved metadata title for a URL in watch history, or `None` in Private
     /// Session or when no usable title was recorded.
     #[must_use]

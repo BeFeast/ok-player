@@ -1073,9 +1073,6 @@ fn resolved_engine_target(
         );
         if let Some(audio) = &resolved.audio_url {
             okp_core::open_trace::mark("route okpyt split");
-            if resolved.title.is_none() {
-                options.push(("force-media-title", "YouTube".to_owned()));
-            }
             // Only the generated EDL on runtimes that restrict callbacks needs
             // this per-file override. Keep nested lavf protocols disabled.
             if okp_mpv::edl_restricts_callbacks(mpv_version) {
@@ -1105,9 +1102,6 @@ fn resolved_engine_target(
             return (target, vec![video_uri, audio_uri]);
         }
         okp_core::open_trace::mark("route okpyt single");
-        if resolved.title.is_none() {
-            options.push(("force-media-title", "YouTube".to_owned()));
-        }
         return (video_uri.clone(), vec![video_uri]);
     }
     okp_core::open_trace::mark("route direct");
@@ -1128,10 +1122,6 @@ fn resolved_target(
     if resolved.is_youtube_vod() {
         options.extend_from_slice(youtube_options);
         if let Some(audio) = &resolved.audio_url {
-            // Never let mpv use the EDL with both signed URLs as a title.
-            if resolved.title.is_none() {
-                options.push(("force-media-title", "YouTube".to_owned()));
-            }
             // mpv bases cache pauses on the main demuxer. With audio-file
             // the video cache can be full while the separate audio stalls.
             // Parallel EDL streams share one timeline demuxer. Byte-length
@@ -1221,8 +1211,14 @@ fn prepare_resolved_load_with_loopback(
     if let Some(seconds) = resume_from {
         options.push(("start", media_position(seconds).to_string()));
     }
-    if let Some(title) = resolved.title.as_ref() {
-        options.push(("force-media-title", title.clone()));
+    // The EDL can contain signed URLs. Give mpv a safe display label when
+    // the video did not supply a title.
+    if let Some(title) = resolved
+        .title
+        .as_deref()
+        .or_else(|| resolved.display_only_title())
+    {
+        options.push(("force-media-title", title.to_owned()));
     }
     if let Some(user_agent) = resolved.user_agent.as_ref() {
         options.push(("user-agent", user_agent.clone()));
@@ -2540,7 +2536,7 @@ mod tests {
         options.clear();
         let target = resolved_target(&stream, &cache, &mut options);
         assert!(target.starts_with("edl://"));
-        assert!(options.contains(&("force-media-title", "YouTube".into())));
+        assert_eq!(stream.display_only_title(), Some("YouTube"));
         assert!(!options.iter().any(|(name, _)| *name == "audio-file"));
 
         for (page, live, duration) in [

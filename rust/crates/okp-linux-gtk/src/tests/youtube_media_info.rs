@@ -399,3 +399,126 @@ fn a_click_on_a_time_code_seeks_and_opens_nothing() {
         assert_eq!(*sought.borrow(), [80]);
     });
 }
+
+#[test]
+fn signed_next_updates_only_the_window_load_that_requested_it() {
+    use serde_json::json;
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=fixture1953";
+    const TITLE: &str = "Late GTK title";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("signed-sample.wav");
+    write_test_silence_wav(&path);
+    for (switch_load, switch_private) in [(false, false), (true, false), (false, true)] {
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_headless_with_options(&options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+        let state = Rc::new(RefCell::new(PlayerState {
+            mpv: Some(mpv),
+            current_url: Some(PAGE.to_owned()),
+            media_load_state: network_media::MediaLoadState::Loading,
+            ..PlayerState::default()
+        }));
+        let mut stream = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"url":"http://127.0.0.1:9/video.wav"}"#,
+            PAGE,
+        )
+        .unwrap();
+        stream.media_url = path.to_str().unwrap().to_owned();
+        let player_reply = json!({
+            "storyboards": { "playerStoryboardSpecRenderer": { "spec":
+                "https://i.ytimg.com/sb/fixture1953/storyboard3_L$L/$N.jpg?sqp=fixture|48#27#100#10#10#0#default#rs$a0|160#90#30#5#5#2000#M$M#rs$a1"
+            }}
+        });
+        let finish_next =
+            state
+                .borrow_mut()
+                .url_resolver
+                .queue_signed_open_fixture(0, stream, player_reply);
+        poll_url_resolution(&state);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state
+            .borrow()
+            .mpv
+            .as_ref()
+            .unwrap()
+            .observed_playback_state()
+            .duration
+            .is_some_and(|duration| duration > 0.0)
+        {
+            assert!(Instant::now() < deadline, "fixture did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(current_media_title(&state.borrow()), TITLE);
+
+        if switch_load {
+            // Same page, new engine entry: matching the watch URL alone is insufficient.
+            let mut state = state.borrow_mut();
+            let entry = state.mpv.as_ref().unwrap().load_file_async(&path).unwrap();
+            assert!(entry.is_some());
+            assert_ne!(entry, state.current_engine_entry);
+            state.current_engine_entry = entry;
+        }
+        if switch_private {
+            let mut state = state.borrow_mut();
+            crate::playback::set_private_session(&mut state, true);
+            crate::playback::set_private_session(&mut state, false);
+        }
+        finish_next(json!({
+            "contents": {"twoColumnWatchNextResults":{"results":{"results":{"contents":[
+                {"videoPrimaryInfoRenderer":{"title":{"simpleText":TITLE}}},
+                {"videoSecondaryInfoRenderer":{
+                    "owner":{"videoOwnerRenderer":{"title":{"simpleText":"Late channel"}}},
+                    "attributedDescription":{"content":"Late description"}
+                }}
+            ]}}}},
+            "playerOverlays":{"chapters":[
+                {"chapterRenderer":{"timeRangeStartMillis":"0","title":{"simpleText":"Opening"}}},
+                {"chapterRenderer":{"timeRangeStartMillis":"250","title":{"simpleText":"Encore"}}}
+            ]}
+        }));
+        // A ready reply must wait for FileLoaded even for the correct entry.
+        poll_url_resolution(&state);
+        assert_ne!(current_media_title(&state.borrow()), TITLE);
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_url_resolution(&state);
+
+        let player = state.borrow();
+        let sheet = media_info_sheet_for_state(&player, observed_stream_info(SIGNED_STREAM));
+        let youtube = sheet.youtube.unwrap();
+        if switch_load || switch_private {
+            assert_ne!(sheet.title, TITLE);
+            assert_ne!(youtube.details.channel.as_deref(), Some("Late channel"));
+            assert_ne!(youtube.description.as_deref(), Some("Late description"));
+            assert!(player.storyboard.is_none());
+            assert!(player.mpv.as_ref().unwrap().observed_chapters().is_empty());
+        } else {
+            assert_eq!(current_media_title(&player), TITLE);
+            assert_eq!(sheet.title, TITLE);
+            assert_eq!(youtube.details.channel.as_deref(), Some("Late channel"));
+            assert_eq!(youtube.description.as_deref(), Some("Late description"));
+            assert!(
+                player.storyboard.is_some(),
+                "chapter previews need a storyboard"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mpv = player.mpv.as_ref().unwrap();
+            let chapters = loop {
+                let chapters = mpv.observed_chapters();
+                if !chapters.is_empty() {
+                    break chapters;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mpv did not see the late chapters"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(chapters.len(), 2);
+            assert_eq!(chapters[1].title.as_deref(), Some("Encore"));
+        }
+    }
+}

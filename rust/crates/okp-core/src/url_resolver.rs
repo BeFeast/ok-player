@@ -211,6 +211,11 @@ impl ResolvedUrlStream {
             && youtube_open::is_youtube_url(&self.original_url)
     }
 
+    /// Title supplied to the engine for display when there is no page title.
+    pub fn display_only_title(&self) -> Option<&'static str> {
+        (self.is_youtube_vod() && self.title.is_none()).then_some("YouTube")
+    }
+
     /// Play the AV1 track instead of the H.264 one. False, and nothing changes, without one.
     pub fn choose_av1(&mut self) -> bool {
         let Some(av1) = self.av1.take() else {

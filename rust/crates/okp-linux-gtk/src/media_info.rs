@@ -341,7 +341,11 @@ fn shown_info(state: &PlayerState, mut media_info: MediaInfo) -> ShownInfo {
             .or(playlist_title.as_deref())
             .or(engine_title)
             .filter(|text| !okp_session::media_info::is_address(text));
-        let title = okp_core::nfo_metadata::display_title(None, name, fallback);
+        let title = if youtube.is_some() && state.engine_title_is_display_only {
+            current_media_title(state)
+        } else {
+            okp_core::nfo_metadata::display_title(None, name, fallback)
+        };
         return ShownInfo {
             info: media_info,
             title,

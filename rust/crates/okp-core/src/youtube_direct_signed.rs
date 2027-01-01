@@ -1430,6 +1430,21 @@ pub struct PendingSignedMetadata {
 }
 
 impl PendingSignedMetadata {
+    /// Create a controllable signed open for tests of shells which drive libmpv directly.
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn fixture(stream: ResolvedUrlStream, player_reply: Value) -> (Self, impl FnOnce(Value)) {
+        let video_id = youtube_access::youtube_video_id(&stream.original_url).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let pending = Self {
+            receiver,
+            stream: Some(Box::new(stream)),
+            reply: player_reply,
+        };
+        (pending, move |reply| {
+            let _ = sender.send(parse_next_metadata(&video_id, &reply));
+        })
+    }
+
     /// Read the enriched stream once the background request has completed.
     pub fn try_complete(&mut self) -> Result<Box<ResolvedUrlStream>, mpsc::TryRecvError> {
         let metadata = self.receiver.try_recv()?;
@@ -1492,22 +1507,27 @@ fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Optio
     }
     let bytes = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES)?;
     let value = serde_json::from_slice::<Value>(&bytes).ok()?;
-    let (title, chapters) = extract_next_metadata(&value);
-    let page_url = format!("{ORIGIN}/watch?v={video_id}");
-    let page = crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value);
-    if title.is_some() || page.is_some() {
+    let metadata = parse_next_metadata(video_id, &value);
+    if metadata.title.is_some() || metadata.page.is_some() {
         let facts = PageFacts::from_watch_page(
-            title.clone(),
-            &watch_page_chapters(&chapters, page.as_ref()),
-            page.as_ref(),
+            metadata.title.clone(),
+            &watch_page_chapters(&metadata.chapters, metadata.page.as_ref()),
+            metadata.page.as_ref(),
         );
-        page_facts::remember(&page_url, facts);
+        page_facts::remember(&format!("{ORIGIN}/watch?v={video_id}"), facts);
     }
-    Some(NextMetadata {
+    Some(metadata)
+}
+
+fn parse_next_metadata(video_id: &str, value: &Value) -> NextMetadata {
+    let (title, chapters) = extract_next_metadata(value);
+    let page_url = format!("{ORIGIN}/watch?v={video_id}");
+    let page = crate::youtube_watch_page::from_next_reply(&page_url, video_id, value);
+    NextMetadata {
         title,
         chapters,
         page,
-    })
+    }
 }
 
 /// The chapters of a watch page: its own list, or else the one in the description, which YouTube

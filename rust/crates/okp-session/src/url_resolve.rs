@@ -97,11 +97,18 @@ pub struct ResolveCompletion {
     pub outcome: Result<ResolvedUrlStream, UrlResolveError>,
     /// Account media cannot share byte ranges with guest playback.
     pub(crate) signed_in: bool,
-    pub(crate) signed_metadata: Option<Box<PendingSignedMetadata>>,
+    signed_metadata: Option<Box<PendingSignedMetadata>>,
     pub(crate) probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 }
 
 impl ResolveCompletion {
+    /// Bind the late reply to the load that accepted this resolved stream.
+    pub fn bind_signed_metadata(&mut self, load: SignedMetadataLoad) -> Option<SignedOpenMetadata> {
+        self.signed_metadata
+            .take()
+            .map(|pending| SignedOpenMetadata { load, pending })
+    }
+
     /// Play the AV1 track in the place of the H.264 one. False without one.
     pub fn choose_av1(&mut self) -> bool {
         let chosen = self
@@ -112,6 +119,62 @@ impl ResolveCompletion {
             self.probed_tracks = None; // the first bytes are of the other track
         }
         chosen
+    }
+}
+
+/// Identity of the engine load and the privacy boundary under which it opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SignedMetadataLoad {
+    pub source_generation: u64,
+    pub engine_entry: Option<i64>,
+    pub private_switches: u64,
+    pub private: bool,
+}
+
+/// The consumer has to wait for FileLoaded so chapters target the new media.
+pub enum SignedMetadataStatus {
+    Opening,
+    Loaded,
+    Discard,
+}
+
+pub struct SignedOpenMetadata {
+    load: SignedMetadataLoad,
+    pending: Box<PendingSignedMetadata>,
+}
+
+impl SignedOpenMetadata {
+    /// Deliver once, only for this load and before the next privacy boundary.
+    pub fn poll(
+        slot: &mut Option<Self>,
+        load: SignedMetadataLoad,
+        status: SignedMetadataStatus,
+    ) -> Option<Box<ResolvedUrlStream>> {
+        let mut work = slot.take()?;
+        if work.load != load || load.private {
+            return None;
+        }
+        match status {
+            SignedMetadataStatus::Discard => None,
+            SignedMetadataStatus::Opening => {
+                *slot = Some(work);
+                None
+            }
+            SignedMetadataStatus::Loaded => match work.pending.try_complete() {
+                Ok(mut stream) => {
+                    stream.title = stream
+                        .title
+                        .take()
+                        .filter(|title| youtube_access::is_video_title(title));
+                    Some(stream)
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    *slot = Some(work);
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            },
+        }
     }
 }
 
@@ -515,6 +578,28 @@ impl SessionUrlResolver {
     #[cfg(test)]
     pub(crate) fn set_direct_signed_player_for_test(&mut self, player: Arc<DirectSignedPlayer>) {
         self.direct_signed_player = player;
+    }
+
+    /// Feed a signed completion and control when its parsed /next reply arrives.
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn queue_signed_open_fixture(
+        &mut self,
+        request_id: u64,
+        stream: ResolvedUrlStream,
+        player_reply: serde_json::Value,
+    ) -> impl FnOnce(serde_json::Value) + use<> {
+        let (pending, finish) = PendingSignedMetadata::fixture(stream.clone(), player_reply);
+        self.ready = Some(ResolveCompletion {
+            generation: self.generation,
+            original_url: stream.original_url.clone(),
+            resume_from: None,
+            request_id,
+            outcome: Ok(stream),
+            signed_in: true,
+            signed_metadata: Some(Box::new(pending)),
+            probed_tracks: None,
+        });
+        finish
     }
 
     /// Update the resolver mode, executable override, and/or bounded timeout.
@@ -3858,7 +3943,7 @@ fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use tests::{SignedLoopback, signed_loopback, signed_test_cookies};
+pub(crate) use tests::{SignedLoopback, SignedNextReply, signed_loopback, signed_test_cookies};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -6909,10 +6994,18 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
     }
 
     #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    pub(crate) enum SignedNextReply {
+        Title(&'static str),
+        MissingTitle,
+        Error,
+    }
+
+    #[cfg(unix)]
     pub(crate) fn signed_loopback(
         resolver: &mut SessionUrlResolver,
         root: &Path,
-        next_delay: Option<Duration>,
+        late_reply: Option<(Duration, SignedNextReply)>,
         metadata_notify: Notify,
     ) -> SignedLoopback {
         use std::io::{ErrorKind, Write};
@@ -6972,7 +7065,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                 } else if target.starts_with("/youtubei/v1/player") {
                     let req: serde_json::Value = serde_json::from_str(&req_body).unwrap();
                     let vid = req["videoId"].as_str().unwrap();
-                    let title = next_delay.is_none().then(|| format!("Direct-{vid}"));
+                    let title = late_reply.is_none().then(|| format!("Direct-{vid}"));
                     let body = serde_json::json!({
                         "playabilityStatus": { "status": "OK" },
                         "videoDetails": { "videoId": vid, "title": title, "lengthSeconds": "90" },
@@ -7003,9 +7096,14 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                         body.len()
                     );
                 } else if target.starts_with("/youtubei/v1/next") {
-                    if let Some(delay) = next_delay {
+                    if let Some((delay, reply)) = late_reply {
+                        let (status, title) = match reply {
+                            SignedNextReply::Title(title) => ("200 OK", Some(title)),
+                            SignedNextReply::MissingTitle => ("200 OK", None),
+                            SignedNextReply::Error => ("500 Internal Server Error", None),
+                        };
                         let body = serde_json::json!({
-                            "videoPrimaryInfoRenderer": { "title": { "simpleText": "Fixture late title" } },
+                            "videoPrimaryInfoRenderer": { "title": { "simpleText": title } },
                             "playerOverlays": {
                                 "chapters": [
                                     { "chapterRenderer": { "timeRangeStartMillis": "0", "title": { "simpleText": "Opening" } } },
@@ -7017,7 +7115,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                             thread::sleep(delay);
                             let _ = write!(
                                 sock,
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
                         });
