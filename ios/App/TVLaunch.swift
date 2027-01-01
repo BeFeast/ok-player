@@ -13,6 +13,7 @@ final class TVLaunch {
         cancel()
     }
     private var names = UserDefaults.standard.dictionary(forKey: "tvShortcutNames") as? [String: String] ?? [:]
+    let memory = OpeningMemory()
     private(set) var status: String?
     var problem: String?
     private var shortcut: TVShortcut?
@@ -32,7 +33,7 @@ final class TVLaunch {
     func receive(_ url: URL) {
         if let result = shortcut?.receive(url) { reply = result }
         else if shortcut == nil, status == nil, url.scheme == "okplayerremote", url.host == "wake" {
-            problem = "This request has expired. Choose the video again."
+            problem = "This request has expired. Try again."
         }
     }
 
@@ -64,7 +65,7 @@ final class TVLaunch {
             guard valid(), model.active else { return }
             let neededWake = client == nil
             if neededWake {
-                guard await wake(tv), valid() else { return }
+                guard await wake(tv, model.autoOpening), valid() else { return }
                 status = "Waiting for \(tv.name)…"
                 let end = ContinuousClock.now + .seconds(25)
                 while valid(), .now < end {
@@ -73,6 +74,7 @@ final class TVLaunch {
                 }
             }
             guard valid(), model.active else { return }
+            if neededWake, client != nil { memory.shortcut(worked: true, for: tv.id) }
             guard let client else {
                 problem = "\(tv.name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV."
                 return
@@ -131,7 +133,7 @@ final class TVLaunch {
         problem = "In Shortcuts, create “OK TV” with Wake Apple TV and Open App on Apple TV → OK Player for \(tv.name). For another name, edit Home."
     }
 
-    private func wake(_ tv: RememberedPlayer) async -> Bool {
+    private func wake(_ tv: RememberedPlayer, _ opening: AutoOpening) async -> Bool {
         let callback = TVShortcut()
         let configured = name(for: tv.id)
         guard let url = callback.url(name: configured) else {
@@ -141,7 +143,10 @@ final class TVLaunch {
         shortcut = callback
         status = "Opening OK Player on \(tv.name)…"
         let end = ContinuousClock.now + .seconds(60)
+        memory.attempted(tv.id)
+        opening.leavesForShortcuts()
         let opened = await UIApplication.shared.open(url)
+        if !opened { opening.staysHere() }
         guard !Task.isCancelled else { return false }
         guard opened else { problem = "Could not open Shortcuts on this iPhone."; return false }
         while !Task.isCancelled, .now < end {
@@ -149,13 +154,17 @@ final class TVLaunch {
             case .success: return true
             case .cancel: return false
             case .error:
+                memory.shortcut(worked: false, for: tv.id)
                 setupHint(tv, otherwise: "Shortcuts could not run “\(configured)”. Check its name and Apple TV actions.")
                 return false
             case nil: break
             }
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return false }
         }
-        if !Task.isCancelled { setupHint(tv, otherwise: "Shortcuts did not return in time. Try again.") }
+        if !Task.isCancelled {
+            memory.shortcut(worked: false, for: tv.id)
+            setupHint(tv, otherwise: "Shortcuts did not return in time. Try again.")
+        }
         return false
     }
 }

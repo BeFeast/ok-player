@@ -21,12 +21,9 @@ struct RootView: View {
         .background(Color(.canvas).ignoresSafeArea())
         .safeAreaInset(edge: .top) {
             if let status = model.tvLaunch.status {
-                HStack {
-                    ProgressView()
-                    Text(status).font(.subheadline)
-                    Spacer()
-                    Button("Cancel") { model.tvLaunch.cancel() }
-                }.padding().background(.regularMaterial)
+                TVBanner(text: status) { model.tvLaunch.cancel() }
+            } else if model.autoOpening.isAnnounced, let tv = model.link.player {
+                TVBanner(text: "Opening OK Player on \(tv.name)…") { model.autoOpening.cancel() }
             }
         }
         .alert("Apple TV", isPresented: Binding(get: { model.tvLaunch.problem != nil }, set: {
@@ -72,6 +69,24 @@ struct RootView: View {
         } else {
             LibraryGate(isEmpty: isReady).modifier(TabChrome())
         }
+    }
+}
+
+/// The TV is being opened. It can be stopped from every tab.
+private struct TVBanner: View {
+    var text: String
+    var cancel: () -> Void
+
+    var body: some View {
+        HStack {
+            ProgressView()
+            Text(text).font(.subheadline)
+            Spacer()
+            Button("Cancel", action: cancel).frame(minHeight: 44).accessibilityIdentifier("cancel-opening")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .background(.regularMaterial)
     }
 }
 

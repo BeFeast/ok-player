@@ -13,7 +13,7 @@ struct OKPlayerRemoteApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
-                .onOpenURL { model.tvLaunch.receive($0) }
+                .onOpenURL { model.receive($0) }
                 .tint(Color(.link))
                 #if OKP_REMOTE_SETUP
                 .task { await model.runSetup() }
