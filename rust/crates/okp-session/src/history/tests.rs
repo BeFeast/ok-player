@@ -634,6 +634,52 @@ fn a_short_video_reaching_eof_before_its_first_periodic_save_is_kept() {
 }
 
 #[test]
+fn issue_1975_retry_that_loads_and_ends_in_one_report_is_watched() {
+    let root = unique_temp_dir("okp-history-retry-eof");
+    let first = "http://127.0.0.1/first.mp4";
+    let second = "http://127.0.0.1/second.mp4";
+    let harness = Harness::new(root.path());
+    let sources = vec![MediaSource::url(first), MediaSource::url(second)];
+    let _ = harness.dispatch(Command::Playlist {
+        action: crate::protocol::PlaylistAction::Open {
+            sources,
+            subtitles: Default::default(),
+        },
+    });
+    harness.load(600.0, vec![]);
+    harness.play_to(120.0);
+    harness.publish(
+        |_| {},
+        vec![MpvEvent::EndFile {
+            reason: EndFileReason::Error(-13),
+            path: None,
+            diagnostic_messages: vec![],
+            last_duration: Some(600.0),
+        }],
+    );
+    assert!(!harness.saved(first).unwrap().finished);
+
+    let _ = harness.dispatch(Command::Playlist {
+        action: crate::protocol::PlaylistAction::Jump { index: 0 },
+    });
+    harness.publish(
+        |observation| {
+            observation.playback.time_pos = None;
+            observation.playback.duration = None;
+        },
+        vec![
+            MpvEvent::FileLoaded {
+                video_dimensions: None,
+            },
+            end_of_file(vec![]),
+        ],
+    );
+
+    assert_eq!(harness.session.snapshot().source.unwrap().location, second);
+    assert!(harness.saved(first).unwrap().finished);
+}
+
+#[test]
 fn playing_to_the_end_marks_the_entry_finished() {
     let root = unique_temp_dir("okp-session-history-finished");
     let harness = playing(root.path(), "/media/a.mkv");

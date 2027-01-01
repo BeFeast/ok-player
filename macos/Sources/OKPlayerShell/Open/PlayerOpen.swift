@@ -187,6 +187,9 @@ extension PlayerApp {
                 open([URL(fileURLWithPath: path)])
             }
         } else if normalProfile {
+            if let argument = arguments.first(where: { $0.hasPrefix(PlayerLauncher.playOnArgument) }) {
+                _ = lifecycle.dispatch(.playOn(pressed: String(argument.dropFirst(PlayerLauncher.playOnArgument.count))))
+            }
             _ = lifecycle.dispatch(.restoreQueue)
             // A failed update or damaged settings, said just now, are more important.
             if musicWasOpen, statusLayer.toast.text == nil {

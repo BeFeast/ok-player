@@ -667,11 +667,14 @@ final class VerifyRun {
         snapshot.tracks.first { $0.kind == .subtitle && $0.external && $0.selected }
     }
 
+    /// `state`: what a timeout says about the parts of the condition.
     func wait(_ step: String, blocked: Bool = false, timeout: TimeInterval = 10,
-              condition: () -> Bool) async throws {
+              state: () -> String? = { nil }, condition: () -> Bool) async throws {
         let limit = ProcessInfo.processInfo.systemUptime + timeout
         while !condition() {
-            if ProcessInfo.processInfo.systemUptime >= limit { throw VerifyError("Timed out: \(step)", blocked: blocked) }
+            if ProcessInfo.processInfo.systemUptime >= limit {
+                throw VerifyError("Timed out: \(step)" + (state().map { " (\($0))" } ?? ""), blocked: blocked)
+            }
             try await Task.sleep(nanoseconds: 30_000_000)
         }
         print("OKP_VERIFY \(step)")
