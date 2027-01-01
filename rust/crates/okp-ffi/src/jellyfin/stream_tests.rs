@@ -172,6 +172,8 @@ fn answer(mut socket: &TcpStream, film: &[u8]) -> Call {
                 "ServerId": "00000000000000000000000000000321", "AccessToken": TOKEN}),
         ),
         ("/Sessions/Logout", _) => (204, String::new(), Vec::new()),
+        (path, _) if path.starts_with("/MediaSegments/") => page(json!({"Items": [
+            {"Type": "Intro", "StartTicks": 0, "EndTicks": 600_000_000}]})),
         (path, _) if path.contains("/PlaybackInfo") => page(json!({"MediaSources": [{
             "Id": "edition1", "Protocol": "File", "SupportsDirectPlay": true, "Container": "mkv"}]})),
         (path, _) if path.starts_with("/Items?") => {
@@ -424,4 +426,36 @@ fn only_a_song_that_was_given_out_can_be_withdrawn() {
         let said = unsafe { okp_jellyfin_song_withdrawn(location.as_ptr()) };
         assert_eq!(said, withdrawn, "{location:?}");
     }
+}
+
+#[test]
+fn the_button_of_the_titles_is_asked_for_with_the_address_that_plays() {
+    let (address, calls) = server();
+    let client = signed_in(&address);
+    let location = play(client);
+    let stream = Engine::attached().open(&location).unwrap();
+    let ask =
+        |at, pressed| unsafe { okp_jellyfin_skip_intro(location.as_ptr(), at, 1_400.0, pressed) };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ask(10.0, false) < 0.0 {
+        assert!(std::time::Instant::now() < end, "the marks never came");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(ask(70.0, false), -1.0);
+    assert_eq!(ask(10.0, true), 60.0);
+    assert_eq!(ask(10.0, false), -1.0);
+    let unknown = c"okpjellyfin://missing/Jellyfin.mkv";
+    for location in [ptr::null(), unknown.as_ptr(), c"\xff".as_ptr()] {
+        let none = unsafe { okp_jellyfin_skip_intro(location, 10.0, 1_400.0, false) };
+        assert_eq!(none, -1.0);
+    }
+    drop(stream);
+    assert_eq!(ask(10.0, false), -1.0);
+    request(client, json!({"action": "logout"}));
+    unsafe { okp_jellyfin_free(client) };
+    let calls = calls.join().unwrap();
+    let of_marks = calls
+        .iter()
+        .filter(|it| it.target.contains("MediaSegments"));
+    assert_eq!(of_marks.count(), 1);
 }
