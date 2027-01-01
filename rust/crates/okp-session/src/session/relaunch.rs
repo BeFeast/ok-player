@@ -1549,12 +1549,22 @@ impl State {
         }
     }
 
-    /// Pause, while the address of a page that went on by itself is looked up. The viewer has not asked
-    /// for this film, and it waits for Play again. During a lookup of their own there is nothing to pause.
+    /// The address of a page that went on by itself is looked up. The viewer has not asked for this
+    /// film, so Pause takes it back. During a lookup of their own there is nothing to pause.
+    pub(super) fn pauses_before_it_plays(&self) -> bool {
+        let machine = self.machine.machine();
+        self.relaunch.went_on == Some(self.user_open_serial)
+            && machine.status() == PlaybackStatus::Opening
+            && self
+                .relaunch
+                .page
+                .as_ref()
+                .is_some_and(|(row, _)| machine.snapshot().source.as_ref() == Some(row))
+    }
+
+    /// Pause in that time: the film waits for Play again.
     pub(super) fn pause_before_it_plays(&mut self, engine: &dyn Engine) -> Option<DispatchResult> {
-        let by_itself = self.relaunch.went_on == Some(self.user_open_serial);
-        let looked_up = self.machine.machine().status() == PlaybackStatus::Opening;
-        if by_itself && looked_up {
+        if self.pauses_before_it_plays() {
             self.cancel_page(engine)
         } else {
             None
@@ -1867,7 +1877,11 @@ impl State {
             return;
         }
         let marks = self.history.store().marks(&row);
+        let by_itself = self.relaunch.went_on == Some(self.user_open_serial);
         self.play_page(engine, place);
+        if by_itself {
+            self.relaunch.went_on = Some(self.user_open_serial);
+        }
         // The viewer did not choose the video again.
         self.history.restore_marks(&row, marks);
     }
