@@ -484,7 +484,8 @@ fn a_private_session_neither_reads_nor_writes_a_place() {
 }
 
 #[test]
-fn a_tv_names_no_directory_and_gets_the_answer_it_always_got() {
+fn a_tv_without_a_directory_gets_a_file_revision_but_no_local_place() {
+    use base64::Engine;
     let server = Server::start(films(), untouched());
     let mut client = Jellyfin::default();
     window(
@@ -503,7 +504,11 @@ fn a_tv_names_no_directory_and_gets_the_answer_it_always_got() {
     let play = json!({"action":"tvplay","id":hex(FILM),"start":12.5,"hdr":true,"safe":false});
     let reply = window(&mut client, play);
     let keys: Vec<_> = reply.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["copied", "stream"]);
+    assert_eq!(keys, ["copied", "fileRevision", "stream"]);
+    let revision = base64::engine::general_purpose::STANDARD
+        .decode(reply["fileRevision"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(revision.len(), 32);
     let info = format!("GET /Items/{}/PlaybackInfo HTTP/1.1", hex(FILM));
     let asked: Vec<_> = server.asked()[before..]
         .iter()
