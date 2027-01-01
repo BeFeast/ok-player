@@ -122,7 +122,11 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     });
     player.open(FILM);
     let bright = || canvas_pixel(&window, &root).is_some_and(|pixel| pixel > 0xaaaaaa);
-    player.until("a bright frame is presented", bright);
+    let toast = crate::StatusToast::new();
+    player.until("a bright frame is presented", || {
+        crate::drain_mpv_events(&state, &toast);
+        bright()
+    });
     if paused {
         state
             .borrow()
@@ -173,7 +177,6 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
         server.host.silent.store(false, Ordering::SeqCst);
     }
 
-    let toast = crate::StatusToast::new();
     let song = folder.path().join("song.wav");
     fs::write(&song, wav(10)).unwrap();
     crate::playlist_ops::load_media_path(&state, song);
