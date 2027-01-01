@@ -298,7 +298,8 @@ final class RelistingTests: XCTestCase {
         lists.forget()
         _ = await (listing.value, cover.value)
         player.startsAgain()
-        let came = await covers(page.items)
+        // What the search found came too late, and nothing of it is known either.
+        let came = await covers(page.items + [player.film(500)])
         XCTAssertEqual(came, [])
         XCTAssertEqual(player.pages, [])
     }
