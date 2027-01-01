@@ -3011,6 +3011,7 @@ pub(crate) fn save_current_preferences_with_subtitle_delay(
 ) {
     save_current_preferences_impl(state, Some(subtitle_delay), None, None);
     crate::file_choices::delay_asked(&mut state.borrow_mut());
+    refresh_delay_labels(&mut state.borrow_mut());
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed
@@ -3152,6 +3153,8 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
+    crate::file_choices::follow_delays(&mut state.borrow_mut());
+    crate::file_choices::delay_waited(&mut state.borrow_mut());
     crate::youtube_captions::poll(state);
     crate::file_choices::follow_text_direction(&mut state.borrow_mut());
     let (report, jellyfin) = {
@@ -4055,6 +4058,11 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
     false
 }
 
+#[cfg(test)]
+pub(crate) fn last_subtitle_request(state: &PlayerState) -> u64 {
+    state.subtitle_commands.back().unwrap().id
+}
+
 fn imported_track(mpv: &Mpv, path: &str) -> Option<i64> {
     mpv.observed_tracks()
         .iter()
@@ -4104,6 +4112,18 @@ pub(crate) fn complete_subtitle_import(
         }
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");
+        // A delay that was asked for while it was read is of what is on.
+        let delay = crate::file_choices::subtitle_delay(state);
+        if pending.select
+            && pending_subtitle_choice(state).is_none()
+            && crate::file_choices::delay_is_not_of_what_is_on(state, delay)
+        {
+            let choice = okp_core::history::Preferences {
+                subtitle_delay: Some(delay),
+                ..Default::default()
+            };
+            crate::file_choices::chose(state, choice);
+        }
     }
     start_next_subtitle(state);
     Some(success)
@@ -4397,7 +4417,7 @@ mod queue_tests {
         let path = root.path().join("movie.mkv");
         let source = PlaylistItem::Local(path.clone());
         let choices = history::PlaybackPreferences {
-            subtitle_delay: Some(0.25),
+            audio_delay: Some(0.25),
             ..history::PlaybackPreferences::default()
         };
         let mut store = history::HistoryStore::open_test(root.path().join("history.json"));

@@ -332,6 +332,8 @@ fn sync_uses_the_live_clock_and_rejects_stale_tracks_sources_and_results() {
         },
         vec![],
     );
+    // The other one begins without the delay of the first.
+    assert_eq!(sub_settings(&session).delay.value, 0.0);
     refuse(sync.clone());
     refuse(undo.clone());
     load_file(&session, &handle, "/media/Other.mkv", vec![track()]);
@@ -890,6 +892,732 @@ fn primary_command(id: Option<i64>) -> Command {
     }
 }
 
+/// #1880. The film comes back with only a second subtitle, which the engine refuses or never tells of.
+#[test]
+fn a_second_subtitle_that_does_not_come_back_gets_no_delay() {
+    for refused in [true, false] {
+        let dir = unique_temp_dir("okp-session-second-refused");
+        let (session, handle) = session_with_profile(dir.path());
+        let source = "/media/test.mkv";
+        let tracks = |second| {
+            vec![
+                mpv_sub(1, "en", "subrip", false, None, false),
+                mpv_sub(2, "he", "subrip", false, None, second),
+            ]
+        };
+        let delay = |seconds| Command::SetSubtitleDelay { seconds };
+        load_file(&session, &handle, source, tracks(false));
+        let second = SubtitleAction::SelectSecondary { id: Some(2) };
+        subtitle_action(&session, second);
+        handle.publish(|obs| obs.tracks = tracks(true), vec![]);
+        session.dispatch(&delay(1.0));
+        load_file(&session, &handle, "/media/Other.mkv", vec![]);
+        handle.refuse_second.store(refused, Ordering::Release);
+        load_file(&session, &handle, source, tracks(false));
+        if !refused {
+            std::thread::sleep(crate::tracks::ANSWERS + Duration::from_millis(100));
+        }
+        sub_settings(&session);
+        // Nothing is on, so this one waits for the first subtitle that is chosen.
+        session.dispatch(&delay(3.0));
+        session.dispatch(&primary_command(Some(1)));
+        assert_eq!(sub_settings(&session).delay.value, 3.0, "{refused}");
+        session.dispatch(&primary_command(Some(2)));
+        assert_eq!(sub_settings(&session).delay.value, 1.0, "{refused}");
+    }
+}
+
+/// #1880. Nothing of this waits for the engine to tell which subtitle is on.
+#[test]
+fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {
+    let dir = unique_temp_dir("okp-session-delay-at-once");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/test.mkv",
+        vec![
+            mpv_sub(1, "en", "subrip", false, None, true),
+            mpv_sub(9, "he", "subrip", false, None, false),
+        ],
+    );
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(1.0));
+    session.dispatch(&primary_command(Some(9)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(0.0)));
+    session.dispatch(&delay(2.0));
+    session.dispatch(&primary_command(Some(1)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(1.0)));
+    session.dispatch(&primary_command(Some(9)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(2.0)));
+}
+
+/// #1880. The viewer adds a file and moves it before the engine has read it. The one that was on until then
+/// keeps its own delay, and gets the new one only when the file never comes.
+#[test]
+fn a_delay_right_after_a_file_was_added_is_of_that_file() {
+    for on in [None, Some(1)] {
+        for comes in [true, false] {
+            let said = format!("on: {on:?}, comes: {comes}");
+            let dir = unique_temp_dir("okp-session-delay-added");
+            let path = dir.path().join("extra.srt");
+            fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+            let (session, handle) = session_with_profile(dir.path());
+            let inside = |on: Option<i64>| mpv_sub(1, "en", "subrip", false, None, on == Some(1));
+            load_file(&session, &handle, "/media/test.mkv", vec![inside(on)]);
+            let delay = |seconds| Command::SetSubtitleDelay { seconds };
+            if on.is_some() {
+                session.dispatch(&delay(1.0));
+            }
+            session.dispatch(&Command::AddSubtitle {
+                path: path.to_string_lossy().into_owned(),
+            });
+            session.dispatch(&delay(0.25));
+            handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+            assert_eq!(sub_settings(&session).delay.value, 0.25, "{said}");
+            if comes {
+                let added = mpv_sub(2, "und", "subrip", true, path.to_str(), true);
+                handle.publish(|obs| obs.tracks = vec![inside(None), added], vec![]);
+                assert_eq!(sub_settings(&session).delay.value, 0.25, "{said}");
+                session.dispatch(&primary_command(Some(1)));
+                let own = if on.is_some() { 1.0 } else { 0.0 };
+                assert_eq!(handle.forwarded().last(), Some(&delay(own)), "{said}");
+                session.dispatch(&primary_command(Some(2)));
+                assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
+            } else if on.is_some() {
+                let mut state = lock(&session.shared.state);
+                state.file_delays.added.as_mut().unwrap().until = Instant::now();
+                drop(state);
+                handle.publish(|_| {}, vec![]);
+                session.dispatch(&primary_command(None));
+                session.dispatch(&primary_command(Some(1)));
+                assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
+            }
+        }
+    }
+}
+
+/// #1880. The wait for an added file ends with another choice, with another film, and as soon as the engine
+/// refuses the file. It is told of the last file only.
+#[test]
+fn the_wait_for_an_added_file_ends_with_what_comes_between() {
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    for case in [
+        "picks",
+        "off",
+        "another film",
+        "closed",
+        "refused",
+        "first refused",
+    ] {
+        let dir = unique_temp_dir("okp-session-delay-between");
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("1\n00:00:01,000 --> 00:00:02,000\n{name}\n")).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (extra, last) = (file("extra.srt"), file("last.srt"));
+        let (session, handle) = session_with_profile(dir.path());
+        let inside = |on| {
+            vec![
+                mpv_sub(1, "en", "subrip", false, None, on == 1),
+                mpv_sub(2, "he", "subrip", false, None, on == 2),
+            ]
+        };
+        load_file(&session, &handle, "/media/test.mkv", inside(1));
+        session.dispatch(&delay(1.0));
+        let add = |path: &String| {
+            let reply = session.dispatch(&Command::AddSubtitle { path: path.clone() });
+            let DispatchResult::Accepted { request_id } = reply else {
+                panic!("{case}: {reply:?}");
+            };
+            request_id
+        };
+        let refuse = |request_id| {
+            let error = MpvEvent::CommandReply {
+                request_id,
+                error: -12,
+            };
+            handle.publish(|_| {}, vec![error]);
+            sub_settings(&session);
+        };
+        let request = add(&extra);
+        // What the subtitle `id` gets when it comes on.
+        let gives = |id: i64, seconds: f64| {
+            session.dispatch(&primary_command(None));
+            session.dispatch(&primary_command(Some(id)));
+            assert_eq!(sub_settings(&session).delay.value, seconds, "{case}, {id}");
+        };
+        match case {
+            "picks" => {
+                session.dispatch(&primary_command(Some(2)));
+                session.dispatch(&delay(0.25));
+                gives(1, 1.0);
+                gives(2, 0.25);
+            }
+            "off" => {
+                session.dispatch(&primary_command(None));
+                session.dispatch(&delay(0.25));
+                let mut tracks = inside(0);
+                tracks.push(mpv_sub(3, "und", "subrip", true, Some(&extra), false));
+                handle.publish(|obs| obs.tracks = tracks, vec![]);
+                gives(3, 0.0);
+                // One that was moved while nothing was on waits for the next one of the film.
+                gives(1, 0.25);
+            }
+            "another film" | "closed" => {
+                if case == "closed" {
+                    session.dispatch(&Command::Close {});
+                }
+                load_file(&session, &handle, "/media/Other.mkv", inside(1));
+                session.dispatch(&delay(0.25));
+                gives(2, 0.0);
+                gives(1, 0.25);
+                assert!(lock(&session.shared.state).file_delays.added.is_none());
+            }
+            "refused" => {
+                session.dispatch(&delay(0.25));
+                refuse(request);
+                gives(2, 0.0);
+                gives(1, 0.25);
+            }
+            _ => {
+                session.dispatch(&delay(0.5));
+                add(&last);
+                session.dispatch(&delay(0.25));
+                refuse(request);
+                let mut tracks = inside(0);
+                tracks.push(mpv_sub(3, "und", "subrip", true, Some(&last), true));
+                handle.publish(|obs| obs.tracks = tracks, vec![]);
+                assert_eq!(sub_settings(&session).delay.value, 0.25, "{case}");
+                gives(1, 1.0);
+                gives(3, 0.25);
+            }
+        }
+    }
+}
+
+/// The video has gone over to its copy, which waits for an added file. The delay from before the handoff comes
+/// back with that file, and the viewer has moved it meanwhile.
+#[test]
+fn a_delay_that_is_moved_during_a_handoff_is_not_put_back() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+
+    let dir = unique_temp_dir("okp-session-delay-handoff");
+    let path = dir.path().join("extra.srt");
+    fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let file = |on| vec![mpv_sub(1, "und", "subrip", true, path.to_str(), on)];
+    load_file(&session, &handle, "/media/test.mkv", file(true));
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(0.25));
+    handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+    lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+        expected_external_paths: vec![path.to_string_lossy().into_owned()],
+        subtitle_intent: SelectedTrackIntent::Off,
+        secondary_subtitle_intent: SelectedTrackIntent::Off,
+        subtitle_delay: 0.25,
+        strict: false,
+        deadline: Instant::now() + Duration::from_secs(5),
+    });
+    session.dispatch(&delay(1.25));
+    handle.publish(
+        |obs| {
+            obs.subtitle_delay = 1.25;
+            obs.tracks = file(true);
+        },
+        vec![],
+    );
+    assert!(wait_for(|| {
+        lock(&session.shared.state)
+            .pending_handoff_subtitles
+            .is_none()
+    }));
+    let mut delays = handle.forwarded();
+    delays.retain(|it| matches!(it, Command::SetSubtitleDelay { .. }));
+    assert_eq!(delays.last(), Some(&delay(1.25)));
+}
+
+/// The files of the handoff are there while the engine has not answered for one that the viewer added. The
+/// handoff waits for that answer: after a refusal it still gives back what was on.
+#[test]
+fn a_file_that_is_refused_late_during_a_handoff_gives_back_what_was_on() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    let dir = unique_temp_dir("okp-session-late-refusal");
+    let path = dir.path().join("extra.srt");
+    fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = |with_file: bool| {
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, false),
+            mpv_sub(2, "he", "subrip", false, None, true),
+        ];
+        if with_file {
+            tracks.push(mpv_sub(3, "und", "subrip", true, path.to_str(), false));
+        }
+        tracks
+    };
+    load_file(&session, &handle, "/media/test.mkv", tracks(false));
+    let handoff = || PendingHandoffSubtitles {
+        expected_external_paths: vec![path.to_string_lossy().into_owned()],
+        subtitle_intent: SelectedTrackIntent::Match(TrackDescriptor {
+            id: 1,
+            external: false,
+            external_filename: None,
+            default: false,
+            title: None,
+            lang: Some("en".to_owned()),
+            codec: None,
+        }),
+        secondary_subtitle_intent: SelectedTrackIntent::Off,
+        subtitle_delay: 0.0,
+        strict: false,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
+    let ids = ["/media/one.srt", "/media/two.srt"].map(|path| {
+        let path = path.to_owned();
+        let reply = session.dispatch(&Command::AddSubtitle { path });
+        let DispatchResult::Accepted { request_id } = reply else {
+            panic!("{reply:?}");
+        };
+        request_id
+    });
+    let refused = |request_id| MpvEvent::CommandReply {
+        request_id,
+        error: -12,
+    };
+    handle.publish(|obs| obs.tracks = tracks(true), vec![refused(ids[0])]);
+    handle.publish(|obs| obs.playback.volume = Some(42.0), vec![]);
+    assert!(wait_for(|| session.snapshot().volume == Some(42.0)));
+    let waits = || {
+        lock(&session.shared.state)
+            .pending_handoff_subtitles
+            .is_some()
+    };
+    assert!(waits(), "one file has no answer yet");
+    handle.publish(|_| {}, vec![refused(ids[1])]);
+    assert!(wait_for(|| !waits()));
+    let mut choices = handle.forwarded();
+    choices.retain(|it| *it == primary_command(Some(1)));
+    assert_eq!(choices.len(), 1, "{:?}", handle.forwarded());
+
+    // The next handoff does not wait for a file of this one, which never gets its answer.
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
+    let path = "/media/three.srt".to_owned();
+    session.dispatch(&Command::AddSubtitle { path });
+    lock(&session.shared.state).handoff_waits_for(Some(handoff()));
+    handle.publish(|obs| obs.playback.volume = Some(43.0), vec![]);
+    assert!(wait_for(|| session.snapshot().volume == Some(43.0)));
+    assert!(!waits(), "the file is of the handoff before");
+}
+
+/// The handoff has failed, and the stream waits for its files. What the viewer did during the change is sent
+/// again, and what comes back with the files does not undo it.
+#[test]
+fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_stream() {
+    use crate::local_handoff::{PendingHandoffSubtitles, PendingSwitchAction};
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    for case in [
+        "off",
+        "file",
+        "second off",
+        "delay",
+        "second first",
+        "second refused",
+    ] {
+        let dir = unique_temp_dir("okp-session-failed-handoff");
+        let path = dir.path().join("extra.srt");
+        fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let (session, handle) = session_with_profile(dir.path());
+        let tracks = |with_files: bool| {
+            let first_on = !(with_files && matches!(case, "off" | "file"));
+            let mut tracks = vec![
+                mpv_sub(1, "en", "subrip", false, None, first_on),
+                mpv_sub(2, "he", "subrip", false, None, false),
+            ];
+            if with_files {
+                tracks.push(mpv_sub(3, "und", "subrip", true, path.to_str(), false));
+                let added = Some("/media/added.srt");
+                tracks.push(mpv_sub(4, "und", "subrip", true, added, case == "file"));
+            }
+            tracks
+        };
+        load_file(&session, &handle, "/media/test.mkv", tracks(false));
+        // The delay of the one that is on. The viewer moves it on during the change, and it is sent again below.
+        let delay = |seconds| Command::SetSubtitleDelay { seconds };
+        let moved = if case == "delay" { 1.25 } else { 0.25 };
+        session.dispatch(&delay(0.25));
+        session.dispatch(&delay(moved));
+        handle.publish(|obs| obs.subtitle_delay = moved, vec![]);
+        let of = |id, lang: &str| {
+            SelectedTrackIntent::Match(TrackDescriptor {
+                id,
+                external: false,
+                external_filename: None,
+                default: false,
+                title: None,
+                lang: Some(lang.to_owned()),
+                codec: None,
+            })
+        };
+        let request_id = 9_000;
+        let first = |id| PendingSwitchAction::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id,
+            request_id,
+        };
+        let actions = match case {
+            "off" => vec![first(None)],
+            // The second one was the first for a moment, and the second place is empty since.
+            "second first" => vec![first(Some(2)), first(Some(1))],
+            "second refused" => vec![],
+            "file" => vec![PendingSwitchAction::AddSubtitle {
+                path: "/media/added.srt".to_owned(),
+                request_id,
+            }],
+            "second off" => vec![PendingSwitchAction::SelectSecondarySubtitle {
+                id: None,
+                request_id,
+            }],
+            _ => vec![PendingSwitchAction::SetSubtitleDelay {
+                seconds: 1.25,
+                request_id,
+            }],
+        };
+        {
+            let mut state = lock(&session.shared.state);
+            state.handoff_waits_for(Some(PendingHandoffSubtitles {
+                expected_external_paths: vec![path.to_string_lossy().into_owned()],
+                subtitle_intent: of(1, "en"),
+                secondary_subtitle_intent: of(2, "he"),
+                subtitle_delay: 0.25,
+                strict: false,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }));
+            let engine = &*session.shared.engine;
+            state.replay_switch_actions_and_seeks(engine, 0.0, actions, Vec::new());
+        }
+        if case == "second refused" {
+            // The engine keeps it, so it is to come back with the files too.
+            handle.publish(
+                |obs| {
+                    obs.tracks[1].selected = true;
+                    obs.secondary_subtitle_id = Some(2);
+                },
+                vec![],
+            );
+            handle.refuse_second.store(true, Ordering::Release);
+            let off = SubtitleAction::SelectSecondary { id: None };
+            let answer = subtitle_action(&session, off);
+            assert!(
+                matches!(answer, SubtitleActionResult::Failed { .. }),
+                "{answer:?}"
+            );
+            handle.refuse_second.store(false, Ordering::Release);
+        }
+        let asked = handle.forwarded().len();
+        let seconds = lock(&handle.secondary_subtitles).len();
+        let answer = MpvEvent::CommandReply {
+            request_id,
+            error: 0,
+        };
+        handle.publish(
+            |obs| {
+                obs.tracks = tracks(true);
+                obs.secondary_subtitle_id = None;
+                obs.subtitle_delay = moved;
+            },
+            vec![answer],
+        );
+        assert!(
+            wait_for(|| lock(&session.shared.state)
+                .pending_handoff_subtitles
+                .is_none()),
+            "{case}"
+        );
+        let after = handle.forwarded().split_off(asked);
+        assert!(
+            !after.contains(&primary_command(Some(1))),
+            "{case}: {after:?}"
+        );
+        // Another one that comes on has its own, and only the one from before the change is not to come back.
+        let old = matches!(case, "off" | "file" | "delay").then(|| delay(0.25));
+        assert!(
+            !old.is_some_and(|old| after.contains(&old)),
+            "{case}: {after:?}"
+        );
+        let second = lock(&handle.secondary_subtitles).split_off(seconds);
+        let stays = !matches!(case, "second off" | "second first");
+        assert_eq!(second.contains(&Some(2)), stays, "{case}: {second:?}");
+    }
+}
+
+/// Two tracks of one language, of which the file prefers one. The second place keeps the other one when the viewer
+/// turns the preferred one on.
+#[test]
+fn a_twin_of_the_second_subtitle_does_not_take_its_place_during_a_handoff() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+
+    // With another number: the copy counts its tracks in its own way.
+    for (chosen, number, stays) in [(2, 3, true), (3, 3, false), (2, 7, true)] {
+        let dir = unique_temp_dir("okp-session-twin-handoff");
+        let (session, handle) = session_with_profile(dir.path());
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, true),
+            mpv_sub(2, "he", "subrip", false, None, false),
+            mpv_sub(3, "he", "subrip", false, None, false),
+        ];
+        tracks[1].default = true;
+        load_file(&session, &handle, "/media/test.mkv", tracks);
+        let kept = {
+            let mut state = lock(&session.shared.state);
+            let intent = |id| state.tracks.subtitle_intent(Some(id));
+            let (first, mut second) = (intent(1), intent(3));
+            if let SelectedTrackIntent::Match(track) = &mut second {
+                track.id = number;
+            }
+            state.handoff_waits_for(Some(PendingHandoffSubtitles {
+                expected_external_paths: vec!["/media/late.srt".to_owned()],
+                subtitle_intent: first,
+                secondary_subtitle_intent: second.clone(),
+                subtitle_delay: 0.0,
+                strict: false,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }));
+            second
+        };
+        session.dispatch(&primary_command(Some(chosen)));
+        let state = lock(&session.shared.state);
+        let files = state.pending_handoff_subtitles.as_ref().unwrap();
+        let expected = if stays {
+            kept
+        } else {
+            SelectedTrackIntent::Off
+        };
+        assert_eq!(
+            files.secondary_subtitle_intent, expected,
+            "{chosen} {number}"
+        );
+    }
+}
+
+/// Without files to wait for: the engine has the second subtitle, which the viewer made the first one meanwhile.
+#[test]
+fn a_second_subtitle_that_became_the_first_during_a_handoff_is_not_both() {
+    use crate::local_handoff::PendingSwitchAction;
+
+    let dir = unique_temp_dir("okp-session-second-first");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = vec![
+        mpv_sub(1, "en", "subrip", false, None, true),
+        mpv_sub(2, "he", "subrip", false, None, false),
+    ];
+    load_file(&session, &handle, "/media/test.mkv", tracks);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    let action = PendingSwitchAction::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: Some(2),
+        request_id: 9_000,
+    };
+    let engine = &*session.shared.engine;
+    lock(&session.shared.state).replay_switch_actions_and_seeks(
+        engine,
+        0.0,
+        vec![action],
+        Vec::new(),
+    );
+    assert_eq!(lock(&handle.secondary_subtitles).last(), Some(&None));
+    assert_eq!(handle.forwarded().last(), Some(&primary_command(Some(2))));
+    let wanted = lock(&session.shared.state).tracks.wanted_secondary();
+    assert_eq!(
+        wanted, None,
+        "the next choice knows that the place is empty"
+    );
+}
+
+/// The same, and the engine refuses the first one: the second subtitle comes back.
+#[test]
+fn a_second_subtitle_stays_when_it_cannot_become_the_first_during_a_handoff() {
+    use crate::local_handoff::PendingSwitchAction;
+
+    struct Refuses(FakeEngine);
+    impl Engine for Refuses {
+        fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
+            if matches!(command, Command::SelectTrack { .. }) {
+                return Err("no first subtitle".to_owned());
+            }
+            self.0.forward(command, request_id)
+        }
+        fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+            self.0.select_secondary_subtitle(id)
+        }
+        fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
+            self.0.subtitles_and_delay_now()
+        }
+        fn observe(&self) -> Observation {
+            self.0.observe()
+        }
+        fn take_events(&self) -> Vec<EntryEvent> {
+            self.0.take_events()
+        }
+        fn set_listener(&self, listener: Option<ChangeListener>) {
+            self.0.set_listener(listener);
+        }
+    }
+
+    let dir = unique_temp_dir("okp-session-second-stays");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = vec![
+        mpv_sub(1, "en", "subrip", false, None, true),
+        mpv_sub(2, "he", "subrip", false, None, false),
+    ];
+    load_file(&session, &handle, "/media/test.mkv", tracks);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    let action = PendingSwitchAction::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: Some(2),
+        request_id: 9_000,
+    };
+    let engine = Refuses(FakeEngine(Arc::clone(&handle)));
+    let mut state = lock(&session.shared.state);
+    state.replay_switch_actions_and_seeks(&engine, 0.0, vec![action], Vec::new());
+    assert_eq!(*lock(&handle.secondary_subtitles), [Some(2), None, Some(2)]);
+    assert_eq!(state.tracks.wanted_secondary(), Some(2));
+}
+
+/// The same with a choice: the subtitle from before the handoff does not come on again over it.
+#[test]
+fn a_subtitle_that_is_chosen_during_a_handoff_is_not_put_back() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::{SelectedTrackIntent, TrackDescriptor};
+
+    for case in [
+        "nothing",
+        "off",
+        "another",
+        "second",
+        "second off",
+        "refused",
+        "refused after off",
+    ] {
+        let dir = unique_temp_dir("okp-session-choice-handoff");
+        let path = dir.path().join("extra.srt");
+        fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let (session, handle) = session_with_profile(dir.path());
+        let tracks = |on: Option<i64>, with_file: bool| {
+            let mut tracks = vec![
+                mpv_sub(1, "en", "subrip", false, None, on == Some(1)),
+                mpv_sub(2, "he", "subrip", false, None, on == Some(2)),
+                mpv_sub(3, "ru", "subrip", false, None, on == Some(3)),
+            ];
+            if with_file {
+                tracks.push(mpv_sub(4, "und", "subrip", true, path.to_str(), false));
+            }
+            tracks
+        };
+        load_file(&session, &handle, "/media/test.mkv", tracks(Some(1), false));
+        let of = |id, lang: &str| {
+            SelectedTrackIntent::Match(TrackDescriptor {
+                id,
+                external: false,
+                external_filename: None,
+                default: false,
+                title: None,
+                lang: Some(lang.to_owned()),
+                codec: None,
+            })
+        };
+        lock(&session.shared.state).pending_handoff_subtitles = Some(PendingHandoffSubtitles {
+            expected_external_paths: vec![path.to_string_lossy().into_owned()],
+            subtitle_intent: of(1, "en"),
+            secondary_subtitle_intent: of(3, "ru"),
+            subtitle_delay: 0.0,
+            strict: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        let second = |id| {
+            subtitle_action(&session, SubtitleAction::SelectSecondary { id });
+        };
+        let (mut first_on, mut second_on) = (Some(1), Some(3));
+        match case {
+            "off" | "refused after off" => first_on = None,
+            "another" => first_on = Some(2),
+            "second" => second_on = Some(2),
+            "second off" => second_on = None,
+            _ => {}
+        }
+        // A file that the engine refuses changes nothing of what comes back.
+        let refused = case.starts_with("refused").then(|| {
+            let path = "/media/refused.srt".to_owned();
+            let reply = session.dispatch(&Command::AddSubtitle { path });
+            let DispatchResult::Accepted { request_id } = reply else {
+                panic!("{case}: {reply:?}");
+            };
+            request_id
+        });
+        if first_on != Some(1) {
+            session.dispatch(&primary_command(first_on));
+        }
+        if let Some(request_id) = refused {
+            let error = MpvEvent::CommandReply {
+                request_id,
+                error: -12,
+            };
+            handle.publish(|_| {}, vec![error]);
+            assert!(wait_for(|| lock(&session.shared.state)
+                .handoff_files
+                .is_empty()));
+            let state = lock(&session.shared.state);
+            let files = state.pending_handoff_subtitles.as_ref().unwrap();
+            let expected = if first_on.is_none() {
+                SelectedTrackIntent::Off
+            } else {
+                of(1, "en")
+            };
+            assert_eq!(files.subtitle_intent, expected, "{case}");
+        }
+        if second_on != Some(3) {
+            // The engine has the second one of before by now.
+            handle.publish(|obs| obs.secondary_subtitle_id = Some(3), vec![]);
+            second(second_on);
+        }
+        let asked = handle.forwarded().len();
+        let seconds = lock(&handle.secondary_subtitles).len();
+        handle.publish(
+            |obs| {
+                obs.tracks = tracks(first_on, true);
+                obs.secondary_subtitle_id = if second_on == Some(3) {
+                    None
+                } else {
+                    second_on
+                };
+            },
+            vec![],
+        );
+        assert!(wait_for(|| {
+            lock(&session.shared.state)
+                .pending_handoff_subtitles
+                .is_none()
+        }));
+        let mut picks = handle.forwarded().split_off(asked);
+        picks.retain(|it| matches!(it, Command::SelectTrack { .. }));
+        assert_eq!(picks, [], "{case}: the first one is on as it is");
+        let put_back = lock(&handle.secondary_subtitles).split_off(seconds);
+        let expected: &[_] = if second_on == Some(3) {
+            &[Some(3)]
+        } else {
+            &[]
+        };
+        assert_eq!(put_back, expected, "{case}: the second one");
+    }
+}
+
 #[test]
 fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     let dir = unique_temp_dir("okp-session-replay-off");
@@ -907,12 +1635,16 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
             mpv_sub(9, "he", "subrip", true, path.to_str(), true),
         ],
     );
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(1.0));
+    handle.publish(|obs| obs.subtitle_delay = 1.0, vec![]);
     session.dispatch(&primary_command(None));
+    assert_eq!(handle.forwarded().last(), Some(&delay(0.0)));
     handle.publish(
         |obs| {
             obs.tracks[1].selected = false;
             obs.playback.time_pos = Some(17.0);
-            obs.subtitle_delay = 1.0;
+            obs.subtitle_delay = 0.0;
         },
         vec![],
     );
@@ -939,12 +1671,20 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
         vec![],
     );
     sub_settings(&session);
-    handle.publish(|obs| obs.playback.time_pos = Some(17.1), vec![]);
+    // The line comes on with its own delay, after which the seek was reckoned.
+    assert_eq!(&handle.forwarded()[before + 2..], &[delay(1.0)]);
+    handle.publish(
+        |obs| {
+            obs.playback.time_pos = Some(17.1);
+            obs.subtitle_delay = 1.0;
+        },
+        vec![],
+    );
     sub_settings(&session);
-    assert_eq!(handle.forwarded().len(), before + 2);
+    assert_eq!(handle.forwarded().len(), before + 3);
     handle.publish(|obs| obs.playback.time_pos = Some(18.51), vec![]);
     sub_settings(&session);
-    assert_eq!(&handle.forwarded()[before + 2..], &[primary_command(None)]);
+    assert_eq!(&handle.forwarded()[before + 3..], &[primary_command(None)]);
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
     drop(session);
     let (again, another) = session_with_profile(dir.path());
@@ -956,6 +1696,38 @@ fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     );
     assert!(another.forwarded().contains(&primary_command(None)));
     assert!(!another.forwarded().contains(&primary_command(Some(9))));
+}
+
+/// #1880. The subtitle was moved in an earlier opening and is off in this one.
+#[test]
+fn replay_from_off_knows_the_delay_from_before() {
+    let dir = unique_temp_dir("okp-session-replay-kept");
+    let path = dir.path().join("movie.he.srt");
+    fs::write(&path, "1\n00:00:15,000 --> 00:00:17,500\nשלום\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let source = "/media/test.mkv";
+    let track = |on| vec![mpv_sub(9, "he", "subrip", true, path.to_str(), on)];
+    load_file(&session, &handle, source, track(true));
+    session.dispatch(&Command::SetSubtitleDelay { seconds: 1.0 });
+    session.dispatch(&primary_command(None));
+    handle.publish(|obs| obs.tracks[0].selected = false, vec![]);
+    load_file(&session, &handle, "/media/Other.mkv", vec![]);
+    load_file(&session, &handle, source, track(false));
+    handle.publish(|obs| obs.playback.time_pos = Some(17.0), vec![]);
+    let before = handle.forwarded().len();
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {}),
+        SubtitleActionResult::Done { .. }
+    ));
+    let seek = Command::Seek {
+        seconds: 15.65,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    };
+    assert_eq!(
+        &handle.forwarded()[before..],
+        &[primary_command(Some(9)), seek]
+    );
 }
 
 #[test]
@@ -2371,4 +3143,67 @@ fn lines_follow_their_text_except_in_the_tracks_that_would_come_out_wrong() {
     fake.no_text_direction.store(true, Ordering::SeqCst);
     seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
     assert_eq!(lock(&fake.subtitle_layouts).len(), sent);
+}
+
+/// The files of a handoff come a moment after the viewer has turned another subtitle on. That one keeps its own
+/// delay, and does not get the one from before.
+#[test]
+fn a_subtitle_that_is_chosen_during_a_handoff_keeps_its_own_delay() {
+    use crate::local_handoff::PendingHandoffSubtitles;
+    use okp_core::replay_handoff::SelectedTrackIntent;
+    let dir = unique_temp_dir("okp-session-own-delay-handoff");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = |on: i64, late: bool| {
+        let mut tracks = vec![
+            mpv_sub(1, "en", "subrip", false, None, on == 1),
+            mpv_sub(2, "he", "subrip", false, None, on == 2),
+        ];
+        if late {
+            tracks.push(mpv_sub(
+                3,
+                "und",
+                "subrip",
+                true,
+                Some("/media/late.srt"),
+                false,
+            ));
+        }
+        tracks
+    };
+    load_file(&session, &handle, "/media/test.mkv", tracks(1, false));
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(0.25));
+    handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+    {
+        let mut state = lock(&session.shared.state);
+        let first = state.tracks.subtitle_intent(Some(1));
+        state.handoff_waits_for(Some(PendingHandoffSubtitles {
+            expected_external_paths: vec!["/media/late.srt".to_owned()],
+            subtitle_intent: first,
+            secondary_subtitle_intent: SelectedTrackIntent::Off,
+            subtitle_delay: 0.25,
+            strict: false,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }));
+    }
+    session.dispatch(&primary_command(Some(2)));
+    handle.publish(
+        |obs| {
+            obs.tracks = tracks(2, false);
+            obs.subtitle_delay = 0.0;
+        },
+        vec![],
+    );
+    session.snapshot();
+    handle.publish(|obs| obs.tracks = tracks(2, true), vec![]);
+    assert!(wait_for(|| lock(&session.shared.state)
+        .pending_handoff_subtitles
+        .is_none()));
+    for _ in 0..5 {
+        session.snapshot();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut sent = handle.forwarded();
+    sent.retain(|it| matches!(it, Command::SetSubtitleDelay { .. }));
+    assert_eq!(sent, [delay(0.25), delay(0.0)]);
 }

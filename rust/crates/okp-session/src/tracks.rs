@@ -16,7 +16,9 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use okp_core::replay_handoff::SelectedTrackIntent;
 use okp_core::subtitle_delay::{self, MAX_ENTRY_SECONDS};
 use okp_core::{media_formats, subtitle_style, subtitle_tracks, track_label};
 use serde::{Deserialize, Serialize};
@@ -133,10 +135,13 @@ pub(crate) struct TrackState {
     /// The size the engine reported last; `None` before its first report.
     observed_scale: Option<f64>,
     /// The secondary subtitle track asked for and not yet reported.
-    asked_secondary_id: Option<Option<i64>>,
+    asked_secondary_id: Option<(Option<i64>, Instant)>,
     /// The secondary subtitle track id the engine reported last.
     observed_secondary_id: Option<i64>,
 }
+
+/// By then the engine has a track that it was asked for, or has refused it.
+pub(crate) const ANSWERS: Duration = Duration::from_secs(2);
 
 impl TrackState {
     /// Fold in the engine's report. Track details are taken only while the
@@ -149,10 +154,9 @@ impl TrackState {
                     track.kind == okp_mpv::TrackKind::Subtitle && track.id == *id && track.selected
                 })
             });
-            if self
-                .asked_secondary_id
-                .is_some_and(|asked| asked == self.observed_secondary_id)
-            {
+            if self.asked_secondary_id.is_some_and(|(asked, at)| {
+                asked == self.observed_secondary_id || at.elapsed() > ANSWERS
+            }) {
                 self.asked_secondary_id = None;
             }
             if self
@@ -180,9 +184,7 @@ impl TrackState {
         &self,
         snapshot: &SessionSnapshot,
     ) -> Option<i64> {
-        let candidate = self
-            .asked_secondary_id
-            .unwrap_or(self.observed_secondary_id)?;
+        let candidate = self.wanted_secondary()?;
         snapshot
             .tracks
             .iter()
@@ -191,7 +193,13 @@ impl TrackState {
     }
 
     pub(crate) fn set_asked_secondary(&mut self, id: Option<i64>) {
-        self.asked_secondary_id = Some(id);
+        self.asked_secondary_id = Some((id, Instant::now()));
+    }
+
+    /// The second subtitle, from the moment that the engine was asked for it.
+    pub(crate) fn wanted_secondary(&self) -> Option<i64> {
+        self.asked_secondary_id
+            .map_or(self.observed_secondary_id, |(asked, _)| asked)
     }
 
     pub(crate) fn observed_secondary(&self) -> Option<i64> {
@@ -200,6 +208,43 @@ impl TrackState {
 
     pub(crate) fn set_asked_scale(&mut self, scale: f64) {
         self.asked_scale = Some(normalized(scale));
+    }
+
+    /// How a handoff knows this subtitle again.
+    pub(crate) fn subtitle_intent(&self, id: Option<i64>) -> SelectedTrackIntent {
+        let Some(id) = id else {
+            return SelectedTrackIntent::Off;
+        };
+        let mut tracks = self.details.iter();
+        let track =
+            tracks.find(|track| track.kind == okp_mpv::TrackKind::Subtitle && track.id == id);
+        track.map_or(SelectedTrackIntent::Auto, |track| {
+            SelectedTrackIntent::Match(crate::local_handoff::to_descriptor(track))
+        })
+    }
+
+    /// The first subtitle is now the one that the second place was to have, so that one stays empty.
+    pub(crate) fn takes_from_second(&self, first: Option<i64>, second: &mut SelectedTrackIntent) {
+        let kind = okp_mpv::TrackKind::Subtitle;
+        let tracks = crate::local_handoff::track_descriptors(&self.details, kind);
+        let Some(first) = first else { return };
+        let itself = match &*second {
+            SelectedTrackIntent::Match(it) => tracks.iter().find(|track| *track == it),
+            _ => None,
+        };
+        // A copy can give it another number. One of the same language can look like it, so the place is only empty
+        // when no other track is left for it.
+        let alike = |without: &[i64]| {
+            okp_core::replay_handoff::match_preserved_track_excluding(second, &tracks, without)
+                .flatten()
+        };
+        let is_taken = match itself {
+            Some(track) => track.id == first,
+            None => alike(&[]) == Some(first) && alike(&[first]).is_none(),
+        };
+        if is_taken {
+            *second = SelectedTrackIntent::Off;
+        }
     }
 
     /// The subtitle that the player has from this file.
