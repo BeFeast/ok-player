@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -266,6 +266,8 @@ pub struct SessionReplayCache {
     /// The page URL and format selector of the replay handed out last, so a rejection
     /// reported by URL alone can name the selection the engine refused.
     acquired: Option<(String, Option<String>)>,
+    /// The copy [`Self::open_replay`] handed out last, while a worker still reads it through.
+    open_check: Option<OpenCheck>,
     /// Selections whose cached file the engine refused this session. Streaming still
     /// works for them; downloading the same selection again would only produce the same
     /// unusable file, so it is not armed until the selector changes or the app restarts.
@@ -279,6 +281,19 @@ pub struct SessionReplayCache {
     /// A cancelled download went over to a Save, so no worker will report the cancel here.
     /// The next poll does.
     cancel_to_report: bool,
+}
+
+/// A whole saved copy being read on a worker while it already plays. Dropping it stops the worker.
+struct OpenCheck {
+    path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+    verdict: mpsc::Receiver<(PinnedReplayCandidate, ReplayIntegrityVerdict)>,
+}
+
+impl Drop for OpenCheck {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 enum PinLookup {
@@ -339,6 +354,7 @@ impl SessionReplayCache {
             ineligible_generation: None,
             last_notice: None,
             acquired: None,
+            open_check: None,
             rejected: HashSet::new(),
             temporarily_rejected_versions: Vec::new(),
             cancelled_by_viewer: None,
@@ -434,6 +450,7 @@ impl SessionReplayCache {
             }
             self.last_notice = Some("Replay cache on".to_owned());
         } else {
+            self.open_check = None;
             self.candidate = None;
             self.resumable = None;
             self.ready_for_handoff = None;
@@ -489,6 +506,7 @@ impl SessionReplayCache {
         }
         self.private_session = private;
         if private {
+            self.open_check = None;
             self.candidate = None;
             self.resumable = None;
             self.ready_for_handoff = None;
@@ -809,15 +827,83 @@ impl SessionReplayCache {
     /// page watched before starts at once from disk. Never in a private session or while
     /// caching is off. A copy the engine then refuses goes to [`Self::invalidate`] and
     /// the URL streams.
+    ///
+    /// The caller is the window's own thread, and a long video is gigabytes: only the
+    /// file's size, time and identity are compared here. A worker reads the contents
+    /// while the copy plays; [`Self::take_damaged_open`] tells when they are not what
+    /// was saved.
     pub fn open_replay(
         &mut self,
         source_url: &str,
         format_selector: Option<&str>,
     ) -> Option<AcquiredReplay> {
-        if self.private_session || !self.enabled {
-            return None;
+        let playing = self.pin_replay_for_open(source_url, format_selector)?;
+        let checked = self.pin_replay_for_open(source_url, format_selector)?;
+        self.note_acquired(source_url, format_selector.map(str::to_owned));
+        self.check_open(checked);
+        Some(playing.into_verified().acquired)
+    }
+
+    fn check_open(&mut self, candidate: PinnedReplayCandidate) {
+        let path = candidate.path.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let (sender, verdict) = mpsc::channel();
+        let notify = Arc::clone(&self.notify);
+        let worker = thread::Builder::new()
+            .name("okp-replay-check".to_owned())
+            .spawn(move || {
+                let verdict = verify_pinned_candidate(&candidate, &stop);
+                let _ = sender.send((candidate, verdict));
+                notify();
+            });
+        // Replacing the check before it stops its worker.
+        self.open_check = match worker {
+            Ok(_) => Some(OpenCheck {
+                path,
+                cancelled,
+                verdict,
+            }),
+            Err(error) => {
+                eprintln!("Failed to check the saved copy: {error}");
+                None
+            }
+        };
+    }
+
+    /// The path of the copy [`Self::open_replay`] handed out last, once, when its contents
+    /// turned out damaged. It is not offered again; if it still plays, the caller goes on
+    /// from the URL.
+    pub fn take_damaged_open(&mut self) -> Option<PathBuf> {
+        let (candidate, verdict) = match self.open_check.as_ref()?.verdict.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.open_check = None;
+                return None;
+            }
+        };
+        let path = self.open_check.take()?.path.clone();
+        match verdict {
+            ReplayIntegrityVerdict::Verified => {
+                let _ = self.confirm_pinned(candidate);
+                None
+            }
+            ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
+                eprintln!("Invalidating corrupt cached replay: {reason}");
+                if let Some(cache) = self.cache.as_ref()
+                    && let Err(error) = cache.invalidate_corrupt_candidate(candidate)
+                {
+                    eprintln!("Failed to invalidate replay cache entry: {error}");
+                }
+                Some(path)
+            }
+            ReplayIntegrityVerdict::TransientIo(error) => {
+                eprintln!("Failed to read replay cache: {error}");
+                None
+            }
+            ReplayIntegrityVerdict::Cancelled => None,
         }
-        self.acquire(source_url, format_selector)
     }
 
     /// Acquire an O(1) pinned replay candidate for `open_replay` without reading
@@ -1050,6 +1136,7 @@ impl SessionReplayCache {
     /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
     /// re-caching the refused selection for the rest of the session.
     pub fn invalidate(&mut self, source_url: &str) {
+        self.open_check = None;
         let key = replay_source_key(source_url);
         let selector = self
             .acquired
@@ -1535,6 +1622,7 @@ impl SessionReplayCache {
     /// Cancel any active download, wait for the worker thread, and clean up staging. One
     /// that a Save waits for ends with that Save.
     pub fn shutdown(&mut self) {
+        self.open_check = None;
         self.candidate = None;
         self.resumable = None;
         self.ready_for_handoff = None;
@@ -2912,6 +3000,26 @@ mod tests {
             "private session: the reopen streams"
         );
         cache.set_private(false);
+        assert!(cache.open_replay(url, None).is_some());
+    }
+
+    /// The worker that reads an opened copy lets a sound one play on, and one of an earlier
+    /// open says nothing about the next.
+    #[test]
+    fn a_sound_copy_stays_after_its_check() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        save_valid_youtube_wav(&mut cache, &replay_source_key(url), 1, "Tai4Dh1suDY");
+        drop(cache.open_replay(url, None).expect("the first open"));
+        let playing = cache.open_replay(url, None).expect("the second open");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while cache.open_check.is_some() {
+            assert_eq!(cache.take_damaged_open(), None);
+            assert!(Instant::now() < deadline, "the check never ended");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(playing.path.is_file());
         assert!(cache.open_replay(url, None).is_some());
     }
 
