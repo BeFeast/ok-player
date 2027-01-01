@@ -23,6 +23,9 @@ struct HomeView: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if let name = model.ownUser {
+                        ToolbarItem(placement: .topBarLeading) { UserMenu(name: name) }
+                    }
                     FeedbackButton()
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Settings", systemImage: "gearshape") { model.openSettings() }
@@ -126,6 +129,46 @@ struct HomeView: View {
             }
             .accessibilityIdentifier("home-empty")
         }
+    }
+}
+
+/// Who watches on this phone, always in sight on Home, and one tap from everybody else.
+private struct UserMenu: View {
+    @Environment(AppModel.self) private var model
+    var name: String
+
+    var body: some View {
+        Menu {
+            Section("Jellyfin user") {
+                ForEach(model.own.users.list) { other in
+                    Button { model.use(other) } label: {
+                        if other.id == model.own.users.current?.id { Label(other.name, systemImage: "checkmark") } else { Text(other.name) }
+                    }
+                }
+            }
+            Button("Add User", systemImage: "person.badge.plus") { model.addUser() }
+        } label: {
+            HStack(spacing: 6) {
+                UserMark(name: name)
+                Text(name).font(.subheadline.weight(.semibold)).lineLimit(1).frame(maxWidth: 130)
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+            }
+            .fixedSize()
+        }
+        .accessibilityLabel("Jellyfin user: \(name)")
+        .accessibilityIdentifier("user-menu")
+    }
+}
+
+/// The first letter of a name in a circle.
+struct UserMark: View {
+    var name: String
+
+    var body: some View {
+        Text(name.prefix(1).uppercased()).font(.footnote.bold()).foregroundStyle(Color(.onAccent))
+            .frame(width: 28, height: 28)
+            .background(Color(.accent), in: Circle())
+            .accessibilityHidden(true)
     }
 }
 

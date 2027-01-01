@@ -269,6 +269,23 @@ final class AppModel {
         Task { await own.session.start() }
     }
 
+    /// Who watches on this phone, while it plays for itself.
+    var ownUser: String? { link.isOwn ? own.users.current?.name ?? own.session.user : nil }
+
+    /// Somebody else watches on this phone. Their films, their places and their libraries come at once.
+    func use(_ user: TVUser) {
+        tvLaunch.cancel()
+        if !link.isOwn { useThisPhone() } else { goHome() }
+        Task { await own.session.use(user.id) }
+    }
+
+    /// The form for one more sign-in stands on Home.
+    func addUser() {
+        tvLaunch.cancel()
+        if !link.isOwn { useThisPhone() } else { goHome() }
+        Task { await own.session.addUser() }
+    }
+
     /// Other libraries may be shown now, or none. What is on the screen is from before that.
     func ownLibraryChanged() {
         guard link.isOwn else { return }

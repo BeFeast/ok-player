@@ -5,16 +5,20 @@ import RemoteKit
 /// The Jellyfin library of this phone: the sign-in, the lists and the player of the video.
 @MainActor
 final class OwnLibrary {
+    /// Everybody who has signed in on this phone.
+    let users: TVUsers
     let session: TVSession
     let video: OwnVideo
     let player: OwnPlayer
 
     init() {
         let connection = TVConnection(keepsPlaces: true)
-        let session = TVSession(store: TVKeychain(service: "com.befeast.okplayer.remote.jellyfin", enrolls: false),
+        let users = TVUsers(items: TVKeychainItems(service: "com.befeast.okplayer.remote.jellyfin"))
+        let session = TVSession(store: users,
                                 device: TVDevice(name: "iPhone", own: .init(places: Self.places())), send: connection.send)
         session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
         let calls = OwnCalls(session: session, connection: connection)
+        self.users = users
         self.session = session
         video = OwnVideo(session: session) { try? await calls.artwork(path: $0) }
         player = OwnPlayer(calls: calls)

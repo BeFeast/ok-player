@@ -11,6 +11,7 @@ struct SettingsView: View {
             runningSection
             if !model.missing.isEmpty { missingSection }
             ownSection
+            if !model.own.users.list.isEmpty { usersSection }
             if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {
                 TVDestination()
             }
@@ -56,6 +57,33 @@ struct SettingsView: View {
             if session.user != nil {
                 Text("In a Private Session, what you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
             }
+        }
+        .listRowBackground(Color(.surface))
+    }
+
+    private var usersSection: some View {
+        let users = model.own.users
+        return Section {
+            ForEach(users.list) { user in
+                let isOn = users.current?.id == user.id
+                Button { model.use(user) } label: {
+                    HStack(spacing: 14) {
+                        UserMark(name: user.name).frame(width: 32)
+                        Text(user.name).foregroundStyle(Color(isOn ? .link : .text)).fontWeight(isOn ? .semibold : .regular)
+                        Spacer()
+                        if isOn { Image(systemName: "checkmark").foregroundStyle(Color(.link)).accessibilityLabel("In use") }
+                    }
+                    .frame(minHeight: 40)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("user-\(user.name)")
+            }
+            Button { model.addUser() } label: { Label("Add User", systemImage: "person.badge.plus") }
+                .accessibilityIdentifier("add-user")
+        } header: {
+            Text("Jellyfin users on this iPhone")
+        } footer: {
+            Text("Each has libraries and places in films of their own.")
         }
         .listRowBackground(Color(.surface))
     }

@@ -29,19 +29,35 @@ struct OwnLibraryView: View {
                 Button("Sign out") { Task { await session.signOut() } }.frame(minHeight: 44)
             }
         } else {
-            SignInForm(session: session)
+            SignInForm(session: session, users: model.own.users)
         }
     }
 }
 
 private struct SignInForm: View {
+    @Environment(AppModel.self) private var model
     @Bindable var session: TVSession
+    let users: TVUsers
     @FocusState private var focused: Bool
 
     private var address: String { session.address.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         Form {
+            if users.isAdding {
+                Section { Button("Cancel") { Task { await session.cancelAdding() } }.accessibilityIdentifier("cancel-adding") }
+                    .listRowBackground(Color(.surface))
+            } else if !users.list.isEmpty {
+                // One has signed out, or the server has ended the sign-in.
+                Section("Users on this iPhone") {
+                    ForEach(users.list) { user in
+                        Button { model.use(user) } label: {
+                            HStack(spacing: 14) { UserMark(name: user.name); Text(user.name).foregroundStyle(Color(.text)) }.frame(minHeight: 40)
+                        }
+                    }
+                }
+                .listRowBackground(Color(.surface))
+            }
             Section {
                 TextField("https://jellyfin.example", text: $session.address)
                     .keyboardType(.URL)
@@ -58,7 +74,7 @@ private struct SignInForm: View {
                 Text("Your Jellyfin server")
             } footer: {
                 if let error = session.error { Text(error).foregroundStyle(Color(.danger)) } else {
-                    Text("Films and episodes play on this iPhone. The sign-in stays on it.")
+                    Text(users.isAdding ? "Approve the code in the Jellyfin profile of the one who is to be added." : "Films and episodes play on this iPhone. The sign-in stays on it.")
                 }
             }
             .listRowBackground(Color(.surface))

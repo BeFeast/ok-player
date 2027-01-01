@@ -43,6 +43,7 @@ CI builds neither this app nor the Apple TV app.
 `project.yml` compiles the session, the connection and the playback loop of the Apple TV app from `tvos/`, and `tvos/Tests` covers them, `PhoneTests.swift` for what only a phone does. The lists do not come from that session. The core answers the pages of `docs/remote-protocol.md` inside the app (`okp_jellyfin_library`), so the screens are those of any other player (`OwnCalls`, `PlayerCalls`).
 
 - **Sign-in.** Quick Connect. The grant is in the Keychain of this phone only, and AVPlayer sees nothing but a loopback address.
+- **Users.** Several people can sign in, each with a grant, libraries and places of their own (`TVUsers`). Home names the one who is in use and changes over with one tap. Nobody is signed out on the server by that. The name is the server's. The sign-in from before this version becomes the first user.
 - **Libraries.** After the sign-in the viewer chooses which libraries this phone shows. Until then the app lists, searches and draws nothing. A library that comes to the server later stays hidden until it is chosen. Libraries for adults are never offered.
 - **Places.** The core keeps them on the phone, outside its backup, and Jellyfin is not told. The later of the two places counts. A Private Session neither reads nor writes one, and the lock screen then says only "OK Player".
 - **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.

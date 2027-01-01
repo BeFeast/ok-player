@@ -112,6 +112,8 @@ struct PlayerLabel: View {
             Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
             Text(model.playbackTV.map { "Play on " + $0.name } ?? model.link.player?.name ?? "Nothing chosen yet")
                 .fontWeight(.semibold)
+            // The films and the places of the lists are theirs.
+            if let user = model.ownUser { Text(user).foregroundStyle(Color(.textMuted)) }
             if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
