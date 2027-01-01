@@ -30,7 +30,7 @@ struct OKPlayerTV: App {
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
-        let users = TVUsers(items: TVKeychainItems(service: "com.befeast.okplayer.tv.jellyfin"), handedOver: TVEnrollment().take)
+        let users = TVUsers(items: TVKeychainItems(service: "com.befeast.okplayer.tv.jellyfin"), isShared: true, handedOver: TVEnrollment().take)
         _session = State(initialValue: TVSession(store: users, address: config?["Server"] ?? "",
                                                device: TVDevice(places: Self.places(), opensHome: true), recordPlayback: TVReceipt.record,
                                                send: connection.send))
@@ -134,7 +134,13 @@ struct OKPlayerTV: App {
             }
             .alert("Sign out \(session.user ?? "") on this Apple TV?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
-                Button("Sign Out", role: .destructive) { Task { await session.signOut() } }
+                Button("Sign Out", role: .destructive) {
+                    change {
+                        await session.signOut()
+                        // The household goes on with its own user.
+                        if let next = session.users?.primary { await session.use(next.id) }
+                    }
+                }
             } message: {
                 Text((session.users?.list.count ?? 0) > 1 ? "Their sign-in and their places in films go from this Apple TV. The other users stay."
                      : "This removes the saved account from this Apple TV.")
@@ -176,6 +182,9 @@ struct OKPlayerTV: App {
                                 }
                             }
                             Button("Add User", systemImage: "person.badge.plus") { change { await session.addUser() } }
+                            if let current = users.current, current.id != users.primaryID {
+                                Button("Always Start with \(current.name)", systemImage: "house") { try? users.startWith(current.id) }
+                            }
                         }
                     }
                     Button("Refresh") { session.cancelUpdateRestore(); Task { await session.refresh() } }

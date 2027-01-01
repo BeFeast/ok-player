@@ -56,7 +56,7 @@ final class HouseholdTests: XCTestCase {
 
     private func launch(handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) -> (TVSession, TVUsers) {
         inCore = nil
-        let users = TVUsers(items: items, handedOver: handedOver)
+        let users = TVUsers(items: items, isShared: true, handedOver: handedOver)
         let device = TVDevice(places: TVPlaces(directory: folder, copy: copy))
         return (TVSession(store: users, address: "https://example.org", device: device, waitForPoll: {}) { [self] request in
             asked.append(request)
@@ -121,6 +121,8 @@ final class HouseholdTests: XCTestCase {
         await session.use(users.list[0].id)
         XCTAssertEqual(session.user, "Living Room")
         try await watch(session, to: 1500)
+        await session.use(users.list[1].id)
+        XCTAssertEqual(session.user, "Ada")
         XCTAssertEqual(place("Living Room"), "{\"position\":1500.0}")
         XCTAssertEqual(place("Ada"), "{\"position\":300.0}")
 
@@ -128,9 +130,20 @@ final class HouseholdTests: XCTestCase {
         try FileManager.default.removeItem(at: folder)
         let (later, _) = launch()
         await later.start()
-        XCTAssertEqual(later.user, "Living Room", "the one who was chosen last")
+        XCTAssertEqual(later.user, "Living Room", "Ada was a guest, and a start belongs to the household")
         XCTAssertEqual(place("Living Room"), "{\"position\":1500.0}")
         XCTAssertEqual(place("Ada"), "{\"position\":300.0}")
+    }
+
+    func testTheHouseholdCanStartWithAnother() async throws {
+        let (_, users) = try await both()
+        XCTAssertEqual(users.primary?.name, "Living Room")
+        try users.startWith(users.list[1].id)
+        let (later, again) = launch()
+        await later.start()
+        XCTAssertEqual(later.user, "Ada")
+        await later.signOut()
+        XCTAssertEqual(again.primary?.name, "Living Room", "whoever is left")
     }
 
     /// The places of somebody who was signed out before were put back by hand. They wait for that one.

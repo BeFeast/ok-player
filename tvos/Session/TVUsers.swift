@@ -33,10 +33,14 @@ final class TVUsers: TVStore {
         var version = 1
         var users: [Entry] = []
         var current: String?
+        /// Whom a shared device starts with. Nil: the first one.
+        var primary: String?
     }
 
     private(set) var list: [TVUser] = []
     private(set) var currentID: String?
+    /// A shared device comes back to this one with every start.
+    private(set) var primaryID: String?
     /// Somebody else is about to sign in. The one in use before stays chosen until that has worked.
     private(set) var isAdding = false
     @ObservationIgnored private(set) var source = TVGrantSource.none
@@ -48,9 +52,14 @@ final class TVUsers: TVStore {
     /// An operator can hand a grant over at launch. It is saved before its source goes.
     @ObservationIgnored private let handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)?
 
-    init(items: TVSecretItems, handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) {
-        (self.items, self.handedOver) = (items, handedOver)
+    /// An Apple TV belongs to a household. A phone goes on with whoever used it last.
+    @ObservationIgnored private let isShared: Bool
+
+    init(items: TVSecretItems, isShared: Bool = false, handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) {
+        (self.items, self.isShared, self.handedOver) = (items, isShared, handedOver)
     }
+
+    var primary: TVUser? { list.first { $0.id == primaryID } }
 
     var current: TVUser? { isAdding ? nil : list.first { $0.id == currentID } }
 
@@ -61,6 +70,7 @@ final class TVUsers: TVStore {
         let book = try open()
         if !isAdding, let handedOver, let from = try handedOver({ try self.save($0) }) {
             source = from
+            if let id = currentID { try startWith(id) }
             return try current(of: open())
         }
         guard !isAdding, let grant = current(of: book) else { return nil }
@@ -125,6 +135,13 @@ final class TVUsers: TVStore {
         try write(book)
     }
 
+    func startWith(_ id: String) throws {
+        var book = try open()
+        guard book.users.contains(where: { $0.id == id }) else { return }
+        book.primary = id
+        try write(book)
+    }
+
     func beginAdding() { (isAdding, name, document) = (true, nil, nil) }
     func cancelAdding() { (isAdding, name, document) = (false, nil, nil) }
 
@@ -134,10 +151,11 @@ final class TVUsers: TVStore {
         if let book { return book }
         if let data = try items.read(Self.all) {
             // One that cannot be read is never replaced.
-            let book = try JSONDecoder().decode(Book.self, from: data)
+            var book = try JSONDecoder().decode(Book.self, from: data)
             guard book.version == 1 else { throw TVFailure.storage }
             // An update that was cut off after its copy leaves the first one behind.
             try? items.delete(Self.single)
+            if isShared { book.current = Self.primary(of: book) }
             publish(book)
             return book
         }
@@ -168,6 +186,11 @@ final class TVUsers: TVStore {
         self.book = book
         list = book.users.map { TVUser(id: $0.id, name: $0.name ?? "Jellyfin user") }
         currentID = book.current
+        primaryID = Self.primary(of: book)
+    }
+
+    private static func primary(of book: Book) -> String? {
+        (book.users.first { $0.id == book.primary } ?? book.users.first)?.id
     }
 
     /// The same account of the same server has the same id, whatever its token.
