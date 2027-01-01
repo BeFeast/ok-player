@@ -53,11 +53,15 @@ static PROBE: OnceLock<VaapiProbe> = OnceLock::new();
 /// Start the probe in the background so the first engine does not wait for a
 /// VA driver to load. Later callers of [`probe`] block until it is done.
 pub(crate) fn prefetch() {
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("okp-vaapi-probe".to_owned())
         .spawn(|| {
             probe();
-        });
+        })
+        .is_ok()
+    {
+        eprintln!("VA-API prefetch started");
+    }
 }
 
 /// The process-wide answer, computed on first use.

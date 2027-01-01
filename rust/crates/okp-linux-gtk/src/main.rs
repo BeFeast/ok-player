@@ -2916,6 +2916,9 @@ fn run_player_application() -> glib::ExitCode {
     }
     // run() unregisters the application, after which is_remote() is unavailable.
     let remote = app.is_remote();
+    if !remote {
+        prefetch_wayland_vaapi();
+    }
     let result = run_with_os_args(&app);
     // The primary can also disconnect after registration, during forwarding.
     // Our command-line handler returns only success or retry, never failure.
