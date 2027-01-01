@@ -39,16 +39,24 @@ the app in memory; after a new launch the library is shown.
 
 The place in a film is kept on this Apple TV, by the same rules of the core as on an
 iPhone: per account and file, not for a film that was seen to its end, and not in a private
-session. Jellyfin is not told. **Resume** compares the time of the last viewing on this Apple TV
+session. **Resume** compares the time of the last viewing on this Apple TV
 with Jellyfin's LastPlayedDate. The more recent viewing wins even if it is nearer the
 beginning. After a rewind of more than two minutes, watch for three minutes before the
 earlier position replaces the saved one.
+
+**Sync playback progress** in the account menu lets Jellyfin hear of that place, so that the film goes on
+there on another device. It is off until a user allows it, and each user has an answer of their own. The
+server is told at a pause, at the stop, at the end and when the app leaves the screen. Each time the app
+asks first what the server has. When another device has changed that since the film was opened, this
+Apple TV says nothing more about it and keeps its own place, even if it was watched here later. What does not
+get through waits in memory for the next report, the next film or the return of the app; when tvOS ends
+the app before, the place stays on this Apple TV only. Films with several versions and short looks back are not told.
 
 tvOS may empty the caches, the only place where an app can write files, so a
 copy of the document is kept in the settings of the app and put back at the next launch. A
 sign-out removes both.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
-the video. This alpha does not report playback to Jellyfin History,
+the video. This alpha does not
 download media for offline use or play audio-only albums.
 
 ### Copied and encoded video
