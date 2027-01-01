@@ -618,6 +618,10 @@ final class JellyfinLibrary {
     private(set) var continuing: [JellyfinTitle] = []
     private(set) var recent: [JellyfinTitle] = []
     private(set) var newEpisodes: [JellyfinTitle] = []
+    /// Videos that are neither a film nor part of a series are in the same rail.
+    var newEpisodesTitle: String {
+        newEpisodes.contains { $0.kind == "Video" } ? "New episodes and videos" : "New episodes"
+    }
     private var homeTitles: [JellyfinTitle] { continuing + recent + newEpisodes }
     private(set) var genres: [String] = []
     private(set) var years: [Int] = []

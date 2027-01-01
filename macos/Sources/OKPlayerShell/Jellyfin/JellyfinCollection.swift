@@ -81,7 +81,7 @@ extension JellyfinView {
             }
             let episodes = library.newEpisodes.filter { $0.id != hero.id }
             if !episodes.isEmpty {
-                rail("New episodes", items: episodes, width: width, horizontal: false)
+                rail(library.newEpisodesTitle, items: episodes, width: width, horizontal: false)
             }
         }
     }

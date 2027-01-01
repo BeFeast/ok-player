@@ -416,6 +416,20 @@ final class JellyfinNewsTests: XCTestCase {
         XCTAssertTrue(library.newEpisodes.isEmpty)
     }
 
+    func testTheRailOfEpisodesSaysWhenItHasOtherVideosToo() throws {
+        home = JellyfinHome(continuing: [], recent: [episode("s3e1")], films: [])
+        try connect()
+        XCTAssertEqual(library.newEpisodesTitle, "New episodes")
+        let holiday = JellyfinTitle(id: "holiday", title: "holiday", kind: "Video", series: nil, overview: nil, year: nil,
+                                    season: nil, episode: nil, duration: 60, position: 0, progress: 0, artwork: false)
+        look(2)
+        var reply = JellyfinReply(home: JellyfinHome(continuing: [], recent: [episode("s3e1"), holiday], films: []))
+        reply.news = 2
+        try answer("news", reply)
+        XCTAssertEqual(library.newEpisodes.map(\.id), ["s3e1", "holiday"])
+        XCTAssertEqual(library.newEpisodesTitle, "New episodes and videos")
+    }
+
     /// A core that does not tell films apart: the one rail has all, and nothing is there twice.
     func testWithoutFilmsOfTheirOwnEverythingStaysInOneRail() throws {
         home = JellyfinHome(continuing: [], recent: [film("ant"), episode("s3e1")])
