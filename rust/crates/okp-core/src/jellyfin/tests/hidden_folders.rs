@@ -1973,6 +1973,7 @@ fn tvrestore_never_admits_a_hidden_film_during_or_after_the_scan() {
             json!({"action":"tvrestore","id":hex(HIDDEN_FILM)}),
         );
         assert!(reply["items"].is_null(), "{reply}");
+        assert_eq!(reply["policyRefusal"], true, "{reply}");
         let play = request(
             &mut client,
             json!({"action":"tvplay","id":hex(HIDDEN_FILM)}),

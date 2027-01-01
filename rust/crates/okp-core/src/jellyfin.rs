@@ -209,7 +209,9 @@ enum Action {
     },
     Children(libraries::Page),
     /// Recheck a title after replacement of the app, before its shelves are loaded.
-    TvRestore { id: Uuid },
+    TvRestore {
+        id: Uuid,
+    },
     QueueMusic {
         root: Uuid,
         parent: Uuid,
@@ -1769,7 +1771,11 @@ impl Jellyfin {
                         if self.viewing.private || !matches!(self.scope, Scope::Configured) {
                             return Err(Failure::InvalidRequest);
                         }
-                        let row = title(server, visibility, id, &self.viewing)?;
+                        let row =
+                            match title(server, visibility, id, &self.viewing, TitleUse::Restore) {
+                                Err(Failure::Hidden) => return Err(Failure::NotListed),
+                                result => result?,
+                            };
                         return self.catalogue.update(
                             Shelf::Lookup,
                             json!({"items":[row]}),
@@ -1815,7 +1821,8 @@ impl Jellyfin {
                                 }
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                                found = title(server, visibility, item, &self.viewing)?;
+                                found =
+                                    title(server, visibility, item, &self.viewing, TitleUse::Play)?;
                                 &found
                             }
                             listed => listed?,
@@ -2065,12 +2072,18 @@ fn later(error: &Failure) -> bool {
     )
 }
 
+enum TitleUse {
+    Play,
+    Restore,
+}
+
 /// The row of one title, as a shelf would list it, when the content policy allows it.
 fn title(
     server: &Server,
     visibility: &Visibility,
     item: Uuid,
     viewing: &viewing::Viewing,
+    usage: TitleUse,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
     let reply = server.get(
@@ -2092,11 +2105,24 @@ fn title(
         [row] => {
             let title = allowed(server, visibility, item, row)?;
             let folders = visibility.folders();
-            if !viewing.is_playing(item) {
+            let restoring = matches!(usage, TitleUse::Restore);
+            if restoring || !viewing.is_playing(item) {
                 if folders.waiting() || folders.hides_some() {
                     visibility.prepare_found(server, rows)?;
                     if !visibility.permits_found(row) {
+                        if restoring
+                            && visibility
+                                .cached_ancestry(item, row, folders.set())
+                                .is_none()
+                        {
+                            folders.require_list_or_fallback()?;
+                        }
                         return Err(Failure::Hidden);
+                    }
+                    // Restore goes through the Lookup shelf and then tvplay. Both must
+                    // see this proof until the complete folder list replaces it.
+                    if restoring {
+                        folders.prove(item);
                     }
                 }
                 // The complete list may have arrived while the ancestry was in flight.
