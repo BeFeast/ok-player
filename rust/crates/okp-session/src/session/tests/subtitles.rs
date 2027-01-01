@@ -1248,6 +1248,12 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
             tracks
         };
         load_file(&session, &handle, "/media/test.mkv", tracks(false));
+        // The delay of the one that is on. The viewer moves it on during the change, and it is sent again below.
+        let delay = |seconds| Command::SetSubtitleDelay { seconds };
+        let moved = if case == "delay" { 1.25 } else { 0.25 };
+        session.dispatch(&delay(0.25));
+        session.dispatch(&delay(moved));
+        handle.publish(|obs| obs.subtitle_delay = moved, vec![]);
         let of = |id, lang: &str| {
             SelectedTrackIntent::Match(TrackDescriptor {
                 id,
@@ -1318,7 +1324,7 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
             |obs| {
                 obs.tracks = tracks(true);
                 obs.secondary_subtitle_id = None;
-                obs.subtitle_delay = if case == "delay" { 1.25 } else { 0.25 };
+                obs.subtitle_delay = moved;
             },
             vec![answer],
         );
@@ -1333,10 +1339,10 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
             !after.contains(&primary_command(Some(1))),
             "{case}: {after:?}"
         );
+        // Another one that comes on has its own, and only the one from before the change is not to come back.
+        let old = matches!(case, "off" | "file" | "delay").then(|| delay(0.25));
         assert!(
-            !after
-                .iter()
-                .any(|it| matches!(it, Command::SetSubtitleDelay { .. })),
+            !old.is_some_and(|old| after.contains(&old)),
             "{case}: {after:?}"
         );
         let second = lock(&handle.secondary_subtitles).split_off(seconds);
