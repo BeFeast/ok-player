@@ -1,95 +1,39 @@
 import Foundation
 import Network
-import Observation
 
-public struct DiscoveredPlayer: Hashable, Identifiable, Sendable {
-    public var id: String
-    public var name: String
-    public var platform: String
-    public var endpoint: PlayerEndpoint
-
-    public init(id: String, name: String, platform: String = "", endpoint: PlayerEndpoint) {
-        self.id = id
-        self.name = name
-        self.platform = platform
-        self.endpoint = endpoint
-    }
-
-    /// Reads one advertisement. Without an id it cannot be matched with a paired player, so it is left out.
-    init?(service name: String, type: String, domain: String, txt: [String: String]) {
-        guard let id = txt["id"], !id.isEmpty else { return nil }
-        self.init(id: id, name: name, platform: txt["platform"] ?? "", endpoint: .service(name: name, type: type, domain: domain))
-    }
-}
-
-@MainActor @Observable
-public final class PlayerDiscovery {
+/// Bonjour. The system asks the user about Local Network when the first one starts.
+@MainActor public final class BonjourBrowser: PlayerBrowser {
     public static let serviceType = "_okplayer._tcp"
-
-    public enum Status: Equatable, Sendable { case stopped, searching, denied, failed }
-
-    public private(set) var players: [DiscoveredPlayer] = []
-    public private(set) var status = Status.stopped
-    @ObservationIgnored public var onChange: () -> Void = {}
-    @ObservationIgnored private var browser: NWBrowser?
-    @ObservationIgnored private var retry: Task<Void, Never>?
+    private var browser: NWBrowser?
 
     public init() {}
 
-    public func start() {
-        guard browser == nil else { return }
-        status = .searching
+    public func start(_ report: @escaping @MainActor (BrowseEvent) -> Void) {
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: .tcp)
         self.browser = browser
-        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+        browser.browseResultsChangedHandler = { results, _ in
             let found = results.compactMap(Self.player)
-            Task { @MainActor in
-                guard let self, self.browser === browser else { return }
-                var seen = Set<String>()
-                self.players = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                    .filter { seen.insert($0.id).inserted }
-                self.onChange()
-            }
+            Task { @MainActor in report(.found(found)) }
         }
-        browser.stateUpdateHandler = { [weak self, weak browser] state in
-            Task { @MainActor in
-                guard let self, self.browser === browser else { return }
-                self.handle(state)
-            }
+        browser.stateUpdateHandler = { state in
+            guard let event = Self.event(state) else { return }
+            Task { @MainActor in report(event) }
         }
         browser.start(queue: .main)
     }
 
-    public func stop() {
-        retry?.cancel()
-        retry = nil
+    public func cancel() {
         browser?.cancel()
         browser = nil
-        status = .stopped
     }
 
-    private func handle(_ state: NWBrowser.State) {
+    private nonisolated static func event(_ state: NWBrowser.State) -> BrowseEvent? {
         switch state {
-        case .ready: status = .searching
-        case .waiting(.dns(let code)), .failed(.dns(let code)):
-            status = ConnectionFailure.isPolicyDenied(code) ? .denied : .failed
-        case .waiting, .failed: status = .failed
-        default: return
+        case .ready: return .ready
+        case .waiting(.dns(let code)), .failed(.dns(let code)): return ConnectionFailure.isPolicyDenied(code) ? .denied : .failed
+        case .waiting, .failed: return .failed
+        default: return nil
         }
-        // A failed browser never recovers on its own. A denied one is asked
-        // again too, because the user may allow it while the app is open.
-        if status != .searching {
-            retry?.cancel()
-            retry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self else { return }
-                let last = self.status
-                self.stop()
-                self.start()
-                self.status = last
-            }
-        }
-        onChange()
     }
 
     private nonisolated static func player(_ result: NWBrowser.Result) -> DiscoveredPlayer? {
