@@ -37,6 +37,28 @@ private final class PlayerTransport: TVTransport {
     /// The stream itself opens at the resume point. Until then that is the position.
     func opened() { if seeks == 0 { target = nil } }
 
+    /// A film that opens paused keeps the loading mark of AVKit, and draws no subtitles, until something
+    /// moves. This moves it to where it is.
+    func settle(_ way: String) async {
+        guard paused, player.currentItem?.status == .readyToPlay else { return }
+        let time = player.currentTime()
+        let mine = aim(at: time.seconds)
+        defer { if mine == seeks { target = nil } }
+        switch way {
+        case "seek": _ = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        case "preroll": _ = await player.preroll(atRate: 1)
+        case "play":
+            player.isMuted = true
+            defer { player.isMuted = false }
+            player.play()
+            for _ in 0..<60 where player.timeControlStatus != .playing { try? await Task.sleep(for: .milliseconds(50)) }
+            guard !Task.isCancelled else { return }
+            player.pause()
+            _ = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        default: break
+        }
+    }
+
     private func aim(at seconds: Double) -> Int {
         target = seconds
         seeks += 1
@@ -359,6 +381,7 @@ final class VideoRunner {
                 session.checkUpdateAtPicture(request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
+                if transport.pausedByViewer { await transport.settle(Self.way) }
             }
             #if os(tvOS)
             intro?.refresh()
@@ -475,6 +498,7 @@ final class VideoRunner {
                 if again, let option {
                     item.select(nil, in: group)
                     item.select(option, in: group)
+                    await (session.transport as? PlayerTransport)?.settle(Self.way)
                 }
                 if self.note != note { self.note = note }
                 let problem = !chosen || captions.loading ? nil
@@ -495,6 +519,8 @@ final class VideoRunner {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
         }
     }
+
+    private static let way = ProcessInfo.processInfo.environment["OKP_PAUSED_WAY"] ?? "none"
 
     /// The name that the core gave the track. No two of a film are equal. `displayName` is made of
     /// the language alone, so it is the same for two English tracks, and other in another language
