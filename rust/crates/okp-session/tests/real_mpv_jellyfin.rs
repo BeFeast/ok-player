@@ -756,7 +756,8 @@ fn what_was_picked_on_the_page_goes_before_the_last_choice() {
         .unwrap();
     assert!(made.success());
     let streams = json!([{"Type":"Video","Index":0,"Codec":"mpeg4"},
-        {"Type":"Subtitle","Index":1,"Codec":"subrip","Language":"eng","IsExternal":false},
+        {"Type":"Subtitle","Index":1,"Codec":"subrip","Language":"eng","IsExternal":false,
+            "IsHearingImpaired":true},
         {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"rus","IsExternal":false,
             "IsDefault":true}]);
     let (server, _, _) = serve_film_with(std::fs::read(path).unwrap(), "mkv", streams);
@@ -786,6 +787,16 @@ fn what_was_picked_on_the_page_goes_before_the_last_choice() {
         }));
         // What the rule sends comes after the tracks.
         std::thread::sleep(Duration::from_millis(400));
+        // The menu has the words of the page (#1881).
+        let QueryResult::Tracks { tracks: menu } = session.query(&Query::Tracks {}) else {
+            panic!("no tracks");
+        };
+        let menu: Vec<_> = menu
+            .subtitles
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(menu, ["Off", "English · SDH", "Русский"]);
         let snapshot = session.snapshot();
         let mut tracks = snapshot.tracks.iter();
         let on = tracks.find(|t| t.kind == TrackKind::Subtitle && t.selected);
