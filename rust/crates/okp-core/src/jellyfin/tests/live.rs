@@ -34,6 +34,8 @@ struct World {
     no_films: AtomicBool,
     /// It does not tell what is begun.
     no_begun: AtomicBool,
+    /// It says in which folders a title is.
+    tells_folders: AtomicBool,
     /// The library is closed to the account.
     closed: AtomicBool,
     /// The list of what is new was made, and is still on its way.
@@ -118,6 +120,9 @@ impl World {
                 row["UserData"]["PlaybackPositionTicks"] = 31_200_000_000u64.into();
             }
             return Some(page(rows, 0, 10));
+        } else if path.contains("/Ancestors") && self.tells_folders.load(Ordering::SeqCst) {
+            return Some(json!([folder(DISK, LIBRARY, "films"),
+                {"Id":hex(LIBRARY),"Name":"Films","Type":"CollectionFolder"}]));
         } else if !path.starts_with("/Items?") {
             return Some(page(Vec::new(), 0, 10));
         }
@@ -1256,17 +1261,14 @@ fn folders_that_somebody_else_learned_of_are_told_all_the_same() {
 #[test]
 fn a_library_that_is_closed_takes_its_titles_out_of_searches_and_of_all_films() {
     let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.tells_folders.store(true, Ordering::SeqCst);
     for read in [
         json!({"action":"search","browse":true,"query":"Anna"}),
         json!({"action":"movies","browse":true}),
     ] {
         let mut client = fake.client();
-        // A search says nothing before it is known which folders hide.
-        until("the film", || {
-            let found = good(&mut client, read.clone());
-            good(&mut client, json!({"action":"folders"}));
-            found.to_string().contains("Anna")
-        });
+        let found = good(&mut client, read.clone());
+        assert!(found.to_string().contains("Anna"), "{found}");
         good(&mut client, json!({"action":"row","id":hex(1)}));
         closes(&fake, &mut client);
         let row = request(&mut client, json!({"action":"row","id":hex(1)}));
