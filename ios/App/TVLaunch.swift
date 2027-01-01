@@ -56,7 +56,7 @@ final class TVLaunch {
                 problem = "Pair with \(tv.name) again from Home."
                 return
             }
-            func connect() async -> PlayerClient? {
+            @MainActor func connect() async -> PlayerClient? {
                 guard valid(), model.active else { return nil }
                 return try? await PlayerClient.paired(with: tv, at: model.link.endpoints(for: tv),
                                                       credential: .key(key), phone: model.memory.clientID)
