@@ -478,7 +478,7 @@ final class RemoteTests: XCTestCase {
 
     func testPhoneLogDistinguishesRemoteCommandsFromLocalControls() async throws {
         let session = await makeSession()
-        let player = TVRemotePlayer(session: session) { _ in }
+        let player = TVRemotePlayer(session: session, household: TVHousehold(session: session)) { _ in }
         var lines: [String] = []
         player.logCommand = { lines.append($0) }
         XCTAssertFalse(player.run(.track("private-id")))
