@@ -22,10 +22,12 @@ final class AppModel {
     private(set) var remembered: [RememberedPlayer]
     /// Remembered players that answered although Bonjour does not show them, for example over an overlay network.
     private(set) var answering: Set<String> = []
-    var sheet: Sheet?
+    var sheet: Sheet? { willSet { if newValue != nil { own.session.cancelUpdateRestore() } } }
     /// The app starts at Home.
-    var tab = Tab.home
-    var homePath = NavigationPath()
+    var tab = Tab.home { willSet { if newValue != tab { own.session.cancelUpdateRestore() } } }
+    var homePath = NavigationPath() {
+        willSet { if newValue.count != homePath.count { own.session.cancelUpdateRestore() } }
+    }
     /// Folders of Home on the screen. One gives way to the next, so for a moment there are two or none.
     var homeFolders = 0
     /// The screen from which the viewer opened the feedback form.
@@ -167,6 +169,7 @@ final class AppModel {
     }
 
     func use(_ player: RememberedPlayer) {
+        own.session.cancelUpdateRestore()
         remembered = memory.players
         if link.player?.id != player.id { root.clear() }
         link.choose(player)
@@ -196,6 +199,7 @@ final class AppModel {
 
     /// What plays on another player goes on there, and nothing about its pairing changes.
     func useThisPhone() {
+        own.session.cancelUpdateRestore()
         if !link.isOwn {
             root.clear()
             link.choose(own.player.player)
@@ -240,6 +244,7 @@ final class AppModel {
     // MARK: Playing
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        own.session.cancelUpdateRestore()
         link.play(item, from: start)
         // The film itself comes to the front here.
         sheet = link.isOwn ? nil : .nowPlaying

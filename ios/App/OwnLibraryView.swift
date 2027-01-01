@@ -25,7 +25,7 @@ struct OwnLibraryView: View {
             LibraryChoice(session: session, action: "Show these libraries").navigationTitle("Choose libraries")
         } else if session.user != nil || session.saved {
             MessageView(icon: "wifi.exclamationmark", title: "Can’t open your library", detail: session.error ?? "Jellyfin did not answer.") {
-                Button("Try again") { Task { session.user == nil ? await session.retry() : await session.refresh() } }.buttonStyle(FilledButton())
+                Button("Try again") { session.cancelUpdateRestore(); Task { session.user == nil ? await session.retry() : await session.refresh() } }.buttonStyle(FilledButton())
                 Button("Sign out") { Task { await session.signOut() } }.frame(minHeight: 44)
             }
         } else {
@@ -43,7 +43,10 @@ private struct SignInForm: View {
     var body: some View {
         Form {
             Section {
-                TextField("https://jellyfin.example", text: $session.address)
+                TextField("https://jellyfin.example", text: Binding(get: { session.address }, set: { value in
+                    session.cancelUpdateRestore()
+                    session.address = value
+                }))
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -70,6 +73,7 @@ private struct SignInForm: View {
 
     private func connect() {
         guard !address.isEmpty else { return }
+        session.cancelUpdateRestore()
         session.address = address
         focused = false
         Task { await session.pair() }
@@ -129,7 +133,7 @@ struct OwnLibraries: View {
         Group {
             if session.error != nil, session.choices.isEmpty {
                 MessageView(icon: "wifi.exclamationmark", title: "Can’t open your library", detail: session.error ?? "") {
-                    Button("Try again") { Task { await session.refresh() } }.buttonStyle(FilledButton())
+                    Button("Try again") { session.cancelUpdateRestore(); Task { await session.refresh() } }.buttonStyle(FilledButton())
                 }
             } else {
                 LibraryChoice(session: session, action: "Save") { model.homePath = NavigationPath() }.disabled(session.status != nil)
@@ -155,7 +159,7 @@ struct OwnServerSettings: View {
                 LabeledContent("Server", value: session.host ?? session.address)
                 if let user = session.user { LabeledContent("Signed in as", value: user) }
                 if session.user == nil, session.saved {
-                    Button("Try again") { Task { await session.retry() } }
+                    Button("Try again") { session.cancelUpdateRestore(); Task { await session.retry() } }
                 }
             } footer: {
                 if let text = session.warning ?? session.error { Text(text).foregroundStyle(Color(.warning)) }
