@@ -2321,14 +2321,17 @@ mod tests {
                     }
                     let is_first = copy.began.is_none();
                     let real = |began: usize| {
-                        let real = tv_parts::cuts(&film_keys, began);
+                        let length = (24 / far(path)) as f64;
+                        let starts = cuts_for_length(&film_keys, 0, length);
+                        let anchor = film_keys.iter().position(|key| *key == starts[began]).unwrap();
+                        let real = cuts_for_length(&film_keys, anchor, length);
                         data(format!("at {}", real[part - began]))
                     };
                     // What is there is given out, and the copy that runs goes on.
                     if let Some(began) = copy.files.get(&part) {
                         return Ok(real(*began));
                     }
-                    let goes_on = part <= copy.newest + 24;
+                    let goes_on = part <= copy.newest + far(path);
                     let ahead = copy.began.filter(|began| *began <= part && goes_on);
                     let began = ahead.unwrap_or(part);
                     // The file of the next one is there: of the copy before.
@@ -2456,6 +2459,16 @@ mod tests {
         }
     }
 
+    fn cuts_for_length(keys: &[f64], from: usize, length: f64) -> Vec<f64> {
+        let mut starts = vec![keys[from]];
+        for key in &keys[from + 1..] {
+            if key - keys[from] >= starts.len() as f64 * length - 1e-6 {
+                starts.push(*key);
+            }
+        }
+        starts
+    }
+
     /// A key frame each 5 s.
     fn even_keys() -> Vec<f64> {
         (0..40).map(|part| f64::from(part) * 5.0).collect()
@@ -2554,6 +2567,59 @@ mod tests {
             assert_eq!(asked.iter().filter(|part| *part == "anew").count(), 1);
             assert!(asked.contains(&last.to_string()));
         }
+    }
+
+    #[test]
+    fn a_far_seek_on_a_slow_copy_starts_close_to_the_wanted_time() {
+        let mut keys = vec![0.0];
+        keys.extend((2..=175).map(f64::from));
+        keys.extend((175..199).map(|key| f64::from(key) + 0.5));
+        let film = Copying::start(keys, 0.0, 0, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        // Seek to the segment containing 164 s. The mock's old copy is stalled.
+        let routes = film._proxy.session.routes.lock().unwrap();
+        let part = film.parts.iter().rev().find(|name| {
+            let path = &routes.paths[*name];
+            let (_, ticks) = path.split_once("runtimeTicks=").unwrap();
+            ticks.split('&').next().unwrap().parse::<u64>().unwrap() <= 1_640_000_000
+        }).unwrap();
+        let path = &routes.paths[part];
+        let number = tv_parts::number(path).unwrap().to_string();
+        let (_, ticks) = path.split_once("runtimeTicks=").unwrap();
+        let at = ticks.split('&').next().unwrap().parse::<u64>().unwrap() as f64 / 1e7;
+        drop(routes);
+        let reply = load(&film.url, part, "");
+        assert!(reply.ends_with(&format!("at {at}")), "{reply}");
+        let asked = film.asked();
+        let restart = asked.iter().position(|part| part == "anew").unwrap();
+        assert_eq!(&asked[restart + 1..], [number]);
+    }
+
+    #[test]
+    fn a_later_timeout_does_not_start_a_second_copy_for_the_part_still_wanted() {
+        let film = Copying::start(even_keys(), 0.0, 0, Duration::ZERO);
+        assert!(film.plays(0));
+        let session = &film._proxy.session;
+        // Requests arrive out of order, and 9's timer expires first.
+        let later = session.first_attempt(9, 9, 24).unwrap();
+        let _earlier = session.first_attempt(8, 8, 24).unwrap();
+        let _latest = session.first_attempt(10, 10, 24).unwrap();
+        let answer = session.after_a_jump(
+            &later.get,
+            "/hls1/main/9.mp4",
+            None,
+            Some(Jump {
+                part: 9,
+                begins: 9,
+                far: 24,
+                restarts: later.restarts,
+                patience: Duration::ZERO,
+            }),
+        );
+        assert!(matches!(answer, Answer::Anew(_)));
+        let earlier = session.attempt(8, 8, 24).unwrap();
+        assert_eq!(earlier.restarts, later.restarts + 1);
     }
 
     #[test]
