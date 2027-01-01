@@ -576,6 +576,23 @@ final class JellyfinNewsTests: XCTestCase {
         XCTAssertEqual(library.musicTrack?.id, "b")
     }
 
+    /// The list had all its pages before, so nothing but the start itself waits for the reading.
+    func testAStartDuringTheReadingOfAWholeListGoesOn() throws {
+        try connect()
+        let songs = try [song("a"), song("b"), song("c")]
+        let page = try openLibrary(songs)
+        look(2)
+        try answer("news", again(2))
+        library.playTracks(in: page, from: songs[1])
+        XCTAssertTrue(library.musicLoading)
+        XCTAssertEqual(decoder.opened, [], "the core does not grant all of its songs yet")
+        try list([song("b"), song("c")], news: 2)
+        XCTAssertFalse(library.musicLoading)
+        XCTAssertNil(library.musicSession.error)
+        XCTAssertEqual(decoder.opened, [0], "the same song, at its new place")
+        XCTAssertEqual(library.musicTrack?.id, "b")
+    }
+
     func testAStartDuringAReadingThatFailsSaysSo() throws {
         try connect()
         let page = try openLibrary([song("a")], next: 1)
