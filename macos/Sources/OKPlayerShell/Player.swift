@@ -575,6 +575,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             _ = client?.dispatch(.cancelUrlOpen(requestId: requestId))
         }
         osc.dispatch = { [weak client] command in _ = client?.dispatch(command) }
+        osc.playPauseEnabled = { [weak self] in self?.commands.row("play-pause")?.enabled == true }
         // The negative control leaves the real panel in place and disconnects only its subtitle feedback.
         osc.subtitleSession = verification?.controlDisablesClearance == true ? nil : client
         osc.query = { [weak client] at in

@@ -1501,7 +1501,14 @@ impl Session {
         ) {
             state.relaunch.forget_play_asked();
         }
+        let taken_back = matches!(
+            command,
+            Command::SetPaused { paused: true } | Command::TogglePause {}
+        )
+        .then(|| state.pause_before_it_plays(engine))
+        .flatten();
         let result = match command.route() {
+            _ if taken_back.is_some() => taken_back.unwrap_or(DispatchResult::NoOp {}),
             _ if page.is_some() => {
                 let place = page.unwrap_or_default();
                 let whole = matches!(command, Command::SetPaused { .. } | Command::TogglePause {});
@@ -3948,7 +3955,8 @@ impl State {
             private_session: self.history.is_private(),
             ab_loop_active: self.ab_loop.is_active(),
             geometry: self.video_transform,
-            page_waits: self.page_to_play(&Command::TogglePause {}).is_some(),
+            page_waits: self.page_to_play(&Command::TogglePause {}).is_some()
+                || self.pauses_before_it_plays(),
         }
     }
 
@@ -14723,6 +14731,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
 
         mod clip_export;
         mod media_information;
+        mod play_on_page;
         mod playlist;
         mod seek_preview_storyboard;
         mod youtube_captions;

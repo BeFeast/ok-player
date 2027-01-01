@@ -204,6 +204,25 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === video)
     }
 
+    /// A film that went on by itself after an update can be stopped before it plays. Only the registry says so.
+    func testThePlayButtonFollowsTheRegistryWhileSomethingOpens() {
+        for enabled in [true, false] {
+            overlay.playPauseEnabled = { enabled }
+            overlay.sessionChanged(snapshot(.opening, duration: nil))
+            XCTAssertEqual(overlay.playButton.isEnabled, enabled)
+            XCTAssertEqual(overlay.playButton.accessibilityLabel(), enabled ? "Pause" : "Play")
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+            overlay.playButton.performClick(nil)
+            XCTAssertEqual(dispatched, enabled ? [.togglePause] : [])
+            dispatched = []
+        }
+        overlay.playPauseEnabled = { true }
+        var failed = snapshot(.ended, duration: 4000)
+        failed.endReason = .error
+        overlay.sessionChanged(failed)
+        XCTAssertFalse(overlay.playButton.isEnabled, "what failed to open has its own Retry")
+    }
+
     func testOpeningAndFailedLoadsCannotExposeThePreviousClockOrSeek() {
         // The query can still carry the previous duration, even for the same source.
         focusScrubber()
