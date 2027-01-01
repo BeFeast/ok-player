@@ -132,7 +132,7 @@ final class LinkTests: XCTestCase {
     func testAChosenPlaceStaysWhileAnEarlierCommandIsAnswered() async {
         let transport = ScriptedTransport { request, _ in
             guard request.target == "/v1/command" else { return Self.healthy(request) }
-            if String(decoding: request.body, as: UTF8.self).contains("seek") { return json(stateJSON(position: 80)) }
+            if let body = request.body, String(decoding: body, as: UTF8.self).contains("seek") { return json(stateJSON(position: 80)) }
             try await Task.sleep(for: .milliseconds(150))
             return json(stateJSON(position: 20))
         }
