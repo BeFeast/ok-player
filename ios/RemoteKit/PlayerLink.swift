@@ -75,6 +75,7 @@ public final class PlayerLink {
         let endpoint: PlayerEndpoint?
     }
     @ObservationIgnored private var client: Connection?
+    @ObservationIgnored private let lists = Relisting()
     @ObservationIgnored private let own: OwnPlayer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Task<Void, Never>?
@@ -133,6 +134,7 @@ public final class PlayerLink {
             info = nil
             lostAt = nil
             notice = nil
+            lists.forget()
             // What the finger still asked of the other player ends with it.
             volumeTask?.cancel()
             volumeTask = nil
@@ -245,6 +247,7 @@ public final class PlayerLink {
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil
+        lists.reconnected()
         connections += 1
         phase = .connected
         return client
@@ -253,14 +256,25 @@ public final class PlayerLink {
     // MARK: Library
 
     public func browse(node: String?, cursor: String? = nil) async throws -> BrowsePage {
-        try await ask { try await $0.browse(node: node, cursor: cursor) }
+        try await ask { try await self.lists.list(.folder(node), cursor: cursor, ask: Self.asking($0)) }
     }
 
     public func search(source: String, text: String, cursor: String? = nil) async throws -> BrowsePage {
-        try await ask { try await $0.search(source: source, text: text, cursor: cursor) }
+        try await ask { try await self.lists.list(.search(source: source, text: text), cursor: cursor, ask: Self.asking($0)) }
     }
 
-    public func artwork(path: String) async throws -> Data { try await ask { try await $0.artwork(path: path) } }
+    public func artwork(path: String) async throws -> Data {
+        try await ask { calls in try await self.lists.listed(path, ask: Self.asking(calls)) { try await calls.artwork(path: path) } }
+    }
+
+    private static func asking(_ calls: PlayerCalls) -> Relisting.Ask {
+        { list, cursor in
+            switch list {
+            case .folder(let node): return try await calls.browse(node: node, cursor: cursor)
+            case .search(let source, let text): return try await calls.search(source: source, text: text, cursor: cursor)
+            }
+        }
+    }
 
     /// Whether the player has several accounts to choose from.
     public var sharesAccounts: Bool { !isOwn && protection == .protected && info?.capabilities?.contains("users") == true }
@@ -317,7 +331,7 @@ public final class PlayerLink {
 
     public func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
         let request = PlayRequest(item: item.id, start: start)
-        enqueue { try await $0.play(request) }
+        enqueue { calls in try await self.lists.listed(item.id, ask: Self.asking(calls)) { try await calls.play(request) } }
     }
 
     /// Only the newest value is sent while an earlier one is on its way.
