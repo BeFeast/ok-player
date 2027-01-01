@@ -116,7 +116,8 @@ pub use subtitle_memory::{
     SubtitlePlayback,
 };
 pub use subtitles::{
-    has_subtitle_audio, page_subtitle_language, page_subtitle_title, subtitle_as_written, subtitles,
+    has_subtitle_audio, inside_subtitle_labels, page_subtitle_language, page_subtitle_title,
+    subtitle_as_written, subtitles,
 };
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 

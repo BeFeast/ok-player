@@ -176,7 +176,7 @@ struct Pending {
     verified_scenes: bool,
     audio: Vec<AudioChoice>,
     source: Original,
-    subtitles: Vec<subtitles::Track>,
+    subtitles: subtitles::Listed,
     title: String,
     created: Instant,
 }
@@ -511,7 +511,7 @@ pub(super) fn prepare(
         None => &versions[0],
     };
     let audio = audio::choices(selected.streams);
-    let mut subs = subtitles::tracks(selected.streams);
+    let mut subs = subtitles::Listed::of(selected.streams);
     let initial = if let Some(settings) = selection {
         let source = sources
             .iter()
@@ -522,7 +522,7 @@ pub(super) fn prepare(
         options::Initial::default()
     };
     let page = initial.page.as_ref().map(|page| page.index);
-    subs.retain(|s| Some(s.index) != page);
+    subs.beside.retain(|s| Some(s.index) != page);
     let probe = server.video(item, selected.id, 0, 0, None)?;
     let length = content_length(&probe, 0, 0)?;
     let validator = probe.headers().get("ETag").cloned();
