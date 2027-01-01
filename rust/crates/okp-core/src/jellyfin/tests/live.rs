@@ -949,6 +949,21 @@ fn a_begun_film_with_another_file_goes_on_from_home() {
 }
 
 #[test]
+fn a_replaced_file_with_the_same_id_loses_its_old_resume_place() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.resumes.store(1, Ordering::SeqCst);
+    let mut client = fake.client();
+    let before = good(&mut client, json!({"action":"resume","browse":true}));
+    assert_eq!(before["home"]["continuing"][0]["id"], hex(1));
+
+    fake.world.resumes.store(0, Ordering::SeqCst);
+    fake.say("ItemsUpdated", &[1]);
+    grown(&client, 0);
+    let after = good(&mut client, json!({"action":"news"}));
+    assert_eq!(after["home"]["continuing"], json!([]), "{after}");
+}
+
+#[test]
 fn a_page_after_a_folder_was_forgotten_gives_no_row_twice() {
     let films: Vec<_> = (0..90)
         .map(|n| (0x100 + n, format!("Film {n:02}")))
@@ -1222,10 +1237,11 @@ fn a_begun_film_is_waited_for_although_another_one_came_first() {
     grown(&client, 0);
     let before = client.news().number();
     fake.add(3, "Carol", DISK);
+    fake.world.resumes.store(3, Ordering::SeqCst);
     fake.say("ItemsAdded", &[3]);
     grown(&client, before);
     let home = good(&mut client, json!({"action":"news"}))["home"].clone();
-    assert_eq!(home["continuing"], json!([]), "{home}");
+    assert_eq!(home["continuing"][0]["id"], hex(3), "{home}");
     let before = client.news().number();
     fake.add(9, "Berta", DISK);
     fake.world.resumes.store(9, Ordering::SeqCst);

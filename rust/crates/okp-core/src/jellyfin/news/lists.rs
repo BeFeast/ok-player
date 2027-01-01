@@ -459,15 +459,15 @@ impl Lists {
             state.gone.retain(|id| !change.added.contains(id));
             let begun = state.begun.as_ref().map(|(browse, rows)| {
                 let lost = rows.iter().any(|row| change.removed.contains(row));
-                (*browse, lost)
+                (*browse, lost, change.touches(rows))
             });
-            begun.and_then(|(browse, lost)| {
+            begun.and_then(|(browse, lost, touched)| {
                 // Until something came after it, and what is begun was read again since.
                 if lost {
                     state.begun_lost = LOST;
                 }
                 let late = state.begun_lost > 0 && !change.added.is_empty();
-                (lost || late || change.compare).then_some(browse)
+                (late || change.compare || touched).then_some(browse)
             })
         };
         if let Some(browse) = begun {
@@ -479,12 +479,11 @@ impl Lists {
             let rows = page["items"].as_array().into_iter().flatten();
             let rows: HashSet<_> = rows.filter_map(|row| id(row, "id")).collect();
             let mut state = desk.write()?;
-            let before = state.begun.replace((browse, rows.clone()));
-            let came = before.is_some_and(|(_, before)| !rows.is_subset(&before));
-            if came {
-                state.begun_lost = 0;
-            } else if !change.added.is_empty() || change.compare {
-                state.begun_lost = state.begun_lost.saturating_sub(1); // it was another film
+            state.begun = Some((browse, rows));
+            // A newly begun title can be an unrelated film started on another device.
+            // Keep checking the next additions within the same bounded window.
+            if !change.added.is_empty() || change.compare {
+                state.begun_lost = state.begun_lost.saturating_sub(1);
             }
             (state.begun_anew, state.owes) = (Some(tape), true);
             told = true;
