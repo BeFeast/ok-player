@@ -206,6 +206,12 @@ fn movie_page_keeps_server_subtitle_name_and_hides_import_tag() {
     exercise_playback(true);
 }
 
+/// The server sends the film of [`long_subtitle`] as fast as it plays, 24 Mbit/s, and is at most this
+/// much ahead. The sockets of some systems take ten megabytes at once: the rest of the film would be
+/// with the player before the server goes away, and nothing would break off.
+const FILM_BYTES_PER_SECOND: f64 = 3_000_000.0;
+const FILM_BYTES_AHEAD: f64 = 1_000_000.0;
+
 /// A server that answers any number of requests until it goes away. While it hangs, the middle of
 /// the film does not come, and after a while the connection closes.
 fn serve_film(data: Vec<u8>, container: &'static str) -> (String, Flag, Flag) {
@@ -281,11 +287,19 @@ fn serve_film_with(data: Vec<u8>, container: &'static str, streams: Value) -> (S
                     return;
                 }
                 let middle = data.len() * 3 / 10..data.len() * 9 / 10;
+                let since = Instant::now();
                 for (index, part) in body.chunks(65536).enumerate() {
                     let at = range.0 + index * 65536;
                     if of_film && middle.contains(&at) && hangs.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(1500));
                         return;
+                    }
+                    let due = ((index * 65536) as f64 - FILM_BYTES_AHEAD) / FILM_BYTES_PER_SECOND;
+                    while of_film
+                        && since.elapsed().as_secs_f64() < due
+                        && !gone.load(Ordering::SeqCst)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     // Closed in good order, before everything that was promised.
                     if gone.load(Ordering::SeqCst) || client.write_all(part).is_err() {
