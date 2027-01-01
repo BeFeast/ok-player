@@ -21,8 +21,8 @@ private final class Shelves {
     }
 
     func browse(_ list: Relisting.List, _ cursor: String?) async throws -> BrowsePage {
-        try await Task.sleep(for: pause)
         pages.append("\(Self.name(list)) \(cursor ?? "-")")
+        try await Task.sleep(for: pause)
         switch list {
         case .folder(nil): return offer([BrowseItem(id: "shows", kind: .folder, title: "Shows"), BrowseItem(id: "movies", kind: .folder, title: "Movies")])
         // It names the folder it was opened from too.
@@ -136,6 +136,21 @@ final class RelistingTests: XCTestCase {
     func testAnotherPlayerIsNotAskedForTheListsOfTheFirst() async throws {
         let page = try await browse(.folder("movies"))
         lists.forget()
+        player.startsAgain()
+        let came = await covers(page.items)
+        XCTAssertEqual(came, [])
+        XCTAssertEqual(player.pages, [])
+    }
+
+    func testALateAnswerOfTheFirstPlayerIsNotWrittenDownForTheSecond() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.pause = .milliseconds(20)
+        let listing = Task { try? await self.browse(.search(source: "jellyfin", text: "film")) }
+        let cover = Task { try? await self.open(page.items[0].artwork!) }
+        while player.pages.count < 2 { try await Task.sleep(for: .milliseconds(1)) }
+        lists.forget()
+        _ = await (listing.value, cover.value)
         player.startsAgain()
         let came = await covers(page.items)
         XCTAssertEqual(came, [])
