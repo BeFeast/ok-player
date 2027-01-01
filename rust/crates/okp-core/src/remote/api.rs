@@ -501,7 +501,7 @@ fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, Api
     let command = parse_command(&body.action, body.value).ok_or_else(ApiError::bad_request)?;
     let features = shared.host.features();
     if features.episodes && matches!(command, Command::Next | Command::Previous) {
-        step(shared, phone, id, command)?;
+        to_neighbour(shared, phone, id, command)?;
         return Ok(Reply::Json(200, users::state(shared, phone)));
     }
     // An app that does not read `capabilities` still offers its slider. It gets
@@ -574,7 +574,7 @@ fn open(shared: &Shared, host: &dyn RemoteHost, item: &str, resume: bool) -> Res
 
 /// To the episode before or after the one that plays, as if it had been chosen in the list. Without
 /// one nothing happens.
-fn step(shared: &Shared, phone: &str, id: &str, command: Command) -> Result<(), ApiError> {
+fn to_neighbour(shared: &Shared, phone: &str, id: &str, command: Command) -> Result<(), ApiError> {
     let host = users::ForPhone::new(shared, phone)?;
     if !shared.player.begin(phone, id) {
         return Ok(());
