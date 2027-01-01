@@ -124,7 +124,7 @@ final class UpdateFlowTests: XCTestCase {
         XCTAssertEqual(go.playOn, paused ? nil : go.at)
         let before = try await clock("paused")
         remote.press(.menu)
-        try await Task.sleep(for: .milliseconds(600))
+        try await Task.sleep(for: .seconds(2))
         XCTAssertEqual(app.state, .runningForeground)
         _ = try await response(id, "go")
         app.terminate()

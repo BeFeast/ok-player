@@ -54,7 +54,12 @@ final class TVUpdateController {
             .first(where: { $0.activationState == .foregroundActive }),
               let key = scene.windows.first(where: \.isKeyWindow) else { throw TVFailure.storage }
         previous = key
+        #if os(tvOS)
+        let panel = TVUpdateWindow(windowScene: scene)
+        panel.onMenu = { [display] in display.cancel() }
+        #else
         let panel = UIWindow(windowScene: scene)
+        #endif
         panel.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: TVUpdatePanel(display: display))
         controller.view.backgroundColor = .clear
@@ -165,6 +170,23 @@ final class TVUpdateController {
     }
 }
 
+#if os(tvOS)
+/// Menu must not reach the system during the switch from Cancel to the spinner,
+/// even for the instant in which the focus engine has no destination.
+private final class TVUpdateWindow: UIWindow {
+    var onMenu: (() -> Void)?
+
+    override func sendEvent(_ event: UIEvent) {
+        if let presses = event as? UIPressesEvent,
+           let menu = presses.allPresses.first(where: { $0.type == .menu }) {
+            if menu.phase == .ended { onMenu?() }
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+#endif
+
 @MainActor @Observable
 private final class TVUpdateDisplay {
     var seconds = 15
@@ -187,6 +209,11 @@ private struct TVUpdatePanel: View {
                         .onAppear { focused = true }
                 } else {
                     ProgressView("Updating…")
+                        #if os(tvOS)
+                        .focusable()
+                        .focused($focused)
+                        .onAppear { focused = true }
+                        #endif
                 }
             }
             .padding(48)
