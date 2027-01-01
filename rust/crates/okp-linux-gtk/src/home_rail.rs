@@ -1,10 +1,10 @@
 //! The films and episodes of the connected library on Home: what can be continued, and in a rail
-//! of its own the films that were added last. A rail changes in place, so neither the page nor the rail moves and the
-//! keyboard focus stays while a video plays (#1531).
+//! of their own the latest films and episodes. Rails change in place, keeping keyboard focus
+//! while a video plays (#1531).
 
 use super::*;
 use crate::history_view::movie_placeholder;
-use crate::jellyfin_view::HomeMovieItem;
+use crate::jellyfin_view::{HomeMovieItem, HomeRecentKind};
 use std::collections::HashMap;
 
 const HOME_MOVIE_WIDTH: i32 = 150;
@@ -18,21 +18,27 @@ struct Card {
     position: Rc<Cell<f64>>,
 }
 
-/// Both rails, under each other. The history of this computer has its own "Continue" above, so the
+/// The library rails, under each other. The history of this computer has its own "Continue" above, so the
 /// first one says where its films come from.
 pub(crate) struct HomeRails {
     host: gtk::Box,
     to_continue: HomeRail,
     added: HomeRail,
+    episodes: HomeRail,
 }
 
 impl HomeRails {
     /// Empty rails in `host`, which it shows once there is something in them.
     pub(crate) fn new(host: &gtk::Box, surface: &EmptySurface) -> Self {
+        let to_continue = HomeRail::new(host, surface, "Continue from Jellyfin");
+        let added = HomeRail::new(host, surface, "Recently added");
+        let episodes = HomeRail::new(host, surface, "New episodes");
+        episodes.all.set_visible(false);
         Self {
             host: host.clone(),
-            to_continue: HomeRail::new(host, surface, "Continue from Jellyfin"),
-            added: HomeRail::new(host, surface, "Recently added"),
+            to_continue,
+            added,
+            episodes,
         }
     }
 
@@ -45,9 +51,22 @@ impl HomeRails {
         movies: &[HomeMovieItem],
         textures: &HashMap<String, gdk::Texture>,
     ) {
-        let (begun, added): (Vec<_>, Vec<_>) = movies.iter().partition(|movie| movie.continues);
+        let (episodes, others): (Vec<_>, Vec<_>) =
+            movies.iter().partition(|movie| movie.recent_kind.is_some());
+        let (begun, added): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|movie| movie.continues);
         self.to_continue.update(&begun, textures);
         self.added.update(&added, textures);
+        let episode_heading = if episodes
+            .iter()
+            .any(|movie| movie.recent_kind == Some(HomeRecentKind::Video))
+        {
+            "New episodes and videos"
+        } else {
+            "New episodes"
+        };
+        self.episodes.heading.set_text(episode_heading);
+        self.episodes.update(&episodes, textures);
         // One way to all films is enough, beside the films when there are some.
         self.to_continue.all.set_visible(added.is_empty());
         self.host.set_visible(!movies.is_empty());
@@ -56,6 +75,7 @@ impl HomeRails {
 
 struct HomeRail {
     section: gtk::Box,
+    heading: gtk::Label,
     all: gtk::Button,
     row: gtk::Box,
     cards: RefCell<Vec<Card>>,
@@ -100,6 +120,7 @@ impl HomeRail {
         section.append(&rail);
         Self {
             section,
+            heading,
             all,
             row,
             cards: RefCell::default(),

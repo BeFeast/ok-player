@@ -366,6 +366,7 @@ fn library_film(id: &str, continues: bool) -> crate::jellyfin_view::HomeMovieIte
         cover: None,
         backdrop: false,
         continues,
+        recent_kind: None,
     }
 }
 

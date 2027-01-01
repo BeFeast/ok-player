@@ -81,6 +81,14 @@ pub(crate) struct HomeMovieItem {
     pub(crate) backdrop: bool,
     /// It was begun, and is not one of the films that were added last.
     pub(crate) continues: bool,
+    /// The kind of card in the New episodes rail, if it belongs to that rail.
+    pub(crate) recent_kind: Option<HomeRecentKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeRecentKind {
+    Episode,
+    Video,
 }
 
 /// Where a film's backdrop is kept among the textures the Home handler receives.
@@ -638,15 +646,28 @@ impl Shelves {
             .collect()
     }
 
-    /// Home's rails: what to continue, then the films that were added last. Only the first have a
-    /// place.
+    /// Home's rails: what to continue, the latest films, then the latest episodes.
     fn home(&self, private: bool) -> Vec<HomeMovieItem> {
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
         let continuing = continuing.iter().filter_map(|row| home_item(row, true));
         let films = self.films.iter().filter_map(|row| home_item(row, false));
+        let episodes = self
+            .recent
+            .iter()
+            .filter(|row| row["kind"] != "Movie")
+            .filter_map(|row| {
+                let mut item = home_item(row, false)?;
+                item.recent_kind = Some(if row["kind"] == "Video" {
+                    HomeRecentKind::Video
+                } else {
+                    HomeRecentKind::Episode
+                });
+                Some(item)
+            });
         continuing
             .take(HOME_MOVIE_LIMIT)
             .chain(films.take(HOME_MOVIE_LIMIT))
+            .chain(episodes)
             .collect()
     }
 }
@@ -683,6 +704,7 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
         position: of("position").and_then(Value::as_f64).filter(|_| continues),
         backdrop: video["backdrop"] == true || entry["backdrop"] == true,
         continues,
+        recent_kind: None,
     })
 }
 
