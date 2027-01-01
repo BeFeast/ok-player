@@ -7,6 +7,7 @@ mod folder_queue;
 mod live;
 mod resumed_queue;
 mod server_subtitles;
+mod skip_intro;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -29,6 +30,8 @@ const HIDDEN: &str = "00000000000000000000000000000905";
 /// The answer of a server, with 401, for a folder that it closes to the account.
 const NOT_PERMITTED: &[u8] = br#""Viewer is not permitted to access Library Music.""#;
 const LENGTH: f64 = 120.0;
+/// Where the titles of every film end.
+const INTRO_END: f64 = 40.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -360,6 +363,10 @@ fn first_row(query: &str) -> usize {
 }
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
+    if route.contains("/MediaSegments/") {
+        let end = INTRO_END * TICKS;
+        return json!({"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":end as i64}]});
+    }
     if route.ends_with("/Ancestors") {
         // Its folder has no mark before the list of all folders tells of that.
         let folders = host.all_folders.lock().unwrap();
@@ -1393,30 +1400,31 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         shows(&player, None);
-        has_delay(&player, -0.5);
+        has_delay(&player, 0.0);
         pick(&player, Some("heb"));
         crate::playback::adjust_subtitle_delay(&player.state, 0.25);
         crate::playlist_ops::advance_playlist_on_eof(&player.state);
         assert!(player.state.borrow().current_url.is_none());
         let hebrew = json!({"sidecar":{"index":0,"language":"heb"}});
-        assert!(kept().contains(&(hebrew, -0.25)), "{:?}", kept());
+        assert!(kept().contains(&(hebrew, 0.25)), "{:?}", kept());
 
         // The window closes.
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         shows(&player, Some("heb"));
-        has_delay(&player, -0.25);
+        has_delay(&player, 0.25);
         let app = crate::tests::test_application();
         let window = gtk::ApplicationWindow::builder().application(&app).build();
         window.present();
         let state = Rc::clone(&player.state);
         crate::keyboard::connect_progress_persistence(&app, &window, state, Rc::default());
         pick(&player, Some("rus"));
+        has_delay(&player, -0.5); // its own, from the first time
         crate::playback::adjust_subtitle_delay(&player.state, 0.25);
         window.close();
         let kept = kept();
         assert_eq!(kept.len(), 2);
-        assert!(kept.contains(&(russian, 0.0)), "{kept:?}");
+        assert!(kept.contains(&(russian, -0.25)), "{kept:?}");
         settle_main_loop(20); // the shutdown ends
     });
 }

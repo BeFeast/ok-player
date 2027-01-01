@@ -1629,6 +1629,15 @@ pub(crate) fn commit_native_embed_parent(state: &PlayerState) {
     }
 }
 
+/// Draw what the engine has now, on whichever surface the video is. Between two files that is nothing,
+/// and the surface would become black: a film that repeats would flash.
+pub(crate) fn render_picture_again(state: &PlayerState) {
+    request_video_redraw(state);
+    if let Some(render_loop) = state.native_render_loop.as_ref() {
+        render_loop.request_render();
+    }
+}
+
 /// Ask the GtkGLArea / software video area for one fresh render. A no-op on the
 /// native Wayland path, which has its own render loop.
 pub(crate) fn request_video_redraw(state: &PlayerState) {
@@ -2131,9 +2140,12 @@ pub(crate) fn apply_launch_subtitles(
             if !state
                 .pending_subtitles
                 .iter()
-                .any(|existing| existing == path)
+                .any(|existing| existing.path() == path)
             {
-                state.pending_subtitles.push(path.clone());
+                defer_subtitle(
+                    &mut state,
+                    subtitle_import::ExternalSubtitleImport::local(path.clone()),
+                );
             }
         }
     }
@@ -2158,6 +2170,7 @@ pub(crate) fn connect_state_poll(
         empty_surface,
         lyrics_surface,
         media_state_overlay,
+        skip_intro,
         window_bounds,
         mpris_snapshot,
         mpris_signals,
@@ -2267,6 +2280,10 @@ pub(crate) fn connect_state_poll(
         // while already idle is left alone.
         let left_playback = playing_media.replace(has_media) && !has_media;
         let paused = playback.is_some_and(|playback| playback.paused);
+        let cover = state.borrow().picture_cover.clone();
+        if let Some(cover) = cover {
+            cover.follow(&state.borrow());
+        }
         if redraw_edges.observe(has_media, paused) {
             request_video_redraw(&state.borrow());
         }
@@ -2522,6 +2539,11 @@ pub(crate) fn connect_state_poll(
             chrome.is_revealed() && !surface_owns_window && !compact_mode.is_active(),
         );
         controls.timeline_rail.set_jump_dot(jump_dot);
+        skip_intro.update(
+            showing_video && !surface_owns_window && !compact_mode.is_active(),
+            window.height(),
+            state.borrow().settings.subtitle_position() as f64,
+        );
 
         if let Some(playback) = playback {
             try_pending_subtitles(&state);

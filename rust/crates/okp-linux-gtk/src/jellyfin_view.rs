@@ -2698,6 +2698,21 @@ impl LibrarySurface {
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
         let account = self.account.take();
+        if !expired
+            && let Some(account) = account
+                .as_ref()
+                .cloned()
+                .or_else(|| self.parked_account.take())
+            && let Err(error) = self
+                .state
+                .borrow_mut()
+                .server_film
+                .memory
+                .choices
+                .remove_subtitle_editions(&account, None)
+        {
+            eprintln!("Could not remove stored Jellyfin subtitles: {error}");
+        }
         if expired && account.is_some() {
             crate::music_lane::retire_jellyfin_but_parked_film(&self.state);
             if self.show_adult.get() {
@@ -4915,6 +4930,18 @@ impl LibrarySurface {
         }
     }
 
+    /// As before the sign-in has come back: nobody knows the account.
+    #[cfg(test)]
+    pub(crate) fn hide_account(&self) -> (Option<String>, Option<String>) {
+        (self.account.take(), self.model.borrow_mut().user.take())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_account(&self, (account, user): (Option<String>, Option<String>)) {
+        self.model.borrow_mut().user = user;
+        *self.account.borrow_mut() = account;
+    }
+
     /// Whose subtitle choices those for the open film are.
     pub(crate) fn subtitle_film(&self, open: &SubtitleListing) -> SubtitleFilm {
         let (Some(item), Some(edition)) = (&open.item, &open.edition) else {
@@ -4926,6 +4953,17 @@ impl LibrarySurface {
             None if self.is_signed_in() => SubtitleFilm::Nobody,
             None => SubtitleFilm::Unknown,
         }
+    }
+
+    pub(crate) fn subtitle_edition(
+        &self,
+        listing: &SubtitleListing,
+    ) -> Option<okp_core::jellyfin::SubtitleEdition> {
+        Some(okp_core::jellyfin::SubtitleEdition {
+            account: self.account.borrow().clone()?,
+            item: listing.item.clone()?,
+            edition: listing.edition.clone()?,
+        })
     }
 
     fn note_playing(&self, stream: &str, id: &str, version: Option<String>, private: bool) {

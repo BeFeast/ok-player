@@ -16,6 +16,9 @@ pub(crate) struct AppImageUpdates {
     rows: RefCell<Vec<Rows>>,
     about: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
     player: RefCell<std::rc::Weak<RefCell<PlayerState>>>,
+    /// The viewer is reading that the update was not installed. The first check finds the same build
+    /// again, and its message would take the place of that one.
+    told: Cell<bool>,
 }
 
 struct Rows {
@@ -66,6 +69,7 @@ impl AppImageUpdates {
             rows: RefCell::new(Vec::new()),
             about: RefCell::new(Vec::new()),
             player: RefCell::new(std::rc::Weak::new()),
+            told: Cell::new(false),
         }))
     }
 
@@ -100,7 +104,8 @@ impl AppImageUpdates {
             glib::ControlFlow::Continue
         });
         if let Ok(message) = env::var("OKP_UPDATE_RESTART_ERROR") {
-            toast.show(&message);
+            toast.show_notice(&plain(&message, NOT_INSTALLED));
+            self.told.set(true);
         }
         if state.borrow().settings.auto_check_updates() {
             self.check(true, Some(Rc::clone(toast)));
@@ -111,7 +116,6 @@ impl AppImageUpdates {
         let section = settings_section("Updates");
         section.append(&settings_value_row("Current version", APP_BUILD_VERSION));
         section.append(&settings_value_row("Current build", &self.build));
-        section.append(&settings_value_row("Install", "Managed AppImage"));
         let result = gtk::Label::new(None);
         result.set_xalign(0.0);
         result.set_wrap(true);
@@ -244,7 +248,10 @@ impl AppImageUpdates {
             move || {
                 let output = command.output().map_err(|error| error.to_string())?;
                 if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+                    return Err(plain(
+                        &String::from_utf8_lossy(&output.stderr),
+                        CHECK_FAILED,
+                    ));
                 }
                 serde_json::from_slice::<Option<Release>>(&output.stdout)
                     .map_err(|error| error.to_string())
@@ -259,7 +266,8 @@ impl AppImageUpdates {
                     skipped.as_deref(),
                     SystemTime::now(),
                 );
-                if let (Some(toast), Some(build)) = (toast, build) {
+                let told = updates.told.take();
+                if let (Some(toast), Some(build), false) = (toast, build, told) {
                     toast.show(&format!(
                         "OK Player build {build} is available in Settings → Updates."
                     ));
@@ -393,6 +401,31 @@ impl AppImageUpdates {
     }
 }
 
+const CHECK_FAILED: &str = "Could not check for updates. Try again later.";
+const NOT_INSTALLED: &str = "The update was not installed. Press Install & Relaunch to try again.";
+const NOT_CONFIRMED: &str = "Could not confirm the update. Try again later.";
+
+/// What the viewer reads of a refusal of the updater (#1927): what to do, and nothing of how it works
+/// inside. The reason goes to the log.
+fn plain(reason: &str, otherwise: &str) -> String {
+    let reason = reason.trim();
+    eprintln!("Updater: {reason}");
+    let last = reason.lines().last().unwrap_or_default();
+    let said = [
+        "This copy cannot update itself. Download OK Player and install it again.",
+        "A newer build is installed. Close OK Player and open it again.",
+        "This build is already current",
+        "The channel changed. Check for updates again",
+        "OK Player did not quit in time",
+        "Close the other OK Player or restart the computer, then update again.",
+    ];
+    if said.iter().any(|start| last.starts_with(start)) {
+        last.to_owned()
+    } else {
+        otherwise.to_owned()
+    }
+}
+
 /// Wait for the updater to stage the verified download, then ask it to check
 /// the signed channel again. Only `confirmed` lets the caller go on to `commit`
 /// and close the player; the updater installs once the player has quit after
@@ -408,7 +441,10 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
         let output = child
             .wait_with_output()
             .map_err(|error| error.to_string())?;
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err(plain(
+            &String::from_utf8_lossy(&output.stderr),
+            NOT_INSTALLED,
+        ));
     }
     child
         .stdin
@@ -425,7 +461,7 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
         "superseded" => "A newer build replaced this update. Check for updates again.".to_owned(),
         "withdrawn" => "This update was withdrawn. OK Player stays on this version.".to_owned(),
         other => match other.strip_prefix("retry ") {
-            Some(detail) => format!("Could not confirm the update. {detail}"),
+            Some(detail) => plain(detail, NOT_CONFIRMED),
             None => "The updater stopped unexpectedly.".to_owned(),
         },
     };
@@ -496,7 +532,7 @@ mod tests {
                 "superseded",
                 "A newer build replaced this update. Check for updates again.",
             ),
-            ("retry Offline", "Could not confirm the update. Offline"),
+            ("retry Update manifest has a bad signature.", NOT_CONFIRMED),
         ] {
             // A refused install leaves the player open and lets the updater exit.
             let script = format!(
@@ -511,7 +547,7 @@ mod tests {
             stage_and_confirm(fake_updater("echo 'bad signature' >&2; exit 1"))
                 .err()
                 .as_deref(),
-            Some("bad signature")
+            Some(NOT_INSTALLED)
         );
     }
 
@@ -536,6 +572,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                 rows: RefCell::new(Vec::new()),
                 about: RefCell::new(Vec::new()),
                 player: RefCell::new(std::rc::Weak::new()),
+                told: Cell::new(false),
             });
             let player = Rc::new(RefCell::new(PlayerState::default()));
             let _section = updates.section(&player);
@@ -551,6 +588,26 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             };
 
             assert!(!install.is_visible());
+            // After a failed update the first check leaves its message to be read, and the next build is
+            // announced again.
+            let toast = Rc::new(StatusToast::new());
+            toast.show_notice(NOT_INSTALLED);
+            updates.told.set(true);
+            let offered = std::fs::read_to_string(&updates.helper).unwrap();
+            let newer = offered.replace("185", "186");
+            for (offer, said) in [
+                (&offered, NOT_INSTALLED),
+                (
+                    &newer,
+                    "OK Player build 186 is available in Settings → Updates.",
+                ),
+            ] {
+                okp_test_fixtures::write_executable(&updates.helper, offer);
+                updates.check(false, Some(Rc::clone(&toast)));
+                wait_for_update(&check);
+                assert_eq!(toast.label.text(), said);
+            }
+            okp_test_fixtures::write_executable(&updates.helper, &offered);
             check.emit_clicked();
             assert!(!check.is_sensitive());
             assert!(result.text().contains("Checking for updates"));
@@ -599,6 +656,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                 rows: RefCell::new(Vec::new()),
                 about: RefCell::new(Vec::new()),
                 player: RefCell::new(Rc::downgrade(&player.state)),
+                told: Cell::new(false),
             });
             updates.install();
             assert!(open_question(QUESTION).is_some(), "no question");

@@ -1162,6 +1162,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         crate::file_choices::settle_server_film(state);
     }
     if enabled {
+        state.server_film.close_stored();
         state.server_subtitles.stop(); // at once: nothing more is asked for or written
     }
     if state.private_session != enabled {
@@ -1322,6 +1323,8 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let library = state.library.upgrade();
     let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
     // So are the subtitles chosen for them.
+    state.server_film.suppress_stored(state.source_generation);
+    state.server_film.forget_late();
     let subtitles = state.server_film.memory.clear(subtitles);
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps

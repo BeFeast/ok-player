@@ -144,10 +144,7 @@ pub(crate) fn populate_subtitle_popover(
     .state();
     content.append(&online_subtitle_button(online_state));
     content.append(&divider());
-    content.append(&compact_subtitle_delay_row(
-        read_subtitle_adjustments(&state).0,
-        &state,
-    ));
+    content.append(&compact_subtitle_delay_row(&state));
     content.append(&compact_subtitle_size_row(
         read_subtitle_adjustments(&state).1,
         &state,
@@ -1329,10 +1326,7 @@ pub(crate) fn subtitle_action_icon(kind: SubtitleActionIcon, muted: bool) -> gtk
     icon
 }
 
-pub(crate) fn compact_subtitle_delay_row(
-    delay_seconds: f64,
-    state: &Rc<RefCell<PlayerState>>,
-) -> gtk::Box {
+pub(crate) fn compact_subtitle_delay_row(state: &Rc<RefCell<PlayerState>>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     row.add_css_class("okp-quick-delay-row");
 
@@ -1342,12 +1336,12 @@ pub(crate) fn compact_subtitle_delay_row(
     label.set_hexpand(true);
     row.append(&label);
 
-    let value = gtk::Label::new(Some(&subtitle_delay::format_label(delay_seconds)));
+    let value = gtk::Label::new(None);
     value.add_css_class("okp-quick-delay-value");
     value.set_width_chars(6);
     value.set_xalign(1.0);
+    show_subtitle_delay_in(state, &value);
     row.append(&value);
-    let projected_delay = Rc::new(Cell::new(delay_seconds));
 
     for (icon, tooltip, adjustment) in [
         (
@@ -1371,16 +1365,7 @@ pub(crate) fn compact_subtitle_delay_row(
         button.set_tooltip_text(Some(tooltip));
         button.set_child(Some(&quick_control_icon(icon)));
         let button_state = Rc::clone(state);
-        let button_value = value.clone();
-        let button_delay = Rc::clone(&projected_delay);
-        button.connect_clicked(move |_| {
-            if let Some(applied_delay) =
-                apply_subtitle_adjustment(&button_state, adjustment, button_delay.get())
-            {
-                button_delay.set(applied_delay);
-                button_value.set_text(&subtitle_delay::format_label(applied_delay));
-            }
-        });
+        button.connect_clicked(move |_| apply_subtitle_adjustment(&button_state, adjustment));
         row.append(&button);
     }
 
@@ -1626,43 +1611,47 @@ pub(crate) fn read_subtitle_adjustments(state: &Rc<RefCell<PlayerState>>) -> (f6
     values.unwrap_or((0.0, 1.0))
 }
 
+/// A step goes on from the delay that the subtitle has when the button is pressed: another one can be
+/// on since the button was made.
 pub(crate) fn apply_subtitle_adjustment(
     state: &Rc<RefCell<PlayerState>>,
     adjustment: SubtitleAdjustment,
-    projected_delay: f64,
-) -> Option<f64> {
-    let applied_delay = subtitle_delay_target(projected_delay, adjustment);
-
-    if with_mpv(state, |mpv| match adjustment {
-        SubtitleAdjustment::Delay(_) | SubtitleAdjustment::SetDelay(_) => {
-            mpv.set_subtitle_delay(applied_delay.unwrap_or_default())
-        }
-    }) {
-        if let Some(delay) = applied_delay {
-            save_current_preferences_with_subtitle_delay(state, delay);
-        } else {
-            save_current_preferences(state);
-        }
-        applied_delay
-    } else {
-        None
+) {
+    let current = crate::file_choices::subtitle_delay(&state.borrow());
+    let target = subtitle_delay_target(current, adjustment);
+    if with_mpv(state, |mpv| mpv.set_subtitle_delay(target)) {
+        save_current_preferences_with_subtitle_delay(state, target);
     }
 }
 
-pub(crate) fn subtitle_delay_target(
-    current_delay: f64,
-    adjustment: SubtitleAdjustment,
-) -> Option<f64> {
-    match adjustment {
-        SubtitleAdjustment::Delay(delta) => Some((current_delay + delta).clamp(
-            -subtitle_delay::MAX_ENTRY_SECONDS,
-            subtitle_delay::MAX_ENTRY_SECONDS,
-        )),
-        SubtitleAdjustment::SetDelay(value) => Some(value.clamp(
-            -subtitle_delay::MAX_ENTRY_SECONDS,
-            subtitle_delay::MAX_ENTRY_SECONDS,
-        )),
+/// `label` shows the delay from now on, whatever changes it.
+pub(crate) fn show_subtitle_delay_in(state: &Rc<RefCell<PlayerState>>, label: &gtk::Label) {
+    let mut state = state.borrow_mut();
+    state.delay_labels.push(label.downgrade());
+    refresh_delay_labels(&mut state);
+}
+
+pub(crate) fn refresh_delay_labels(state: &mut PlayerState) {
+    if state.delay_labels.is_empty() {
+        return;
     }
+    let text = subtitle_delay::format_label(crate::file_choices::subtitle_delay(state));
+    state.delay_labels.retain(|label| {
+        let label = label.upgrade();
+        if let Some(label) = &label {
+            label.set_text(&text);
+        }
+        label.is_some()
+    });
+}
+
+pub(crate) fn subtitle_delay_target(current_delay: f64, adjustment: SubtitleAdjustment) -> f64 {
+    let target = match adjustment {
+        SubtitleAdjustment::Delay(delta) => current_delay + delta,
+        SubtitleAdjustment::SetDelay(value) => value,
+    };
+    let most = subtitle_delay::MAX_ENTRY_SECONDS;
+    target.clamp(-most, most)
 }
 
 pub(crate) fn format_scale(scale: f64) -> String {

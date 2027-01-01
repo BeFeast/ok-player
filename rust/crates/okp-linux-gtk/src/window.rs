@@ -166,8 +166,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
     if let Some(folder) = crate::history::viewing_directory() {
-        let choices =
+        let mut choices =
             okp_core::jellyfin::SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        choices.avoid_waiting_for_index();
         state.borrow_mut().server_film.memory = okp_core::jellyfin::SubtitleMemory::new(choices);
     }
     {
@@ -201,6 +202,14 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // design, so this changes only the in-memory session and never writes a setting.
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
+    }
+    if !state.borrow().private_session {
+        let store = state.borrow().server_film.memory.choices.storage_handle();
+        std::thread::spawn(move || {
+            if let Err(error) = store.reconcile_stored_subtitles(false) {
+                eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
+            }
+        });
     }
     let explicit_launch = match &launch {
         CommandLineLaunch::Args(launch_args) => launch_args.explicit,
@@ -666,6 +675,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         overlay.add_overlay(&preview);
         overlay.set_measure_overlay(&preview, !compact_preview);
     }
+    let picture_cover = picture_cover::PictureCover::new(&state);
+    overlay.add_overlay(picture_cover.widget());
+    state.borrow_mut().picture_cover = Some(picture_cover);
     overlay.add_overlay(empty_surface.widget());
     // The lyrics surface sits above the (audio-black) video plane but below the window chrome, the
     // OSC, and the side panel, so those stay on top and interactive while lyrics play underneath.
@@ -675,9 +687,14 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     overlay.add_overlay(media_state_overlay.widget());
     overlay.add_overlay(window_chrome.widget());
     controls.jump_ahead.stand_clear_of(&xray_overlay.revealer);
+    let skip_intro = crate::skip_intro::SkipIntro::new(&state);
+    for panel in [&xray_overlay.revealer, &controls.up_next_revealer] {
+        skip_intro.stand_clear_of(panel);
+    }
     overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(controls.jump_ahead.widget());
+    overlay.add_overlay(skip_intro.widget());
     overlay.add_overlay(&controls.up_next_revealer);
     attach_seek_preview(&overlay, &controls);
     controls
@@ -770,6 +787,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         Rc::clone(&state),
         Rc::clone(&status_toast),
         Rc::clone(&chrome),
+        Rc::clone(&skip_intro),
     );
     connect_mpris_commands(
         &window,
@@ -1029,6 +1047,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             empty_surface: empty_surface.clone(),
             lyrics_surface,
             media_state_overlay,
+            skip_intro,
             window_bounds,
             mpris_snapshot: Arc::clone(&mpris_controller.snapshot),
             mpris_signals: mpris_controller.signals.clone(),
@@ -1051,7 +1070,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     window.present();
     // A download run offers to install itself; an installed or updated run replaces the stock
     // legacy launcher icon (#1332).
-    crate::appimage_install::migrate_launcher_icons_on_startup();
+    crate::appimage_install::migrate_launcher_on_startup();
     crate::appimage_install::offer_install_on_startup(&window);
     if let Some(more_button) = more_popover_preview {
         // Test-only mapped-anchor poll, symmetric with the volume preview below.
@@ -3521,6 +3540,7 @@ pub(crate) fn install_resize_frame(
     content.set_overflow(gtk::Overflow::Hidden);
     layer.set_child(Some(content));
     window_frame::add_outline(&layer);
+    layer.add_overlay(&window_frame::always_drawn());
     for grip in grips {
         layer.add_overlay(grip);
     }

@@ -264,6 +264,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         /* Playback-state overlays stay in-canvas and never replace the player with
          * a modal. Loading/paused do not capture input; the error card enables only
          * its own recovery actions. */
+        .okp-picture-cover { background: black; }
         .okp-media-state-overlay {
             background: transparent;
         }
@@ -1870,7 +1871,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        button.okp-jump-ahead {
+        button.okp-jump-ahead,
+        button.okp-skip-intro {
             min-height: 0;
             padding: 11px 18px;
             border-radius: 10px;
@@ -1882,7 +1884,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        button.okp-jump-ahead:hover {
+        button.okp-skip-intro {
+            padding: 11px 16px;
+            border-radius: 12px;
+        }
+
+        button.okp-jump-ahead:hover,
+        button.okp-skip-intro:hover {
             background: rgba(48, 48, 54, 0.92);
         }
 

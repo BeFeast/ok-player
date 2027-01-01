@@ -73,7 +73,17 @@ extension PlayerApp {
         MainActor.assumeIsolated {
             jellyfinSubtitleMemory.useLegacyFile(URL(fileURLWithPath: config.dataDir, isDirectory: true)
                 .appendingPathComponent("jellyfin-subtitles.json"))
+            let isPrivate = client?.store.privateSession ?? true
+            Task { [jellyfinSubtitleMemory] in await jellyfinSubtitleMemory.tidyStored(privateSession: isPrivate) }
         }
+        jellyfinLibrary.accountSignedOut = { [weak self] account in
+            MainActor.assumeIsolated {
+                guard let self else { return false }
+                self.jellyfinStoredSubtitles.forget()
+                return self.jellyfinSubtitleMemory.removeStored(account: account)
+            }
+        }
+        jellyfinLibrary.removeLeftAccounts()
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             // A film can play before its account is known.
