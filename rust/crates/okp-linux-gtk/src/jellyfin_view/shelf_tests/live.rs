@@ -422,6 +422,11 @@ fn a_frame_that_is_ready_too_late_does_not_cover_the_poster() {
         server.listens(&player);
         player.settle();
         let id = number(1);
+        // The player makes a frame of its own first.
+        player.until("the first frame", || {
+            let model = player.library.model.borrow();
+            !model.making_still && model.still_queue.is_empty()
+        });
         {
             let mut model = player.library.model.borrow_mut();
             (model.making_still, model.still_of) = (true, (id.clone(), false));
