@@ -11,9 +11,10 @@ use okp_core::remote::{
 use okp_remote_check::phone::{Answer, Ask, Channel, Failure, Phone, Signature};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Shell {
@@ -92,6 +93,63 @@ impl Real {
     fn code(&self) -> String {
         self.shell.code.lock().unwrap().clone()
     }
+}
+
+/// The way to a player that has no place for a moment. An address that never signed has four, and
+/// the player takes one back only after its answer was read, so the next request can come first.
+/// It is sent again here, like a person would, and only after a 503 `busy`: such a player has read
+/// nothing, so nothing is done twice. Every other answer goes to the phone as it is. The phone
+/// cannot do this itself: over TLS that refusal comes in the clear, and it sees a failed handshake.
+fn with_patience(player: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for phone in listener.incoming().map_while(Result::ok) {
+            std::thread::spawn(move || carry(phone, player));
+        }
+    });
+    address
+}
+
+/// One connection of the phone. An error ends it, and the phone tells of that.
+fn carry(mut phone: TcpStream, player: SocketAddr) -> std::io::Result<()> {
+    // All of a request in the clear, or the first message of a handshake.
+    let mut first = vec![0; 64 * 1024];
+    let count = phone.read(&mut first)?;
+    let end = Instant::now() + Duration::from_secs(10);
+    let (mut stream, answer) = loop {
+        let mut stream = TcpStream::connect(player)?;
+        stream.set_nodelay(true)?;
+        stream.write_all(&first[..count])?;
+        let mut answer = vec![0; 64 * 1024];
+        let count = stream.read(&mut answer)?;
+        answer.truncate(count);
+        if !answer.starts_with(b"HTTP/1.1 503 ") {
+            break (stream, answer);
+        }
+        stream.read_to_end(&mut answer)?;
+        if !is_busy(&answer) || Instant::now() >= end {
+            break (stream, answer);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    phone.set_nodelay(true)?;
+    phone.write_all(&answer)?;
+    let (mut from_phone, mut to_player) = (phone.try_clone()?, stream.try_clone()?);
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from_phone, &mut to_player);
+        let _ = to_player.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut stream, &mut phone);
+    let _ = phone.shutdown(Shutdown::Write);
+    let _ = up.join();
+    Ok(())
+}
+
+fn is_busy(answer: &[u8]) -> bool {
+    let body = answer.windows(4).position(|end| end == b"\r\n\r\n");
+    let body = body.and_then(|at| serde_json::from_slice::<Value>(&answer[at + 4..]).ok());
+    body.is_some_and(|body| body["error"]["code"] == "busy")
 }
 
 /// The names of the fields, also inside objects, and the values a player may not
@@ -368,7 +426,7 @@ fn visit(
 #[test]
 fn the_test_player_answers_like_the_real_one() {
     let real = Real::start();
-    let real = visit(real.address(), |_| real.code());
+    let real = visit(with_patience(real.address()), |_| real.code());
     let mut player = Player::start(json!({"youtube":"signed_out"}));
     let test = visit(player.address(), |asked| player.code(asked));
     assert_eq!(real.len(), test.len());
