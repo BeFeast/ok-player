@@ -443,7 +443,7 @@ always did. A player from before these rows answers `home` with an error, and th
 reads `continue` from the top level.
 
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
-`subtitle`, `overview` (a description, cut when it is long), `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
+`subtitle`, `overview` (a description, cut after 4000 letters), `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
 page or null; only cursors the player gave out are accepted for account feeds.
 `missing` is there only when the player had to leave something out of this page that it could

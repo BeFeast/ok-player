@@ -19,8 +19,9 @@ use uuid::Uuid;
 /// Titles kept for page headings and for what plays now.
 const MAX_KNOWN: usize = 4096;
 const MAX_QUERY: usize = 200;
-/// Letters of a description. A list has dozens of titles.
-const MAX_OVERVIEW: usize = 800;
+/// Letters of a description. Hardly any is as long, so the page of a film shows all of it. A list has
+/// dozens of titles, and the phone reads no answer without an end.
+const MAX_OVERVIEW: usize = 4000;
 const MAX_CURSORS: usize = 256;
 
 /// Pages of photos that are read for one page of a phone.
