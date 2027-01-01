@@ -9008,15 +9008,9 @@ mod tests {
             return;
         }
         let url = two_seconds();
-        let mut usual = Duration::ZERO;
-        // How often it is not let go, and how much later than usual it may end then.
-        // libmpv tells of the end up to half a second before the last sound is out.
-        for (held, stuck, least, most) in [
-            (false, 0, 0, 150),
-            (true, 0, 0, 399),
-            (true, 1, 400, 1_500),
-            (true, usize::MAX, 2_300, 3_500),
-        ] {
+        // No hold, release on the first attempt, release on retry, and forced stop
+        // after both release attempts fail.
+        for (held, stuck, attempts) in [(false, 0, 0), (true, 0, 1), (true, 1, 2), (true, 2, 2)] {
             let case = format!("held {held}, stuck {stuck}");
             let mut mpv =
                 Mpv::new_headless_with_options(&[("ao".to_owned(), "null".to_owned())]).unwrap();
@@ -9029,14 +9023,12 @@ mod tests {
             if !held {
                 options.clear();
             }
-            mpv.pump.as_ref().unwrap().keep_its_end(stuck);
-            let since = Instant::now();
+            let pump = mpv.pump.as_ref().unwrap();
+            pump.keep_its_end(stuck);
+            let deadline = Instant::now() + LOAD_LIMIT;
             mpv.load_with_file_options_sync(&url, &options).unwrap();
             let reason = 'end: loop {
-                assert!(
-                    since.elapsed() < Duration::from_secs(10),
-                    "{case}: it stays"
-                );
+                assert!(Instant::now() < deadline, "{case}: it stays");
                 for event in mpv.take_lifecycle_events() {
                     if let MpvEvent::EndFile { reason, .. } = event {
                         break 'end reason;
@@ -9045,15 +9037,9 @@ mod tests {
                 assert!(!mpv.observed_playback_state().paused, "{case}");
                 std::thread::sleep(Duration::from_millis(1));
             };
-            let took = since.elapsed();
             assert!(reason.is_eof(), "{case}: {reason:?}");
+            assert_eq!(pump.let_go_attempts(), attempts, "{case}: release attempts");
             assert_eq!(mpv.web_end(), okp_core::web_stream::WebEnd::Whole);
-            if !held {
-                usual = took;
-            }
-            let late = took.saturating_sub(usual);
-            let may = Duration::from_millis(least)..Duration::from_millis(most);
-            assert!(may.contains(&late), "{case}: {took:?}, not {usual:?}");
             let option = mpv.reader().get_string("options/keep-open").unwrap();
             assert_eq!(option.as_deref(), Some("no"), "{case}");
         }
