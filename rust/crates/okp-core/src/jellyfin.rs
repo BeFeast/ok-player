@@ -467,6 +467,9 @@ impl Action {
 /// How a shell is told of a failure. Never the server's own words.
 fn refusal(error: &Failure) -> Value {
     let mut reply = json!({"error": error.message(), "expired": error.expired()});
+    if shelf_retryable(error) {
+        reply["retryable"] = true.into();
+    }
     if matches!(
         error,
         Failure::AccountClosed | Failure::NotListed | Failure::Denied
@@ -1020,13 +1023,19 @@ impl Jellyfin {
                         let ready = self.libraries.lists.take();
                         // `before` was looked at when these folders were hidden already.
                         let hides_shown = ready.hides_others && self.catalogue.hides_on_home();
-                        for item in &ready.gone {
-                            let id = item.simple().to_string();
-                            self.catalogue.withdraw_title(&id);
-                            self.remote.catalogue.withdraw_title(&id);
+                        if !ready.gone.is_empty() {
+                            let removed: Vec<_> = ready
+                                .gone
+                                .iter()
+                                .map(|id| id.simple().to_string())
+                                .collect();
+                            for id in &removed {
+                                self.catalogue.withdraw_title(id);
+                                self.remote.catalogue.withdraw_title(id);
+                            }
+                            reply["removed"] = removed.into();
                         }
                         if ready.search_changed {
-                            self.catalogue.invalidate_search();
                             reply["searchChanged"] = true.into();
                         }
                         let mut fits = true;
@@ -2083,6 +2092,17 @@ fn fields(browse: bool) -> &'static str {
     }
 }
 
+fn shelf_retryable(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::Unavailable
+            | Failure::RateLimited
+            | Failure::FoldersLoading
+            | Failure::FoldersUnavailable
+            | Failure::CollectionsUnavailable
+    )
+}
+
 fn refused_at(error: &Failure, stream: &str) -> Option<(String, Instant)> {
     matches!(error, Failure::AccountClosed).then(|| (stream.to_owned(), Instant::now()))
 }
@@ -2329,9 +2349,10 @@ impl Newest {
         let (mut page, identities) = match self.titles {
             Ok(titles) => titles,
             // The films came all the same. The titles that were listed before stay.
-            Err(_) if matches!(self.films, Some(Ok(_))) => {
+            Err(error) if matches!(self.films, Some(Ok(_))) => {
                 let (mut page, identities) = catalogue.as_read(Shelf::Recent);
                 page["filmsMissing"] = true.into();
+                page["retryable"] = shelf_retryable(&error).into();
                 (page, identities)
             }
             Err(error) => return Err(error),
@@ -2343,7 +2364,10 @@ impl Newest {
                 catalogue.update_with_identities(Shelf::NewFilms, films, who, viewing)?;
             }
             Some(Err(error @ (Failure::Expired | Failure::AccountClosed))) => return Err(error),
-            Some(Err(_)) => page["filmsMissing"] = true.into(),
+            Some(Err(error)) => {
+                page["filmsMissing"] = true.into();
+                page["retryable"] = shelf_retryable(&error).into();
+            }
         }
         Ok((page, identities))
     }

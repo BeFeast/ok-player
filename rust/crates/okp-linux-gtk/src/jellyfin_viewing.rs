@@ -27,7 +27,7 @@ pub(crate) type Notice = Rc<dyn Fn(&str)>;
 const CHECKPOINT: Duration = Duration::from_secs(1);
 
 fn unavailable() -> Value {
-    json!({"error":"Jellyfin is unavailable."})
+    json!({"error":"Jellyfin is unavailable.","retryable":true})
 }
 
 /// One request, on the calling thread.

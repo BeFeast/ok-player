@@ -44,6 +44,7 @@ struct World {
     slow_titles: AtomicBool,
     /// It does not list films and episodes together.
     no_titles: AtomicBool,
+    no_search: AtomicBool,
     /// This film was begun, unless it is 0.
     resumes: AtomicU64,
     stop: AtomicBool,
@@ -148,6 +149,12 @@ impl World {
             films.reverse();
         } else {
             films.sort_by_key(|film| film["Name"].as_str().unwrap().to_owned());
+        }
+        if let Some(term) = query("searchTerm") {
+            if self.no_search.load(Ordering::SeqCst) {
+                return None;
+            }
+            films.retain(|film| film["Name"].as_str().unwrap().contains(&term));
         }
         if let Some(ids) = query("ids") {
             films.retain(|film| ids.contains(film["Id"].as_str().unwrap()));
@@ -1382,7 +1389,7 @@ fn another_order_of_all_films_does_not_bring_a_closed_library_back() {
 }
 
 #[test]
-fn a_rename_invalidates_the_search_page_and_the_next_search_names_it_anew() {
+fn a_rename_leaves_the_previous_search_page_until_the_next_answer() {
     let fake = Fake::new(&[(1, "Anna")]);
     fake.world.tells_folders.store(true, Ordering::SeqCst);
     let mut client = fake.client();
@@ -1396,9 +1403,45 @@ fn a_rename_invalidates_the_search_page_and_the_next_search_names_it_anew() {
     let news = good(&mut client, json!({"action":"news"}));
     assert_eq!(news["searchChanged"], true, "{news}");
     let history = request(&mut client, json!({"action":"history"}));
-    assert_eq!(history["searchItems"], json!([]), "{history}");
+    assert_eq!(history["searchItems"][0]["title"], "Anna", "{history}");
     let second = good(&mut client, search);
     assert_eq!(second["items"][0]["title"], "Anna Maria");
+}
+
+#[test]
+fn an_open_search_survives_an_unrelated_change_and_a_failed_refresh() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.tells_folders.store(true, Ordering::SeqCst);
+    let mut client = fake.client();
+    let search = json!({"action":"search","browse":true,"query":"Anna"});
+    let row = json!({"action":"row","id":hex(1)});
+    assert_eq!(
+        good(&mut client, search.clone())["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    fake.world.films.lock().unwrap()[1]["Name"] = "Berta Maria".into();
+    fake.say("ItemsUpdated", &[2]);
+    grown(&client, 0);
+    assert_eq!(
+        good(&mut client, json!({"action":"news"}))["searchChanged"],
+        true
+    );
+    assert_eq!(good(&mut client, row.clone())["items"][0]["id"], hex(1));
+
+    fake.world.no_search.store(true, Ordering::SeqCst);
+    assert!(request(&mut client, search)["error"].is_string());
+    assert_eq!(good(&mut client, row.clone())["items"][0]["id"], hex(1));
+
+    let before = client.news().number();
+    fake.remove(1);
+    fake.say("ItemsRemoved", &[1]);
+    grown(&client, before);
+    good(&mut client, json!({"action":"news"}));
+    assert!(request(&mut client, row)["error"].is_string());
 }
 
 #[test]

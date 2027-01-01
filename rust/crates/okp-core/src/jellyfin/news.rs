@@ -51,6 +51,7 @@ type Watcher = Arc<dyn Fn() + Send + Sync>;
 struct Shared {
     number: AtomicU64,
     watchers: Mutex<Vec<Watcher>>,
+    reconnected: Mutex<Vec<Watcher>>,
     line: Mutex<Weak<Line>>,
     /// Changed together with the line only.
     rests: AtomicBool,
@@ -71,6 +72,11 @@ impl News {
     /// Call `watcher` each time the number has grown, on a thread of the client. It may not wait.
     pub fn on_change(&self, watcher: impl Fn() + Send + Sync + 'static) {
         lock(&self.0.watchers).push(Arc::new(watcher));
+    }
+
+    /// Call `watcher` when the event connection is restored, on its own thread.
+    pub fn on_reconnect(&self, watcher: impl Fn() + Send + Sync + 'static) {
+        lock(&self.0.reconnected).push(Arc::new(watcher));
     }
 
     /// The network is back, or another one, or the computer woke up. The old connection is worth
@@ -332,6 +338,7 @@ impl Listener {
         // server collects its changes for longer than it takes to connect. After that they can be
         // missed.
         let mut missed = self.missed;
+        let mut reconnecting = false;
         loop {
             missed |= self.line.awake();
             let Some(server) = self.server() else { return };
@@ -339,6 +346,12 @@ impl Listener {
             match open(&server, &self.line) {
                 Ok(socket) => {
                     drop(server);
+                    if reconnecting {
+                        let watchers = lock(&self.news.0.reconnected).clone();
+                        for watcher in watchers {
+                            watcher();
+                        }
+                    }
                     self.listen(socket, std::mem::replace(&mut missed, true));
                     if begun.elapsed() > LASTED {
                         pause = first;
@@ -352,6 +365,7 @@ impl Listener {
                     }
                 }
             }
+            reconnecting = true;
             if self.line.pause(pause) {
                 pause = first;
             } else {

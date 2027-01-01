@@ -14,6 +14,7 @@ thread_local! {
 #[derive(Default)]
 pub(super) struct Live {
     news: RefCell<News>,
+    reconnected: RefCell<Arc<std::sync::atomic::AtomicBool>>,
     /// The number that the pages are right for.
     pub(super) seen: Cell<u64>,
     /// The client was asked what is new. A page that was asked for now could be cut elsewhere than
@@ -76,6 +77,12 @@ impl LibrarySurface {
         news.on_change(|| {
             glib::idle_add_once(tell);
         });
+        let reconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.live.reconnected.replace(Arc::clone(&reconnected));
+        news.on_reconnect(move || {
+            reconnected.store(true, Ordering::Release);
+            glib::idle_add_once(tell);
+        });
         news.rest(self.state.borrow().private_session);
         self.live.news.replace(news);
         self.live.seen.set(0);
@@ -98,6 +105,7 @@ impl LibrarySurface {
         gio::NetworkMonitor::default().connect_network_changed(move |_, available| {
             if available && let Some(me) = me.upgrade() {
                 me.live.news.borrow().network_changed();
+                me.retry_shelves(false);
             }
         });
         let me = Rc::downgrade(self);
@@ -122,6 +130,7 @@ impl LibrarySurface {
                                 && let Some(me) = me.upgrade()
                             {
                                 me.live.news.borrow().network_changed();
+                                me.retry_shelves(false);
                             }
                         }
                     },
@@ -141,6 +150,9 @@ impl LibrarySurface {
     }
 
     pub(super) fn news_came(&self) {
+        if self.live.reconnected.borrow().swap(false, Ordering::AcqRel) {
+            self.retry_shelves(false);
+        }
         let number = self.live.news.borrow().number();
         if self.live.asked.get()
             || number == self.live.seen.get()
@@ -212,6 +224,11 @@ impl LibrarySurface {
             let mut model = self.model.borrow_mut();
             let covers = model.covers();
             let mut on_screen = searches && model.drop_found().is_some();
+            if let (Some(found), Some(removed)) = (&mut model.found, reply["removed"].as_array()) {
+                let before = found.rows.len();
+                found.rows.retain(|row| !removed.contains(&row["id"]));
+                on_screen |= before != found.rows.len();
+            }
             for folder in &mut model.path {
                 if folder.since.is_some() {
                     folder.since = number;

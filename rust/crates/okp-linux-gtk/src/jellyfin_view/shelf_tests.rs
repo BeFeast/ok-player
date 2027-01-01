@@ -86,6 +86,7 @@ struct Host {
     away: AtomicBool,
     /// It does not tell its newest titles.
     no_newest: AtomicBool,
+    shelf_status: AtomicUsize,
     /// It does not tell what was played last.
     no_played: AtomicBool,
     /// It does not say in which folders these titles are.
@@ -160,6 +161,7 @@ impl Server {
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
             no_newest: AtomicBool::new(false),
+            shelf_status: AtomicUsize::new(0),
             no_played: AtomicBool::new(false),
             no_search: AtomicBool::new(false),
             unplaced: Mutex::default(),
@@ -306,6 +308,12 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
         (401, String::new(), NOT_PERMITTED.to_vec())
+    } else if let status @ 1.. = host.shelf_status.load(Ordering::SeqCst)
+        && (route.ends_with("/UserItems/Resume")
+            || query.contains("DateCreated")
+            || query.contains("DatePlayed"))
+    {
+        (status as u16, String::new(), Vec::new())
     } else if refuses_saved
         || host.away.load(Ordering::SeqCst)
         || host.no_newest.load(Ordering::SeqCst) && query.contains("DateCreated")
@@ -933,7 +941,7 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         assert_eq!(searched().len(), failed + 1);
         assert!(!status.is_visible(), "{}", status.text());
 
-        // Other folders are hidden, and the search for it fails: what was found can be in one.
+        // A failed refresh keeps the rows from the last answer.
         let found = || {
             let model = player.library.model.borrow();
             let found = model.found.as_ref().unwrap();
@@ -943,7 +951,7 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         server.host.away.store(true, Ordering::SeqCst);
         player.library.search_again();
         player.until("the repeated search fails", || found().1);
-        assert_eq!(found().0, 0);
+        assert_eq!(found().0, 1);
         assert!(status.is_visible(), "nothing says that the search failed");
         server.host.away.store(false, Ordering::SeqCst);
         let failed = searched().len() - 1;

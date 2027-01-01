@@ -377,8 +377,10 @@ struct ChosenVideo {
 const UNKNOWN: u64 = u64::MAX;
 /// A list that failed is asked for again after so long.
 const ASK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
-fn shelf_retry_delay(retries: u32) -> Option<Duration> {
-    (retries < 4).then(|| ASK_AGAIN * (1 << retries))
+fn shelf_retry_delay(failures: u32) -> Option<Duration> {
+    (1..4)
+        .contains(&failures)
+        .then(|| ASK_AGAIN * (1 << (failures - 1)))
 }
 
 static NEXT_OPENING: AtomicU64 = AtomicU64::new(0);
@@ -563,7 +565,7 @@ struct Shelves {
 }
 
 /// Which request a shelf reply answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShelfReply {
     Resume,
     History,
@@ -571,6 +573,8 @@ enum ShelfReply {
 }
 
 impl ShelfReply {
+    const ALL: [Self; 3] = [Self::Resume, Self::Recent, Self::History];
+
     fn request(self) -> Value {
         match self {
             Self::Resume => overview_request("resume"),
@@ -581,6 +585,23 @@ impl ShelfReply {
                 request["films"] = true.into();
                 request
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ShelfRead {
+    loading: bool,
+    /// A failed request is still owed, even after the timers run out.
+    /// Only temporary failures are eligible for automatic retries.
+    owed: Option<bool>,
+    timer: Option<glib::SourceId>,
+}
+
+impl ShelfRead {
+    fn stop_timer(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.remove();
         }
     }
 }
@@ -1028,7 +1049,6 @@ pub(crate) struct LibrarySurface {
     /// The last policy was sent and has not been answered, or did not get through, so the client
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
-    /// The newest titles did not come. They are asked for again.
     /// The server closed these libraries. It names their newest titles again when they are open.
     closed_libraries: RefCell<HashSet<String>>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
@@ -1072,6 +1092,8 @@ pub(crate) struct LibrarySurface {
     parked_account: RefCell<Option<String>>,
     /// Changes when shelf replies on their way are void.
     shelf_turn: Cell<u64>,
+    shelf_reads: RefCell<HashMap<ShelfReply, ShelfRead>>,
+    folder_turn: Cell<u64>,
     /// Whether the shelves on screen are those of a private session.
     shelves_private: Cell<bool>,
     /// Bumps on every sign-in, sign-out and navigation; stale replies are dropped.
@@ -1340,6 +1362,8 @@ impl LibrarySurface {
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
             shelf_turn: Cell::new(0),
+            shelf_reads: RefCell::default(),
+            folder_turn: Cell::new(0),
             shelves_private: Cell::new(false),
             epoch: Cell::new(0),
             restored: Cell::new(false),
@@ -2131,6 +2155,8 @@ impl LibrarySurface {
             self.read_rest_of_albums();
             if !self.closed_libraries.borrow().is_empty() {
                 self.load_shelves(); // one of them can be open by now
+            } else {
+                self.retry_shelves(true);
             }
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
@@ -2206,6 +2232,12 @@ impl LibrarySurface {
     ) {
         let Some(me) = self.me() else { return };
         let session = self.client.borrow().clone();
+        // These successful replies came from a server read. Local lookups and the
+        // periodic folder status poll are no indication that the server is reachable.
+        let reads_server = matches!(
+            request["action"].as_str(),
+            Some("children" | "search" | "find" | "play" | "details")
+        );
         self.queue
             .push(Arc::clone(&session), &request, wanted, move |reply| {
                 // Navigation changes the page epoch, but album and artwork requests
@@ -2227,7 +2259,12 @@ impl LibrarySurface {
                     }
                     return;
                 }
+                let answered =
+                    reads_server && reply["error"].is_null() && reply["missing"].is_null();
                 done(&me, reply);
+                if answered {
+                    me.retry_shelves(false);
+                }
             });
     }
 
@@ -2314,8 +2351,8 @@ impl LibrarySurface {
         let directory = self.viewing_directory.borrow().clone();
         let cleared = okp_core::jellyfin::places_cleared(directory, &films, signed_in);
         if signed_in && self.viewing_writable.get() {
-            // A shelf still on its way tells of places that are gone by then.
-            let turn = self.new_shelf_turn();
+            // The queue delivers earlier shelf replies before the cleared shelves.
+            let turn = self.shelf_turn.get();
             self.send(json!({"action":"clearviewing"}), move |me, reply| {
                 if let Some(error) = reply["error"].as_str() {
                     me.show_toast(error);
@@ -2323,8 +2360,6 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
-            // The turn before this one may still have waited for the hidden folders.
-            self.follow_folders(turn, false);
         }
         cleared
     }
@@ -2925,6 +2960,10 @@ impl LibrarySurface {
     }
 
     fn new_shelf_turn(&self) -> u64 {
+        for (_, mut read) in self.shelf_reads.take() {
+            read.stop_timer();
+        }
+        self.folder_turn.set(self.folder_turn.get() + 1);
         self.shelf_turn.set(self.shelf_turn.get() + 1);
         self.shelf_turn.get()
     }
@@ -2932,25 +2971,71 @@ impl LibrarySurface {
     /// Ask for everything on the overview page and Home's rail. What the server knows comes
     /// first and the places kept on this computer after it, so a long history holds up nothing.
     fn load_shelves(&self) {
-        let turn = self.new_shelf_turn();
-        let private = self.state.borrow().private_session;
-        let shelves: &[ShelfReply] = match (private, self.viewing_writable.get()) {
-            (true, _) => &[ShelfReply::Recent],
-            (false, false) => &[ShelfReply::Resume, ShelfReply::Recent],
-            (false, true) => &[ShelfReply::Resume, ShelfReply::Recent, ShelfReply::History],
-        };
-        // The client reads the folders beside the shelves, so it mostly knows the hidden ones
-        // before the second shelf is there. The answer comes at once and says nothing yet.
-        self.follow_folders(turn, false);
-        for &shelf in shelves {
-            self.load_shelf(turn, shelf, 0);
+        // Read the hidden folders alongside the shelves.
+        self.watch_folders(false);
+        for shelf in ShelfReply::ALL {
+            self.load_shelf(shelf, 0);
         }
     }
 
-    fn load_shelf(&self, turn: u64, shelf: ShelfReply, retries: u32) {
+    /// A visit to Library also retries a refusal that needs the viewer to come back.
+    pub(crate) fn retry_shelves(&self, include_refusals: bool) {
+        if self.model.borrow().user.is_none() || self.policy_owed.get() {
+            return;
+        }
+        for shelf in ShelfReply::ALL {
+            let owed = self
+                .shelf_reads
+                .borrow()
+                .get(&shelf)
+                .and_then(|read| read.owed);
+            if owed.is_some_and(|temporary| temporary || include_refusals) {
+                self.load_shelf(shelf, 0);
+            }
+        }
+    }
+
+    fn load_shelf(&self, shelf: ShelfReply, failures: u32) {
+        let private = self.state.borrow().private_session;
+        match shelf {
+            ShelfReply::Resume if private => return,
+            ShelfReply::History if private || !self.viewing_writable.get() => return,
+            _ => {}
+        }
+        {
+            let mut reads = self.shelf_reads.borrow_mut();
+            let read = reads.entry(shelf).or_default();
+            if read.loading {
+                return;
+            }
+            read.stop_timer();
+            read.owed = None;
+            read.loading = true;
+        }
+        let turn = self.shelf_turn.get();
         self.send(shelf.request(), move |me, reply| {
             if me.shelf_turn.get() != turn {
                 return;
+            }
+            let failed = reply["error"].is_string() || reply["filmsMissing"] == true;
+            let temporary = reply["retryable"] == true;
+            {
+                let mut reads = me.shelf_reads.borrow_mut();
+                let read = reads.entry(shelf).or_default();
+                read.loading = false;
+                read.owed = failed.then_some(temporary);
+                if failed
+                    && temporary
+                    && let Some(wait) = shelf_retry_delay(failures + 1)
+                {
+                    let me = Rc::downgrade(me);
+                    read.timer = Some(glib::timeout_add_local_once(wait, move || {
+                        if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                            me.shelf_reads.borrow_mut().entry(shelf).or_default().timer = None;
+                            me.load_shelf(shelf, failures + 1);
+                        }
+                    }));
+                }
             }
             if let Some(error) = reply["error"].as_str() {
                 if me.content.visible_child_name().as_deref() == Some("browse") {
@@ -2959,20 +3044,16 @@ impl LibrarySurface {
             } else {
                 me.take_shelf(turn, &reply);
             }
-            let failed = reply["error"].is_string()
-                || shelf == ShelfReply::Recent && reply["filmsMissing"] == true;
-            if failed
-                && reply["expired"] != true
-                && let Some(wait) = shelf_retry_delay(retries)
-            {
-                let me = Rc::downgrade(me);
-                glib::timeout_add_local_once(wait, move || {
-                    if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
-                        me.load_shelf(turn, shelf, retries + 1);
-                    }
-                });
+            if !failed {
+                me.retry_shelves(false);
             }
         });
+    }
+
+    fn watch_folders(&self, retry: bool) {
+        let turn = self.folder_turn.get() + 1;
+        self.folder_turn.set(turn);
+        self.follow_folders(turn, retry);
     }
 
     /// Take the titles of hidden folders off the shelves once the client knows these folders. It
@@ -2982,7 +3063,7 @@ impl LibrarySurface {
         self.send(
             json!({"action":"folders","retry":retry}),
             move |me, reply| {
-                if me.shelf_turn.get() != turn || reply["expired"] == true {
+                if me.folder_turn.get() != turn || reply["expired"] == true {
                     return;
                 }
                 let failed = reply["error"].is_string();
@@ -2998,7 +3079,7 @@ impl LibrarySurface {
                 let changed =
                     std::mem::replace(&mut me.model.borrow_mut().folder_status, status) != status;
                 if reply["home"].is_object() {
-                    me.take_shelf(turn, &reply);
+                    me.take_shelf(me.shelf_turn.get(), &reply);
                 } else if changed {
                     me.shelves_changed(&[]);
                 }
@@ -3016,11 +3097,7 @@ impl LibrarySurface {
                     me.search_again();
                 }
                 if reply["refill"] == true {
-                    me.send(ShelfReply::Recent.request(), move |me, reply| {
-                        if reply["error"].is_null() {
-                            me.take_shelf(turn, &reply);
-                        }
-                    });
+                    me.load_shelf(ShelfReply::Recent, 0);
                 }
                 let wait = match reply["folders"].as_str() {
                     _ if failed => Duration::from_secs(30),
@@ -3030,7 +3107,7 @@ impl LibrarySurface {
                 };
                 let me = Rc::downgrade(me);
                 glib::timeout_add_local_once(wait, move || {
-                    if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                    if let Some(me) = me.upgrade().filter(|me| me.folder_turn.get() == turn) {
                         me.follow_folders(turn, false);
                     }
                 });
@@ -3047,12 +3124,7 @@ impl LibrarySurface {
         {
             return;
         }
-        let turn = self.shelf_turn.get();
-        self.send(ShelfReply::History.request(), move |me, reply| {
-            if reply["error"].is_null() {
-                me.take_shelf(turn, &reply);
-            }
-        });
+        self.load_shelf(ShelfReply::History, 0);
     }
 
     fn take_shelf(&self, turn: u64, reply: &Value) {
@@ -3128,7 +3200,7 @@ impl LibrarySurface {
     /// The viewer asks for the next page.
     fn click_more(&self) {
         if self.model.borrow().path.is_empty() {
-            self.follow_folders(self.new_shelf_turn(), true);
+            self.watch_folders(true);
             return;
         }
         let root = self.model.borrow().path.last().map(|f| f.root.clone());
@@ -3560,13 +3632,15 @@ impl LibrarySurface {
                 let Some(found) = model.found.as_mut().filter(|found| found.turn == turn) else {
                     return;
                 };
-                // Also when it was sent again and failed: a folder may be hidden since.
-                let before = found.ids();
                 found.searching = false;
                 found.error = reply["error"].as_str().map(str::to_owned);
-                let rows = reply["items"].as_array().cloned().unwrap_or_default();
-                found.rows = rows.into_iter().map(found_entry).collect();
-                model.forget_covers(before);
+                // Hidden or withdrawn rows are removed when their news arrives.
+                if found.error.is_none() {
+                    let before = found.ids();
+                    let rows = reply["items"].as_array().into_iter().flatten();
+                    found.rows = rows.cloned().map(found_entry).collect();
+                    model.forget_covers(before);
+                }
             }
             me.render_changes();
         });
@@ -6120,10 +6194,10 @@ mod tests {
         assert_eq!(
             waits,
             [
+                None,
                 Some(ASK_AGAIN),
                 Some(ASK_AGAIN * 2),
                 Some(ASK_AGAIN * 4),
-                Some(ASK_AGAIN * 8),
                 None,
                 None
             ]

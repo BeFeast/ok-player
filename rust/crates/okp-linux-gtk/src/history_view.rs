@@ -527,6 +527,7 @@ impl EmptySurface {
             return;
         }
         self.stack.set_visible_child_name("welcome");
+        self.library.retry_shelves(false);
         self.leave_music_pages();
         self.sync_shell_chrome();
     }

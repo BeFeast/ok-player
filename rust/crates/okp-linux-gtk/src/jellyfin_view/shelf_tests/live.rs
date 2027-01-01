@@ -956,3 +956,210 @@ fn home_drops_a_poster_removed_from_a_reread_folder() {
         assert_eq!(received.get(), Some(false));
     });
 }
+
+#[test]
+#[ignore = "needs a display server"]
+fn a_failed_live_search_keeps_the_selected_card_and_scroll() {
+    on_gtk_thread(|| {
+        let server = a_library(60);
+        for n in 10..60 {
+            server.change(&number(n), |film| {
+                film["Unlisted"] = true.into();
+                film["Name"] = format!("Harbour {n:03}").into();
+            });
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let library = &player.library;
+        let window = gtk::Window::builder()
+            .default_width(650)
+            .default_height(420)
+            .build();
+        window.set_child(Some(&library.page));
+        window.present();
+        server.listens(&player);
+        library.toolbar.filter.set_text("Harbour");
+        player.until("results beyond the overview", || cards(&player).len() >= 30);
+        player.settle();
+        let before = cards(&player);
+        let selected = before[20].child().unwrap();
+        assert!(selected.grab_focus());
+        let scroll = library
+            .grid
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+            .vadjustment();
+        settle_main_loop(20);
+        let place = scroll.value();
+        assert!(
+            place > 0.0,
+            "the selected result should be scrolled into view"
+        );
+        assert_eq!(
+            gtk::prelude::RootExt::focus(&window),
+            Some(selected.clone())
+        );
+
+        server.host.no_search.store(true, Ordering::SeqCst);
+        server.library_changed("ItemsUpdated", &number(0), |films| {
+            films[0]["Name"] = "Unrelated film".into();
+        });
+        player.until("the refresh fails", || {
+            library
+                .model
+                .borrow()
+                .found
+                .as_ref()
+                .is_some_and(|found| found.error.is_some())
+        });
+        settle_main_loop(20);
+        assert_eq!(cards(&player), before);
+        assert_eq!(gtk::prelude::RootExt::focus(&window), Some(selected));
+        assert_eq!(scroll.value(), place);
+        window.destroy();
+    });
+}
+
+fn shelf_requests(server: &Server) -> [usize; 3] {
+    let lines = server.host.lines.lock().unwrap();
+    let recent = lines
+        .iter()
+        .filter(|line| {
+            line.contains("sortBy=DateCreated") && !line.contains("includeItemTypes=Movie&")
+        })
+        .count();
+    [
+        lines
+            .iter()
+            .filter(|line| line.contains("/UserItems/Resume?"))
+            .count(),
+        recent,
+        lines
+            .iter()
+            .filter(|line| line.contains("sortBy=DatePlayed"))
+            .count(),
+    ]
+}
+
+fn exhausted_shelves_recover(trigger: impl FnOnce(&crate::EmptySurface, &Player, &Server)) {
+    let server = a_library(5);
+    server.host.shelf_status.store(503, Ordering::SeqCst);
+    let directory = tempfile::tempdir().unwrap();
+    let state = Rc::new(RefCell::new(PlayerState {
+        settings: settings::SettingsStore::open_at(directory.path().join("settings.json")),
+        history: history::HistoryStore::open_test(directory.path().join("history.json")),
+        ..PlayerState::default()
+    }));
+    let window = gtk::ApplicationWindow::builder().build();
+    let toast = Rc::new(crate::StatusToast::new());
+    let surface = build_empty_surface(&window, Rc::clone(&state), toast);
+    let player = Player::with(
+        &server,
+        directory.path(),
+        state,
+        Rc::clone(&surface.library),
+    );
+    server.listens(&player);
+    surface.show_music();
+
+    player.until("four reads of each shelf", || {
+        shelf_requests(&server) == [4; 3]
+    });
+    player.settle();
+    assert_eq!(shelf_requests(&server), [4; 3]);
+
+    trigger(&surface, &player, &server);
+    let begun = Instant::now();
+    player.until("all three shelves are retried", || {
+        assert!(
+            begun.elapsed() < ASK_AGAIN * 4,
+            "a retry waited for the old timer"
+        );
+        shelf_requests(&server).iter().all(|count| *count >= 5)
+    });
+    player.settle();
+    assert_eq!(shelf_requests(&server), [5; 3]);
+
+    // This immediate read failed too. Every shelf starts again at the shortest delay.
+    server.host.shelf_status.store(0, Ordering::SeqCst);
+    player.until("the renewed timer retries all three", || {
+        assert!(
+            begun.elapsed() < ASK_AGAIN * 4,
+            "the retry budget did not reset"
+        );
+        shelf_requests(&server).iter().all(|count| *count >= 6)
+    });
+    player.settle();
+    assert_eq!(shelf_requests(&server), [6; 3]);
+    window.destroy();
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn exhausted_shelves_restart_on_library_open_without_duplicate_requests() {
+    on_gtk_thread(|| {
+        exhausted_shelves_recover(|surface, _, _| {
+            surface.show_library();
+            surface.show_library();
+        })
+    });
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn exhausted_shelves_restart_on_home_open() {
+    on_gtk_thread(|| exhausted_shelves_recover(|surface, _, _| surface.show_welcome()));
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn exhausted_shelves_restart_after_a_successful_request() {
+    on_gtk_thread(|| {
+        exhausted_shelves_recover(|_, player, _| {
+            player.library.send(
+                json!({"action":"search","browse":true,"query":"Never"}),
+                |_, reply| {
+                    assert!(reply["error"].is_null(), "{reply}");
+                },
+            );
+        })
+    });
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn exhausted_shelves_restart_on_event_reconnection() {
+    on_gtk_thread(|| {
+        exhausted_shelves_recover(|_, _, server| {
+            let mut peers = server.host.peers.lock().unwrap();
+            for peer in peers.iter_mut() {
+                let _ = peer.close(None);
+            }
+        })
+    });
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn permanently_refused_shelves_wait_for_library_to_reopen() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let library = &player.library;
+        server.host.lines.lock().unwrap().clear();
+        server.host.shelf_status.store(403, Ordering::SeqCst);
+        library.show_overview();
+        player.settle();
+        assert_eq!(shelf_requests(&server), [1; 3]);
+        settle_main_loop(120);
+        assert_eq!(shelf_requests(&server), [1; 3], "no automatic retry");
+
+        server.host.shelf_status.store(0, Ordering::SeqCst);
+        library.shown();
+        player.settle();
+        assert_eq!(shelf_requests(&server), [2; 3]);
+    });
+}
