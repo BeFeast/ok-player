@@ -276,8 +276,8 @@ final class VideoRunner {
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         #if os(tvOS)
-        let intro = IntroAction(controller, player, url)
-        defer { intro.stop() }
+        var intro: IntroAction?
+        defer { intro?.stop() }
         #endif
         screenIsUsed = true
         session.attach(transport, for: request)
@@ -303,18 +303,23 @@ final class VideoRunner {
                 transport.opened()
                 session.reached(.ready, request)
             }
-            #if os(tvOS)
-            intro.refresh()
-            #endif
             let visible = controller.isReadyForDisplay
             let away = isAway()
             let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
             if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
+                #if os(tvOS)
+                // A resume can report zero before the first picture. Start both the
+                // clock checks and the jump observer only once the picture is there.
+                intro = IntroAction(controller, player, url)
+                #endif
                 session.reached(.picture, request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
             }
+            #if os(tvOS)
+            intro?.refresh()
+            #endif
             session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
             #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
