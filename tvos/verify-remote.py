@@ -53,6 +53,7 @@ class Server:
         self.job, self.first, self.key, self.out = None, 0, None, None
         self.starts, self.encodes, self.at, self.asked = 0, 0, None, []
         self.make()
+        require_silent_audio(ffmpeg, self.source)
 
     def make(self):
         ffmpeg, folder, film = self.ffmpeg, self.folder, self.film
@@ -67,7 +68,7 @@ class Server:
         # Ten encoded seconds, repeated without encoding them again.
         part = folder / "part.mkv"
         run(ffmpeg, "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=10", *video, part)
-        run(ffmpeg, "-stream_loop", "-1", "-i", part, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        run(ffmpeg, "-stream_loop", "-1", "-i", part, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
             "-t", SECONDS, "-c:v", "copy", "-c:a", "ac3" if film == "h264" else "flac", "-ac", "2", self.source)
 
     def streams(self):
@@ -183,6 +184,17 @@ class Server:
                       '#EXT-X-STREAM-INF:BANDWIDTH=9640000,VIDEO-RANGE=SDR,CODECS="avc1.640028,ac-3",'
                       'RESOLUTION=1920x1080,FRAME-RATE=24,SUBTITLES="subs"', f"main.m3u8?{raw}"]
         return "\n".join([*lines, ""])
+
+
+def require_silent_audio(ffmpeg, source):
+    """Check the encoded track before the Simulator can open it."""
+    result = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-xerror", "-i", str(source),
+         "-map", "0:a:0", "-af", "astats=measure_perchannel=none:measure_overall=Peak_level",
+         "-f", "null", "-"], stderr=subprocess.PIPE, text=True, check=True, timeout=45)
+    peaks = re.findall(r"Peak level dB: (\S+)", result.stderr)
+    if not peaks or not all(float(peak) <= -80 for peak in peaks):
+        raise RuntimeError(f"Refusing to play the test film: expected audio at or below -80 dBFS, got {peaks}")
 
 
 def run(*command):
