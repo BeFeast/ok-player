@@ -391,9 +391,11 @@ struct LibraryScreen: View {
     }
 
     private var rows: some View {
-        ScrollView {
+        let columns = episodes ? 3 : 4
+        let emptyCells = (columns - session.entries.count % columns) % columns
+        return ScrollView {
             VStack(spacing: 24) {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: episodes ? 3 : 4),
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: columns),
                           alignment: .leading, spacing: 32) {
                     ForEach(session.entries) { item in
                         Button {
@@ -437,6 +439,11 @@ struct LibraryScreen: View {
                             focus = .row(item.id)
                             target = nil
                         }
+                    }
+                    // Give tvOS a complete final row to scroll into view without
+                    // adding any buttons or requesting more artwork.
+                    ForEach(0..<emptyCells, id: \.self) { _ in
+                        Color.clear.frame(height: 1).accessibilityHidden(true)
                     }
                 }
                 if let offset = session.nextOffset {
