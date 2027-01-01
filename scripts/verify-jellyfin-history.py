@@ -52,7 +52,8 @@ def comparison_ranges(size):
 
 class History(hover.Fixture):
     def send_response(self, code, message=None):
-        if code >= 400:
+        # This server tells no news. The player asks once whether it does, and that is no error.
+        if code >= 400 and self.path != "/socket":
             self.server.http_errors[str(int(code))] += 1
         super().send_response(code, message)
 
@@ -294,6 +295,9 @@ class Libraries(History):
         params = parse_qs(uri.query, keep_blank_values=True)
         if not self.authorized() or any(len(v) != 1 for v in params.values()):
             self.send_error(401)
+            return
+        if self.path == "/socket":
+            self.send_error(404)
             return
         args = {key: values[0] for key, values in params.items()}
         if any(key.lower() in {"api_key", "token", "x-emby-token", "userid"} for key in args):
