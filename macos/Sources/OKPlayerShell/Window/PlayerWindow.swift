@@ -29,6 +29,8 @@ class PlayerWindow: NSWindow {
     /// Called for every key press the window receives, before anything handles it:
     /// the transport controls count it as activity.
     var onKeyDown: (() -> Void)?
+    /// A key that «Skip intro» waits for. It is reported only if something else takes it.
+    var isQuietKey: ((NSEvent) -> Bool)?
     var onPlayerInput: ((NSEvent) -> Bool)?
     var onBackgroundInput: ((NSEvent) -> Bool)?
     var onPasteURL: (() -> Void)?
@@ -71,12 +73,17 @@ class PlayerWindow: NSWindow {
         // The library owns clicks, scrolling and typing, including single keys
         // which would otherwise reach the player before the field editor.
         if !isBrowsingLibrary {
+            let quiet = event.type == .keyDown && isQuietKey?(event) == true
             if event.type == .keyDown {
-                onKeyDown?()
-                if inputRouter?.handleKey(event, in: self) == true { return }
+                if !quiet { onKeyDown?() }
+                if inputRouter?.handleKey(event, in: self) == true {
+                    if quiet { onKeyDown?() } // the viewer's own shortcut
+                    return
+                }
                 if inputRouter != nil, handleFullscreenEquivalent(event) { return }
             }
             if inputRouter?.handlePointer(event, in: self) == true || onPlayerInput?(event) == true { return }
+            if quiet { onKeyDown?() }
         }
         if onBackgroundInput?(event) == true { return }
         let previous = dispatchingWindowEvent

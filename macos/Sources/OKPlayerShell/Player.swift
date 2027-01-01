@@ -413,6 +413,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || self.osc.handleWindowInput(event)
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }
+        behaviour.window.isQuietKey = { [weak self] event in
+            guard let self else { return false }
+            return self.skipIntro.button.wants(event, focus: self.window.firstResponder)
+        }
         behaviour.window.onPasteURL = { [weak self] in self?.pasteURLFromClipboard() }
         let rememberWindow = !smoke && verification == nil && PlayerUpdates.restartedFixture == nil
         behaviour.placeWindow(using: rememberWindow ? .standard : nil)
