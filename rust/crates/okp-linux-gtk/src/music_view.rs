@@ -20,6 +20,7 @@ const GRID_PAD: i32 = 16;
 const GRID_GAP: i32 = 14;
 const HERO_COVER: i32 = 188;
 const NARROW_HERO_COVER: i32 = 116;
+const QUEUE_WIDTH: i32 = 316;
 const BAR_HEIGHT: i32 = 85;
 const NAV_HEIGHT: i32 = 44;
 
@@ -74,6 +75,8 @@ struct DetailKey {
     selected: Option<String>,
     current: Option<PathBuf>,
     narrow: bool,
+    /// Beside the grid the album keeps to a narrow pane.
+    beside: bool,
     lone: bool,
     /// Side margin that keeps a lone album to a readable measure.
     side: i32,
@@ -766,7 +769,7 @@ impl MusicSurface {
 
         let queue_drawer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         queue_drawer.add_css_class("okp-music-queue-drawer");
-        queue_drawer.set_size_request(316, -1);
+        queue_drawer.set_size_request(QUEUE_WIDTH, -1);
         queue_drawer.set_vexpand(true);
 
         let drawer_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1174,6 +1177,8 @@ impl MusicSurface {
                 me.sync_queue_drawer_dock();
                 me.queue_drawer_revealer.set_visible(open);
                 me.queue_drawer_revealer.set_reveal_child(open);
+                // The covers make the room for it, or take it back.
+                me.render();
             });
         }
         {
@@ -1864,7 +1869,8 @@ impl MusicSurface {
             && !hide_grid_for_queue
             && (!narrow || self.narrow_shows_grid.get() || selected.is_none());
         let show_detail = !narrow || !show_grid;
-        let grid_w = music_grid_pane_width(width);
+        let grid_w = music_grid_pane_width(width, if queue_open { QUEUE_WIDTH } else { 0 });
+        let beside = show_grid && !narrow;
         self.grid_pane.set_visible(show_grid);
         self.detail_pane.set_visible(show_detail);
         // Alone, the album keeps a readable measure in the middle of a wide window; its
@@ -1915,6 +1921,7 @@ impl MusicSurface {
             selected: selected_id,
             current: current.clone(),
             narrow,
+            beside,
             lone,
             side,
             playing,
@@ -1922,7 +1929,12 @@ impl MusicSurface {
         };
         if show_detail && self.detail_key.borrow().as_ref() != Some(&detail_key) {
             *self.detail_key.borrow_mut() = Some(detail_key);
-            self.build_detail(selected.as_ref(), current.as_deref(), narrow, playing);
+            self.build_detail(
+                selected.as_ref(),
+                current.as_deref(),
+                (narrow, beside),
+                playing,
+            );
         }
 
         let now_key = NowKey {
@@ -2229,7 +2241,7 @@ impl MusicSurface {
         &self,
         album: Option<&SelectedAlbum>,
         current: Option<&Path>,
-        narrow: bool,
+        (narrow, beside): (bool, bool),
         playing: bool,
     ) {
         clear_box(&self.detail_host);
@@ -2301,7 +2313,7 @@ impl MusicSurface {
             }
         };
 
-        let compact = narrow || self.window_size().0 < 1120;
+        let compact = narrow || beside || self.window_size().0 < 1120;
         let hero_height = if compact { 182 } else { 244 };
         let hero = gtk::Overlay::new();
         hero.add_css_class("okp-music-hero");
@@ -2342,7 +2354,7 @@ impl MusicSurface {
             content.append(&back);
         }
 
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, if narrow { 18 } else { 24 });
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, if compact { 18 } else { 24 });
         row.add_css_class("okp-music-hero-row");
         let cover_size = if compact {
             NARROW_HERO_COVER
@@ -2525,9 +2537,9 @@ impl MusicSurface {
         cta_row.append(&play);
         cta_row.append(&shuffle);
         cta_row.append(&up_next);
-        // Beside the cover while there is room; under it in a narrow window, where three
-        // buttons next to a cover would push the page wider than the window.
-        if narrow {
+        // Beside the cover while there is room; under it in a narrow window or pane, where three
+        // buttons next to a cover would push the page wider than that.
+        if narrow || beside {
             row.append(&info);
             content.append(&row);
             cta_row.add_css_class("is-below");
@@ -3229,5 +3241,57 @@ mod tests {
         assert!(!lone_album(1, true, ""));
         assert!(!lone_album(1, false, "eve"));
         assert!(!lone_album(0, false, ""));
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_album_beside_the_grid_leaves_the_room_to_the_covers() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1536)
+                .default_height(864)
+                .build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let surface = build_empty_surface(&window, state, Rc::new(StatusToast::new()));
+            let music = &surface.music;
+            let folder = tempfile::tempdir().unwrap();
+            for album in 0..14 {
+                let name = format!("Satriani, Vai and Petrucci - An album with a long name, {album}");
+                let album = folder.path().join(name);
+                std::fs::create_dir(&album).unwrap();
+                for song in 1..12 {
+                    let name = format!("{song:02} A song with a name longer than the pane is.flac");
+                    std::fs::write(album.join(name), "").unwrap();
+                }
+            }
+            music
+                .albums
+                .replace(music_library::scan_library(folder.path()));
+            assert_eq!(music.albums.borrow().len(), 14);
+            music.scanned.set(true);
+            music.revision.set(1);
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.show_music();
+            music.render();
+            crate::tests::settle_main_loop(40);
+            let window_width = window.width();
+            let detail = music.detail_pane.width();
+            assert!((400..=460).contains(&detail), "{detail} of {window_width}");
+            assert_eq!(music.grid_pane.width() + detail, window_width);
+            let columns = music.grid_key.borrow().as_ref().unwrap().columns;
+            assert!(columns >= 5, "{columns} covers in a row");
+            let buttons =
+                crate::tests::descendants_with_class(music.detail_pane.upcast_ref(), "okp-music-cta-row");
+            let place = buttons[0].compute_bounds(&music.detail_pane).unwrap();
+            assert!(place.x() + place.width() <= detail as f32, "{place:?}");
+            music.set_queue_open(true);
+            crate::tests::settle_main_loop(60);
+            let queue = music.queue_drawer_revealer.width();
+            assert!(queue >= QUEUE_WIDTH);
+            assert!(music.detail_pane.width() >= 400, "the album keeps its room");
+            assert!(music.grid_pane.width() <= window_width - 400 - queue);
+            window.close();
+        });
     }
 }
