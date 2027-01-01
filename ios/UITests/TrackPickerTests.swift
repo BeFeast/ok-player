@@ -100,6 +100,62 @@ final class TrackPickerTests: XCTestCase {
         XCTAssertFalse(app.buttons["audio"].exists)
     }
 
+    /// Scrolls a list to its end. Its last row has to be above the panel with what plays, where a finger gets it.
+    private func reachEnd(_ name: String, _ list: String, line: UInt = #line) {
+        let last = row(name), panel = app.buttons["mini-bar"]
+        func isClear() -> Bool { last.exists && last.isHittable && last.frame.maxY <= panel.frame.minY }
+        for _ in 1...15 where !isClear() { app.swipeUp() }
+        keep("the end of \(list)")
+        XCTAssertTrue(panel.exists, "something plays", line: line)
+        XCTAssertTrue(last.exists, "the last row of \(list)", line: line)
+        XCTAssertLessThanOrEqual(last.frame.maxY, panel.frame.minY, "the last row of \(list) is under the panel", line: line)
+        XCTAssertTrue(last.isHittable, "the last row of \(list)", line: line)
+    }
+
+    private func checkTheEndsOfAllLists() throws {
+        try openFilm()
+        if app.buttons["Close"].exists { app.buttons["Close"].tap() }
+        see(app.buttons["mini-bar"], "the panel with what plays")
+        reachEnd("The Orchard Keeper", "the films")
+
+        app.tabBars.buttons["TV Shows"].tap()
+        see(row("Harbour Lights"), "the shows")
+        reachEnd("Room for Two", "the shows")
+        for _ in 1...5 where !row("Harbour Lights").isHittable { app.swipeDown() }
+        row("Harbour Lights").tap()
+        see(row("Season 1"), "the seasons")
+        row("Season 1").tap()
+        see(row("1. Arrivals"), "the episodes")
+        reachEnd("7. Homecoming", "the episodes")
+        row("7. Homecoming").tap()
+        see(app.buttons["page-play"], "the last episode opens")
+        XCTAssertEqual(app.staticTexts["page-title"].label, "7. Homecoming")
+        app.buttons["page-close"].tap()
+
+        app.tabBars.buttons["Search"].tap()
+        let field = app.searchFields.firstMatch
+        see(field, "the search")
+        field.tap()
+        field.typeText("the\n")
+        see(row("The Night Desk"), "what was found")
+        reachEnd("The Orchard Keeper", "what was found")
+
+        app.tabBars.buttons["Home"].tap()
+        reachEnd("Family Tapes", "Home")
+        row("Family Tapes").tap()
+        see(row("The quietest train"), "a library without a tab")
+        reachEnd("How a lighthouse lens works", "a library without a tab")
+    }
+
+    func testTheLastRowOfEveryListIsAboveThePanel() throws {
+        try checkTheEndsOfAllLists()
+    }
+
+    func testTheLastRowOfEveryListIsAboveThePanelWithLargeText() throws {
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        try checkTheEndsOfAllLists()
+    }
+
     func testBothListsShowAndChangeWhatTheTVHasOn() throws {
         try openFilm()
         let audio = app.buttons["audio"], subtitles = app.buttons["subtitles"]
