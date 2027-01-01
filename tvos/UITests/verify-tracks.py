@@ -4,8 +4,8 @@
 Usage: verify-tracks.py DEVICE [XCODEBUILD ARGUMENT ...]
 
 The same preparation as verify-lines.py. The film has two sounds, and English
-subtitles twice: full and for the hard of hearing. The Siri Remote's buttons choose from both lists, and the server says
-which sound the app asked for. The pictures of both lists are kept in the test result.
+subtitles twice: full and for the hard of hearing. The Siri Remote's buttons choose from both lists. The server
+says which sound the app asked for, and the clock of the player that the film went on at the same second. The pictures of both lists are kept in the test result.
 """
 import importlib.util
 from http.server import ThreadingHTTPServer
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("lines", HERE / "verify-lines.py")
@@ -38,10 +39,49 @@ class Film(lines.Film):
                 dict(sound, Index=4, Language="heb", Title="Commentary")]
 
 
+class Jellyfin(lines.Jellyfin):
+    """Keeps in one list, in order, the streams, their parts and the clock of the player."""
+
+    def do_GET(self):
+        uri = urlsplit(self.path)
+        events = self.server.events
+        if uri.path.startswith("/__sample/"):
+            event, second = uri.path.split("/")[-2:]
+            events.append((event, float(second)))
+            return self.reply({})
+        if uri.path == "/__looks":
+            return self.reply([sum(event == "playing" for event, _ in events)])
+        sound = parse_qs(uri.query).get("AudioStreamIndex", [None])[0]
+        if uri.path.endswith("/master.m3u8"):
+            events.append(("stream", sound))
+        elif "/hls1/main/" in uri.path:
+            events.append(("part", sound))
+        super().do_GET()
+
+
+def judge(events):
+    """One sentence about what is wrong. None: the other sound plays from the same second."""
+    streams = [at for at, (event, _) in enumerate(events) if event == "stream"]
+    sounds = [events[at][1] for at in streams]
+    if sounds != [None, "4"]:
+        return f"one stream as the film is, then one with the other sound; asked for {sounds}"
+    before = [second for event, second in events[:streams[1]] if event == "playing"]
+    after = [second for event, second in events[streams[1]:] if event == "playing"]
+    if not before or len(after) < 8 or after[-1] - after[0] < 2:
+        return f"the film does not play on: {len(before)} looks before, then {after[:3]} to {after[-3:]}"
+    if ("part", "4") not in events[streams[1]:]:
+        return "no part of the other sound was asked for"
+    if abs(after[0] - before[-1]) > 1:
+        return f"the film went from {before[-1]:.2f} to {after[0]:.2f} s"
+    print(f"ok   the other sound from {before[-1]:.2f} to {after[0]:.2f} s, on to {after[-1]:.2f} s", flush=True)
+    return None
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), lines.Jellyfin) as server:
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
+        server.events = []
         server.film, server.text_delay = Film("ffmpeg", Path(folder), "h264", 0), 0
         server.fixture = (remote.fake.movie(remote.SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
@@ -50,13 +90,14 @@ def main():
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
              "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/TrackMenuTests",
+             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=HERE.parent, env=env)
-        sounds = server.film.sounds
         server.film.stop()
         server.shutdown()
-    if sounds != [None, "4"]:
-        sys.exit(f"FAIL one stream as the film is, then one with the other sound; asked for {sounds}")
-    return result.returncode
+    wrong = judge(server.events)
+    if wrong:
+        print(f"FAIL {wrong}", flush=True)
+    return result.returncode or bool(wrong)
 
 
 if __name__ == "__main__":

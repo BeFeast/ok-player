@@ -17,8 +17,9 @@ starts playback.
 AVKit receives a temporary loopback HLS URL for the selected video. The core
 keeps the Jellyfin token and server URLs out of the player. The server needs to
 allow remuxing or transcoding for the account and be able to process the source.
-The transport bar has two lists, **Subtitles** and **Audio**: show the bar and press Up.
-**Audio** has every sound of the file by language and title. The stream carries one of them, so
+The transport bar has two lists side by side, **Subtitles** and **Audio Language** (a globe): show
+the bar and press Up. The button with a wave is of tvOS and has only the loudness of the sound.
+**Audio Language** has every sound of the file by language and title. The stream carries one of them, so
 another one opens the stream again, at the same second and paused if it was. If it does not
 open, the sound from before comes back and a note says so. Both choices are kept for the film
 until the app ends, the account signs out, or a private session begins or ends.
