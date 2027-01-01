@@ -93,10 +93,8 @@ final class JellyfinNewsTests: XCTestCase {
     }
 
     private func answer(_ action: String, _ reply: JellyfinReply) throws {
-        var waiting = try XCTUnwrap(held[action])
-        XCTAssertFalse(waiting.isEmpty, action)
-        let first = waiting.removeFirst()
-        held[action] = waiting
+        let first = try XCTUnwrap(held[action]?.first, "nothing waits for an answer to \(action)")
+        held[action]?.removeFirst()
         first(reply)
     }
 
