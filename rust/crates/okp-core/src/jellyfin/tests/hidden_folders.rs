@@ -309,7 +309,11 @@ impl World {
                 chain.push(folder.clone());
                 at = Some(&folder["ParentId"]);
             }
-            chain.push(library(LIBRARY, "Films", "movies"));
+            if at == Some(&json!(hex(SHOWS))) {
+                chain.push(library(SHOWS, "Shows", "tvshows"));
+            } else {
+                chain.push(library(LIBRARY, "Films", "movies"));
+            }
             return (200, Value::Array(chain).to_string().into_bytes(), "");
         } else if path.ends_with("/PlaybackInfo") {
             let source = json!({"MediaSources":[{"Id":"cut","Protocol":"File",
@@ -2008,4 +2012,32 @@ fn tvrestore_reports_unresolved_ancestry_as_retryable_while_loading() {
         assert_ne!(reply[flag], true);
     }
     assert!(reply["items"].is_null());
+}
+
+#[test]
+fn tvrestore_respects_chosen_libraries_while_folders_load() {
+    const OTHER: u128 = 0x104;
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.world.films.lock().unwrap().push(film(OTHER, SHOWS));
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    let policy = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],
+               "allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
+    );
+    assert!(policy["choices"].is_array(), "{policy}");
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    for film in [OPEN_FILM, OTHER, HIDDEN_FILM] {
+        let reply = request(&mut client, json!({"action":"tvrestore","id":hex(film)}));
+        if film == OPEN_FILM {
+            assert_eq!(reply["items"][0]["id"], hex(film), "{reply}");
+        } else {
+            assert!(reply["items"].is_null(), "{reply}");
+            assert_eq!(reply["policyRefusal"], true, "{reply}");
+        }
+        request(&mut client, json!({"action":"tvplay","id":hex(film)}));
+        assert_eq!(fake.asked("/PlaybackInfo"), 1, "{film:x}");
+    }
+    assert_eq!(folders(&mut client)["folders"], "loading");
 }
