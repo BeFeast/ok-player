@@ -9,6 +9,7 @@ It looks once and does not wait for a better moment:
   closed  no process runs from the installed bundle, in two looks in a row: installs, leaves it closed;
   open    one process runs. Without --user-agreed nothing is touched and the exit code is 3: ask the
           person at the Mac first. With it the player is asked to quit, never forced, and opened again.
+          A player that is writing a clip or a video is not asked to quit, agreed or not.
 Anything it cannot read counts as "not now".
 
 The new bundle takes the place of the old one in a single step, so there is always an app at the
@@ -48,6 +49,8 @@ BUNDLE_ID = "uk.oklabs.ok-player"
 PLAYER = "Contents/MacOS/ok-player"
 MEDIA_MENU = ("Close media", "Play / Pause", "Seek Forward", "Media info")
 MEDIA_CONTROL = re.compile(r"(Close Media|Return to video|Expand Mini-Player|Seek|Pause|Mute|Unmute)\b")
+# Names of the files an export or a saved video grows in, beside the chosen name.
+UNFINISHED = re.compile(r"\.ok-player-[^\n]*\.partial")
 AGAIN, QUIT_WAIT, LATE_QUIT_WAIT, START_WAIT, STAY_UP, TURN_WAIT = 2, 15, 90, 25, 10, 120
 
 
@@ -137,6 +140,22 @@ class Mac:
 
     def has_test_settings(self, pid):
         return "OKP_" in self.run("ps", "-E", "-p", pid, "-o", "command=", check=True).stdout
+
+    def writing(self, pid):
+        """Whether the player, or a program it started, has one of its unfinished files open. A quit would drop it."""
+        pids, rows = {pid}, []
+        for line in self.run("ps", "-axo", "pid=,ppid=,command=", check=True).stdout.splitlines():
+            child, parent, command = line.split(None, 2)
+            rows.append((int(child), int(parent), command))
+        while found := {child for child, parent, _ in rows if parent in pids} - pids:
+            pids |= found
+        if any(child in pids and UNFINISHED.search(command) for child, _, command in rows):
+            return True
+        # Its exit code is 1 as soon as one of the processes has ended, so the output has to speak.
+        files = self.run("lsof", "-w", "-Fn", "-p", ",".join(map(str, sorted(pids)))).stdout
+        if not files.strip():
+            raise SwapError("the open files of the player cannot be read")
+        return bool(UNFINISHED.search(files))
 
     def assertions(self):
         return self.run("pmset", "-g", "assertions", check=True).stdout
@@ -250,6 +269,8 @@ def decide(mac, app, old_source, agreed):
             return Verdict(None, None, "the running player has test settings, a test may own it")
         if not agreed:
             return Verdict(None, None, "OK Player is open: ask its user, then run again with --user-agreed")
+        if mac.writing(pids[0]):
+            return Verdict(None, None, "the player is writing a clip or a video, a quit would drop it")
         return Verdict("open", pids[0], "its user agreed")
     except Exception as error:
         return Verdict(None, None, f"the check failed: {error!r}")

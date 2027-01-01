@@ -988,7 +988,7 @@ requirement covered by existing macOS access grants.
 installed one. It does not wait for a better moment: a closed player is replaced
 at once and left closed. An open one is not touched unless `--user-agreed` says
 that the person at the Mac agreed; then it is asked to quit, never forced, and
-opened again. The old version comes back when the new one does not start.
+opened again. While it writes a clip or a video it is left alone in any case. The old version comes back when the new one does not start.
 `--check` prints what it would decide now.
 
 To publish Beta, dispatch **macOS PR check** on Forgejo main with

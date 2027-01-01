@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,7 +36,7 @@ class FakeMac:
         self.running, self.next_pid = {}, 100      # pid -> source of the version it runs
         self.helpers = set()                       # pids that are not the player itself
         self.files = {}                            # pid -> inode of its executable
-        self.media, self.asserted, self.testing = None, "", False
+        self.media, self.asserted, self.testing, self.exports = None, "", False, False
         self.quits, self.opened, self.events = True, [], {}
         self.broken_start, self.invalid, self.identity = set(), set(), {}
         self.quit_calls = 0
@@ -61,6 +62,9 @@ class FakeMac:
 
     def has_test_settings(self, pid):
         return self.testing
+
+    def writing(self, pid):
+        return self.exports
 
     def assertions(self):
         return self.asserted
@@ -175,6 +179,21 @@ class Moment(SwapCase):
         self.assertEqual(quit_at, [0.0])
         self.assertEqual(self.mac.opened, [NEW])
         self.assertEqual(list(self.mac.running.values()), [NEW])
+
+    def test_an_export_that_runs_is_not_cut_off(self):
+        self.mac.start(self.app)
+        self.mac.exports = True
+        self.assert_refused("writing a clip")
+
+    def test_an_export_that_starts_after_the_agreement_is_not_cut_off(self):
+        self.mac.start(self.app)
+        preferences = self.mac.preferences
+        def during_the_backup():
+            self.mac.exports = True
+            return preferences()
+        self.mac.preferences = during_the_backup
+        self.assert_refused("writing a clip")
+        self.assertEqual(list(self.mac.running.values()), [OLD])
 
     def test_a_player_under_test_is_not_touched(self):
         self.mac.start(self.app)
@@ -555,6 +574,19 @@ class RealMac(unittest.TestCase):
         self.assertEqual(self.processes(), [self.me])
         self.paths[self.me] = "/Applications/OK Player.app copy/Contents/MacOS/ok-player"
         self.assertEqual(self.processes(), [])
+
+    def test_an_unfinished_file_is_seen_in_the_player_and_in_what_it_started(self):
+        mac = swap.Mac()
+        with tempfile.TemporaryDirectory(prefix="okp-swap-test-") as folder:
+            self.assertFalse(mac.writing(os.getpid()))
+            for name in (".clip.ok-player-clip-a1.partial.mp4", ".film.mkv.ok-player-b2.partial"):
+                with open(Path(folder) / name, "w"):
+                    self.assertTrue(mac.writing(os.getpid()), name)
+                child = subprocess.Popen([sys.executable, "-c", "input()", str(Path(folder) / name)],
+                                         stdin=subprocess.PIPE)
+                self.assertTrue(mac.writing(os.getpid()), name)
+                child.communicate(b"\n")
+            self.assertFalse(mac.writing(os.getpid()))
 
     def test_an_empty_process_list_is_an_error(self):
         self.listing = ""
