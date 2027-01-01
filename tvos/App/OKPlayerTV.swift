@@ -579,8 +579,8 @@ private struct FolderExit: ViewModifier {
     let enabled: Bool
     let back: () -> Void
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if enabled { content.onExitCommand(perform: back) }
-        else { content }
+    func body(content: Content) -> some View {
+        // Switching view branches here discards the grid while details or video owns Menu.
+        content.onExitCommand(perform: enabled ? back : nil)
     }
 }
