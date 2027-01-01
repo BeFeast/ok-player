@@ -12,6 +12,9 @@ struct PlayerBar: View {
         return (item, state)
     }
 
+    /// Home can show the rows of the last start before there is a library.
+    private var isEmptyPage: Bool { model.tabs.isEmpty && !(model.tab == .home && model.home.standing == .shown) }
+
     var body: some View {
         if namesPlayer || playing != nil { bar }
     }
@@ -23,12 +26,12 @@ struct PlayerBar: View {
                 if namesPlayer { Divider().overlay(Color(.borderSubtle)) }
             }
             if namesPlayer { playerButton }
-            // Not twice: without a library the page above has the same button.
-            if namesPlayer, !model.tabs.isEmpty, let tv = model.closedTV {
+            // Not twice: without anything to show the page above has the same button.
+            if namesPlayer, !isEmptyPage, let tv = model.closedTV {
                 OpenTVButton(tv: tv).fontWeight(.semibold).foregroundStyle(Color(.link)).frame(maxWidth: .infinity, minHeight: 44)
             }
             // Not twice: without a library the page above says it, with the same button.
-            if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
+            if let advice = model.link.advice, !(isEmptyPage && model.obstacle?.title == advice.text) { note(advice) }
         }
         .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color(.borderSubtle)) }

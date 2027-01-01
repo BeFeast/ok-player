@@ -201,9 +201,9 @@ final class AppModel {
         guard link.phase == .connected, !link.isOwn || own.session.isOpen else { return }
         let (player, user, server) = (link.player?.id, homeUser, pictureServer)
         await home.reload()
-        // A failure, somebody else, or nobody that can be named: then the last good one stays.
+        // A failure, or somebody else: then the last good one stays. A player shows a phone only what it may see.
         guard !Task.isCancelled, let player, player == link.player?.id, user == homeUser, home.gaps.isEmpty, !home.isSaved,
-              home.standing == .shown || home.standing == .empty, link.isOwn ? !own.session.privateSession : user != nil || !link.sharesAccounts else { return }
+              home.standing == .shown || home.standing == .empty, !(link.isOwn && own.session.privateSession) else { return }
         homeMemory.save(home.saved(server: server), player, user: user)
     }
 

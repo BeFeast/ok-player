@@ -165,15 +165,15 @@ struct HomeView: View {
     }
 }
 
-/// White words and no veil of its own while the top of the screen is a picture.
+/// No veil of its own while the top of the screen is a picture.
 private struct BarOverPicture: ViewModifier {
     var isOn: Bool
 
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
-            content.scrollEdgeEffectHidden(isOn, for: .top).toolbarColorScheme(isOn ? .dark : nil, for: .navigationBar)
+            content.scrollEdgeEffectHidden(isOn, for: .top)
         } else {
-            content.toolbarBackground(isOn ? .hidden : .automatic, for: .navigationBar).toolbarColorScheme(isOn ? .dark : nil, for: .navigationBar)
+            content.toolbarBackground(isOn ? .hidden : .automatic, for: .navigationBar)
         }
     }
 }
@@ -322,6 +322,7 @@ private struct HomeRow<Cells: View>: View {
 
 /// A poster with its name and what it is.
 private struct HomeCover: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var item: BrowseItem
     var isWide: Bool
 
@@ -333,7 +334,7 @@ private struct HomeCover: View {
             Text(item.headline).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text))
             if !item.facts.isEmpty { Text(item.facts).font(.footnote).foregroundStyle(Color(.textMuted)) }
         }
-        .lineLimit(1)
+        .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
         .frame(width: isWide ? 176 : 112)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -343,6 +344,7 @@ private struct HomeCover: View {
 /// An episode or a film to go on with. The round button plays it, the rest says what it is.
 private struct NextCard: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
     var item: BrowseItem
 
     private var detail: String { item.isEpisode ? item.facts : item.left ?? item.facts }
@@ -357,7 +359,7 @@ private struct NextCard: View {
                 Text(item.headline).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text))
                 if !detail.isEmpty { Text(detail).font(.footnote).foregroundStyle(Color(.textMuted)) }
             }
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
             .frame(width: 176)
             .contentShape(Rectangle())
         }
@@ -452,9 +454,9 @@ private struct LeadPicture: View {
 
     private var picture: some View {
         WidePicture(item: item)
-            // The clock and the buttons stand on it, in white.
+            // The clock and the buttons stand on it, dark on light or light on dark like everywhere.
             .overlay(alignment: .top) {
-                LinearGradient(colors: [Color(red: 0.024, green: 0.043, blue: 0.11).opacity(0.69), .clear], startPoint: .top, endPoint: .bottom).frame(height: 120)
+                LinearGradient(colors: [Color(.canvas).opacity(0.7), Color(.canvas).opacity(0)], startPoint: .top, endPoint: .bottom).frame(height: 120)
             }
             .clipped()
     }
@@ -477,11 +479,12 @@ private struct LeadPicture: View {
                 Button { model.press(item) } label: {
                     HStack(spacing: 9) {
                         Image(systemName: now?.status == .playing ? "pause.fill" : "play.fill").accessibilityHidden(true)
-                        Text(action).lineLimit(1).minimumScaleFactor(0.75)
+                        Text(action).lineLimit(typeSize.isAccessibilitySize ? 2 : 1).minimumScaleFactor(0.75).multilineTextAlignment(.leading)
                     }
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(Color(.onAccent))
                     .padding(.horizontal, 17)
+                    .padding(.vertical, 6)
                     .frame(minHeight: 44)
                     .background(Color(.accent), in: Capsule())
                 }

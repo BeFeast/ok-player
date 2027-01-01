@@ -99,7 +99,7 @@ final class HomeTests: XCTestCase {
         // Home has what was watched and what follows.
         see(app.staticTexts["Continue watching"], "what stands large")
         see(app.buttons["home-play"], "one tap goes on with a film")
-        see(app.staticTexts["Last Local"], "the film that was begun")
+        see(app.buttons["Last Local"], "the film that was begun")
         see(app.staticTexts["Up next"], "the row under it")
         see(item("The Answer"), "the episode after the last one")
         // The next start has all that at once, before anything was asked.
