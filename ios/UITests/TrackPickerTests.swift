@@ -136,8 +136,16 @@ final class TrackPickerTests: XCTestCase {
         let field = app.searchFields.firstMatch
         see(field, "the search")
         field.tap()
-        field.typeText("the\n")
+        field.typeText("the")
         see(row("The Night Desk"), "what was found")
+        let keyboard = app.keyboards.firstMatch
+        see(keyboard, "the keyboard; turn the hardware keyboard of the Simulator off")
+        XCTAssertFalse(app.buttons["mini-bar"].exists, "the panel takes no room from what was found")
+        XCTAssertTrue(row("The Night Desk").isHittable)
+        XCTAssertLessThan(row("The Night Desk").frame.minY + 80, keyboard.frame.minY, "a row can be read over the keyboard")
+        keep("search with the keyboard")
+        field.typeText("\n")
+        see(app.buttons["mini-bar"], "the panel is back")
         reachEnd("The Orchard Keeper", "what was found")
 
         app.tabBars.buttons["Home"].tap()
