@@ -2881,6 +2881,7 @@ pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
     }
     state.storyboard = None;
     state.storyboard_frames.clear();
+    state.chapter_thumbnails.clear();
     state.storyboard_fetch_started = false;
     state.storyboard_timeline = None;
 }

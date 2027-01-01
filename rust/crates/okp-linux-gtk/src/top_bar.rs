@@ -117,11 +117,7 @@ pub(crate) struct ChipModel<'a> {
     pub(crate) duration: f64,
     pub(crate) paused: bool,
     pub(crate) audio: bool,
-    /// A poster file on disk, for a film.
-    pub(crate) poster: Option<&'a str>,
-    /// When that file was written: it can be replaced under the same name.
-    pub(crate) poster_modified: Option<std::time::SystemTime>,
-    /// Album artwork already in memory, with a key that changes when the artwork does.
+    /// Artwork already in memory, with a key that changes when the artwork does.
     pub(crate) texture: Option<(&'a gdk::Texture, &'a str)>,
     /// The album's name and artist, for the sleeve Music draws where the files carry no
     /// picture: the chip shows which album is playing, never a generic note.
@@ -299,13 +295,12 @@ impl NowChip {
             self.play.set_icon_name(icon);
             self.play.set_tooltip_text(Some(tooltip));
         }
-        let key = match (model.texture, model.poster, model.sleeve) {
-            (Some((_, key)), _, _) => format!("texture:{key}"),
-            (None, Some(path), _) => format!("file:{path}:{:?}", model.poster_modified),
-            (None, None, Some((album, artist))) => {
+        let key = match (model.texture, model.sleeve) {
+            (Some((_, key)), _) => format!("texture:{key}"),
+            (None, Some((album, artist))) => {
                 format!("sleeve:{album}:{}", artist.unwrap_or_default())
             }
-            (None, None, None) => format!("glyph:{}", model.audio),
+            (None, None) => format!("glyph:{}", model.audio),
         };
         if self.art_key.borrow().as_deref() != Some(key.as_str()) {
             *self.art_key.borrow_mut() = Some(key);
@@ -314,20 +309,9 @@ impl NowChip {
             } else {
                 "okp-video-x-generic-symbolic"
             }));
-            match (model.texture, model.poster.map(Path::new)) {
-                (Some((texture, _)), _) => {
-                    self.art.set_paintable(Some(texture));
-                    self.art.set_visible(true);
-                }
-                (None, Some(path)) if path.is_file() => {
-                    self.art.set_filename(Some(path));
-                    self.art.set_visible(true);
-                }
-                _ => {
-                    self.art.set_paintable(gdk::Paintable::NONE);
-                    self.art.set_visible(false);
-                }
-            }
+            self.art
+                .set_paintable(model.texture.map(|(texture, _)| texture));
+            self.art.set_visible(model.texture.is_some());
             if let Some(previous) = self.art_sleeve.borrow_mut().take() {
                 self.art_frame.remove_overlay(&previous);
             }

@@ -487,7 +487,8 @@ struct PlayerState {
     thumbnail_request_key: Option<String>,
     /// Where the pictures of the file that plays are kept, and since which open it is that file.
     /// Its disk is asked for the name of the place, so it is known only later.
-    pictures_folder: Option<(u64, PathBuf)>,
+    chapter_thumbnail_request: u64,
+    chapter_thumbnails: HashMap<usize, (Option<PathBuf>, gdk::Texture)>,
     /// The pictures of local files for the media panel of the desktop.
     local_art: local_art::LocalArt,
     storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
@@ -1175,7 +1176,6 @@ struct Controls {
     media_thumb_overlay: gtk::Overlay,
     media_thumb_picture: gtk::Picture,
     /// The poster in the docked bar, and when its file was written.
-    media_thumb_path: RefCell<Option<(String, Option<std::time::SystemTime>)>>,
     media_title_label: gtk::Label,
     media_meta_label: gtk::Label,
     panel_divider: gtk::Box,
