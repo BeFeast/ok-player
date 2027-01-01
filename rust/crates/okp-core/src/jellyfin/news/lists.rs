@@ -9,7 +9,9 @@ use super::super::viewing::Viewing;
 use super::super::{Failure, PAGE_SIZE, hidden_folders, movies_by_ids, recent};
 use super::{Change, lock};
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
@@ -29,10 +31,31 @@ const UNPLACED: u8 = 5;
 
 pub(in crate::jellyfin) type Key = (Uuid, Uuid);
 
+/// A row of the server, and how it looks: its name and its pictures in one number. Two of them are the
+/// same when a card would not show the difference.
+pub(in crate::jellyfin) type Row = (Uuid, u64);
+type Looks = HashMap<Uuid, u64>;
+
+/// None for a row without a number of its own.
+pub(in crate::jellyfin) fn row(row: &Value) -> Option<Row> {
+    let id = id(row, "Id").filter(|id| !id.is_nil())?;
+    let mut look = DefaultHasher::new();
+    for part in [
+        &row["Name"],
+        &row["ImageTags"]["Primary"],
+        &row["ImageTags"]["Thumb"],
+        &row["BackdropImageTags"][0],
+    ] {
+        part.as_str().hash(&mut look);
+    }
+    Some((id, look.finish()))
+}
+
 /// The new state of a list that was read.
 pub(in crate::jellyfin) struct Patch {
     /// The rows of the part that was read, as the server orders them now.
     pub(in crate::jellyfin) order: Vec<Uuid>,
+    pub(in crate::jellyfin) looks: Looks,
     /// Nothing follows after these.
     pub(in crate::jellyfin) whole: bool,
     /// New and changed rows, in the order of the list.
@@ -51,6 +74,9 @@ pub(in crate::jellyfin) enum News {
 struct List {
     /// The rows of the server, also those that are not shown.
     rows: Vec<Uuid>,
+    /// How they looked when they were read. The server tells of a change once, and nobody may have
+    /// listened then.
+    looks: Looks,
     whole: bool,
     news: Option<News>,
     /// Which reading of it this is. What was found out for an earlier one does not fit.
@@ -112,10 +138,14 @@ impl List {
         };
     }
 
-    fn read(&mut self, rows: impl IntoIterator<Item = Uuid>, whole: bool, reading: u64) {
-        let mut known: HashSet<_> = self.rows.iter().copied().collect();
-        self.rows
-            .extend(rows.into_iter().filter(|row| known.insert(*row)));
+    fn read(&mut self, rows: impl IntoIterator<Item = Row>, whole: bool, reading: u64) {
+        for (row, look) in rows {
+            // The shell has the first one of two.
+            if let Entry::Vacant(new) = self.looks.entry(row) {
+                new.insert(look);
+                self.rows.push(row);
+            }
+        }
         self.whole = whole;
         self.reading = reading;
         if self.news.is_some() {
@@ -191,7 +221,7 @@ pub(in crate::jellyfin) enum FolderNews {
     Nothing,
     Again,
     Patch {
-        patch: Patch,
+        patch: Box<Patch>,
         sort: Option<Sort>,
         rows: Vec<Uuid>,
         shown: HashSet<Uuid>,
@@ -259,7 +289,7 @@ impl Lists {
     }
 
     /// One page of all films. `rows` are those of the server.
-    pub(in crate::jellyfin) fn read_movies(&self, browse: bool, page: &Value, rows: &[Uuid]) {
+    pub(in crate::jellyfin) fn read_movies(&self, browse: bool, page: &Value, rows: &[Row]) {
         if let Some(mut state) = self.state() {
             let reading = state.reading();
             let (old, list) = state.movies.get_or_insert_default();
@@ -281,7 +311,7 @@ impl Lists {
         &self,
         key: Key,
         (offset, sort): (u32, Option<Sort>),
-        rows: impl IntoIterator<Item = Uuid>,
+        rows: impl IntoIterator<Item = Row>,
         reply: &mut Value,
         number: u64,
     ) {
@@ -335,6 +365,7 @@ impl Lists {
             match news {
                 News::Patch(patch) => {
                     list.rows.clone_from(&patch.order);
+                    list.looks.clone_from(&patch.looks);
                     list.whole = patch.whole;
                 }
                 News::Again => state.movies = None,
@@ -367,7 +398,7 @@ impl Lists {
                 sort: folder.sort,
                 rows: folder.list.rows.clone(),
                 shown: folder.shown.clone(),
-                patch,
+                patch: Box::new(patch),
             },
         }
     }
@@ -378,7 +409,7 @@ impl Lists {
         &self,
         key: Key,
         number: u64,
-        patched: Option<(Vec<Uuid>, bool, HashSet<Uuid>)>,
+        patched: Option<(Vec<Uuid>, Looks, bool, HashSet<Uuid>)>,
     ) {
         if let Some(mut state) = self.state() {
             let reading = state.reading();
@@ -386,8 +417,9 @@ impl Lists {
                 return;
             };
             folder.mark = number;
-            if let Some((rows, whole, shown)) = patched {
+            if let Some((rows, looks, whole, shown)) = patched {
                 folder.list.rows = rows;
+                folder.list.looks = looks;
                 folder.list.whole = whole;
                 folder.list.reading = reading;
                 folder.shown = shown;
@@ -515,7 +547,7 @@ impl Lists {
             folders
                 .map(|(key, folder)| {
                     let (list, sort) = (&folder.list, folder.sort);
-                    let rows = list.rows.clone();
+                    let rows = (list.rows.clone(), list.looks.clone());
                     let unsure = folder.unsure || hides_others;
                     let waits = list.waits();
                     (*key, sort, rows, list.whole, list.reading, unsure, waits)
@@ -532,7 +564,7 @@ impl Lists {
                     let tape = libraries::warm(server, &visibility, (root, parent), sort, ids)?;
                     placed(&visibility, ids, tape, waits_for_places)
                 };
-                match compare(&rows, whole, &waits.with(change), order, fresh) {
+                match compare((&rows.0, &rows.1), whole, &waits.with(change), order, fresh) {
                     // The library is closed to the account by now, or its order cannot be told: a
                     // playlist can have an entry twice. Reading it says so, and the others go on.
                     Err(Failure::Denied | Failure::NotListed | Failure::InvalidReply) => {
@@ -580,13 +612,14 @@ impl Lists {
         change: &Change,
         waits_for_places: bool,
     ) -> Result<bool, Failure> {
-        let (browse, rows, whole, reading, waits) = {
+        let (browse, rows, looks, whole, reading, waits) = {
             let state = desk.write()?;
             let Some((browse, list)) = &state.movies else {
                 return Ok(false);
             };
             let waits = list.waits();
-            (*browse, list.rows.clone(), list.whole, list.reading, waits)
+            let (rows, looks) = (list.rows.clone(), list.looks.clone());
+            (*browse, rows, looks, list.whole, list.reading, waits)
         };
         if !change.compare && !change.touches(&rows) {
             let added: Vec<_> = change.added.iter().copied().collect();
@@ -615,7 +648,7 @@ impl Lists {
                 read?;
                 placed(visibility, ids, Some(tape), waits_for_places)
             };
-            compare(&rows, whole, &waits.with(change), order, fresh)?
+            compare((&rows, &looks), whole, &waits.with(change), order, fresh)?
         } else {
             Some(News::Again) // the next page would leave out a film, or give one twice
         };
@@ -656,18 +689,18 @@ fn placed(
     Ok(None)
 }
 
-/// What the server has now where `rows` were read. `order` gives a part of the list and its length,
-/// `fresh` reads new rows, unless they cannot be put in one by one.
+/// What the server has now where `rows` were read, which looked like `looks`. `order` gives a part of the
+/// list and its length, `fresh` reads new rows, unless they cannot be put in one by one.
 fn compare(
-    rows: &[Uuid],
+    (rows, looks): (&[Uuid], &Looks),
     whole: bool,
     change: &Change,
-    order: impl Fn(usize, usize) -> Result<(Vec<Uuid>, usize), Failure>,
+    order: impl Fn(usize, usize) -> Result<(Vec<Row>, usize), Failure>,
     fresh: impl Fn(&[Uuid]) -> Result<Option<Tape>, Failure>,
 ) -> Result<Option<News>, Failure> {
     let known: HashSet<_> = rows.iter().copied().collect();
     let enough = rows.len() + change.added.len() + PAGE_SIZE;
-    let (mut now, mut seen, mut total) = (Vec::new(), HashSet::new(), usize::MAX);
+    let (mut now, mut seen, mut total) = (Vec::new(), Looks::new(), usize::MAX);
     while now.len() < total && (whole || now.len() < enough) {
         let (part, all) = order(
             now.len(),
@@ -677,7 +710,12 @@ fn compare(
             return Ok(Some(News::Again));
         }
         let before = now.len();
-        now.extend(part.into_iter().filter(|row| seen.insert(*row)));
+        for (row, look) in part {
+            if let Entry::Vacant(new) = seen.entry(row) {
+                new.insert(look);
+                now.push(row);
+            }
+        }
         total = all;
         if now.len() == before && now.len() < total {
             return Err(Failure::InvalidReply); // it changes right now
@@ -688,9 +726,12 @@ fn compare(
         let Some(last) = now.iter().rposition(|row| known.contains(row)) else {
             return Ok(Some(News::Again));
         };
-        now.truncate(last + 1);
+        for row in now.drain(last + 1..) {
+            seen.remove(&row);
+        }
     }
-    let is_new = |row: &&Uuid| !known.contains(row) || change.updated.contains(row);
+    let looks_new = |row: &Uuid| looks.get(row) != seen.get(row);
+    let is_new = |row: &&Uuid| change.updated.contains(row) || looks_new(row);
     let new: Vec<_> = now.iter().filter(is_new).copied().collect();
     if new.is_empty() && now == rows {
         return Ok(None);
@@ -712,6 +753,7 @@ fn compare(
         News::Patch(Patch {
             whole: now.len() >= total,
             order: now,
+            looks: seen,
             fresh: new,
             tape,
         })
