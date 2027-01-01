@@ -13,6 +13,7 @@ mod films;
 mod focus;
 mod hidden_folders;
 mod identity;
+mod intro;
 pub(crate) mod lan;
 mod libraries;
 mod matroska;
@@ -83,6 +84,7 @@ pub use films::{
 };
 pub use focus::{ScenePermission, focus, focus_portrait};
 use hidden_folders::Progress;
+pub use intro::skip_intro;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
@@ -498,6 +500,7 @@ enum Scope {
 /// What an Apple TV or an Android TV plays, and where it comes from.
 struct TvStream {
     proxy: tv_proxy::Proxy,
+    _intro: Option<intro::IntroLease>,
     id: String,
     source: discover::Source,
 }
@@ -1004,8 +1007,17 @@ impl Jellyfin {
                             reply["sounds"] = sounds.count().into();
                             reply["captions"] = json!(stream.subtitles());
                         }
+                        // Another edition is a title of its own, with marks on its own clock.
+                        let edition = source["Id"].as_str();
+                        let edition = edition.and_then(|id| Uuid::parse_str(id).ok());
+                        let of_file = if multiple { edition } else { Some(item) };
+                        let intro = of_file.map(|item| {
+                            let server = Arc::downgrade(server);
+                            intro::IntroLease::register(stream.url(), server, item)
+                        });
                         self.tv_stream = Some(TvStream {
                             proxy: stream,
+                            _intro: intro,
                             source: self.catalogue.source(&id),
                             id,
                         });

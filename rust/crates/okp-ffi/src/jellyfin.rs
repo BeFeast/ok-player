@@ -290,6 +290,39 @@ pub unsafe extern "C" fn okp_jellyfin_focus_portrait(
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// «Skip intro» for the film that is open at `location`. Ask with the clock of the film while it plays,
+/// a few times a second and after each seek. Returns the second that the button goes to, or -1 when no
+/// button is there. Draw the button for as long as the answer is not negative.
+///
+/// When the viewer presses it, ask once more with `pressed` and seek to the answer, unless that is -1:
+/// an exact seek, not to a keyframe. Nothing else has to be kept: when the button goes away, when it
+/// comes back, which mark counts and what becomes of a late answer are decided here. Never seek without
+/// a press.
+///
+/// `location`: what a `play` request returned as `stream`, also for a row of Up Next, or what `tvplay`
+/// returned as `stream`. `seconds` and `length`: the place in the film and the length of it, as the
+/// engine has them. While the length is not known, pass 0.
+///
+/// The first question makes the core ask the server, on a thread of its own. This waits for nobody and
+/// may be called on the main thread, next to any other call. Only one shell may ask for one location.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_skip_intro(
+    location: *const c_char,
+    seconds: f64,
+    length: f64,
+    pressed: bool,
+) -> f64 {
+    if location.is_null() {
+        return -1.0;
+    }
+    let location = unsafe { CStr::from_ptr(location) };
+    let skip = |location| okp_core::jellyfin::skip_intro(location, seconds, length, pressed);
+    location.to_str().ok().and_then(skip).unwrap_or(-1.0)
+}
+
 /// On a worker, read the first Trickplay sample at or after `start` and
 /// strictly before `end` in seconds. Use zero for an unknown end. Writes
 /// one 160×90 BGRx frame on success and leaves the buffer untouched on failure.
