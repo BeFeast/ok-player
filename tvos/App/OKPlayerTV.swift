@@ -216,6 +216,7 @@ struct LibraryScreen: View {
     let inspect: (TVCard) -> Void
     let playNow: (TVCard) -> Void
     let inspecting: Bool
+    let videoDismissals: Int
     @Binding var libraries: Bool
     let session: TVSession
     private enum Spot: Hashable {
@@ -223,7 +224,6 @@ struct LibraryScreen: View {
     }
     @FocusState private var focus: Spot?
     @Namespace private var gridScope
-    @Environment(\.resetFocus) private var resetGridFocus
     /// Where a choice leaves the focus until its page has loaded. It is only moved on from there:
     /// once the viewer has gone elsewhere meanwhile, it is theirs.
     @State private var left: Spot?
@@ -348,15 +348,6 @@ struct LibraryScreen: View {
             }
         }
         .focusScope(gridScope)
-        .task(id: inspecting || session.presentation != nil) {
-            guard !inspecting, session.presentation == nil, let id = lastPlayed,
-                  session.entries.contains(where: { $0.id == id }) else { return }
-            // Let the detail overlay leave the focus engine before restoring the grid.
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            resetGridFocus(in: gridScope)
-            focus = .row(id)
-        }
         .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
@@ -378,6 +369,12 @@ struct LibraryScreen: View {
     private var contents: some View {
         ScrollViewReader { proxy in
             rows
+                .onChange(of: videoDismissals) { _, _ in
+                    restoreCard(using: proxy)
+                }
+                .onChange(of: inspecting) { _, visible in
+                    if !visible { restoreCard(using: proxy) }
+                }
                 .onChange(of: session.returnFocusID, initial: true) { _, id in
                     guard let id else { return }
                     session.didFocusEntry(id)
@@ -388,6 +385,15 @@ struct LibraryScreen: View {
         }
         .id(session.path.last?.id)
         .focusSection()
+    }
+
+    // The cover owns focus until onDismiss. Scroll first so even a distant
+    // card can enter the lazy grid and consume the same target as folder Back.
+    private func restoreCard(using proxy: ScrollViewProxy) {
+        guard !inspecting, session.presentation == nil, let id = lastPlayed,
+              session.entries.contains(where: { $0.id == id }) else { return }
+        target = id
+        proxy.scrollTo(id, anchor: .center)
     }
 
     private var rows: some View {

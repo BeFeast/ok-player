@@ -45,7 +45,8 @@ struct TVHome: View {
                 }, playNow: { card in
                     let item = continuing.first(where: { $0.id == card.id }) ?? card
                     play(item, resume: true)
-                }, inspecting: details != nil, libraries: $libraries, session: session)
+                }, inspecting: details != nil, videoDismissals: videoDismissals,
+                   libraries: $libraries, session: session)
                 .disabled(details != nil)
             } else {
                 home
