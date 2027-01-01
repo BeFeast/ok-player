@@ -11,6 +11,116 @@ fn reason(card: &RankedVideo) -> String {
     card.label()
 }
 
+/// The buttons under a video, in their order. To change the row, change this line: an action that is
+/// not in it is at the top of the card's «⋯» menu.
+const ROW: &[Action] = &[
+    Action::Play,
+    Action::More,
+    Action::Less,
+    Action::Star,
+    Action::Hide,
+];
+/// Everything that can be done with one video, in the order of the menu.
+const VIDEO_ACTIONS: &[Action] = &[
+    Action::Play,
+    Action::Queue,
+    Action::Later,
+    Action::Viewed,
+    Action::More,
+    Action::Less,
+    Action::Star,
+    Action::Hide,
+];
+
+/// How an action looks for one video: as a button of the row, or as a line of the menu.
+struct Control {
+    icon: &'static str,
+    name: &'static str,
+    tip: &'static str,
+    key: &'static str,
+    active: bool,
+}
+impl Control {
+    fn of(action: Action, v: &FeedVideo, state: &YoutubeUserState) -> Self {
+        let taste = state
+            .taste(&TasteTarget::Video(v.video_id.clone()))
+            .map(|s| s.polarity);
+        let (icon, name, tip, key, active) = match action {
+            Action::Queue => (
+                "okp-list-add-symbolic",
+                "Add to Up Next",
+                "Add to Up Next  Q",
+                "Q",
+                false,
+            ),
+            Action::Later => {
+                let on = state.is_watch_later(&v.video_id);
+                let name = if on {
+                    "Remove from Watch Later"
+                } else {
+                    "Watch Later"
+                };
+                (
+                    "okp-document-open-recent-symbolic",
+                    name,
+                    "Watch Later  L",
+                    "L",
+                    on,
+                )
+            }
+            Action::Viewed => {
+                let on = watch_status(v, state) == WatchStatus::Viewed;
+                let name = if on { "Mark unviewed" } else { "Mark viewed" };
+                ("okp-object-select-symbolic", name, "Viewed  M", "M", on)
+            }
+            Action::More => (
+                "okp-thumbs-up-symbolic",
+                "Like",
+                "Like: more like this  +",
+                "+",
+                taste == Some(TastePolarity::More),
+            ),
+            Action::Less => (
+                "okp-thumbs-down-symbolic",
+                "Dislike",
+                "Dislike: less like this  −",
+                "−",
+                taste == Some(TastePolarity::Less),
+            ),
+            Action::Star => {
+                let on = state.is_favorite(&v.video_id);
+                let (icon, name) = if on {
+                    ("okp-starred-symbolic", "Remove from Favorites")
+                } else {
+                    ("okp-non-starred-symbolic", "Favorite")
+                };
+                (icon, name, "Favorite  S", "S", on)
+            }
+            Action::Hide => (
+                "okp-view-conceal-symbolic",
+                "Hide video",
+                "Hide  H",
+                "H",
+                false,
+            ),
+            _ => (
+                "okp-media-playback-start-symbolic",
+                "Play",
+                "Play  Enter",
+                "Enter",
+                false,
+            ),
+        };
+        Self {
+            icon,
+            name,
+            tip,
+            key,
+            active,
+        }
+    }
+}
+
 /// Cards built at once, when nothing says how many are needed: more than a tall window shows.
 const FIRST_CARDS: usize = 12;
 /// Cards added in one turn of the main loop while the rest of the feed is filled in.
@@ -386,7 +496,7 @@ impl YoutubeView {
             }
         }
     }
-    fn thumb(self: &Rc<Self>, card: &RankedVideo, grid: bool) -> gtk::AspectFrame {
+    fn thumb(self: &Rc<Self>, card: &RankedVideo, later: bool, grid: bool) -> gtk::AspectFrame {
         let v = &card.item;
         let frame = gtk::AspectFrame::new(0.5, 0.5, 16. / 9., false);
         frame.set_valign(gtk::Align::Center);
@@ -427,6 +537,18 @@ impl YoutubeView {
             badge("PREMIERE", gtk::Align::Start);
         } else if v.is_short {
             badge("SHORT", gtk::Align::Start);
+        }
+        // The row has no button that shows these two.
+        let marks = [
+            (card.status == WatchStatus::Viewed, "VIEWED"),
+            (later, "LATER"),
+        ];
+        let marks: Vec<_> = marks.iter().filter(|it| it.0).map(|it| it.1).collect();
+        if !marks.is_empty() {
+            let l = label(&marks.join(" · "), "yt-badge");
+            l.set_halign(gtk::Align::Start);
+            l.set_valign(gtk::Align::Start);
+            overlay.add_overlay(&l);
         }
         if let WatchStatus::InProgress { percent } = card.status {
             let progress = gtk::ProgressBar::new();
@@ -480,7 +602,7 @@ impl YoutubeView {
         } else {
             tile.clone()
         };
-        let thumb = self.thumb(card, grid);
+        let thumb = self.thumb(card, state.is_watch_later(&v.video_id), grid);
         if !grid {
             let holder = column(0);
             holder.set_valign(gtk::Align::Center);
@@ -570,65 +692,26 @@ impl YoutubeView {
             meta.append(&actions);
         }
         let compact = stacked || self.pane_width() < 770;
-        let starred = state.is_favorite(&v.video_id);
-        let taste = state
-            .taste(&TasteTarget::Video(v.video_id.clone()))
-            .map(|s| s.polarity);
-        for (action, full, short, tip, active) in [
-            (Action::Play, "▶  Play", "▶", "Play  Enter", false),
-            (
-                Action::Queue,
-                "+ Up Next",
-                "+ Next",
-                "Add to Up Next  Q",
-                false,
-            ),
-            (
-                Action::Later,
-                "Later",
-                "Later",
-                "Watch Later  L",
-                state.is_watch_later(&v.video_id),
-            ),
-            (
-                Action::Viewed,
-                "Viewed",
-                "✓",
-                "Mark viewed  M",
-                card.status == WatchStatus::Viewed,
-            ),
-            (
-                Action::Star,
-                if starred { "★" } else { "☆" },
-                if starred { "★" } else { "☆" },
-                "Favorite  S",
-                starred,
-            ),
-            (
-                Action::More,
-                "👍 More",
-                "+",
-                "More like this  +",
-                taste == Some(TastePolarity::More),
-            ),
-            (
-                Action::Less,
-                "👎 Less",
-                "−",
-                "Less like this  −",
-                taste == Some(TastePolarity::Less),
-            ),
-        ] {
-            let b = self.action(if compact { short } else { full }, tip, move |view| {
-                view.cursor.borrow_mut().index = index;
-                view.highlight(false);
-                view.dispatch(action);
-            });
-            if action == Action::Play {
+        for &action in ROW {
+            let control = Control::of(action, v, state);
+            let run = move |view: &Rc<Self>| view.run(action, index);
+            let b = if action == Action::Play {
+                let text = if compact { "▶" } else { "▶  Play" };
+                let b = self.action(text, control.tip, run);
                 b.add_css_class("yt-play");
+                b
+            } else {
+                let b = self.action("", control.tip, run);
+                b.set_child(Some(&gtk::Image::from_icon_name(control.icon)));
+                b
+            };
+            b.update_property(&[gtk::accessible::Property::Label(control.name)]);
+            if action == Action::Hide {
+                // Not where a hand that goes for its neighbours lands.
+                b.add_css_class("yt-apart");
             }
             b.set_sensitive(m.writable() || matches!(action, Action::Play | Action::Queue));
-            selected(&b, active);
+            selected(&b, control.active);
             actions.append(&b);
         }
         // Its popover is built when it opens: a feed page has dozens of these buttons.
@@ -660,6 +743,11 @@ impl YoutubeView {
         tile.add_controller(secondary);
         tile
     }
+    fn run(self: &Rc<Self>, action: Action, index: usize) {
+        self.cursor.borrow_mut().index = index;
+        self.highlight(false);
+        self.dispatch(action);
+    }
     fn send_to_scribe(&self, video: &FeedVideo) {
         let Some(player) = self.player.upgrade() else {
             return;
@@ -679,6 +767,13 @@ impl YoutubeView {
     fn card_menu(self: &Rc<Self>, body: &gtk::Box, v: &FeedVideo, index: usize) {
         let m = self.data.borrow();
         let state = m.manager.state();
+        for &action in VIDEO_ACTIONS.iter().filter(|it| !ROW.contains(it)) {
+            let control = Control::of(action, v, state);
+            let b = self.action(control.name, control.key, move |v| v.run(action, index));
+            b.set_sensitive(m.writable() || matches!(action, Action::Play | Action::Queue));
+            selected(&b, control.active);
+            body.append(&b);
+        }
         let video = v.clone();
         let scribe = self.action("Send to Scribe…", "", move |view| {
             view.send_to_scribe(&video)
@@ -746,12 +841,6 @@ impl YoutubeView {
                 v.navigate(FeedKind::Channel(id.clone()))
             }));
         }
-        let hide = self.action("Hide video", "H", move |v| {
-            v.cursor.borrow_mut().index = index;
-            v.dispatch(Action::Hide);
-        });
-        hide.set_sensitive(m.writable());
-        body.append(&hide);
         let keyword = self.action("Hide keyword…", "", Self::keyword);
         keyword.set_sensitive(m.writable());
         body.append(&keyword);
@@ -784,9 +873,7 @@ mod tests {
             let scribe = |video: &FeedVideo| {
                 let body = column(0);
                 view.card_menu(&body, video, 0);
-                let first = body.first_child().and_downcast::<gtk::Button>().unwrap();
-                assert_eq!(first.label().as_deref(), Some("Send to Scribe…"));
-                first
+                line(&body, "Send to Scribe…").expect("the menu sends it")
             };
             let video = FeedVideo {
                 video_id: "dQw4w9WgXcQ".to_owned(),
@@ -829,6 +916,163 @@ mod tests {
             window.destroy();
         });
     }
+    fn line(body: &gtk::Box, text: &str) -> Option<gtk::Button> {
+        let lines = std::iter::successors(body.first_child(), |it| it.next_sibling());
+        lines
+            .filter_map(|it| it.downcast::<gtk::Button>().ok())
+            .find(|it| it.label().as_deref() == Some(text))
+    }
+
+    /// The YouTube page `width` wide with two videos on it.
+    fn with_two_videos(
+        width: i32,
+        test: impl FnOnce(&Rc<YoutubeView>, &StatusToast) + Send + 'static,
+    ) {
+        crate::tests::on_gtk_thread(move || {
+            crate::install_css();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(width)
+                .default_height(640)
+                .build();
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, state, Rc::clone(&toast));
+            let view = &surface.youtube;
+            let videos = (0..2).map(|i| FeedVideo {
+                video_id: format!("video{i:06}"),
+                title: format!("Episode {i}"),
+                ..FeedVideo::default()
+            });
+            let page = okp_core::youtube_browse::BrowsePage {
+                videos: videos.collect(),
+                ..Default::default()
+            };
+            {
+                let mut data = view.data.borrow_mut();
+                data.prefs.status_filter = StatusFilter::All;
+                // A video stays in its place, whatever is done with it.
+                data.prefs.sort_mode = SortMode::Newest;
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+            }
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(surface.widget()));
+            overlay.add_overlay(toast.widget());
+            window.set_child(Some(&overlay));
+            window.present();
+            surface.show_youtube();
+            crate::tests::settle_main_loop(40);
+            test(view, &toast);
+            window.close();
+        });
+    }
+    /// The buttons of the first card's row, by what a screen reader and the pointer are told.
+    fn buttons_of(view: &YoutubeView) -> Vec<gtk::Widget> {
+        let tile = view.cards.borrow()[0].0.clone();
+        let rows = crate::tests::descendants_with_class(tile.upcast_ref(), "yt-actions");
+        std::iter::successors(rows[0].first_child(), |it| it.next_sibling()).collect()
+    }
+    fn press(view: &YoutubeView, tip: &str) {
+        let button = buttons_of(view)
+            .into_iter()
+            .find(|it| it.tooltip_text().is_some_and(|it| it.starts_with(tip)));
+        let button = button.and_downcast::<gtk::Button>();
+        button.expect("it is in the row").emit_clicked();
+        crate::tests::settle_main_loop(10);
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_row_of_a_video_is_short_and_the_menu_has_the_rest() {
+        with_two_videos(1050, |view, _| {
+            let tips: Vec<_> = buttons_of(view)
+                .iter()
+                .map(|it| it.tooltip_text().unwrap().to_string())
+                .collect();
+            let first_words: Vec<_> = tips
+                .iter()
+                .map(|it| it.split([' ', ':']).next().unwrap())
+                .collect();
+            assert_eq!(
+                first_words,
+                ["Play", "Like", "Dislike", "Favorite", "Hide", "Video"]
+            );
+            let video = view.cards.borrow()[0].1.clone();
+            let menu = || {
+                let body = column(0);
+                view.card_menu(&body, &video, 0);
+                body
+            };
+            for name in ["Add to Up Next", "Watch Later", "Mark viewed"] {
+                assert!(line(&menu(), name).is_some(), "{name}");
+            }
+            line(&menu(), "Watch Later").unwrap().emit_clicked();
+            line(&menu(), "Mark viewed").unwrap().emit_clicked();
+            crate::tests::settle_main_loop(10);
+            {
+                let data = view.data.borrow();
+                let state = data.manager.state();
+                assert!(state.is_watch_later(&video.video_id));
+                assert_eq!(watch_status(&video, state), WatchStatus::Viewed);
+            }
+            assert!(line(&menu(), "Remove from Watch Later").is_some());
+            assert!(line(&menu(), "Mark unviewed").is_some());
+            // The row has no button that could show it, so the picture does.
+            let tile = view.cards.borrow()[0].0.clone();
+            let badges = crate::tests::descendants_with_class(tile.upcast_ref(), "yt-badge");
+            let badges: Vec<_> = badges
+                .into_iter()
+                .map(|it| it.downcast::<gtk::Label>().unwrap().text().to_string())
+                .collect();
+            assert_eq!(badges, ["VIEWED · LATER"]);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_video_that_was_hidden_comes_back_with_undo_on_the_message() {
+        with_two_videos(1050, |view, toast| {
+            let video = view.cards.borrow()[0].1.video_id.clone();
+            let shown = || {
+                let cards = view.cards.borrow();
+                cards.iter().any(|(_, it)| it.video_id == video)
+            };
+            press(view, "Hide");
+            assert!(!shown());
+            assert!(toast.action.is_visible());
+            assert!(!toast.action.has_focus(), "Enter does not bring it back");
+            toast.action.emit_clicked();
+            crate::tests::settle_main_loop(10);
+            assert!(shown());
+            assert!(!toast.action.is_visible());
+            // Another message has no button of the one before.
+            press(view, "Hide");
+            press(view, "Like");
+            assert!(!toast.action.is_visible());
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_row_stays_on_one_line_in_a_narrow_window() {
+        with_two_videos(480, |view, _| {
+            let buttons = buttons_of(view);
+            let row = buttons[0].parent().unwrap();
+            let places: Vec<_> = buttons
+                .iter()
+                .map(|it| it.compute_bounds(&row).unwrap())
+                .collect();
+            let middle = |it: &gtk::graphene::Rect| it.y() + it.height() / 2.;
+            for (place, next) in places.iter().zip(&places[1..]) {
+                assert!((middle(place) - middle(next)).abs() < 1.);
+                assert!(place.x() + place.width() <= next.x());
+            }
+            let last = places.last().unwrap();
+            assert!(last.x() + last.width() <= row.width() as f32);
+            let gap = |i: usize| places[i].x() - places[i - 1].x() - places[i - 1].width();
+            assert!(gap(4) > gap(3) + 8., "Hide stands apart");
+        });
+    }
+
     #[test]
     fn reason_pill_shows_the_rankers_two_leading_explanations() {
         let card = RankedVideo {

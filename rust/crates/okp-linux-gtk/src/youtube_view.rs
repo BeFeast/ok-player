@@ -197,7 +197,7 @@ impl YoutubeView {
         scroller.set_focusable(true);
         pane.append(&scroller);
         let footer = label(
-            "J / K   Move     Enter   Play     Q   Up Next     L   Later     M   Viewed     S   Star     + / −   Taste     H   Hide     Z   Undo",
+            "J / K   Move     Enter   Play     Q   Up Next     L   Later     M   Viewed     S   Favorite     + / −   Like     H   Hide     Z   Undo",
             "yt-footer",
         );
         clip(&footer);
@@ -848,9 +848,20 @@ impl YoutubeView {
     }
     fn apply(self: &Rc<Self>, a: TriageAction) {
         let tip = a.label();
+        // The card goes away at once, so the way back is where the eyes are.
+        let hides = matches!(a, TriageAction::HideVideo { hidden: true, .. });
         let result = self.data.borrow_mut().manager.apply(a, now());
         if result == Ok(true) {
-            self.toast.show(tip);
+            if hides {
+                let weak = Rc::downgrade(self);
+                self.toast.show_with_action(tip, "Undo", move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.dispatch(Action::Undo);
+                    }
+                });
+            } else {
+                self.toast.show(tip);
+            }
             self.commit();
         }
     }

@@ -886,6 +886,7 @@ pub(crate) const SHELL_CSS: &str = "
         button.yt-button.yt-refresh { font-size: 18px; padding: 0 5px; }
         button.yt-button.yt-choice { border-radius: 16px; padding: 0 10px; min-height: 26px; }
         .yt-actions button.yt-button, .yt-actions menubutton.yt-menu > button { min-height: 25px; min-width: 12px; padding: 0 7px; font-size: 11.5px; }
+        .yt-actions button.yt-button.yt-apart { margin-left: 14px; }
         .yt-button.is-selected, .yt-nav.is-selected .yt-name { font-weight: 650; }
         .yt-page .yt-button:disabled { opacity: 0.48; }
         .is-light .yt-page { background: @okp_light_canvas; color: @okp_light_text; }
