@@ -1,6 +1,6 @@
 use super::*;
 use okp_core::hand_picked_tracks::TrackSlot;
-use okp_session::audio_settings::{AudioSettingsAction, edit_mpv_audio_settings, output_devices};
+use okp_session::audio_settings::{AudioSettingsAction, output_devices};
 
 pub(crate) fn settings_subtitles_page(
     parent: &gtk::ApplicationWindow,
@@ -1390,13 +1390,27 @@ pub(crate) fn settings_surround_downmix_row(
     row
 }
 
-fn edit_audio_settings(
+pub(crate) fn edit_audio_settings(
     state: &mut PlayerState,
     action: &AudioSettingsAction,
     status_toast: &StatusToast,
 ) -> bool {
     let PlayerState { mpv, settings, .. } = state;
-    match edit_mpv_audio_settings(settings, mpv.as_ref(), action) {
+    let configured_alang = matches!(action, AudioSettingsAction::SetLanguage { language } if language.trim().is_empty())
+        .then(|| {
+            configured_raw_mpv_options(settings)
+                .into_iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case("alang"))
+                .map(|(_, value)| value)
+        })
+        .flatten();
+    match okp_session::audio_settings::edit_mpv_audio_settings_with_alang(
+        settings,
+        mpv.as_ref(),
+        action,
+        configured_alang.as_deref(),
+    ) {
         okp_session::protocol::DispatchResult::Applied {} => {
             if matches!(action, AudioSettingsAction::SetLanguage { .. }) {
                 let language = settings.preferred_audio_language();

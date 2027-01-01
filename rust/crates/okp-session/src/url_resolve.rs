@@ -1443,23 +1443,18 @@ impl SessionUrlResolver {
     /// use this session's configured mpv options and the site defaults.
     #[must_use]
     pub fn select_format_for(&self, original_url: &str) -> String {
-        okp_core::network_media::url_load_options(
-            original_url,
-            self.mpv_options
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-        .ytdl_format()
-        .map_or_else(
-            || {
-                if youtube_access::is_vod_watch_target(original_url) {
-                    url_resolver::youtube_vod_format(&self.youtube_audio_language)
-                } else {
-                    url_resolver::DEFAULT_YTDL_FORMAT.to_owned()
-                }
-            },
-            str::to_owned,
-        )
+        self.configured_load_options(original_url)
+            .ytdl_format()
+            .map_or_else(
+                || {
+                    if youtube_access::is_vod_watch_target(original_url) {
+                        url_resolver::youtube_vod_format(&self.youtube_audio_language)
+                    } else {
+                        url_resolver::DEFAULT_YTDL_FORMAT.to_owned()
+                    }
+                },
+                str::to_owned,
+            )
     }
 
     /// The selector used to open the stream currently served for this page.
@@ -1475,14 +1470,30 @@ impl SessionUrlResolver {
         if url_resolver::needs_yt_dlp(url) {
             return Some(self.select_format_for(url));
         }
+        self.configured_load_options(url)
+            .ytdl_format()
+            .map(str::to_owned)
+    }
+
+    fn configured_load_options(
+        &self,
+        original_url: &str,
+    ) -> okp_core::network_media::UrlLoadOptions {
         okp_core::network_media::url_load_options(
-            url,
+            original_url,
             self.mpv_options
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str())),
         )
-        .ytdl_format()
-        .map(str::to_owned)
+    }
+
+    pub(crate) fn permits_legacy_replay(&self, url: &str) -> bool {
+        youtube_access::is_vod_watch_target(url)
+            && self.configured_load_options(url).ytdl_format().is_none()
+    }
+
+    pub(crate) fn prefers_audio_language(&self) -> bool {
+        !self.youtube_audio_language.is_empty()
     }
 
     /// True while the current source is still being resolved: a `yt-dlp` run,

@@ -24,6 +24,8 @@ pub(in crate::tests) enum Host {
     BreaksOff,
     /// The first address has run out.
     RefusesTheFirst,
+    /// Allow the resolver probe, then refuse the engine's first request.
+    RefusesAfterProbe,
     RefusesAll,
 }
 
@@ -70,9 +72,14 @@ pub(in crate::tests) fn serve(
                         from = range.split('-').next().unwrap().parse().unwrap();
                     }
                 }
-                asked.fetch_add(1, Ordering::SeqCst);
+                let previous = asked.fetch_add(1, Ordering::SeqCst);
                 let host = *host.lock().unwrap();
-                if host == Host::RefusesAll
+                if host == Host::RefusesAfterProbe && previous == 0 {
+                    let _ =
+                        socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                if matches!(host, Host::RefusesAll | Host::RefusesAfterProbe)
                     || host == Host::RefusesTheFirst && first.contains("/a/")
                 {
                     let _ = socket.write_all(

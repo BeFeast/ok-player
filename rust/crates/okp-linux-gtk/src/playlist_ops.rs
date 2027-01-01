@@ -551,8 +551,7 @@ pub(crate) fn arm_legacy_replay_after_failure(
                 player.media_load_state,
                 MediaLoadState::Loading | MediaLoadState::Failed
             )
-            || player.resolved_playback.recovering()
-            || player.url_refresh.is_some()
+            || player.url_history_load_confirmed
             || private
             || player.private_session
             || player.opening_from_private
@@ -577,8 +576,8 @@ pub(crate) fn arm_legacy_replay_after_failure(
 fn try_legacy_replay_after_failure(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     let pending = {
         let mut player = state.borrow_mut();
-        if player.resolved_playback.recovering()
-            || player.url_refresh.is_some()
+        if player.url_history_load_confirmed
+            || player.url_resolver.is_resolving()
             || player.current_url.as_deref() != Some(url)
         {
             return false;
@@ -1143,6 +1142,12 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
     if let Some(network_media::LoadFailureSource::Url(url)) = &source {
         let mut player = state.borrow_mut();
         if player.url_history_load_confirmed
+            && !private
+            && !player.private_session
+            && !player
+                .history
+                .marks(&PlaylistItem::Url(url.clone()))
+                .private
             && player.current_url.as_deref() == Some(url.as_str())
             && let Some(refresh) = &player.url_refresh
         {
@@ -1673,8 +1678,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
         recovering
     };
-    if !recovering
-        && completion.outcome.is_err()
+    if completion.outcome.is_err()
         && try_legacy_replay_after_failure(state, &completion.original_url)
     {
         return None;

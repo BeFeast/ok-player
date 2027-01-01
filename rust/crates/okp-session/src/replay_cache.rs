@@ -820,6 +820,12 @@ impl SessionReplayCache {
         self.acquire(source_url, format_selector)
     }
 
+    pub(crate) fn pin_legacy_replay(&mut self, url: &str) -> Option<PinnedReplayCandidate> {
+        okp_core::url_resolver::LEGACY_REPLAY_SELECTORS
+            .into_iter()
+            .find_map(|selector| self.pin_replay_for_open(url, selector))
+    }
+
     /// Acquire an O(1) pinned replay candidate for `open_replay` without reading
     /// or hashing file contents under lock.
     pub(crate) fn pin_replay_for_open(

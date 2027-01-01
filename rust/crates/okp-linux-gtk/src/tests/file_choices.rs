@@ -14,7 +14,17 @@ use okp_core::media_lanes::MediaLane;
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
 fn restarted_player_selects_the_preferred_audio_language_in_mpv() {
-    super::on_gtk_thread(|| {
+    run_preferred_audio_language(false);
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn clearing_preferred_language_restores_mpv_conf() {
+    run_preferred_audio_language(true);
+}
+
+fn run_preferred_audio_language(clear: bool) {
+    super::on_gtk_thread(move || {
         let dir = tempfile::tempdir().unwrap();
         let settings_path = dir.path().join("settings.json");
         okp_core::settings_store::SettingsStore::edit_audio_at(
@@ -33,6 +43,17 @@ fn restarted_player_selects_the_preferred_audio_language_in_mpv() {
         mpv.start_event_pump();
         state.borrow_mut().mpv = Some(mpv);
 
+        if clear {
+            state.borrow_mut().settings.set_raw_mpv_config("alang=fra");
+            assert!(crate::settings_pages::edit_audio_settings(
+                &mut state.borrow_mut(),
+                &okp_session::audio_settings::AudioSettingsAction::SetLanguage {
+                    language: String::new(),
+                },
+                &StatusToast::new(),
+            ));
+        }
+
         let tone = dir.path().join("tone.wav");
         silence(&tone, 20);
         let film = dir.path().join("two-languages.mkv");
@@ -48,6 +69,12 @@ fn restarted_player_selects_the_preferred_audio_language_in_mpv() {
                 "language=eng",
                 "-metadata:s:a:1",
                 "language=jpn",
+                "-map",
+                "0:a",
+                "-metadata:s:a:2",
+                "language=fra",
+                "-disposition:a:2",
+                "0",
                 "-disposition:a:0",
                 "default",
                 "-disposition:a:1",
@@ -74,7 +101,10 @@ fn restarted_player_selects_the_preferred_audio_language_in_mpv() {
                     .into_iter()
                     .find(|track| track.kind == TrackKind::Audio && track.selected)
             {
-                assert_eq!(track.lang.as_deref(), Some("jpn"));
+                assert_eq!(
+                    track.lang.as_deref(),
+                    Some(if clear { "fra" } else { "jpn" })
+                );
                 break;
             }
             assert!(

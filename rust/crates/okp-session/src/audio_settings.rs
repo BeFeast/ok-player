@@ -261,6 +261,16 @@ pub fn edit_mpv_audio_settings(
     mpv: Option<&Mpv>,
     action: &AudioSettingsAction,
 ) -> DispatchResult {
+    edit_mpv_audio_settings_with_alang(store, mpv, action, None)
+}
+
+/// Apply Audio settings using the configured mpv language when the preference is empty.
+pub fn edit_mpv_audio_settings_with_alang(
+    store: &mut SettingsStore,
+    mpv: Option<&Mpv>,
+    action: &AudioSettingsAction,
+    configured_alang: Option<&str>,
+) -> DispatchResult {
     if matches!(action, AudioSettingsAction::SetDelay { .. }) {
         return rejected(
             RejectReason::InvalidArgument,
@@ -272,7 +282,17 @@ pub fn edit_mpv_audio_settings(
         ..AudioState::default()
     };
     state.edit(action, store, |edit| {
-        mpv.map_or(Ok(()), |mpv| apply_mpv_setting(mpv, false, edit))
+        mpv.map_or(Ok(()), |mpv| {
+            if let AudioSettingsEdit::Language(language) = edit
+                && language.is_empty()
+                && let Some(configured_alang) = configured_alang
+            {
+                return mpv
+                    .set_preferred_audio_language(configured_alang)
+                    .map_err(|error| error.to_string());
+            }
+            apply_mpv_setting(mpv, false, edit)
+        })
     })
 }
 

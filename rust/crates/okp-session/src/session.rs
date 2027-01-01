@@ -331,6 +331,7 @@ struct State {
     local_handoff_attempted: bool,
     /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
+    legacy_replay_on_failure: bool,
     /// An automatic replacement gets no further attempts on this open.
     stream_recovery_used: bool,
     /// The pump can clear time-pos and duration before delivering EndFile.
@@ -513,7 +514,20 @@ struct PendingCommitHandoff {
     pending_actions: Vec<PendingSwitchAction>,
 }
 
+struct PinnedOpenReplayCandidate {
+    candidate: PinnedReplayCandidate,
+    location: String,
+    resume_from: Option<f64>,
+    req_id: u64,
+    selector: Option<String>,
+    audio_track: Option<i64>,
+    subtitle_track: Option<i64>,
+    is_playlist_preload: bool,
+    disarm_replay_cache: bool,
+}
+
 struct PendingOpenReplayVerify {
+    failure: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
     url: String,
     format_selector: Option<String>,
     resume_from: Option<f64>,
@@ -1079,6 +1093,7 @@ impl Session {
                 active_resolved_meta: None,
                 local_handoff_attempted: false,
                 pending_stream_retry: None,
+                legacy_replay_on_failure: false,
                 stream_recovery_used: false,
                 last_vod_position: None,
                 guest_start: None,
@@ -5003,7 +5018,29 @@ impl State {
             return None;
         }
         let selector = self.url_resolver.replay_format_for(url);
-        self.replay_cache.preview_path(url, selector.as_deref())
+        let selector = self
+            .active_replay_for(url)
+            .map_or(selector.as_deref(), |copy| copy.format_selector.as_deref());
+        self.replay_cache.preview_path(url, selector).or_else(|| {
+            if self.url_resolver.permits_legacy_replay(url)
+                && !self.url_resolver.prefers_audio_language()
+            {
+                return url_resolver::LEGACY_REPLAY_SELECTORS
+                    .into_iter()
+                    .find_map(|selector| self.replay_cache.preview_path(url, selector));
+            }
+            None
+        })
+    }
+
+    fn active_replay_for(&self, url: &str) -> Option<&ActiveCachedReplay> {
+        self.replay_active_candidate.as_ref().filter(|_| {
+            self.replay_engine_path.is_some()
+                && matches!(
+                    self.machine.machine().snapshot().source.as_ref(),
+                    Some(PlaylistItem::Url(current)) if current == url
+                )
+        })
     }
 
     /// Choose where hover frames for `source` come from and tell the worker.
@@ -5420,6 +5457,15 @@ impl State {
                 return;
             }
         }
+        if let Err(error) = &completion.outcome
+            && self.try_legacy_open_after_failure(
+                engine,
+                &completion,
+                url_resolver::diagnose_resolve_error(error),
+            )
+        {
+            return;
+        }
         if !self.stream_recovery_used
             && matches!(
                 completion.outcome,
@@ -5683,6 +5729,43 @@ impl State {
             .or(reported)
     }
 
+    fn try_legacy_open_after_failure(
+        &mut self,
+        engine: &dyn Engine,
+        completion: &crate::url_resolve::ResolveCompletion,
+        diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
+    ) -> bool {
+        let location = &completion.original_url;
+        if !std::mem::take(&mut self.legacy_replay_on_failure)
+            || self.is_replay_policy_isolated(Some(location))
+            || !self.history_records(location)
+            || !self.url_resolver.permits_legacy_replay(location)
+        {
+            return false;
+        }
+        let Some(candidate) = self.replay_cache.pin_legacy_replay(location) else {
+            return false;
+        };
+        self.verify_open_replay(
+            engine,
+            PinnedOpenReplayCandidate {
+                selector: candidate.format_selector.clone(),
+                candidate,
+                location: location.clone(),
+                resume_from: completion.resume_from,
+                req_id: completion.request_id,
+                audio_track: None,
+                subtitle_track: None,
+                is_playlist_preload: false,
+                disarm_replay_cache: true,
+            },
+            false,
+            false,
+            Some(diagnostic),
+        );
+        true
+    }
+
     fn fail_resolved_open(
         &mut self,
         original_url: &str,
@@ -5813,22 +5896,24 @@ impl State {
                     })
                     .flatten();
                 let history_title = self.history.title_for_url(&original_url);
-                let format_selector = url_resolver::needs_yt_dlp(&original_url).then(|| {
-                    self.url_resolver
-                        .playing_format_for(&original_url)
-                        .map_or_else(
-                            || self.url_resolver.select_format_for(&original_url),
-                            str::to_owned,
-                        )
-                });
+                let format_selector = self.url_resolver.replay_format_for(&original_url);
                 let private_at_start = self.history.is_private();
                 let replay_cache_blocked =
                     private_at_start || self.is_replay_policy_isolated(Some(&original_url));
-                let pinned_replay = if replay_cache_blocked {
+                let yt_dlp_available = self.url_resolver.discover().is_some();
+                let loaded = is_current && is_loaded(self.machine.machine().status());
+                let mut pinned_replay = if replay_cache_blocked {
                     None
                 } else {
+                    let selector = self
+                        .active_replay_for(&original_url)
+                        .filter(|_| loaded)
+                        .map_or(format_selector.as_deref(), |active| {
+                            active.format_selector.as_deref()
+                        })
+                        .map(str::to_owned);
                     self.replay_cache
-                        .pin_replay_for_open(&original_url, format_selector.as_deref())
+                        .pin_replay_for_open(&original_url, selector.as_deref())
                 };
                 let share = if replay_cache_blocked || pinned_replay.is_some() {
                     None
@@ -5836,7 +5921,14 @@ impl State {
                     self.replay_cache
                         .share_download(&original_url, format_selector.as_deref())
                 };
-                let yt_dlp_available = self.url_resolver.discover().is_some();
+                if !replay_cache_blocked
+                    && pinned_replay.is_none()
+                    && share.is_none()
+                    && self.url_resolver.permits_legacy_replay(&original_url)
+                    && (!yt_dlp_available || !loaded && !self.url_resolver.prefers_audio_language())
+                {
+                    pinned_replay = self.replay_cache.pin_legacy_replay(&original_url);
+                }
                 self.save_video
                     .set_replay_cache(self.replay_cache.opened().cloned());
                 let result = self.save_video.prepare_from(
@@ -5916,6 +6008,155 @@ impl State {
         )
     }
 
+    fn verify_open_replay(
+        &mut self,
+        engine: &dyn Engine,
+        open: PinnedOpenReplayCandidate,
+        paused: bool,
+        is_private: bool,
+        failure: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
+    ) {
+        let PinnedOpenReplayCandidate {
+            candidate,
+            location,
+            resume_from,
+            req_id,
+            selector,
+            audio_track,
+            subtitle_track,
+            is_playlist_preload,
+            disarm_replay_cache,
+        } = open;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancelled);
+        let signal = Arc::clone(&self.notify_signal);
+        let requires_preprobe = engine.supports_local_preprobe();
+        let expected_vid = okp_core::youtube_access::youtube_video_id(&location);
+        let is_youtube = okp_core::youtube_open::is_youtube_url(&location);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("okp-open-replay-verify".to_owned())
+            .spawn(move || {
+                let verdict = match verify_pinned_candidate(&candidate, &cancel_worker) {
+                    ReplayIntegrityVerdict::Verified => {
+                        if is_youtube
+                            && candidate.metadata.as_ref().is_none_or(|meta| {
+                                meta.availability.as_deref() != Some("public")
+                                    || !meta.container_verified
+                                    || meta.video_id.as_deref()
+                                        != expected_vid.as_deref()
+                            })
+                        {
+                            OpenReplayVerifyOutcome::CorruptOrInvalid(
+                                "YouTube cached replay failed metadata policy check"
+                                    .to_owned(),
+                            )
+                        } else if requires_preprobe {
+                            match local_handoff::probe_local_media_with_mpv_detailed(
+                                &candidate.path,
+                                &cancel_worker,
+                            ) {
+                                Ok(probed) => {
+                                    let duration_ok = candidate
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| {
+                                            m.verified_duration_ms.or(m.duration_ms)
+                                        })
+                                        .filter(|&ms| ms > 0)
+                                        .is_none_or(|expected_ms| {
+                                            probed.duration_secs.is_some_and(|actual| {
+                                                durations_compatible(
+                                                    expected_ms as f64 / 1000.0,
+                                                    actual,
+                                                )
+                                            })
+                                        });
+                                    let declared_ok = candidate
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.duration_ms)
+                                        .filter(|&ms| ms > 0)
+                                        .is_none_or(|declared_ms| {
+                                            probed.duration_secs.is_some_and(|actual| {
+                                                durations_compatible(
+                                                    declared_ms as f64 / 1000.0,
+                                                    actual,
+                                                )
+                                            })
+                                        });
+                                    if !duration_ok || !declared_ok {
+                                        OpenReplayVerifyOutcome::CorruptOrInvalid(
+                                            "cached replay probed duration mismatch"
+                                                .to_owned(),
+                                        )
+                                    } else if let Some(req_aid) = audio_track
+                                        && !probed
+                                            .audio_tracks
+                                            .iter()
+                                            .any(|t| t.id == req_aid)
+                                    {
+                                        OpenReplayVerifyOutcome::TrackMismatch(format!(
+                                            "requested audio track {req_aid} unavailable in cached copy"
+                                        ))
+                                    } else if let Some(req_sid) = subtitle_track
+                                        && !probed
+                                            .subtitle_tracks
+                                            .iter()
+                                            .any(|t| t.id == req_sid)
+                                    {
+                                        OpenReplayVerifyOutcome::TrackMismatch(format!(
+                                            "requested subtitle track {req_sid} unavailable in cached copy"
+                                        ))
+                                    } else {
+                                        OpenReplayVerifyOutcome::Verified
+                                    }
+                                }
+                                Err(local_handoff::LocalPreProbeError::Cancelled) => {
+                                    OpenReplayVerifyOutcome::Cancelled
+                                }
+                                Err(local_handoff::LocalPreProbeError::Transient(_)) => {
+                                    OpenReplayVerifyOutcome::TransientIo
+                                }
+                                Err(local_handoff::LocalPreProbeError::InvalidMedia(
+                                    reason,
+                                )) => OpenReplayVerifyOutcome::CorruptOrInvalid(reason),
+                            }
+                        } else {
+                            OpenReplayVerifyOutcome::Verified
+                        }
+                    }
+                    ReplayIntegrityVerdict::Cancelled => {
+                        OpenReplayVerifyOutcome::Cancelled
+                    }
+                    ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
+                        OpenReplayVerifyOutcome::CorruptOrInvalid(reason)
+                    }
+                    ReplayIntegrityVerdict::TransientIo(_) => {
+                        OpenReplayVerifyOutcome::TransientIo
+                    }
+                };
+                let _ = tx.send((candidate, verdict));
+                signal.notify();
+            })
+            .ok();
+        self.pending_open_replay_verify = Some(PendingOpenReplayVerify {
+            failure,
+            url: location,
+            format_selector: selector,
+            resume_from,
+            request_id: req_id,
+            paused,
+            is_private,
+            is_playlist_preload,
+            disarm_replay_cache,
+            source_generation: self.source_generation,
+            cancelled,
+            result_rx: rx,
+            handle,
+        });
+    }
+
     fn poll_open_replay_verify(&mut self, engine: &dyn Engine) {
         let recv = match self.pending_open_replay_verify.as_ref() {
             Some(verify) => verify.result_rx.try_recv(),
@@ -5933,7 +6174,9 @@ impl State {
         if verify.source_generation != self.source_generation {
             return;
         }
-        let policy_blocked = verify.is_private || self.is_replay_policy_isolated(Some(&verify.url));
+        let policy_blocked = verify.is_private
+            || self.is_replay_policy_isolated(Some(&verify.url))
+            || verify.failure.is_some() && !self.history_records(&verify.url);
         if policy_blocked {
             drop(outcome);
             self.start_streaming_after_open_replay_miss(engine, verify);
@@ -5977,6 +6220,7 @@ impl State {
                                 self.replay_cache
                                     .note_acquired(&verify.url, effective_selector);
                                 self.queue.push_once(Event::ReplayCacheChanged {});
+                                self.resync_preview_source();
                                 return;
                             }
                             Err(_) => {
@@ -6034,6 +6278,10 @@ impl State {
         verify: PendingOpenReplayVerify,
     ) {
         let location = verify.url;
+        if let Some(diagnostic) = verify.failure {
+            self.fail_resolved_open(&location, verify.request_id, &diagnostic);
+            return;
+        }
         let is_private = verify.is_private || self.history.is_private() || self.playlist.is_guest();
         let policy_isolated = is_private || self.is_replay_policy_isolated(Some(&location));
         let needs_extractor = url_resolver::needs_yt_dlp(&location);
@@ -8672,17 +8920,6 @@ impl State {
         let mut resolving_url = false;
         let mut resolve_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic> =
             None;
-        struct PinnedOpenReplayCandidate {
-            candidate: PinnedReplayCandidate,
-            location: String,
-            resume_from: Option<f64>,
-            req_id: u64,
-            selector: Option<String>,
-            audio_track: Option<i64>,
-            subtitle_track: Option<i64>,
-            is_playlist_preload: bool,
-            disarm_replay_cache: bool,
-        }
         let mut pinned_open_replay: Option<PinnedOpenReplayCandidate> = None;
         let mut partial_open: Option<PartialReplay> = None;
         let mut replay_format_selector: Option<String> = None;
@@ -8792,16 +9029,25 @@ impl State {
                     if !load_options.bypass_replay_cache
                         && playlist.is_none()
                         && !open_isolated
-                        && let Some(candidate) =
-                            replay_cache.pin_replay_for_open(location, selector.as_deref())
+                        && let Some(candidate) = replay_cache
+                            .pin_replay_for_open(location, selector.as_deref())
+                            .or_else(|| {
+                                if url_resolver.permits_legacy_replay(location)
+                                    && (!url_resolver.prefers_audio_language()
+                                        || !url_resolver.resolver_expected())
+                                {
+                                    return replay_cache.pin_legacy_replay(location);
+                                }
+                                None
+                            })
                     {
                         url_resolver.cancel();
                         pinned_open_replay = Some(PinnedOpenReplayCandidate {
+                            selector: candidate.format_selector.clone(),
                             candidate,
                             location: location.clone(),
                             resume_from: *resume_from,
                             req_id: playlist_request_id.unwrap_or(request_id),
-                            selector: selector.clone(),
                             audio_track: *audio_track,
                             subtitle_track: *subtitle_track,
                             is_playlist_preload: playlist_request_id.is_some(),
@@ -9374,146 +9620,16 @@ impl State {
                 }
                 self.queue.push_once(Event::ReplayCacheChanged {});
             }
+            if !load_options.same_page {
+                self.legacy_replay_on_failure = resolving_url
+                    && self.url_resolver.prefers_audio_language()
+                    && matches!(&*command, Command::Open { source, .. }
+                        if self.url_resolver.permits_legacy_replay(&source.location)
+                            && !self.is_open_policy_isolated(is_private, Some(&source.location)));
+            }
             if engine_result.is_ok() {
-                if let Some(PinnedOpenReplayCandidate {
-                    candidate,
-                    location,
-                    resume_from,
-                    req_id,
-                    selector,
-                    audio_track,
-                    subtitle_track,
-                    is_playlist_preload,
-                    disarm_replay_cache,
-                }) = pinned_open_replay
-                {
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    let cancel_worker = Arc::clone(&cancelled);
-                    let signal = Arc::clone(&self.notify_signal);
-                    let requires_preprobe = engine.supports_local_preprobe();
-                    let expected_vid = okp_core::youtube_access::youtube_video_id(&location);
-                    let is_youtube = okp_core::youtube_open::is_youtube_url(&location);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let handle = std::thread::Builder::new()
-                        .name("okp-open-replay-verify".to_owned())
-                        .spawn(move || {
-                            let verdict = match verify_pinned_candidate(&candidate, &cancel_worker) {
-                                ReplayIntegrityVerdict::Verified => {
-                                    if is_youtube
-                                        && candidate.metadata.as_ref().is_none_or(|meta| {
-                                            meta.availability.as_deref() != Some("public")
-                                                || !meta.container_verified
-                                                || meta.video_id.as_deref()
-                                                    != expected_vid.as_deref()
-                                        })
-                                    {
-                                        OpenReplayVerifyOutcome::CorruptOrInvalid(
-                                            "YouTube cached replay failed metadata policy check"
-                                                .to_owned(),
-                                        )
-                                    } else if requires_preprobe {
-                                        match local_handoff::probe_local_media_with_mpv_detailed(
-                                            &candidate.path,
-                                            &cancel_worker,
-                                        ) {
-                                            Ok(probed) => {
-                                                let duration_ok = candidate
-                                                    .metadata
-                                                    .as_ref()
-                                                    .and_then(|m| {
-                                                        m.verified_duration_ms.or(m.duration_ms)
-                                                    })
-                                                    .filter(|&ms| ms > 0)
-                                                    .is_none_or(|expected_ms| {
-                                                        probed.duration_secs.is_some_and(|actual| {
-                                                            durations_compatible(
-                                                                expected_ms as f64 / 1000.0,
-                                                                actual,
-                                                            )
-                                                        })
-                                                    });
-                                                let declared_ok = candidate
-                                                    .metadata
-                                                    .as_ref()
-                                                    .and_then(|m| m.duration_ms)
-                                                    .filter(|&ms| ms > 0)
-                                                    .is_none_or(|declared_ms| {
-                                                        probed.duration_secs.is_some_and(|actual| {
-                                                            durations_compatible(
-                                                                declared_ms as f64 / 1000.0,
-                                                                actual,
-                                                            )
-                                                        })
-                                                    });
-                                                if !duration_ok || !declared_ok {
-                                                    OpenReplayVerifyOutcome::CorruptOrInvalid(
-                                                        "cached replay probed duration mismatch"
-                                                            .to_owned(),
-                                                    )
-                                                } else if let Some(req_aid) = audio_track
-                                                    && !probed
-                                                        .audio_tracks
-                                                        .iter()
-                                                        .any(|t| t.id == req_aid)
-                                                {
-                                                    OpenReplayVerifyOutcome::TrackMismatch(format!(
-                                                        "requested audio track {req_aid} unavailable in cached copy"
-                                                    ))
-                                                } else if let Some(req_sid) = subtitle_track
-                                                    && !probed
-                                                        .subtitle_tracks
-                                                        .iter()
-                                                        .any(|t| t.id == req_sid)
-                                                {
-                                                    OpenReplayVerifyOutcome::TrackMismatch(format!(
-                                                        "requested subtitle track {req_sid} unavailable in cached copy"
-                                                    ))
-                                                } else {
-                                                    OpenReplayVerifyOutcome::Verified
-                                                }
-                                            }
-                                            Err(local_handoff::LocalPreProbeError::Cancelled) => {
-                                                OpenReplayVerifyOutcome::Cancelled
-                                            }
-                                            Err(local_handoff::LocalPreProbeError::Transient(_)) => {
-                                                OpenReplayVerifyOutcome::TransientIo
-                                            }
-                                            Err(local_handoff::LocalPreProbeError::InvalidMedia(
-                                                reason,
-                                            )) => OpenReplayVerifyOutcome::CorruptOrInvalid(reason),
-                                        }
-                                    } else {
-                                        OpenReplayVerifyOutcome::Verified
-                                    }
-                                }
-                                ReplayIntegrityVerdict::Cancelled => {
-                                    OpenReplayVerifyOutcome::Cancelled
-                                }
-                                ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
-                                    OpenReplayVerifyOutcome::CorruptOrInvalid(reason)
-                                }
-                                ReplayIntegrityVerdict::TransientIo(_) => {
-                                    OpenReplayVerifyOutcome::TransientIo
-                                }
-                            };
-                            let _ = tx.send((candidate, verdict));
-                            signal.notify();
-                        })
-                        .ok();
-                    self.pending_open_replay_verify = Some(PendingOpenReplayVerify {
-                        url: location,
-                        format_selector: selector,
-                        resume_from,
-                        request_id: req_id,
-                        paused,
-                        is_private,
-                        is_playlist_preload,
-                        disarm_replay_cache,
-                        source_generation: self.source_generation,
-                        cancelled,
-                        result_rx: rx,
-                        handle,
-                    });
+                if let Some(open) = pinned_open_replay {
+                    self.verify_open_replay(engine, open, paused, is_private, None);
                 } else if let Command::Open {
                     source:
                         MediaSource {
@@ -10405,6 +10521,7 @@ impl State {
     }
 
     fn accept_loaded(&mut self, engine: &dyn Engine, observation: &Observation) {
+        self.legacy_replay_on_failure = false;
         self.url_resolver.current_file_loaded();
         self.pending_guest_resume = None;
         self.machine.apply_event(PlayerEvent::Loaded {
@@ -16285,6 +16402,114 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
             let state = Arc::new(FakeState::default());
             state.report_loads.store(true, Ordering::SeqCst);
             (Box::new(FakeEngine(Arc::clone(&state))), state)
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_youtube_copy_opens_offline_after_upgrade() {
+            open_legacy_youtube_copy("");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_youtube_copy_opens_after_the_preferred_language_fails() {
+            open_legacy_youtube_copy("jpn");
+        }
+
+        #[cfg(unix)]
+        fn open_legacy_youtube_copy(language: &str) {
+            use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+            use okp_core::replay_cache::ReplayCache;
+            use okp_core::replay_handoff::{CachedMediaMetadata, compute_content_fingerprint};
+
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "https://www.youtube.com/watch?v=fixture0001";
+            let cache = ReplayCache::open(cache_dir.join("replay-cache"), 1024 * 1024).unwrap();
+            let staging = cache
+                .begin_download_for_format(
+                    url,
+                    DownloadJobId(1),
+                    Some(url_resolver::DEFAULT_YTDL_FORMAT),
+                )
+                .unwrap();
+            let media = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            // The fake engine does not decode, but the replay must pass the real
+            // container verifier. Supply a complete MP4 box layout.
+            let boxes = [
+                b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".as_slice(),
+                b"\x00\x00\x00\x20moov\x00\x00\x00\x18mvhd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+                b"\x00\x00\x00\x0cmdat\x00\x00\x00\x00",
+            ];
+            fs::write(&media, boxes.concat()).unwrap();
+            let length = fs::metadata(&media).unwrap().len();
+            let fingerprint = compute_content_fingerprint(&media).unwrap();
+            cache
+                .complete_download_with_metadata(
+                    staging,
+                    DownloadedMedia::new(media, length).unwrap(),
+                    1,
+                    Some(fingerprint),
+                    Some(CachedMediaMetadata {
+                        video_id: Some("fixture0001".into()),
+                        availability: Some("public".into()),
+                        container_verified: true,
+                        has_video: Some(true),
+                        has_audio: Some(false),
+                        verified_duration_ms: Some(1000),
+                        ..CachedMediaMetadata::default()
+                    }),
+                )
+                .unwrap();
+            let pinned = cache
+                .pin_for_verification(url, Some(url_resolver::DEFAULT_YTDL_FORMAT))
+                .unwrap()
+                .expect("valid legacy replay fixture");
+            assert!(matches!(
+                verify_pinned_candidate(&pinned, &AtomicBool::new(false)),
+                ReplayIntegrityVerdict::Verified
+            ));
+            drop(pinned);
+            drop(cache);
+            let (engine, _) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(SettingsStore::open_at(root.path().join("settings.json"))),
+                Some(cache_dir),
+            );
+            let tool = root.path().join("fake-yt-dlp");
+            okp_test_fixtures::write_executable(
+                &tool,
+                "#!/bin/sh\ntouch \"$0.attempted\"\nexit 1\n",
+            );
+            use_yt_dlp(&session, Some(&tool));
+            assert_eq!(
+                session.dispatch(&Command::AudioSettings {
+                    action: AudioSettingsAction::SetLanguage {
+                        language: language.to_owned(),
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(matches!(
+                session.dispatch(&history_open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(
+                wait_for(|| {
+                    replay_query(&session).active_source_state
+                        == ReplayCacheSourceState::PlayingCached
+                }),
+                "legacy copy did not play with preference {language:?}"
+            );
+            assert_eq!(
+                tool.with_extension("attempted").exists(),
+                !language.is_empty()
+            );
         }
 
         fn replay_query(session: &Session) -> ReplayCacheView {

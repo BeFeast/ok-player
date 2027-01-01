@@ -1422,8 +1422,93 @@ fn prefer_japanese(run: &Run) {
 
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
-fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
+fn first_stream_refusal_plays_the_legacy_copy_after_refresh_fails() {
     super::on_gtk_thread(|| {
+        use super::file_choices::page_repeat::{Host, serve};
+        use okp_core::url_resolver::DEFAULT_YTDL_FORMAT;
+
+        let folder = Folder::new();
+        let run = folder.start();
+        let copy = run.save_a_copy_with_format(&folder, Some(DEFAULT_YTDL_FORMAT), true);
+        prefer_japanese(&run);
+        let requests = Arc::default();
+        let port = serve(
+            Vec::new(),
+            "video/mp4",
+            Arc::new(std::sync::Mutex::new(Host::RefusesAfterProbe)),
+            Arc::clone(&requests),
+        );
+        let attempts = folder.root.path().join("resolution-attempts");
+        run.answer_with(
+            &folder,
+            &format!(
+                r#"printf 'attempt\n' >> '{attempts}'
+[ "$(wc -l < '{attempts}')" -eq 1 ] || exit 1
+printf '%s\n' '{{"title":"Refused","duration":60,"url":"http://127.0.0.1:{port}/vod.mp4","vcodec":"mp4v","acodec":"mp4a"}}'"#,
+                attempts = attempts.display(),
+            ),
+        );
+        assert!(load_history_url(&run.state, PAGE.to_owned()));
+        let later = (0..3).map(|index| folder.item(index)).collect();
+        assert!(matches!(
+            queue_playlist_items(&run.state, later, QueueInsertMode::Append),
+            QueueOutcome::Queued(3)
+        ));
+        let items = run.items();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let engine_url = loop {
+            poll_url_resolution(&run.state);
+            if requests.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                && let Some(engine_url) = run.state.borrow().resolved_engine_url.clone()
+            {
+                break engine_url;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mpv did not contact the media host"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        // Deliver the 403 at the shell boundary before consuming libmpv's
+        // events, so the test exercises the HTTP-specific retry.
+        assert!(!run.state.borrow().url_history_load_confirmed);
+        assert!(retry_refused_stream(
+            &run.state,
+            Some(&engine_url),
+            &["ffmpeg: HTTP error 403 Forbidden".to_owned()],
+        ));
+
+        let toast = StatusToast::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while run.load_state() != network_media::MediaLoadState::Playing {
+            poll_url_resolution(&run.state);
+            drain_mpv_events(&run.state, &toast);
+            assert_ne!(run.load_state(), network_media::MediaLoadState::Failed);
+            assert!(Instant::now() < deadline, "the legacy copy did not open");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read_to_string(attempts).unwrap().lines().count() >= 2);
+        assert_eq!(run.state.borrow().replay_engine_path.as_ref(), Some(&copy));
+        assert_eq!(run.items(), items);
+        assert_eq!(run.index(), Some(0));
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
+    late_stream_refresh_retry(false);
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn public_retry_after_private_session_resumes_history_recording() {
+    late_stream_refresh_retry(true);
+}
+
+fn late_stream_refresh_retry(passed_through_private: bool) {
+    super::on_gtk_thread(move || {
         use super::file_choices::page_repeat::{Host, serve};
         use okp_core::canvas_layers::{CanvasInputs, CanvasOwner, project};
 
@@ -1509,6 +1594,13 @@ fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
             .unwrap();
         wait(&|| (2399.0..2404.0).contains(&run.position()));
 
+        let source = PlaylistItem::Url(PAGE.to_owned());
+        if passed_through_private {
+            run.private(true);
+            run.private(false);
+            assert!(run.state.borrow().history.marks(&source).private);
+        }
+
         // Deliver the media host's expiry diagnostic at the shell boundary. The initial
         // stream, seek, resolver retry and subsequent GTK Retry use their normal paths.
         fs::write(&unavailable, "").unwrap();
@@ -1520,6 +1612,7 @@ fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
         ));
         wait(&|| !run.state.borrow().url_resolver.is_resolving());
         assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+        assert!(run.state.borrow().replay_engine_path.is_none());
         assert_eq!(run.items(), items);
         assert_eq!(run.index(), Some(0));
 
@@ -1552,8 +1645,22 @@ fn late_stream_refresh_failure_shows_retry_and_keeps_up_next_and_position() {
         overlay.retry_button.emit_clicked();
         wait(&|| {
             run.load_state() == network_media::MediaLoadState::Playing
-                && (2399.0..2404.0).contains(&run.position())
+                && (passed_through_private || (2399.0..2404.0).contains(&run.position()))
         });
+        if passed_through_private {
+            assert!(run.state.borrow().history.records(&source));
+            run.state
+                .borrow()
+                .mpv
+                .as_ref()
+                .unwrap()
+                .seek_absolute(2410.0)
+                .unwrap();
+            wait(&|| {
+                run.state.borrow_mut().history.save_progress();
+                run.in_history().is_some_and(|place| place >= 2409.0)
+            });
+        }
         assert_eq!(run.items(), items);
     });
 }

@@ -91,11 +91,8 @@ fn prepare_input(
     original_url: String,
     requested_title: Option<String>,
 ) -> PrepareInput {
-    let format_selector = player
-        .url_resolver
-        .playing_format_for(&original_url)
-        .map(str::to_owned)
-        .or_else(|| crate::playlist_ops::replay_format(player, &original_url));
+    let format_selector = crate::playlist_ops::replay_format(player, &original_url);
+    let yt_dlp_available = player.url_resolver.discover().is_some();
     let private_at_start = player.private_session;
     let current_title = (current_history_source(player)
         == Some(PlaylistItem::Url(original_url.clone())))
@@ -125,17 +122,6 @@ fn prepare_input(
                     .replay_cache
                     .acquire(&original_url, format_selector.as_deref())
             })
-            .or_else(|| {
-                permits_legacy_replay(player, &original_url)
-                    .then(|| {
-                        url_resolver::LEGACY_REPLAY_SELECTORS
-                            .into_iter()
-                            .find_map(|selector| {
-                                player.replay_cache.acquire(&original_url, selector)
-                            })
-                    })
-                    .flatten()
-            })
     };
     PrepareInput {
         original_url,
@@ -147,7 +133,7 @@ fn prepare_input(
         // The engine's ytdl hook does not report liveness; the download probe refuses
         // a live stream.
         is_live: false,
-        yt_dlp_available: player.url_resolver.discover().is_some(),
+        yt_dlp_available,
         acquired_replay,
     }
 }
@@ -159,7 +145,7 @@ fn prepare_save(
     original_url: String,
     requested_title: Option<String>,
 ) -> SaveVideoActionResult {
-    let input = prepare_input(player, original_url, requested_title);
+    let mut input = prepare_input(player, original_url, requested_title);
     let share = if input.private_at_start || input.acquired_replay.is_some() {
         None
     } else {
@@ -168,6 +154,19 @@ fn prepare_save(
             .session_cache()
             .share_download(&input.original_url, input.format_selector.as_deref())
     };
+    let streaming = player.current_url.as_deref() == Some(input.original_url.as_str())
+        && player.media_load_state == network_media::MediaLoadState::Playing;
+    if !input.private_at_start
+        && input.acquired_replay.is_none()
+        && share.is_none()
+        && permits_legacy_replay(player, &input.original_url)
+        && (!input.yt_dlp_available
+            || !streaming && player.settings.preferred_audio_language().is_empty())
+    {
+        input.acquired_replay = url_resolver::LEGACY_REPLAY_SELECTORS
+            .into_iter()
+            .find_map(|selector| player.replay_cache.acquire(&input.original_url, selector));
+    }
     player.save_video.save.prepare_sharing(input, share)
 }
 
@@ -761,13 +760,68 @@ mod tests {
         });
     }
 
+    #[test]
+    fn save_video_prefers_the_network_selector_to_a_legacy_copy() {
+        use crate::tests::queue_resume::{PAGE, cached_youtube_fixture};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join("cache");
+        cached_youtube_fixture(&cache_dir, Some(url_resolver::DEFAULT_YTDL_FORMAT), true);
+        let tool = root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexit 1\n");
+        let mut player = PlayerState {
+            current_url: Some(PAGE.to_owned()),
+            media_load_state: network_media::MediaLoadState::Playing,
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            replay_cache: ReplayCacheRuntime::new(cache_dir, Some(tool.clone())),
+            ..PlayerState::default()
+        };
+        let action = okp_session::audio_settings::AudioSettingsAction::SetLanguage {
+            language: "jpn".to_owned(),
+        };
+        okp_session::audio_settings::edit_mpv_audio_settings(&mut player.settings, None, &action);
+        player.url_resolver.set_youtube_audio_language("jpn");
+        player
+            .url_resolver
+            .configure(
+                url_resolver::UrlResolverMode::Executable,
+                Some(tool.to_string_lossy().into_owned()),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            prepare_save(&mut player, PAGE.to_owned(), None),
+            SaveVideoActionResult::Prepared {
+                from_cache: false,
+                ..
+            }
+        ));
+    }
+
     /// #812: a save of the video the cache is downloading joins that download.
     #[test]
     fn a_save_joins_the_running_cache_download() {
+        save_from_existing_page_cache(false);
+    }
+
+    #[test]
+    fn a_save_reuses_a_completed_page_download() {
+        save_from_existing_page_cache(true);
+    }
+
+    fn save_from_existing_page_cache(ready: bool) {
         let root = tempfile::tempdir().unwrap();
         let tool = root.path().join("yt-dlp");
-        okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexec sleep 600\n");
-        let url = "https://example.com/shared-save";
+        okp_test_fixtures::write_executable(
+            &tool,
+            r#"#!/bin/sh
+case " $* " in
+    *" --dump-single-json "*) echo '{"title":"Fixture","duration":90,"url":"http://127.0.0.1:9/video.mp4","vcodec":"mp4v","acodec":"mp4a"}' ;;
+    *) exec sleep 600 ;;
+esac
+"#,
+        );
+        let url = "https://vimeo.com/1234";
         let mut player = PlayerState {
             replay_cache: ReplayCacheRuntime::new(root.path().join("cache"), Some(tool.clone())),
             ..PlayerState::default()
@@ -781,6 +835,49 @@ mod tests {
                 None,
             )
             .unwrap();
+        player
+            .url_resolver
+            .start_when_ready(url.to_owned(), None, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(completion) = player.url_resolver.poll() {
+                assert!(completion.outcome.is_ok());
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture resolver timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            player.url_resolver.playing_format_for(url),
+            Some(url_resolver::DEFAULT_YTDL_FORMAT)
+        );
+
+        if ready {
+            use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+            use okp_core::replay_cache::ReplayCache;
+
+            let cache =
+                ReplayCache::open(root.path().join("cache/replay-cache"), 1024 * 1024).unwrap();
+            let staging = cache.begin_download(url, DownloadJobId(1)).unwrap();
+            let path = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&path, b"cached media").unwrap();
+            cache
+                .complete_download(staging, DownloadedMedia::new(path, 12).unwrap(), 1)
+                .unwrap();
+            drop(cache);
+            assert!(matches!(
+                prepare_save(&mut player, url.to_owned(), None),
+                SaveVideoActionResult::Prepared {
+                    from_cache: true,
+                    ..
+                }
+            ));
+            return;
+        }
+
         let selector = crate::playlist_ops::replay_format(&player, url);
         let cache = player.replay_cache.session_cache();
         cache.offer_stream(url.to_owned(), 1, selector.clone());
