@@ -11,6 +11,7 @@ pub(super) struct Background {
     snapshot: Option<Snapshot>,
     reply: Option<PendingRead>,
     refresh_after: Instant,
+    waiting_since: Instant,
     saved_assets: Vec<String>,
 }
 
@@ -30,6 +31,8 @@ struct Snapshot {
 struct Index {
     stamp: Option<Vec<FileStamp>>,
     films: Map<String, Value>,
+    cleared: Option<f64>,
+    removals_pending: bool,
 }
 
 type FileStamp = Option<(SystemTime, u64)>;
@@ -42,7 +45,8 @@ impl Index {
             .expect("background store has a path");
         let lock = lock_file(file);
         let removals = super::super::stored_subtitles::removals(file);
-        let stamp: Vec<_> = [file, &lock, &removals]
+        let clears = history_clears(file);
+        let stamp: Vec<_> = [file, &lock, &removals, &clears]
             .into_iter()
             .chain(choices.legacy.as_deref())
             .map(|path| {
@@ -51,26 +55,45 @@ impl Index {
             })
             .collect();
         if self.stamp.as_ref() != Some(&stamp) {
-            match read_store(file, choices.legacy.as_deref()) {
+            let legacy = choices.legacy.as_deref();
+            self.cleared = cleared(file);
+            self.removals_pending = super::super::stored_subtitles::has_removals(file);
+            let pending = history_clear_markers(file).is_ok_and(|markers| !markers.is_empty());
+            let read = if pending {
+                // Retry on the next poll while another player owns the lock.
+                apply_history_clears(file, legacy).and_then(|()| read_store(file, legacy))
+            } else {
+                read_store(file, legacy)
+            };
+            match read {
                 Ok(films) => {
                     self.films = films;
                     self.stamp = Some(stamp);
+                    if pending {
+                        self.cleared = cleared(file);
+                    }
                 }
                 Err(_) => {
                     self.films.clear();
                     self.stamp = None;
+                    if pending {
+                        return Snapshot {
+                            entry: None,
+                            kept: Vec::new(),
+                        };
+                    }
                 }
             }
         }
         let entry = self.films.get(film);
-        let kept = if super::super::stored_subtitles::has_removals(file) {
+        let kept = if self.removals_pending {
             Vec::new()
         } else {
             SubtitleChoices::kept_ids(file, film, entry).collect()
         };
         let mut entry = entry.cloned();
         if let Some(change) = choices.unsaved.get(film) {
-            let change = change.holding(entry.as_ref(), choices.written.get(film), cleared(file));
+            let change = change.holding(entry.as_ref(), choices.written.get(film), self.cleared);
             if change.latest().is_some() {
                 change.apply(entry.get_or_insert_with(|| json!({"delay": 0.0})));
             }
@@ -83,6 +106,7 @@ impl Background {
     pub(super) fn start(mut choices: SubtitleChoices) -> Self {
         let (work, queue) = mpsc::channel::<Work>();
         let thread = std::thread::spawn(move || {
+            choices.retry_history_clear();
             let mut index = Index::default();
             for run in queue {
                 run(&mut choices, &mut index);
@@ -96,6 +120,7 @@ impl Background {
             snapshot: None,
             reply: None,
             refresh_after: Instant::now(),
+            waiting_since: Instant::now(),
             saved_assets: Vec::new(),
         }
     }
@@ -115,6 +140,7 @@ impl Background {
         self.snapshot = None;
         self.reply = None;
         self.refresh_after = Instant::now();
+        self.waiting_since = self.refresh_after;
     }
 
     pub(super) fn refresh(&mut self, film: &str) -> bool {
@@ -144,7 +170,11 @@ impl Background {
         if self.reply.is_none() && Instant::now() >= self.refresh_after {
             self.request_snapshot();
         }
-        self.snapshot.is_some()
+        self.snapshot.is_some() || self.wait_expired(film)
+    }
+
+    pub(super) fn wait_expired(&self, film: &str) -> bool {
+        self.film == film && self.waiting_since.elapsed() >= Duration::from_secs(2)
     }
 
     fn request_snapshot(&mut self) {
@@ -198,11 +228,9 @@ impl Background {
         if changes.is_empty() {
             return;
         }
-        if let Some(change) = changes.get(&self.film) {
-            let snapshot = self.snapshot.get_or_insert_with(|| Snapshot {
-                entry: None,
-                kept: Vec::new(),
-            });
+        if let Some(change) = changes.get(&self.film)
+            && let Some(snapshot) = &mut self.snapshot
+        {
             change.apply(snapshot.entry.get_or_insert_with(|| json!({"delay": 0.0})));
         }
         let _ = self.work.send(Box::new(move |choices, index| {
@@ -224,5 +252,51 @@ impl Background {
         }));
         // A queued read may describe the store before this write.
         self.request_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_writing_a_secondary_choice_does_not_publish_a_partial_snapshot() {
+        let folder = tempfile::tempdir().unwrap();
+        let index = folder.path().join("subtitles.json");
+        std::fs::write(
+            &index,
+            json!({"film": {"used": now(), "delay": 0, "pick": {"off": {}}}}).to_string(),
+        )
+        .unwrap();
+        let mut choices = SubtitleChoices::at(index);
+        choices.use_background_storage();
+        let (release, blocked) = mpsc::channel();
+        choices.on_storage_worker(move |_| {
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        });
+        assert!(!choices.choice_ready("film"));
+        choices.keep_pick(Place::Second, "film", Pick::Off, 0);
+        let ready_before_disk = choices.choice_ready("film");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            choices.choice_ready("film");
+            if choices
+                .choice("film")
+                .is_some_and(|choice| choice.pick == Some(Pick::Off))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let choice = choices.choice("film").unwrap();
+        assert_eq!(
+            (choice.pick, choice.second),
+            (Some(Pick::Off), Some(Pick::Off))
+        );
+        assert!(
+            !ready_before_disk,
+            "partial choice was mistaken for disk data"
+        );
     }
 }

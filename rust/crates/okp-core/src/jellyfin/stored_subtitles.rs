@@ -1,7 +1,9 @@
 //! User-imported subtitles for one Jellyfin edition.
 
 use super::SubtitleChoices;
-use super::subtitle_choices::{LOCK_TRIES, lock, now, persist_bounded, persist_films, read_store};
+use super::subtitle_choices::{
+    LOCK_TRIES, lock, now, persist_bounded, persist_films, read_store, read_store_locked,
+};
 use crate::sha256sums::sha256_hex;
 use crate::subtitle_sidecars::Language;
 use crate::track_label::subtitle_language;
@@ -214,10 +216,10 @@ impl SubtitleChoices {
         if !root.try_exists()? {
             return Ok(());
         }
-        let Some(_lock) = lock_while(file, &|| true)? else {
+        let Some(lock) = lock_while(file, &|| true)? else {
             return Ok(());
         };
-        let mut films = read_store(file, self.legacy.as_deref())?;
+        let mut films = read_store_locked(file, self.legacy.as_deref(), &lock)?;
         finish_removals(file, &mut films)?;
         reconcile(&root, &films)
     }
@@ -239,10 +241,10 @@ impl SubtitleChoices {
         let Some(file) = self.file.as_deref().filter(|_| edition.valid()) else {
             return Ok(None);
         };
-        let Some(_lock) = lock_while(file, &current)? else {
+        let Some(lock) = lock_while(file, &current)? else {
             return Ok(None);
         };
-        let mut films = read_store(file, self.legacy.as_deref())?;
+        let mut films = read_store_locked(file, self.legacy.as_deref(), &lock)?;
         let root = root(file);
         private_dir(&root)?;
         let key = edition.key();
@@ -351,12 +353,12 @@ impl SubtitleChoices {
         let Some(bytes) = read_bytes(path)? else {
             return Ok(None);
         };
-        let Some(_lock) = lock_while(file, &current)? else {
+        let Some(lock) = lock_while(file, &current)? else {
             return Ok(None);
         };
         let key = open.edition.key();
         let folder = open.root.join(&key);
-        let mut films = read_store(file, self.legacy.as_deref())?;
+        let mut films = read_store_locked(file, self.legacy.as_deref(), &lock)?;
         finish_removals(file, &mut films)?;
         if !current() || lease(&folder.join(".open")).is_none_or(|info| info.token != open.token) {
             return Ok(None);
@@ -456,19 +458,19 @@ impl SubtitleChoices {
         account: &str,
         item: Option<&str>,
     ) -> io::Result<()> {
-        self.remove_editions(account, item, false)
+        self.remove_editions(account, item)
     }
 
-    /// Wait on the storage worker so the final result can be shown to the viewer.
+    /// Record the removal before waiting briefly for the shared index.
     pub fn remove_subtitle_editions_on_worker(
         &mut self,
         account: &str,
         item: Option<&str>,
     ) -> io::Result<()> {
-        self.remove_editions(account, item, true)
+        self.remove_editions(account, item)
     }
 
-    fn remove_editions(&mut self, account: &str, item: Option<&str>, wait: bool) -> io::Result<()> {
+    fn remove_editions(&mut self, account: &str, item: Option<&str>) -> io::Result<()> {
         let Some(file) = self.file.clone() else {
             return Ok(());
         };
@@ -480,21 +482,16 @@ impl SubtitleChoices {
             item: item.map(str::to_owned),
         };
         let noted = note_removal(&file, &wish);
-        let locked = if wait {
-            lock_while(&file, &|| true).map(|lock| lock.expect("removal remains current"))
-        } else {
-            lock(&file, LOCK_TRIES)
-        };
-        match locked {
-            Ok(_lock) => {
-                let mut films = read_store(&file, self.legacy.as_deref())?;
+        match lock(&file, LOCK_TRIES) {
+            Ok(lock) => {
+                let mut films = read_store_locked(&file, self.legacy.as_deref(), &lock)?;
                 if noted.is_err() {
                     carry_out(&file, &mut films, &wish)?;
                 }
                 finish_removals(&file, &mut films)?;
                 reconcile(&root(&file), &films)
             }
-            Err(error) if !wait && error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 noted?;
                 self.finish_removals_soon()
             }
@@ -543,8 +540,9 @@ impl SubtitleChoices {
         std::thread::Builder::new()
             .name("okp-subtitle-removal".into())
             .spawn(move || {
-                let removed = lock_while(&file, &|| true).and_then(|_lock| {
-                    let mut films = read_store(&file, legacy.as_deref())?;
+                let removed = lock_while(&file, &|| true).and_then(|lock| {
+                    let lock = lock.expect("removal remains current");
+                    let mut films = read_store_locked(&file, legacy.as_deref(), &lock)?;
                     finish_removals(&file, &mut films)
                 });
                 if let Err(error) = removed {
@@ -712,7 +710,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `waits`: for the disk itself, not only for the system.
-fn stage(path: &Path, bytes: &[u8], waits: bool) -> io::Result<()> {
+pub(super) fn stage(path: &Path, bytes: &[u8], waits: bool) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     file.write_all(bytes)?;
     if waits {

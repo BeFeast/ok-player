@@ -1341,3 +1341,71 @@ fn a_slow_subtitle_and_a_held_index_do_not_stall_the_window() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn r2_clear_history_survives_closing_with_a_stalled_subtitle_worker() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let index = folder.path().join("jellyfin-subtitles.json");
+        fs::write(&index, r#"{"film":{"used":1,"delay":0,"pick":{"off":{}}}}"#).unwrap();
+        let media = folder.path().join("movie.mkv");
+        fs::write(&media, []).unwrap();
+        {
+            let mut state = player.state.borrow_mut();
+            state.history.record_source_with_title(
+                &PlaylistItem::Local(media),
+                120.0,
+                600.0,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+            assert_eq!(state.history.entry_count(), 1);
+            state.server_film.memory.choices.use_background_storage();
+        }
+        let (release, blocked) = mpsc::channel();
+        player
+            .state
+            .borrow()
+            .server_film
+            .memory
+            .choices
+            .on_storage_worker(move |_| {
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            });
+        crate::playback::clear_history(&player.state, &std::rc::Rc::new(crate::StatusToast::new()));
+        let (remaining, worker) = {
+            let mut state = player.state.borrow_mut();
+            (
+                state.history.entry_count(),
+                state.server_film.finish_storage().unwrap(),
+            )
+        };
+        assert_eq!(remaining, 0, "accepted clear was lost on close");
+        // Simulate process exit before the worker can perform the removal.
+        let other = fs::File::create(index.with_extension("json.lock")).unwrap();
+        other.lock().unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(index.exists());
+        drop(other);
+
+        let mut reopened = okp_core::jellyfin::SubtitleChoices::at(index.clone());
+        reopened.use_background_storage();
+        reopened
+            .finish_background_storage()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            !index.exists(),
+            "startup did not finish the accepted deletion"
+        );
+    });
+}

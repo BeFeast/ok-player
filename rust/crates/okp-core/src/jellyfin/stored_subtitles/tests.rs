@@ -567,3 +567,38 @@ fn half_a_removal_stops_nobody() {
     assert_eq!(profile.open(&edition).1.len(), 1);
     assert!(!half.exists());
 }
+
+#[test]
+fn r2_removal_releases_the_storage_queue_while_another_player_holds_the_index() {
+    use std::sync::mpsc;
+
+    let mut profile = Profile::new();
+    let edition = film("a", "theatrical");
+    let saved = profile.save(&profile.open(&edition).0);
+    let file = profile.root.path().join("jellyfin-subtitles.json");
+    let held = lock(&file, 1).unwrap();
+    profile.choices.use_background_storage();
+    profile.choices.on_storage_worker(|store| {
+        store
+            .remove_subtitle_editions_on_worker("account", Some("a"))
+            .unwrap();
+    });
+    let (done, reply) = mpsc::channel();
+    profile.choices.on_storage_worker(move |_| {
+        let _ = done.send(());
+    });
+    let queue_advanced = reply.recv_timeout(Duration::from_secs(1)).is_ok();
+    let pending = has_removals(&file);
+    drop(held);
+    profile
+        .choices
+        .finish_background_storage()
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(queue_advanced, "the next job waited for the held index");
+    assert!(pending, "deletion was not recorded while the lock was held");
+    profile.choices = SubtitleChoices::at(file);
+    assert!(profile.open(&edition).1.is_empty());
+    assert!(!saved.path.exists());
+}

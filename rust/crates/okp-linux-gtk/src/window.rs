@@ -204,16 +204,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         set_private_session(&mut state.borrow_mut(), true);
     }
     if !state.borrow().private_session {
-        state
-            .borrow()
-            .server_film
-            .memory
-            .choices
-            .on_storage_worker(|store| {
-                if let Err(error) = store.reconcile_stored_subtitles(false) {
-                    eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
-                }
-            });
+        let store = state.borrow().server_film.memory.choices.storage_handle();
+        std::thread::spawn(move || {
+            if let Err(error) = store.reconcile_stored_subtitles(false) {
+                eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
+            }
+        });
     }
     let explicit_launch = match &launch {
         CommandLineLaunch::Args(launch_args) => launch_args.explicit,

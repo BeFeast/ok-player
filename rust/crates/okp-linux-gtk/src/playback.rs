@@ -1275,72 +1275,15 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
 }
 
 pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Rc<StatusToast>) {
-    let (locked, lock_reply) = mpsc::channel();
-    let (finished, completion) = mpsc::channel();
-    {
-        let mut current = state.borrow_mut();
-        if !current.server_film.memory.choices.has_background_storage() {
-            let result = clear_history_state(&mut current);
-            drop(current);
-            report_history_clear(state, status_toast, result);
-            return;
-        }
-        if current.server_film.history_clear.is_some() {
-            return;
-        }
-        let (commit, decision) = mpsc::channel();
-        current.server_film.history_clear = Some(commit);
-        current
-            .server_film
-            .memory
-            .choices
-            .on_storage_worker(move |store| {
-                let lock = match store.lock_to_clear() {
-                    Ok(lock) => lock,
-                    Err(error) => {
-                        let _ = locked.send(Err(error));
-                        return;
-                    }
-                };
-                // Keep the lock and the clear in the same queue item. New reads and writes
-                // stay behind the clear while GTK commits the History change.
-                if locked.send(Ok(())).is_ok() && decision.recv().is_ok() {
-                    let _ = finished.send(store.clear(lock));
-                }
-            });
-    }
-    let state = Rc::clone(state);
-    let toast = Rc::clone(status_toast);
-    glib::spawn_future_local(async move {
-        let locked = crate::file_choices::subtitle_storage_result(lock_reply).await;
-        let mut committed = false;
-        let outcome = {
-            let mut state = state.borrow_mut();
-            let commit = state.server_film.history_clear.take();
-            locked.and_then(|()| {
-                clear_history_entries(&mut state, |state| {
-                    let commit =
-                        commit.ok_or_else(|| std::io::Error::other("History clear cancelled"))?;
-                    commit
-                        .send(())
-                        .map_err(|_| std::io::Error::other("subtitle storage worker stopped"))?;
-                    committed = true;
-                    state.server_film.memory.reset_choices();
-                    Ok(())
-                })
-            })
-        };
-        let cleanup = if committed {
-            crate::file_choices::subtitle_storage_result(completion).await
+    let result = {
+        let mut state = state.borrow_mut();
+        if state.server_film.memory.choices.has_background_storage() {
+            clear_history_entries(&mut state, |state| state.server_film.memory.defer_clear())
         } else {
-            Ok(())
-        };
-        report_history_clear(
-            &state,
-            &toast,
-            outcome.and_then(|removed| cleanup.map(|()| removed)),
-        );
-    });
+            clear_history_state(&mut state)
+        }
+    };
+    report_history_clear(state, status_toast, result);
 }
 
 fn report_history_clear(

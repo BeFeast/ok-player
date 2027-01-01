@@ -436,6 +436,12 @@ impl SubtitleChoices {
             .is_none_or(|worker| worker.has_snapshot(film))
     }
 
+    pub(super) fn may_choose_without_snapshot(&self, film: &str) -> bool {
+        self.background
+            .as_ref()
+            .is_some_and(|worker| worker.wait_expired(film))
+    }
+
     /// An import worker has confirmed that this asset is committed to the store.
     pub fn stored_subtitle_saved(&mut self, film: &str, id: String) {
         if let Some(worker) = &mut self.background {
@@ -565,20 +571,35 @@ impl SubtitleChoices {
     pub fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
         self.unsaved.clear();
         self.written.clear();
-        let (Some(file), Some(mut lock)) = (self.file.as_deref(), lock.0) else {
+        let (Some(file), Some(lock)) = (self.file.as_deref(), lock.0) else {
             return Ok(());
         };
-        super::stored_subtitles::clear_files(file)?;
-        for path in self.legacy.as_deref().into_iter().chain([file]) {
-            match std::fs::remove_file(path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                other => other?,
-            }
+        clear_store(file, self.legacy.as_deref(), &lock, now())
+    }
+
+    pub(super) fn defer_clear(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.as_deref() {
+            let folder = history_clears(file);
+            std::fs::create_dir_all(&folder)?;
+            super::stored_subtitles::stage(
+                &folder.join(format!("{}.json", uuid::Uuid::new_v4())),
+                now().to_string().as_bytes(),
+                false,
+            )?;
+            self.on_storage_worker(|store| store.retry_history_clear());
         }
-        // For the players that still have a choice to write.
-        lock.set_len(0)?;
-        lock.rewind()?;
-        lock.write_all(now().to_string().as_bytes())
+        Ok(())
+    }
+
+    fn retry_history_clear(&mut self) {
+        let Some(file) = self.file.as_deref() else {
+            return;
+        };
+        if let Err(error) = apply_history_clears(file, self.legacy.as_deref())
+            && error.kind() != std::io::ErrorKind::WouldBlock
+        {
+            eprintln!("Subtitle history clear is pending: {error}");
+        }
     }
 
     pub(super) fn has_unsaved(&self) -> bool {
@@ -605,6 +626,81 @@ impl SubtitleChoices {
             Err(error) => eprintln!("The chosen subtitles were not saved: {error}"),
         }
     }
+}
+
+fn history_clears(file: &Path) -> PathBuf {
+    file.with_extension("json.history-clears")
+}
+
+fn history_clear_markers(file: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match std::fs::read_dir(history_clears(file)) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .filter(|path| {
+                path.as_ref().map_or(true, |path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "json")
+                })
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn clear_store(
+    file: &Path,
+    legacy: Option<&Path>,
+    mut lock: &File,
+    at: f64,
+) -> std::io::Result<()> {
+    super::stored_subtitles::clear_files(file)?;
+    for path in legacy.into_iter().chain([file]) {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    // Pending writes from any player that predate the clear must stay gone.
+    let at = cleared(file).map_or(at, |previous| previous.max(at));
+    lock.set_len(0)?;
+    lock.rewind()?;
+    lock.write_all(at.to_string().as_bytes())
+}
+
+fn finish_history_clears(file: &Path, legacy: Option<&Path>, lock: &File) -> std::io::Result<()> {
+    let markers = history_clear_markers(file)?;
+    let mut latest = None::<f64>;
+    for path in &markers {
+        let at = std::fs::read_to_string(path)?
+            .parse::<f64>()
+            .map_err(|_| unfamiliar("invalid pending subtitle history clear"))?;
+        latest = Some(latest.map_or(at, |previous| previous.max(at)));
+    }
+    if let Some(at) = latest {
+        clear_store(file, legacy, lock, at)?;
+        for path in markers {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_history_clears(file: &Path, legacy: Option<&Path>) -> std::io::Result<()> {
+    if history_clear_markers(file)?.is_empty() {
+        return Ok(());
+    }
+    let lock = lock(file, 1)?;
+    finish_history_clears(file, legacy, &lock)
+}
+
+pub(super) fn read_store_locked(
+    file: &Path,
+    legacy: Option<&Path>,
+    lock: &File,
+) -> std::io::Result<Map<String, Value>> {
+    finish_history_clears(file, legacy, lock)?;
+    read_store(file, legacy)
 }
 
 pub(super) fn read_store(
@@ -695,8 +791,8 @@ fn write(
     written: &mut BTreeMap<String, f64>,
     tries: u32,
 ) -> std::io::Result<()> {
-    let _lock = lock(file, tries)?;
-    let mut films = read_store(file, legacy)?;
+    let lock = lock(file, tries)?;
+    let mut films = read_store_locked(file, legacy, &lock)?;
     let cleared = cleared(file);
     let mut times = Vec::new();
     for (film, change) in changes {

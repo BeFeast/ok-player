@@ -663,7 +663,8 @@ pub(crate) fn connect_progress_persistence(
         // The place in a Jellyfin film is saved within the same grace period (#1584).
         let library = close_state.borrow().library.upgrade();
         let viewing_worker = library.and_then(|library| library.finish_viewing());
-        let subtitle_worker = close_state.borrow_mut().server_film.finish_storage();
+        let subtitle_worker =
+            crate::file_choices::finish_server_film(&mut close_state.borrow_mut());
         // All of them finish within the one grace period below.
         let workers: Vec<_> = [
             queue_worker,

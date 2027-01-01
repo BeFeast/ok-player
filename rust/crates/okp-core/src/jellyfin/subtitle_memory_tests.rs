@@ -2263,3 +2263,74 @@ fn delayed_subtitle_index_leaves_the_poll_free_and_restores_the_choice() {
         "the cached choice did not refresh after a write"
     );
 }
+
+#[test]
+fn r2_a_silent_store_gives_settings_a_turn_without_restoring_a_late_choice() {
+    use std::sync::mpsc;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("subtitles.json");
+    std::fs::write(
+        &index,
+        json!({"film": {"used": time(), "delay": 0, "pick": {"off": {}}}}).to_string(),
+    )
+    .unwrap();
+    let mut player = Player::new("rus");
+    player.memory.choices = SubtitleChoices::at(index);
+    player.memory.choices.use_background_storage();
+    let (release, blocked) = mpsc::channel();
+    player.memory.choices.on_storage_worker(move |_| {
+        let _ = blocked.recv_timeout(Duration::from_secs(8));
+    });
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while player.now.selected != Some(2) && Instant::now() < deadline {
+        player.look();
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        player.now.selected,
+        Some(2),
+        "settings while storage is silent"
+    );
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while player.memory.remembered(&player.now.film).is_none() && Instant::now() < deadline {
+        player.look();
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(player.now.selected, Some(2), "late data must not take over");
+    assert_eq!(
+        player.memory.remembered(&player.now.film).unwrap().pick,
+        Some(Pick::Off)
+    );
+}
+
+#[test]
+fn r2_an_explicit_pick_survives_shutdown_before_the_engine_replies() {
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("subtitles.json");
+    let mut player = Player::new("");
+    player.memory.choices = SubtitleChoices::at(index.clone());
+    player.memory.choices.use_background_storage();
+    player.open(&["eng", "rus"]);
+    player.at_once = false;
+    player.choose(Some(2));
+    assert_eq!(player.now.selected, Some(1));
+    player.memory.settle_for_shutdown(Some(&player.now));
+    player
+        .memory
+        .choices
+        .finish_background_storage()
+        .unwrap()
+        .join()
+        .unwrap();
+    let reopened = SubtitleChoices::at(index);
+    assert_eq!(
+        reopened.choice("film").and_then(|choice| choice.pick),
+        embedded(2, "rus")
+    );
+}

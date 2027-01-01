@@ -187,7 +187,6 @@ pub(crate) struct ServerFilm {
     late: Vec<(u64, u64, StoreImport)>,
     known_items: VecDeque<(String, SubtitleEdition)>,
     stored_suppressed: Option<u64>,
-    pub(crate) history_clear: Option<Sender<()>>,
 }
 
 impl ServerFilm {
@@ -201,7 +200,6 @@ impl ServerFilm {
 
     pub(crate) fn finish_storage(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.close_stored();
-        self.history_clear.take();
         self.memory.choices.finish_background_storage()
     }
 
@@ -1364,6 +1362,15 @@ pub(crate) fn settle_server_film(state: &mut PlayerState) {
         let now = playing_now(state);
         state.server_film.memory.settle(now.as_ref());
     }
+}
+
+/// Capture the last explicit choice before detaching the engine and closing its storage queue.
+pub(crate) fn finish_server_film(state: &mut PlayerState) -> Option<std::thread::JoinHandle<()>> {
+    if state.server_film.memory.waits() {
+        let now = playing_now(state);
+        state.server_film.memory.settle_for_shutdown(now.as_ref());
+    }
+    state.server_film.finish_storage()
 }
 
 /// The viewer moved the subtitles in time.

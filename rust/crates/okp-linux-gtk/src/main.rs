@@ -2929,12 +2929,9 @@ fn run_player_application() -> glib::ExitCode {
     if let Some(runtime) = runtime.borrow_mut().take() {
         let worker = {
             let mut state = runtime.state.borrow_mut();
-            crate::file_choices::settle_server_film(&mut state);
-            state.server_film.finish_storage()
+            crate::file_choices::finish_server_film(&mut state)
         };
-        if let Some(worker) = worker {
-            let _ = worker.join();
-        }
+        finish_subtitle_worker_after_run(worker);
     }
     // The primary can also disconnect after registration, during forwarding.
     // Our command-line handler returns only success or retry, never failure.
@@ -3504,3 +3501,33 @@ mod toast_hold_tests {
 
 #[cfg(test)]
 mod tests;
+
+fn finish_subtitle_worker_after_run(worker: Option<std::thread::JoinHandle<()>>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + crate::save_video::SHUTDOWN_GRACE;
+    while !worker.is_finished() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            eprintln!("Subtitle storage did not stop within its shutdown grace period");
+            return;
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+    }
+    let _ = worker.join();
+}
+
+#[cfg(test)]
+#[test]
+fn r2_post_loop_shutdown_is_bounded_with_a_stalled_worker() {
+    let grace = crate::save_video::SHUTDOWN_GRACE;
+    let (release, blocked) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _ = blocked.recv_timeout(grace * 3);
+    });
+    let start = std::time::Instant::now();
+    finish_subtitle_worker_after_run(Some(worker));
+    drop(release);
+    assert!(start.elapsed() < grace * 2);
+}

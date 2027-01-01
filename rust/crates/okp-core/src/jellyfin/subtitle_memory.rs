@@ -776,6 +776,24 @@ impl SubtitleMemory {
         self.choices.save();
     }
 
+    /// Settle a final explicit choice even if the engine has yet to confirm it.
+    pub fn settle_for_shutdown(&mut self, now: Option<&Playing>) {
+        self.settle(now);
+        if let Some(now) = now {
+            self.first.keep_pending_pick(&mut self.choices, now);
+            self.with_second(now, None, |second, choices, now| {
+                second.keep_pending_pick(choices, now);
+            });
+        }
+        self.choices.save();
+    }
+
+    /// Record an accepted clear independently of the background worker.
+    pub fn defer_clear(&mut self) -> std::io::Result<()> {
+        self.reset_choices();
+        self.choices.defer_clear()
+    }
+
     /// To be taken before the history is cleared. Without it nothing is to be cleared.
     pub fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
         self.choices.lock_to_clear()
@@ -1040,6 +1058,18 @@ impl Rules {
             self.confirm(choices, now);
         }
         self.write_delay(choices);
+    }
+
+    fn keep_pending_pick(&self, choices: &mut SubtitleChoices, now: &Playing) {
+        if let Some(playback) = self.playback.as_ref().filter(|it| it.is_of(now))
+            && !playback.cleared
+            && !playback.asked_in_private
+            && matches!(playback.asked, Some(Request::Track(_) | Request::File(_)))
+            && let Some(pick) = playback.own.clone()
+            && let Some(film) = now.film.key()
+        {
+            choices.keep_pick(self.place, film, pick, playback.own_rank);
+        }
     }
 
     fn write_delay(&mut self, choices: &mut SubtitleChoices) {
@@ -1412,10 +1442,9 @@ impl Rules {
         };
         if playback.ready
             || now.film == Film::Unknown
-            || now
-                .film
-                .key()
-                .is_some_and(|film| !choices.has_snapshot(film))
+            || now.film.key().is_some_and(|film| {
+                !choices.has_snapshot(film) && !choices.may_choose_without_snapshot(film)
+            })
         {
             return;
         }
