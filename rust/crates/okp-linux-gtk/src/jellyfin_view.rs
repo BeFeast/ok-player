@@ -2277,7 +2277,7 @@ impl LibrarySurface {
         }
         self.viewing.follow(open, playhead, private);
         if self.shelves_private.replace(private) != private {
-            self.shelves_changed();
+            self.shelves_changed(&[]);
             if !private {
                 self.refresh_continuing();
             }
@@ -3000,7 +3000,7 @@ impl LibrarySurface {
                 if reply["home"].is_object() {
                     me.take_shelf(turn, &reply);
                 } else if changed {
-                    me.shelves_changed();
+                    me.shelves_changed(&[]);
                 }
                 if changed && me.model.borrow().path.is_empty() {
                     me.show_loading();
@@ -3066,12 +3066,12 @@ impl LibrarySurface {
             model.forget_covers(before);
             model.renew_covers(&covers)
         };
+        self.shelves_changed(&renewed);
         self.fetch_artwork(renewed);
-        self.shelves_changed();
     }
 
     /// Show the shelves as they are now. What did not change is not drawn again.
-    fn shelves_changed(&self) {
+    fn shelves_changed(&self, renewed: &[String]) {
         let private = self.state.borrow().private_session;
         let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
@@ -3087,7 +3087,12 @@ impl LibrarySurface {
                 .map(|movie| movie.id.clone())
                 .collect();
             let overview_changed = model.overview != overview;
-            let home_changed = model.home_movies != home;
+            let home_changed = model.home_movies != home
+                || home.iter().any(|movie| {
+                    renewed
+                        .iter()
+                        .any(|id| movie.cover.as_ref().unwrap_or(&movie.id) == id)
+                });
             model.overview = overview;
             model.home_movies = home;
             (

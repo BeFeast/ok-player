@@ -905,3 +905,54 @@ fn a_folder_that_is_reloaded_while_its_songs_play_keeps_the_next_song() {
         });
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn home_drops_a_poster_removed_from_a_reread_folder() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let library = &player.library;
+        library.open_root(MOVIES);
+        player.settle();
+
+        let (id, folder) = {
+            let model = library.model.borrow();
+            let open = &model.path[0];
+            let row = &open.entries[0];
+            let id = row["id"].as_str().unwrap().to_owned();
+            assert!(
+                model
+                    .home_movies
+                    .iter()
+                    .any(|movie| movie.cover.as_ref() == Some(&id))
+            );
+            (id, json!({"root":open.root,"parent":open.id}))
+        };
+        let pixels = glib::Bytes::from_static(&[0, 0, 0, 255]);
+        let texture = gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8, &pixels, 4);
+        library
+            .model
+            .borrow_mut()
+            .textures
+            .insert(id.clone(), texture.upcast());
+        server.host.folders.lock().unwrap().get_mut(MOVIES).unwrap()[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ImageTags");
+
+        let received = Rc::new(Cell::new(None));
+        library.on_home_movies.replace(Some(Rc::new({
+            let received = Rc::clone(&received);
+            move |_, textures| {
+                if received.get().is_none() {
+                    received.set(Some(textures.contains_key(&id)));
+                }
+            }
+        })));
+        library.read_behind(&folder);
+        player.settle();
+        assert_eq!(received.get(), Some(false));
+    });
+}

@@ -239,6 +239,7 @@ impl LibrarySurface {
             let renewed = model.renew_covers(&covers);
             (on_screen, renewed)
         };
+        self.shelves_changed(&renewed);
         self.fetch_artwork(renewed);
         if on_screen {
             self.render_grid();
@@ -373,6 +374,7 @@ impl LibrarySurface {
                 let renewed = model.renew_covers(&covers);
                 (on_screen, renewed)
             };
+            me.shelves_changed(&renewed);
             me.fetch_artwork(renewed);
             me.show_loading();
             me.read_stale(&behind.id);
