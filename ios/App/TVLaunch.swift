@@ -13,7 +13,7 @@ final class TVLaunch {
         cancel()
     }
     private var names = UserDefaults.standard.dictionary(forKey: "tvShortcutNames") as? [String: String] ?? [:]
-    let memory = OpeningMemory()
+    let memory = OpeningMemory(build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
     private(set) var status: String?
     var problem: String?
     private var shortcut: TVShortcut?
