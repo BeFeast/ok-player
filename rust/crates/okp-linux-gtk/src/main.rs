@@ -2943,7 +2943,11 @@ fn run_player_application() -> glib::ExitCode {
         {
             // A file launch supersedes the closed player's queue. Give the old process
             // its normal grace, then let the caller retry with its original arguments.
-            if command_line.arguments().len() > 1 {
+            // An updater's play-on permission is a request to restore the saved queue.
+            if command_line.arguments().iter().skip(1).any(|arg| {
+                !arg.as_encoded_bytes()
+                    .starts_with(okp_core::play_on::ARGUMENT.as_bytes())
+            }) {
                 runtime.closing.explicit_open.set(true);
             }
             return RETRY_CLOSING_PRIMARY;

@@ -513,13 +513,22 @@ pub(crate) fn finish_after(
     grace: Duration,
     finish: impl FnOnce() + 'static,
 ) {
-    finish_io(application, worker, None, grace, || true, finish);
+    finish_io(
+        application,
+        worker,
+        None,
+        grace,
+        Instant::now() + grace,
+        || true,
+        finish,
+    );
 }
 
 pub(crate) fn finish_after_close(
     application: &impl IsA<gtk::gio::Application>,
     worker: Option<JoinHandle<()>>,
     queue: Option<JoinHandle<()>>,
+    queue_deadline: Instant,
     closing: Rc<crate::keyboard::WindowClose>,
     finish: impl FnOnce() + 'static,
 ) {
@@ -528,6 +537,7 @@ pub(crate) fn finish_after_close(
         worker,
         queue,
         SHUTDOWN_GRACE,
+        queue_deadline,
         move || closing.explicit_open.get(),
         finish,
     );
@@ -538,6 +548,7 @@ fn finish_io(
     mut worker: Option<JoinHandle<()>>,
     mut queue: Option<JoinHandle<()>>,
     grace: Duration,
+    queue_deadline: Instant,
     explicit_open: impl Fn() -> bool + 'static,
     finish: impl FnOnce() + 'static,
 ) {
@@ -550,7 +561,8 @@ fn finish_io(
     let mut finish = Some(finish);
     let mut hold = Some(hold);
     glib::timeout_add_local(Duration::from_millis(10), move || {
-        let expired = Instant::now() >= deadline;
+        let now = Instant::now();
+        let expired = now >= deadline;
         let complete = |job: &mut Option<JoinHandle<()>>, abandon: bool| {
             if job.as_ref().is_some_and(JoinHandle::is_finished) {
                 if let Some(job) = job.take() {
@@ -560,8 +572,11 @@ fn finish_io(
                 eprintln!("Background file work did not stop within its shutdown grace period");
             }
         };
-        complete(&mut worker, expired);
-        complete(&mut queue, expired && explicit_open());
+        complete(&mut worker, expired || now >= queue_deadline);
+        complete(
+            &mut queue,
+            now >= queue_deadline || expired && explicit_open(),
+        );
         if worker.is_some() || queue.is_some() {
             return glib::ControlFlow::Continue;
         }

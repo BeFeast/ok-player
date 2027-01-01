@@ -1606,9 +1606,15 @@ pub(crate) fn save_queue_for_next_start(
 
 pub(crate) fn flush_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
+    deadline: Instant,
 ) -> Option<std::thread::JoinHandle<()>> {
     save_on_close(state, |side, front, was_playing| {
-        side.quit_after_flush(front, crate::save_video::SHUTDOWN_GRACE, was_playing)
+        side.quit_after_flush(
+            front,
+            deadline,
+            crate::save_video::SHUTDOWN_GRACE / 2,
+            was_playing,
+        )
     })
 }
 
