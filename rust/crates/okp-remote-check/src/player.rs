@@ -206,7 +206,7 @@ impl Player {
             session: Uuid::new_v4().simple().to_string(),
             seen: HashMap::new(),
             started: Instant::now(),
-            playback: Playback::default(),
+            playback: Playback::of(&options.platform),
             connections: 0,
             emit: Arc::new(emit),
         };
@@ -521,7 +521,7 @@ impl World {
 
     fn state(&mut self) -> Value {
         if self.platform == "tvos" {
-            self.playback.state_with_tracks()
+            self.playback.state_of_television()
         } else {
             self.playback.state()
         }
@@ -530,7 +530,7 @@ impl World {
     fn info(&self, paired: bool, seen: Option<Fingerprint>, host: IpAddr) -> Value {
         let mut capabilities = vec!["browse", "search", "play", "transport"];
         if self.platform == "tvos" {
-            capabilities.push("tracks");
+            capabilities.extend(["tracks", "skip_intro", "episodes"]);
         } else {
             capabilities.extend(["volume", "fullscreen"]);
         }
