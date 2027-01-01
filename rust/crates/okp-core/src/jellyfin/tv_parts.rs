@@ -16,6 +16,9 @@ pub(super) const LENGTH: &str = "SegmentLength=1";
 /// For a film whose key frames nobody knows. Its parts are longer than the list says, and the
 /// least so if they are asked for as long as key frames usually are apart.
 pub(super) const LONG: &str = "SegmentLength=6";
+// At twice playback speed this lead-in already consumes the seek timeout.
+const LONG_LEAD_IN: f64 = 90.0;
+const CUT_EPSILON: f64 = 1e-6;
 const TICKS: f64 = 1e7;
 /// Seconds before a key frame in which a film may as well open at it: about one picture. To show the
 /// last picture of a part the player reads the whole part and the one before it.
@@ -37,6 +40,9 @@ pub(super) struct Parts {
     /// Whether ffmpeg, begun at this part, cuts at every key frame after it. It counts whole
     /// seconds from where it began, and passes over a key frame that comes before its count.
     steady: Vec<bool>,
+    /// The last skipped key before each advertised cut, including end of file.
+    /// Present when cuts are spaced locally and a running copy may need to be rotated.
+    preceding_keys: Option<Vec<f64>>,
 }
 
 /// The number of the part that `path` names. None for the header and the lists.
@@ -76,18 +82,51 @@ impl Parts {
         if keys.len() < 2 || keys.windows(2).any(|pair| pair[1] <= pair[0]) {
             return None;
         }
+        Self::from_keys(keys, seconds, true)
+    }
+
+    fn from_keys(keys: Vec<f64>, seconds: f64, can_rotate: bool) -> Option<Self> {
         let mut steady = vec![true; keys.len()];
         let mut least = f64::INFINITY;
         for (at, key) in keys.iter().enumerate().rev() {
             let ahead = key - at as f64;
             // A key frame each second is as good as it gets. The times are rounded.
-            steady[at] = least >= ahead - 1e-6;
+            steady[at] = least >= ahead - CUT_EPSILON;
             least = least.min(ahead);
+        }
+        let mut anchor = keys[0];
+        let long_seek = keys.iter().zip(&steady).any(|(&key, &steady)| {
+            if steady {
+                anchor = key;
+            }
+            key - anchor > LONG_LEAD_IN
+        });
+        if can_rotate && long_seek {
+            let mut starts = vec![0.0];
+            let mut preceding_keys = vec![f64::NEG_INFINITY];
+            let mut skipped = f64::NEG_INFINITY;
+            for &key in &keys[1..] {
+                if key - starts.last().unwrap() >= 1.0 - CUT_EPSILON {
+                    starts.push(key);
+                    preceding_keys.push(skipped);
+                    skipped = f64::NEG_INFINITY;
+                } else {
+                    skipped = key;
+                }
+            }
+            preceding_keys.push(skipped);
+            return Some(Self {
+                steady: vec![true; starts.len()],
+                starts,
+                seconds,
+                preceding_keys: Some(preceding_keys),
+            });
         }
         steady[0].then_some(Self {
             starts: keys,
             seconds,
             steady,
+            preceding_keys: None,
         })
     }
 
@@ -98,7 +137,29 @@ impl Parts {
             starts.push(end);
             end += length;
         }
-        Self::of(starts, end)
+        if !end.is_finite() || starts.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return None;
+        }
+        starts.retain(|start| *start < end);
+        if starts.len() < 2 {
+            return None;
+        }
+        Self::from_keys(starts, end, false)
+    }
+
+    /// The first segment whose end would differ if ffmpeg kept counting from `from`.
+    pub(super) fn copy_limit(&self, from: usize) -> Option<usize> {
+        let preceding = self.preceding_keys.as_ref()?;
+        let start = *self.starts.get(from)?;
+        (from + 1..=self.starts.len()).find_map(|next| {
+            let threshold = start + (next - from) as f64 - CUT_EPSILON;
+            let misses = self.starts.get(next).is_some_and(|key| *key < threshold);
+            (misses || preceding[next] >= threshold).then_some(next - 1)
+        })
+    }
+
+    pub(super) fn rotates(&self) -> bool {
+        self.preceding_keys.is_some()
     }
 
     /// Where a film opens that is to go on at `start`. A place right before a part becomes the
