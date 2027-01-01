@@ -27,9 +27,15 @@ pub fn side_panel_width(window_width: i32) -> i32 {
     }
 }
 
-/// Width of the Music album grid beside the album detail.
-pub fn music_grid_pane_width(window_width: i32) -> i32 {
-    ((f64::from(window_width) * 0.34).round() as i32).clamp(292, 640)
+/// Width of the album detail beside the Music album grid: its cover, its buttons and a song name with
+/// its duration, and no more. What is left of the window belongs to the covers of the library.
+pub fn music_detail_pane_width(window_width: i32) -> i32 {
+    (window_width * 30 / 100).clamp(400, 460)
+}
+
+/// Width of the Music album grid beside the album detail and, when it is open, the queue.
+pub fn music_grid_pane_width(window_width: i32, queue_width: i32) -> i32 {
+    (window_width - music_detail_pane_width(window_width) - queue_width).max(292)
 }
 
 /// Narrowest album card in the Music grid.
@@ -38,7 +44,7 @@ pub const MUSIC_CARD_MIN_WIDTH: i32 = 172;
 /// Album columns that fit a grid pane `pane_width` wide with `pad` on each side.
 pub fn music_grid_columns(pane_width: i32, pad: i32, gap: i32) -> i32 {
     let usable = pane_width - 2 * pad + gap;
-    (usable / (MUSIC_CARD_MIN_WIDTH + gap)).clamp(2, 4)
+    (usable / (MUSIC_CARD_MIN_WIDTH + gap)).max(2)
 }
 
 /// How the Now Playing page arranges the artwork and the text.
@@ -558,11 +564,24 @@ mod tests {
 
     #[test]
     fn a_wide_music_grid_shows_more_than_two_albums_per_row() {
-        let pane = music_grid_pane_width(1920);
-        assert!(music_grid_columns(pane, 16, 14) >= 3, "pane {pane}");
-        assert_eq!(music_grid_columns(music_grid_pane_width(1280), 16, 14), 2);
+        let columns = |window, queue| {
+            music_grid_columns(music_grid_pane_width(window, queue), 16, 14)
+        };
+        assert_eq!(columns(1920, 0), 7);
+        assert_eq!(columns(1536, 0), 5);
+        assert_eq!(columns(1280, 0), 4);
+        assert_eq!(columns(840, 0), 2);
+        assert_eq!(columns(1160, 316), 2, "the queue is beside both of them");
         assert_eq!(music_grid_columns(292, 16, 14), 2);
-        assert!(music_grid_columns(4000, 16, 14) <= 4);
+    }
+
+    #[test]
+    fn the_album_beside_the_grid_takes_only_what_it_needs() {
+        for window in 840..3840 {
+            let detail = music_detail_pane_width(window);
+            assert!((400..=460).contains(&detail), "{detail} of {window}");
+            assert_eq!(detail + music_grid_pane_width(window, 0), window);
+        }
     }
 
     #[test]
