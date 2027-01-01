@@ -818,6 +818,38 @@ pub fn preview_title(video_id: &str) -> Option<String> {
     if !is_video_id(video_id) {
         return None;
     }
+    public_title(video_id)
+}
+
+/// The videos whose title this process would have asked YouTube for.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+static TITLES_ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// No test asks the real YouTube, whatever address it opens: the request ends here without an
+/// answer. The feature comes with the dev-dependencies, so the tests in `tests/` and those of the
+/// crates above have it too, and the player that is built for a viewer does not.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+fn public_title(video_id: &str) -> Option<String> {
+    TITLES_ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(video_id.to_owned());
+    None
+}
+
+/// What [`preview_title`] was asked for in this process, for the tests.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+#[doc(hidden)]
+#[must_use]
+pub fn titles_asked() -> Vec<String> {
+    TITLES_ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(not(any(test, feature = "loopback-fixtures")))]
+fn public_title(video_id: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct OEmbed {
         title: String,
