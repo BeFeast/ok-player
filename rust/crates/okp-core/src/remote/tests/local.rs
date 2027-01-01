@@ -1694,3 +1694,51 @@ fn an_apple_tv_takes_a_place_only_for_the_file_it_belongs_to() {
     *server.files.lock().unwrap() = vec![file("extended"), file("third")];
     assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
 }
+
+fn tv_resume_without_server_row(server_data: Value, finished: bool) {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    tv.browse("jellyfin.movies");
+    let opened = tv.goes_on(FILM, 0.0);
+    tv.watches(&opened["place"], 1500.0, true, false);
+    assert_eq!(titles(&tv.browse("jellyfin.continue")), ["Low Tide"]);
+    let mut title = row(1, FILM, "Low Tide", "Movie");
+    title.as_object_mut().unwrap().remove("UserData");
+    if !server_data.is_null() {
+        title["UserData"] = server_data;
+    }
+    *server.titles.lock().unwrap() = vec![title];
+    let shelf = tv.browse("jellyfin.continue");
+    let start = tv.goes_on(FILM, 1500.0)["start"].clone();
+    eprintln!("Continue: {:?}, Resume: {start}", titles(&shelf));
+    if finished {
+        assert!(titles(&shelf).is_empty());
+        assert_eq!(start, 0.0);
+    } else {
+        assert_eq!(titles(&shelf), ["Low Tide"]);
+        assert_eq!(shelf["items"][0]["progress"], 0.25);
+        assert_eq!(start, 1500.0);
+    }
+}
+
+#[test]
+fn tv_resume_after_completion_elsewhere() {
+    tv_resume_without_server_row(
+        json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":LATER}),
+        true,
+    );
+}
+
+#[test]
+fn tv_resume_after_old_completion_elsewhere() {
+    tv_resume_without_server_row(
+        json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":"2020-01-01T00:00:00Z"}),
+        false,
+    );
+}
+
+#[test]
+fn tv_resume_after_missing_user_data() {
+    tv_resume_without_server_row(Value::Null, false);
+}
