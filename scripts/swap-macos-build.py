@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Replace the installed OK Player on a Mac with a finished build, without disturbing its user.
+"""Replace the installed OK Player on a Mac with a finished build, with its user's agreement.
 
 Usage: swap-macos-build.py NEW_APP --source SHA --executable-sha256 HASH --work DIR --report DIR
-                           [--installed APP] [--idle SECONDS] [--turn]
-       swap-macos-build.py --check [--installed APP]
+                           [--installed APP] [--user-agreed] [--turn]
+       swap-macos-build.py --check [--installed APP] [--user-agreed]
 
-It waits, without a time limit, for one of two moments:
-  closed  no process runs from the installed bundle, in two looks in a row;
-  open    one process runs, nobody has touched the Mac for --idle seconds (600), the player has
-          no media open, not even paused, and no other app
-          is seen playing: a browser with sound, or anything that keeps the screen on.
-Anything it cannot read counts as "not now". A player that is open is asked to quit, never forced.
+It looks once and does not wait for a better moment:
+  closed  no process runs from the installed bundle, in two looks in a row: installs, leaves it closed;
+  open    one process runs. Without --user-agreed nothing is touched and the exit code is 3: ask the
+          person at the Mac first. With it the player is asked to quit, never forced, and opened again.
+Anything it cannot read counts as "not now".
 
 The new bundle takes the place of the old one in a single step, so there is always an app at the
 installed path. If anything fails after the quit, the old version is put back and opened again.
@@ -19,10 +18,9 @@ If this script is killed (SIGKILL, power) after the quit, the player stays close
 is then the old one or the new one, whose signature was checked beforehand but which has not been
 started yet; the other one is in the work folder, under swap-…/stage.
 
-DIR of --report receives waiting.md (the player is open, the build is ready), then exactly one of
-installed.md, not-installed.md (the old version is in place) and needs-a-look.md. With --turn the
-swap first writes turn-wanted there and waits up to two minutes for a file turn-held with the same
-content, which it uses up; without it, it goes on watching. DIR of --work, on the volume of the
+DIR of --report receives exactly one of installed.md, not-installed.md (the old version is in place)
+and needs-a-look.md. With --turn the swap first writes turn-wanted there and waits up to two minutes
+for a file turn-held with the same content, which it uses up. DIR of --work, on the volume of the
 installed app, keeps the backups, which are private, and the old version as a ZIP.
 
 --check prints what the script would decide now and changes nothing.
@@ -50,10 +48,7 @@ BUNDLE_ID = "uk.oklabs.ok-player"
 PLAYER = "Contents/MacOS/ok-player"
 MEDIA_MENU = ("Close media", "Play / Pause", "Seek Forward", "Media info")
 MEDIA_CONTROL = re.compile(r"(Close Media|Return to video|Expand Mini-Player|Seek|Pause|Mute|Unmute)\b")
-# A browser names its sound; a video keeps the screen on. The audio system's own lines
-# (com.apple.audio…context) say only that a device is held open, which some apps do all day.
-PLAYBACK = re.compile(r"Playing audio|^\s*pid \d+\(.*\b(?:NoDisplaySleepAssertion|PreventUserIdleDisplaySleep)\b", re.I | re.M)
-EVERY, QUIT_WAIT, LATE_QUIT_WAIT, START_WAIT, STAY_UP, TURN_WAIT = 15, 15, 90, 25, 10, 120
+AGAIN, QUIT_WAIT, LATE_QUIT_WAIT, START_WAIT, STAY_UP, TURN_WAIT = 2, 15, 90, 25, 10, 120
 
 
 class SwapError(Exception):
@@ -64,7 +59,6 @@ class Verdict(NamedTuple):
     case: Optional[str]          # "closed", "open", or None for "not now"
     pid: Optional[int]
     why: str
-    replaced: bool = False       # the installed bundle is not the one the swap was started for
 
 
 def media_item(title):
@@ -140,12 +134,6 @@ class Mac:
 
     def runs(self, pid, executable):
         return self.executable(pid) == os.path.realpath(executable)
-
-    def idle_seconds(self):
-        found = re.search(r'"HIDIdleTime" = (\d+)', self.run("ioreg", "-c", "IOHIDSystem", "-d", "4").stdout)
-        if not found:
-            raise SwapError("no HIDIdleTime")
-        return int(found[1]) / 1e9
 
     def has_test_settings(self, pid):
         return "OKP_" in self.run("ps", "-E", "-p", pid, "-o", "command=", check=True).stdout
@@ -236,47 +224,41 @@ class Mac:
         return plistlib.loads(shown.stdout)
 
 
-def in_use(mac, pid, idle_needed):
-    """Why this player must not be asked to quit, or None."""
+def in_use(mac, pid):
+    """Why a new version that runs must not be asked to quit on the way back, or None."""
     if mac.has_test_settings(pid):
         return "the running player has test settings, a test may own it"
-    if mac.idle_seconds() < idle_needed:
-        return "the Mac is in use"
     media = mac.media_open(pid)
     if media:
         return media
-    assertions = mac.assertions()
-    if re.search(rf"\bpid {pid}\(", assertions):
+    if re.search(rf"\bpid {pid}\(", mac.assertions()):
         return "the player keeps the Mac awake"
-    if PLAYBACK.search(assertions):
-        return "another app plays, or keeps the screen on"
-    if mac.idle_seconds() < idle_needed:        # reading the windows takes a moment
-        return "the Mac is in use"
     return None
 
 
-def decide(mac, app, old_source, idle_needed):
+def decide(mac, app, old_source, agreed):
     """Whether the bundle may be replaced right now. Any error or unknown answer means no."""
     try:
         if info(app).get("OKPSourceSHA") != old_source:
-            return Verdict(None, None, "the installed bundle was replaced by something else", True)
+            return Verdict(None, None, "the installed bundle was replaced by something else")
         pids = mac.processes(app)
         if not pids:
             return Verdict("closed", None, "OK Player is not running")
         if len(pids) > 1:
             return Verdict(None, None, f"{len(pids)} processes run from the installed bundle")
-        why = in_use(mac, pids[0], idle_needed)
-        if why:
-            return Verdict(None, None, why)
-        return Verdict("open", pids[0], "nobody uses the Mac, nothing is open, nothing plays")
+        if mac.has_test_settings(pids[0]):
+            return Verdict(None, None, "the running player has test settings, a test may own it")
+        if not agreed:
+            return Verdict(None, None, "OK Player is open: ask its user, then run again with --user-agreed")
+        return Verdict("open", pids[0], "its user agreed")
     except Exception as error:
         return Verdict(None, None, f"the check failed: {error!r}")
 
 
 class Swap:
-    def __init__(self, mac, new, app, source, executable, work, report, idle=600, turn=False):
+    def __init__(self, mac, new, app, source, executable, work, report, agreed=False, turn=False):
         self.mac, self.new, self.app = mac, new, app
-        self.source, self.executable, self.idle, self.turn = source, executable, idle, turn
+        self.source, self.executable, self.agreed, self.turn = source, executable, agreed, turn
         self.report = report
         self.old = info(app)
         self.version = info(new)["CFBundleVersion"]
@@ -446,22 +428,26 @@ class Swap:
 
     # the swap ----------------------------------------------------------------
     def look(self):
-        verdict = decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.idle)
+        verdict = decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.agreed)
         if verdict.case and self.running(self.stage) != []:
             return Verdict(None, None, "the waiting copy of the new build runs, or that cannot be ruled out")
         return verdict
 
-    def attempt(self):
-        """True: installed. False: gave up, reported. None: not now, keep watching."""
-        if not self.look().case:
-            return None
-        backups = Path(tempfile.mkdtemp(prefix="state-", dir=self.work)).name      # mode 700
-        before = self.backup(f"{backups}/before")
+    def install(self):
+        """True: installed. False: not installed, reported."""
+        verdict = self.look()
+        if verdict.case == "closed":             # a player that is just starting shows up in the second look
+            self.mac.sleep(AGAIN)
+            verdict = self.look()
+        if not verdict.case:
+            return self.not_installed(verdict.why)
+        if self.turn and not self.has_turn():
+            return self.not_installed(f"no turn was given within {TURN_WAIT} s")
+        before = self.backup(Path(tempfile.mkdtemp(prefix="state-", dir=self.work)).name + "/before")      # mode 700
         verdict = self.look()                    # again, right before the quit
         if not verdict.case:
-            log("not now:", verdict.why)
             shutil.rmtree(before.parent)
-            return None
+            return self.not_installed(verdict.why)
         was_open = verdict.case == "open"
         log("swap starts:", verdict.why)
         # An ordinary stop waits until there is a player again; every command below has a time limit.
@@ -513,7 +499,7 @@ class Swap:
             places = self.inodes()               # what is where, not what was meant to be
             if places == self.places[::-1]:
                 for pid in self.mac.processes(self.app):
-                    busy = in_use(self.mac, pid, self.idle)
+                    busy = in_use(self.mac, pid)
                     if busy:
                         raise SwapError(f"the new version runs and was left alone: {busy}")
                     self.mac.quit(pid)
@@ -599,7 +585,7 @@ class Swap:
         shutil.rmtree(self.stage)
         return target
 
-    # waiting -----------------------------------------------------------------
+    # the turn ----------------------------------------------------------------
     def has_turn(self):
         """Ask whoever hands out installations on this Mac."""
         wanted = f"{self.version} {self.source} {secrets.token_hex(16)}"
@@ -619,33 +605,7 @@ class Swap:
             (self.report / "turn-wanted").unlink(missing_ok=True)
         except OSError:
             pass
-        log("no turn within", TURN_WAIT, "s")
         return False
-
-    def watch(self):
-        closed = replaced = 0
-        last, told = None, False
-        while True:
-            verdict = self.look()
-            closed = closed + 1 if verdict.case == "closed" else 0
-            replaced = replaced + 1 if verdict.replaced else 0
-            if replaced > 1:
-                return self.not_installed(verdict.why)
-            if verdict.why != last:
-                log(verdict.case or "waiting:", verdict.why)
-                last = verdict.why
-            if verdict.case == "open" or closed > 1:
-                if not self.turn or self.has_turn():
-                    done = self.attempt()
-                    if done is not None:
-                        return done
-                closed = 0
-            elif not verdict.case and not verdict.replaced and not told:
-                self.write("waiting.md", f"# Ready: OK Player {self.version}\n\n- OKPSourceSHA `{self.source}`\n"
-                           f"- {stamp()}: waits because {verdict.why}\n"
-                           "- It is installed when the player is closed, or when nobody uses the Mac and nothing plays")
-                told = True
-            self.mac.sleep(EVERY)
 
 
 def main(argv, mac=None):
@@ -656,7 +616,8 @@ def main(argv, mac=None):
     parser.add_argument("--work", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--installed", type=Path, default=Path.home() / "Applications/OK Player.app")
-    parser.add_argument("--idle", type=float, default=600)
+    parser.add_argument("--user-agreed", action="store_true",
+                        help="the person at the Mac agreed that the open player quits and opens again")
     parser.add_argument("--turn", action="store_true")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv[1:])
@@ -664,7 +625,7 @@ def main(argv, mac=None):
     try:
         app = args.installed.absolute()
         if args.check:
-            verdict = decide(mac, app, info(app).get("OKPSourceSHA"), args.idle)
+            verdict = decide(mac, app, info(app).get("OKPSourceSHA"), args.user_agreed)
             print(f"{verdict.case or 'not now'}: {verdict.why}")
             return 0
         if not all((args.new, args.source, args.executable_sha256, args.work, args.report)):
@@ -672,9 +633,9 @@ def main(argv, mac=None):
         if any((args.report / name).exists() for name in ("installed.md", "not-installed.md", "needs-a-look.md")):
             raise SwapError("this report folder already holds a result")
         swap = Swap(mac, args.new.absolute(), app, args.source, args.executable_sha256,
-                    args.work.absolute(), args.report.absolute(), args.idle, args.turn)
+                    args.work.absolute(), args.report.absolute(), args.user_agreed, args.turn)
         swap.prepare()
-        return 0 if swap.watch() else 3
+        return 0 if swap.install() else 3
     except (SwapError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"swap-macos-build: {error}", file=sys.stderr)
         if swap:

@@ -24,10 +24,6 @@ swap.log = lambda *words: None
 OLD, NEW = "a" * 40, "b" * 40
 
 
-class Stop(Exception):
-    """The watch would go on for ever."""
-
-
 class FakeMac:
     def __init__(self, root):
         self.support = root / "support"
@@ -35,11 +31,11 @@ class FakeMac:
         (self.support / "history.json").write_text(json.dumps({"files": {"film": 1, "song": 2}}))
         (self.support / "settings.json").write_text("{}")
         self.prefs = {"volume": 19}
-        self.now, self.limit = 0.0, 3600.0
+        self.now = 0.0
         self.running, self.next_pid = {}, 100      # pid -> source of the version it runs
         self.helpers = set()                       # pids that are not the player itself
         self.files = {}                            # pid -> inode of its executable
-        self.idle, self.media, self.asserted, self.testing = 700.0, None, "", False
+        self.media, self.asserted, self.testing = None, "", False
         self.quits, self.opened, self.events = True, [], {}
         self.broken_start, self.invalid, self.identity = set(), set(), {}
         self.quit_calls = 0
@@ -49,8 +45,6 @@ class FakeMac:
         for at in sorted(self.events):
             if at <= self.now:
                 self.events.pop(at)()
-        if self.now > self.limit:
-            raise Stop
 
     def clock(self):
         return self.now
@@ -64,9 +58,6 @@ class FakeMac:
         self.next_pid += 1
         self.running[self.next_pid] = swap.info(app)["OKPSourceSHA"]
         self.files[self.next_pid] = (app / swap.PLAYER).stat().st_ino
-
-    def idle_seconds(self):
-        return self.idle
 
     def has_test_settings(self, pid):
         return self.testing
@@ -137,10 +128,11 @@ class SwapCase(unittest.TestCase):
         self.report.mkdir()
         self.mac = FakeMac(self.root)
 
-    def go(self, *extra, executable=None):
+    def go(self, *extra, executable=None, agreed=True):
         return swap.main(["swap", str(self.new), "--source", NEW, "--work", str(self.root / "work"),
                           "--executable-sha256", executable or swap.digest(self.new / swap.PLAYER),
-                          "--report", str(self.report), "--installed", str(self.app), *extra], self.mac)
+                          "--report", str(self.report), "--installed", str(self.app),
+                          *(["--user-agreed"] if agreed else []), *extra], self.mac)
 
     def installed(self):
         return swap.info(self.app)["OKPSourceSHA"]
@@ -148,59 +140,46 @@ class SwapCase(unittest.TestCase):
     def text(self, name):
         return (self.report / name).read_text()
 
-    def assert_waits(self):
-        with self.assertRaises(Stop):
-            self.go()
+    def assert_refused(self, why, **options):
+        """Nothing is touched, and the answer comes at once."""
+        self.assertEqual(self.go(**options), 3)
         self.assertEqual(self.installed(), OLD)
-        self.assertEqual(self.mac.quit_calls, 0)
+        self.assertEqual((self.mac.quit_calls, self.mac.opened), (0, []))
+        self.assertIn(why, self.text("not-installed.md"))
+        self.assertLessEqual(self.mac.now, swap.AGAIN)
 
 
 class Moment(SwapCase):
     def test_a_closed_player_is_replaced_and_left_closed(self):
-        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.go(agreed=False), 0)
         self.assertEqual(self.installed(), NEW)
         self.assertEqual(self.mac.opened, [])
         self.assertIn("left closed", self.text("installed.md"))
-        self.assertFalse((self.report / "waiting.md").exists())
+        self.assertLessEqual(self.mac.now, swap.AGAIN)
 
     def test_one_look_at_a_closed_player_is_not_enough(self):
-        self.mac.events[swap.EVERY] = lambda: self.mac.start(self.app)
-        self.mac.idle = 0
-        self.assert_waits()
+        self.mac.events[swap.AGAIN] = lambda: self.mac.start(self.app)
+        self.assert_refused("ask its user", agreed=False)
 
-    def test_an_idle_open_player_is_quit_replaced_and_opened_again(self):
+    def test_an_open_player_is_not_touched_without_its_users_agreement(self):
         self.mac.start(self.app)
+        self.assert_refused("ask its user", agreed=False)
+
+    def test_an_agreed_swap_starts_at_once_whatever_is_open(self):
+        self.mac.start(self.app)
+        self.mac.media = "media is open (Close media)"
+        self.mac.asserted = 'pid 101(ok-player): x\npid 7(browser): NoIdleSleepAssertion named: "Playing audio"'
+        quit_at, ask = [], self.mac.quit
+        self.mac.quit = lambda pid: (quit_at.append(self.mac.now), ask(pid))
         self.assertEqual(self.go(), 0)
+        self.assertEqual(quit_at, [0.0])
         self.assertEqual(self.mac.opened, [NEW])
         self.assertEqual(list(self.mac.running.values()), [NEW])
 
-    def test_nothing_happens_while_the_player_or_the_mac_is_in_use(self):
-        cases = {
-            "input": {"idle": 599.0},
-            "media": {"media": "media is open (Close media)"},
-            "tests": {"testing": True},
-            "own assertion": {"asserted": "pid 101(ok-player): [0x1] PreventUserIdleSystemSleep"},
-            "sound elsewhere": {"asserted": 'pid 7(browser): NoIdleSleepAssertion named: "Playing audio"'},
-            "video elsewhere": {"asserted": 'pid 7(browser): NoDisplaySleepAssertion named: "Video Wake Lock"'},
-        }
-        for name, state in cases.items():
-            with self.subTest(name):
-                self.mac = FakeMac(Path(tempfile.mkdtemp(dir=self.root)))
-                self.mac.start(self.app)
-                vars(self.mac).update(state)
-                self.assert_waits()
-
-    def test_assertions_that_are_no_playback_do_not_block(self):
+    def test_a_player_under_test_is_not_touched(self):
         self.mac.start(self.app)
-        self.mac.asserted = """Assertion status system-wide:
-   PreventUserIdleDisplaySleep    0
-   PreventUserIdleSystemSleep     1
-Listed by owning process:
-   pid 1010(sync): [0x1] 00:01:00 PreventUserIdleSystemSleep named: "upload"
-   pid 300(coreaudiod): [0x2] 06:46:00 PreventUserIdleSystemSleep named: "com.apple.audio.USB.context.preventuseridlesleep"
-\tCreated for PID: 4242.
-"""
-        self.assertEqual(self.go(), 0)
+        self.mac.testing = True
+        self.assert_refused("test settings")
 
     def test_a_running_copy_of_the_new_build_in_the_work_folder_blocks(self):
         copy = self.mac.copy
@@ -208,7 +187,7 @@ Listed by owning process:
             copy(source, target)
             self.mac.start(target)
         self.mac.copy = opened
-        self.assert_waits()
+        self.assert_refused("copy of the new build runs")
 
     def test_the_menu_is_read_with_music_loaded_too(self):
         names = {title: swap.media_item(title) for title in ("Play", "Pause", "Play / Pause", "Playback", "Play Next")}
@@ -218,32 +197,20 @@ Listed by owning process:
     def test_two_processes_block(self):
         self.mac.start(self.app)
         self.mac.start(self.app)
-        self.assert_waits()
+        self.assert_refused("2 processes")
 
     def test_a_check_that_fails_means_not_now(self):
         self.mac.start(self.app)
-        def fail():
-            raise swap.SwapError("no HIDIdleTime")
-        self.mac.idle_seconds = fail
-        self.assert_waits()
-
-    def test_an_open_player_is_announced_once_and_replaced_when_the_user_quits(self):
-        self.mac.start(self.app)
-        self.mac.idle, self.mac.limit = 0, 10 * 24 * 3600.0
-        self.mac.events[9 * 24 * 3600.0] = self.mac.running.clear      # there is no time limit
-        self.assertEqual(self.go(), 0)
-        self.assertIn("Ready: OK Player 9.1000002", self.text("waiting.md"))
-        self.assertEqual((self.mac.quit_calls, self.mac.opened), (0, []))
-        self.assertEqual(self.installed(), NEW)
+        def fail(pid):
+            raise swap.SwapError("ps failed")
+        self.mac.has_test_settings = fail
+        self.assert_refused("the check failed")
 
     def test_it_stops_when_something_else_was_installed_meanwhile(self):
-        self.mac.start(self.app)
-        self.mac.idle = 0
         def update():
             shutil.rmtree(self.app)
             bundle(self.app, "c" * 40, "11.0")
-            self.mac.running.clear()
-        self.mac.events[60] = update
+        self.mac.events[swap.AGAIN] = update
         self.assertEqual(self.go(), 3)
         self.assertEqual(self.installed(), "c" * 40)
         self.assertIn("replaced by something else", self.text("not-installed.md"))
@@ -255,15 +222,15 @@ Listed by owning process:
 
 class Turn(SwapCase):
     def test_without_a_turn_nothing_is_replaced(self):
-        with self.assertRaises(Stop):
-            self.go("--turn")
+        self.assertEqual(self.go("--turn"), 3)
         self.assertEqual(self.installed(), OLD)
+        self.assertIn("no turn", self.text("not-installed.md"))
 
     def test_a_turn_given_for_an_earlier_request_does_not_count(self):
         (self.report / "turn-held").write_text("9.1000002 an older request")
-        with self.assertRaises(Stop):
-            self.go("--turn")
+        self.assertEqual(self.go("--turn"), 3)
         self.assertEqual(self.installed(), OLD)
+        self.assertIn("no turn", self.text("not-installed.md"))
 
     def test_the_turn_for_this_request_starts_the_swap(self):
         wanted = self.report / "turn-wanted"
