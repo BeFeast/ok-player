@@ -1,7 +1,11 @@
 //! External audio is offered from PlaybackInfo, but no audio request is made
 //! until the listener chooses it. Keep the authenticated byte reader scoped to
 //! the live video. Neither a URL nor a filesystem path from the server is used.
-use super::{Grant, MediaRoute, Original, PREFIX, Server, content_length, read_body};
+use super::super::server::Failure;
+use super::{
+    BLOCK, DirectStream, Grant, MediaRoute, Original, PREFIX, PlaybackReader, Server,
+    content_range, strong_etag, valid_body_length,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -156,40 +160,67 @@ impl AudioRange {
     }
 }
 
-pub(super) fn open(uri: &str) -> Option<Original> {
-    let (parent, index) = sources().values().find_map(|p| {
-        p.tracks
-            .iter()
-            .find(|t| t.uri == uri)
-            .map(|t| (Arc::downgrade(p), t.index))
-    })?;
+pub(in crate::jellyfin) fn open(uri: &str) -> Result<DirectStream, Failure> {
+    let (parent, index) = sources()
+        .values()
+        .find_map(|p| {
+            p.tracks
+                .iter()
+                .find(|t| t.uri == uri)
+                .map(|t| (Arc::downgrade(p), t.index))
+        })
+        .ok_or(Failure::Expired)?;
     let (item, version, server) = {
-        let source = parent.upgrade()?;
+        let source = parent.upgrade().ok_or(Failure::Expired)?;
         (
             source.item,
             source.version.simple().to_string(),
             source.server.clone(),
         )
     };
-    let account = server.upgrade()?;
-    let reply = account
-        .media_range(item, &version, MediaRoute::Sidecar(index), 0, 0, None)
-        .ok()?;
-    let length = content_length(&reply, 0, 0).ok()?;
-    if !(8..=1 << 30).contains(&length) {
-        return None;
-    }
-    let validator = reply.headers().get("ETag")?.clone();
-    read_body(reply, 1).ok()?;
     let audio = AudioRange { parent, index };
-    (audio.active() && !account.stopped()).then_some(Original {
-        server,
+    let account = server.upgrade().ok_or(Failure::Expired)?;
+    let reply = account.media_range(
         item,
-        version,
-        length,
-        validator: Some(validator),
-        embedded_audio: false,
-        item_chapters: false,
-        grant: Grant::Sidecar(audio),
+        &version,
+        MediaRoute::Sidecar(index),
+        0,
+        BLOCK - 1,
+        None,
+    )?;
+    let (span, length) = content_range(&reply)?;
+    if !(8..=1 << 30).contains(&length) {
+        return Err(Failure::InvalidRange);
+    }
+    // The total in Content-Range determines whether the server may clip the
+    // requested range at EOF. Any other change to its bounds is invalid.
+    let end = length.min(BLOCK);
+    if span != format!("bytes 0-{}", end - 1) || !valid_body_length(&reply, end) {
+        return Err(Failure::InvalidRange);
+    }
+    let validator = reply
+        .headers()
+        .get("ETag")
+        .filter(|tag| strong_etag(tag))
+        .ok_or(Failure::InvalidReply)?
+        .clone();
+    if !audio.active() || account.stopped() {
+        return Err(Failure::Expired);
+    }
+    Ok(DirectStream {
+        reader: PlaybackReader {
+            next: Some(0),
+            body: Some((end, reply.into_body().into_reader())),
+        },
+        ..DirectStream::audio_only(Original {
+            server,
+            item,
+            version,
+            length,
+            validator: Some(validator),
+            embedded_audio: false,
+            item_chapters: false,
+            grant: Grant::Sidecar(audio),
+        })
     })
 }

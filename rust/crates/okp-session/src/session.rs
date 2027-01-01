@@ -10603,7 +10603,7 @@ impl State {
                         self.pending_subtitles = None;
                     }
                     let message = if external_audio {
-                        "Could not play the translation. Check the M4A file and the OK Player Audio plugin on Jellyfin.".to_owned()
+                        "Could not play the translation. Check the M4A file, the OK Player Audio plugin on Jellyfin, and HTTP range support.".to_owned()
                     } else {
                         error_description(error)
                     };

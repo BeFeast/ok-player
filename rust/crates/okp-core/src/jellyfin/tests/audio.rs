@@ -1,7 +1,5 @@
 use super::*;
 
-const AUDIO_PROBE: &str =
-    "Content-Range: bytes 0-0/32\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
 const AUDIO_READ: &str =
     "Content-Range: bytes 0-31/32\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
 fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
@@ -39,7 +37,7 @@ fn play(address: &str) -> (Jellyfin, DirectStream, AudioChoice) {
 #[test]
 fn translation_stays_with_its_edition_and_closing_video_revokes_even_buffered_audio() {
     let mut data = replies();
-    data.extend([(206, vec![1], AUDIO_PROBE), (206, vec![7; 32], AUDIO_READ)]);
+    data.push((206, vec![7; 32], AUDIO_READ));
     let (address, calls) = serve_with_headers(data);
     let (_client, video, track) = play(&address);
     let mut audio = DirectStream::open(&track.uri).unwrap();
@@ -51,27 +49,60 @@ fn translation_stays_with_its_edition_and_closing_video_revokes_even_buffered_au
     assert!(audio.read_chunk(1).is_err());
     assert!(DirectStream::open(&track.uri).is_none());
     let requests = calls.join().unwrap();
-    for req in &requests[4..] {
-        assert!(
-            req.line
-                .starts_with(&format!("GET /jf/OKPlayer/Audio/{ID}/{ID}/0 "))
-        );
-        assert!(req.auth.contains("private-token"));
-    }
-    assert_eq!(requests[5].validator, "\"track\"");
+    let [req] = &requests[4..] else {
+        panic!("the sidecar should be served by one range");
+    };
+    assert!(
+        req.line
+            .starts_with(&format!("GET /jf/OKPlayer/Audio/{ID}/{ID}/0 "))
+    );
+    assert!(req.auth.contains("private-token"));
+    assert_eq!(req.range, "bytes=0-1048575");
+    assert!(req.validator.is_empty());
 }
 #[test]
 fn mismatched_translation_responses_cannot_replace_playing_video() {
-    for probe in [
-        "Content-Range: bytes 0-0/32\r\nContent-Type: video/mp4\r\nETag: \"track\"\r\n",
-        "Content-Range: bytes 0-0/32\r\nContent-Type: audio/mp4\r\n",
-        "Content-Range: bytes 0-0/2000000000\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n",
+    for (status, body_len, headers) in [
+        (200, 32, "Content-Type: audio/mp4\r\nETag: \"track\"\r\n"),
+        (206, 32, "Content-Type: audio/mp4\r\nETag: \"track\"\r\n"),
+        (206, 31, AUDIO_READ),
+        (
+            206,
+            1,
+            "Content-Range: bytes 0-0/32\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n",
+        ),
+        (
+            206,
+            32,
+            "Content-Range: bytes 0-31/32\r\nContent-Type: video/mp4\r\nETag: \"track\"\r\n",
+        ),
+        (
+            206,
+            32,
+            "Content-Range: bytes 0-31/32\r\nContent-Type: audio/mp4\r\n",
+        ),
+        (
+            206,
+            32,
+            "Content-Range: bytes 0-31/32\r\nContent-Type: audio/mp4\r\nETag: W/\"track\"\r\n",
+        ),
+        (
+            206,
+            32,
+            "Content-Range: bytes 0-31/2000000000\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n",
+        ),
     ] {
         let mut data = replies();
-        data.push((206, vec![1], probe));
+        data.push((status, vec![7; body_len], headers));
         let (address, calls) = serve_with_headers(data);
         let (_client, video, track) = play(&address);
-        assert!(DirectStream::open(&track.uri).is_none());
+        let Err(error) = direct::audio::open(&track.uri) else {
+            panic!("invalid sidecar response was accepted");
+        };
+        if status == 200 || !headers.contains("Content-Range") {
+            assert!(matches!(error, super::super::server::Failure::InvalidRange));
+            assert!(error.message().contains("requires HTTP range support"));
+        }
         assert!(video.size() > 0);
         calls.join().unwrap();
     }
@@ -82,7 +113,7 @@ fn mismatched_translation_responses_cannot_replace_playing_video() {
 fn a_translation_that_comes_after_the_sign_out_does_not_open() {
     for leaves in [false, true] {
         let mut data = replies();
-        data.push((206, vec![1], AUDIO_PROBE));
+        data.push((206, vec![7; 32], AUDIO_READ));
         let left = std::sync::Arc::new(std::sync::OnceLock::<SignOut>::new());
         let leave = left.clone();
         let (address, calls) = serve_with_hook(data, move |request| {
@@ -94,7 +125,54 @@ fn a_translation_that_comes_after_the_sign_out_does_not_open() {
         if leaves {
             assert!(left.set(client.sign_out()).is_ok());
         }
-        assert_eq!(DirectStream::open(&track.uri).is_some(), !leaves);
+        let opened = direct::audio::open(&track.uri);
+        if leaves {
+            assert!(matches!(
+                opened,
+                Err(super::super::server::Failure::Expired)
+            ));
+        } else {
+            let mut audio = opened.unwrap();
+            assert_eq!(audio.read_chunk(1).unwrap(), [7]);
+            client.sign_out().now();
+            assert_eq!(
+                audio.read_chunk(1).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
         calls.join().unwrap();
+    }
+}
+
+#[test]
+fn later_translation_ranges_must_keep_the_initial_strong_etag_and_length() {
+    const FIRST: &str =
+        "Content-Range: bytes 0-1048575/1048577\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
+    const SAME: &str = "Content-Range: bytes 1048576-1048576/1048577\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
+    const CHANGED_TAG: &str = "Content-Range: bytes 1048576-1048576/1048577\r\nContent-Type: audio/mp4\r\nETag: \"changed\"\r\n";
+    const CHANGED_LENGTH: &str = "Content-Range: bytes 1048576-1048576/1048578\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
+    for (headers, valid) in [(SAME, true), (CHANGED_TAG, false), (CHANGED_LENGTH, false)] {
+        let mut data = replies();
+        data.extend([(206, vec![7; 1 << 20], FIRST), (206, vec![9], headers)]);
+        let (address, calls) = serve_with_headers(data);
+        let (_client, _video, track) = play(&address);
+        let mut audio = DirectStream::open(&track.uri).unwrap();
+        assert_eq!(audio.size(), (1 << 20) + 1);
+        let mut received = 0;
+        while received < 1 << 20 {
+            let bytes = audio.read_chunk((1 << 20) - received).unwrap();
+            assert!(!bytes.is_empty() && bytes.iter().all(|&byte| byte == 7));
+            received += bytes.len();
+        }
+        let last = audio.read_chunk(1);
+        if valid {
+            assert_eq!(last.unwrap(), [9]);
+        } else {
+            assert!(last.is_err());
+        }
+        let requests = calls.join().unwrap();
+        assert_eq!(requests[4].range, "bytes=0-1048575");
+        assert_eq!(requests[5].range, "bytes=1048576-1048576");
+        assert_eq!(requests[5].validator, "\"track\"");
     }
 }
