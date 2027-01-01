@@ -33,6 +33,8 @@ class Jellyfin(subs.Jellyfin):
             request = dict(version=1, id=str(uuid.uuid4()).upper(), build=102, createdAt=int(time.time()))
             (self.server.directory / "request.json").write_text(json.dumps(request))
             return self.reply(request)
+        if uri.path == "/__trace":
+            return self.reply([p.read_text() for p in sorted(self.server.directory.glob("trace-*"))])
         if uri.path == "/__response":
             try:
                 return self.reply(json.loads((self.server.directory / "response.json").read_text()))
@@ -57,6 +59,7 @@ def main():
         Thread(target=server.serve_forever, daemon=True).start()
         player = None
         env = dict(os.environ, TEST_RUNNER_OKP_UPDATE_SERVER=f"http://127.0.0.1:{server.server_port}")
+        env["TEST_RUNNER_OKP_TEST_MOVIES"] = remote.fake.hover.FOLDER
         try:
             if helper:
                 player = subprocess.Popen(

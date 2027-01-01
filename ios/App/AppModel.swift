@@ -62,6 +62,13 @@ final class AppModel {
                 MainActor.assumeIsolated { isFront ? self?.enterForeground() : self?.enterBackground() }
             }
         }
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        let fixture = ProcessInfo.processInfo.environment
+        if fixture["OKP_TEST_REMEMBER_HOST"] == "1", let host = memory.players.first {
+            memory.chosenID = host.id
+            updateTrace("remembered host")
+        }
+        #endif
         if memory.chosenID == own.player.id {
             link.choose(own.player.player)
         } else if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
@@ -70,6 +77,16 @@ final class AppModel {
         // Home says how the library of this phone is doing, whatever is chosen.
         Task {
             await own.session.start()
+            #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+            // HTTP fixture credentials intentionally do not persist between launches.
+            if let server = fixture["OKP_TEST_RECONNECT"], server.hasPrefix("http://127.0.0.1:"),
+               let root = fixture["OKP_TEST_MOVIES"] {
+                own.session.address = server
+                own.session.allowHTTP = true
+                await own.session.pair()
+                await own.session.show([root])
+            }
+            #endif
             // A remote selection stays on its host. Only local playback can be restored here.
             updates.start(own.session)
         }

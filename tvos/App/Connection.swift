@@ -14,6 +14,9 @@ final class TVConnection: @unchecked Sendable {
     private let lock = NSLock()
     /// The last sign-out, as the core has numbered it. A sign-in says after which one it was asked for.
     private var lastSignOut: UInt64 = 0
+    #if OKP_UPDATE_TEST && targetEnvironment(simulator) && os(iOS)
+    private var failFirstRestore = ProcessInfo.processInfo.environment["OKP_TEST_FAIL_RESTORE"] == "1"
+    #endif
 
     init(keepsPlaces: Bool = false) {
         places = keepsPlaces ? DispatchQueue(label: "OKPlayer.Places", qos: .userInitiated) : nil
@@ -38,6 +41,15 @@ final class TVConnection: @unchecked Sendable {
     }
 
     func send(_ request: [String: Any]) async -> TVReply {
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator) && os(iOS)
+        if request["action"] as? String == "tvrestore", lock.withLock({
+            defer { failFirstRestore = false }
+            return failFirstRestore
+        }) {
+            updateTrace("tvrestore simulated failure")
+            return TVReply(error: "Temporary")
+        }
+        #endif
         let reply = await requestData(request, as: TVReply.self)
         #if OKP_UPDATE_TEST && targetEnvironment(simulator)
         if let action = request["action"] as? String, ["connect", "poll", "tvrestore", "tvplay"].contains(action) {

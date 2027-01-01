@@ -34,9 +34,14 @@ final class UpdateTests: XCTestCase {
         toggle.switches.firstMatch.exists ? toggle.switches.firstMatch.tap() : toggle.tap()
     }
 
-    private func launch() {
+    private func launch(reconnect: Bool = false) {
         suite = UUID().uuidString
         app.launchEnvironment = ["OKP_UPDATE_SUITE": suite, "OKP_UPDATE_BUILD": "101"]
+        app.launchArguments = []
+        if reconnect {
+            app.launchEnvironment["OKP_TEST_RECONNECT"] = server
+            app.launchEnvironment["OKP_TEST_MOVIES"] = ProcessInfo.processInfo.environment["OKP_TEST_MOVIES"]
+        }
         app.launch()
     }
 
@@ -92,6 +97,11 @@ final class UpdateTests: XCTestCase {
         bar.tap()
         XCTAssertGreaterThanOrEqual(try remotePosition(), before + 17)
         XCTAssertEqual(app.buttons["play-pause"].label, "Pause")
+        app.buttons["Close"].tap()
+        XCTAssertTrue(app.buttons["this-iphone"].waitForExistence(timeout: 10))
+        app.buttons["this-iphone"].tap()
+        app.terminate()
+        try await replaceLocalFilm(rememberHost: true)
     }
 
     func testKeyboardLandscapeCancelAndRestore() async throws {
@@ -128,7 +138,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(movie.waitForExistence(timeout: 20))
         // A separate suite models a new update window without waiting an hour.
         app.terminate()
-        launch()
+        launch(reconnect: true)
         XCTAssertTrue(app.tabBars.buttons["Movies"].waitForExistence(timeout: 15))
         app.tabBars.buttons["Movies"].tap()
         XCTAssertTrue(movie.waitForExistence(timeout: 20))
@@ -148,7 +158,13 @@ final class UpdateTests: XCTestCase {
         try await landscape()
         app.terminate()
         XCUIDevice.shared.orientation = .portrait
-        launch()
+        try await replaceLocalFilm(rememberHost: false)
+    }
+
+    private func replaceLocalFilm(rememberHost: Bool) async throws {
+        let movie = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        let video = app.buttons["player-subtitles"]
+        launch(reconnect: true)
         XCTAssertTrue(app.tabBars.buttons["Movies"].waitForExistence(timeout: 15))
         app.tabBars.buttons["Movies"].tap()
         XCTAssertTrue(movie.waitForExistence(timeout: 20))
@@ -161,9 +177,17 @@ final class UpdateTests: XCTestCase {
         app.terminate()
         app.launchEnvironment["OKP_UPDATE_ID"] = id
         app.launchEnvironment["OKP_UPDATE_BUILD"] = "102"
+        app.launchEnvironment["OKP_TEST_FAIL_RESTORE"] = "1"
+        if rememberHost { app.launchEnvironment["OKP_TEST_REMEMBER_HOST"] = "1" }
         app.launchArguments = ["--play-on=\(stamp)"]
         app.launch()
         // A fresh launch opens Home. The player must appear without a tap on Movies.
         XCTAssertTrue(video.waitForExistence(timeout: 25))
+        let url = try XCTUnwrap(URL(string: server + "/__trace"))
+        let (data, _) = try await URLSession.shared.data(from: url)
+        let lines = try JSONDecoder().decode([String].self, from: data)
+        XCTAssertEqual(lines.filter { $0.contains("tvrestore simulated failure") }.count, 1)
+        XCTAssertTrue(lines.contains { $0.contains("tvrestore success=true") })
+        XCTAssertEqual(lines.contains { $0.contains("remembered host") }, rememberHost)
     }
 }
