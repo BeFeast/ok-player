@@ -35,6 +35,8 @@ final class SkipIntroButton: NSButton {
     /// The press of the mouse that has skipped took the button away. What follows of a double click would
     /// fall on the video below.
     private var clicked = false
+    /// The key that has skipped. It took the button away, and while it is held down it repeats.
+    private var heldKey: UInt16?
 
     init() {
         super.init(frame: NSRect(origin: .zero, size: SkipIntroPlace.size))
@@ -109,11 +111,20 @@ final class SkipIntroButton: NSButton {
     /// Return, which the window offers only after the viewer's own shortcuts. In a text field, a list
     /// or on another control it is theirs.
     func handleKey(_ event: NSEvent, focus: NSResponder?) -> Bool {
-        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76, !isHiddenOrHasHiddenAncestor,
+        let wanted = wants(event, focus: focus)
+        if event.type == .keyDown, !event.isARepeat {
+            heldKey = wanted ? event.keyCode : nil
+            if wanted { pressed() }
+        }
+        return wanted
+    }
+
+    /// Whether `handleKey` would take the key. It changes nothing.
+    func wants(_ event: NSEvent, focus: NSResponder?) -> Bool {
+        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
               event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
               focus == nil || focus is NSWindow || focus === self || focus === video else { return false }
-        if !event.isARepeat { pressed() }
-        return true
+        return !isHiddenOrHasHiddenAncestor || event.isARepeat && heldKey == event.keyCode
     }
 }
 

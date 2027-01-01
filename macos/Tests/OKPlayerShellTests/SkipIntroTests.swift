@@ -228,10 +228,14 @@ final class SkipIntroTests: XCTestCase {
         let router = PlayerInputRouter(commands: player, context: CommandPopover(commands: player))
         window.inputRouter = router
         window.onPlayerInput = { [weak window] in layer.button.handleKey($0, focus: window?.firstResponder) }
+        window.isQuietKey = { [weak window] in layer.button.wants($0, focus: window?.firstResponder) }
+        var reported = 0
+        window.onKeyDown = { reported += 1 }
 
         window.sendEvent(try key(36))
         XCTAssertEqual(skips, 1)
         XCTAssertEqual(commands, [])
+        XCTAssertEqual(reported, 0, "the controls stay hidden")
 
         player.replaceShortcuts([ShortcutRow(action: "play-pause", label: "Play / Pause", command: "play-pause",
                                              primary: ShortcutChord(key: "Return", modifiers: ShortcutModifiers(),
@@ -239,5 +243,46 @@ final class SkipIntroTests: XCTestCase {
         window.sendEvent(try key(36))
         XCTAssertEqual(skips, 1, "the viewer's own key comes first")
         XCTAssertEqual(commands, [.invokeCommand(id: "play-pause")])
+        XCTAssertEqual(reported, 1, "a shortcut brings up the controls as before")
+    }
+
+    /// The press takes the button away, and the key may still be down.
+    func testReturnSkipsWithoutTheControlsAndOtherKeysBringThemUp() throws {
+        let window = PlayerWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+                                  styleMask: PlayerWindow.style, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = try XCTUnwrap(window.contentView), osc = NSView(frame: root.bounds)
+        root.addSubview(osc)
+        let layer = SkipIntroLayer()
+        layer.ask = { _, seconds, _, _ in seconds < 90 ? 90.5 : -1 }
+        layer.install(in: root, above: osc, controls: NSView())
+        var seeks = 0, reported = 0, taken = true
+        layer.dispatch = { _ in seeks += 1 }
+        window.onPlayerInput = { [weak window] in
+            taken && layer.button.handleKey($0, focus: window?.firstResponder)
+        }
+        window.isQuietKey = { [weak window] in layer.button.wants($0, focus: window?.firstResponder) }
+        window.onKeyDown = { reported += 1 }
+
+        layer.sessionChanged(at(40))
+        window.sendEvent(try key(49))
+        XCTAssertEqual(reported, 1, "another key")
+        window.sendEvent(try key(36))
+        XCTAssertTrue(layer.button.isHidden)
+        window.sendEvent(try key(36, repeats: true))
+        XCTAssertEqual(seeks, 1)
+        XCTAssertEqual(reported, 1, "neither the press nor its repeats")
+
+        window.sendEvent(try key(36))
+        XCTAssertEqual(reported, 2, "with nothing to skip it is a key like the others")
+        window.sendEvent(try key(36, repeats: true))
+        XCTAssertEqual(reported, 3)
+
+        layer.sessionChanged(at(40))
+        taken = false
+        window.sendEvent(try key(36))
+        XCTAssertEqual(seeks, 1)
+        XCTAssertEqual(reported, 4, "the button did not get it")
     }
 }
