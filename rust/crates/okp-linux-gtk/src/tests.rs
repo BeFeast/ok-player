@@ -10938,8 +10938,6 @@ fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
             duration: 7200.,
             paused: false,
             audio: false,
-            poster: None,
-            poster_modified: None,
             texture: None,
             sleeve: None,
             tooltip: "Playing",
