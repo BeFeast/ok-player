@@ -433,7 +433,7 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
-fn install_lock(path: &Path) -> Result<File> {
+fn open_lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -446,18 +446,19 @@ fn install_lock(path: &Path) -> Result<File> {
     if !info.is_file() || info.nlink() != 1 || info.uid() != unsafe { libc::geteuid() } {
         return Err("The update lock has an unexpected owner or type.".into());
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::WouldBlock {
-            return Err(error.into());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    Ok(file)
+}
+
+fn try_lock(file: &File, kind: libc::c_int) -> Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
+        return Ok(true);
     }
-    Err("Another OK Player process is using the installation.".into())
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(error.into())
+    }
 }
 
 fn await_startup(child: Child, receipt: &Path, release: &Release) -> Result<()> {

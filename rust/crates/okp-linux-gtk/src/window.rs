@@ -687,9 +687,14 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     overlay.add_overlay(media_state_overlay.widget());
     overlay.add_overlay(window_chrome.widget());
     controls.jump_ahead.stand_clear_of(&xray_overlay.revealer);
+    let skip_intro = crate::skip_intro::SkipIntro::new(&state);
+    for panel in [&xray_overlay.revealer, &controls.up_next_revealer] {
+        skip_intro.stand_clear_of(panel);
+    }
     overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(controls.jump_ahead.widget());
+    overlay.add_overlay(skip_intro.widget());
     overlay.add_overlay(&controls.up_next_revealer);
     attach_seek_preview(&overlay, &controls);
     controls
@@ -782,6 +787,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         Rc::clone(&state),
         Rc::clone(&status_toast),
         Rc::clone(&chrome),
+        Rc::clone(&skip_intro),
     );
     connect_mpris_commands(
         &window,
@@ -1041,6 +1047,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             empty_surface: empty_surface.clone(),
             lyrics_surface,
             media_state_overlay,
+            skip_intro,
             window_bounds,
             mpris_snapshot: Arc::clone(&mpris_controller.snapshot),
             mpris_signals: mpris_controller.signals.clone(),
@@ -1063,7 +1070,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     window.present();
     // A download run offers to install itself; an installed or updated run replaces the stock
     // legacy launcher icon (#1332).
-    crate::appimage_install::migrate_launcher_icons_on_startup();
+    crate::appimage_install::migrate_launcher_on_startup();
     crate::appimage_install::offer_install_on_startup(&window);
     if let Some(more_button) = more_popover_preview {
         // Test-only mapped-anchor poll, symmetric with the volume preview below.

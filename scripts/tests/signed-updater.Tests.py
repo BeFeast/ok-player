@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real signed updater and atomic AppImage pointer on Linux."""
+import fcntl
 import hashlib
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -352,6 +353,45 @@ int main(void) {
         self.assertIn("Download OK Player again", (self.work / "said-notify-send").read_text())
         self.assertFalse((self.work / "said-gdbus").exists())
 
+    def hold_lock(self, program, mode=fcntl.LOCK_SH):
+        """A process of its own that has the lock, the way the first launchers let it be inherited."""
+        path = self.work / program
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cc", "-x", "c", "-", "-o", path], input=b"#include <unistd.h>\nint main(void) { pause(); }\n",
+                       check=True, capture_output=True)
+        with (self.work / ".appimage.lock").open("a") as lock:
+            fcntl.flock(lock, mode)
+            holder = subprocess.Popen([path], pass_fds=[lock.fileno()])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        return holder
+
+    def test_what_an_earlier_player_left_behind_does_not_stop_an_update(self):
+        runtime = self.hold_lock(f"builds/{OLD_BUILD}/OK-Player-runtime.AppImage")
+        browser = self.hold_lock("browser")
+        status, phase, error = self.apply(self.release())
+        self.assertEqual((status, phase), (0, "ready\n"), error)
+        self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
+        self.assertIsNone(runtime.poll())  # it is left alone
+        self.assertIsNone(browser.poll())
+
+    def test_a_second_open_player_or_installer_stops_an_update_and_says_what_to_close(self):
+        for holders in ((("leftover", fcntl.LOCK_SH), ("tools/flock", fcntl.LOCK_SH)),
+                        (("installer", fcntl.LOCK_EX),)):
+            with self.subTest(holders=holders):
+                release = self.release()
+                open_now = [self.hold_lock(*holder) for holder in holders]
+                try:
+                    status, phase, error = self.apply(release)
+                finally:
+                    for process in open_now:
+                        process.kill()
+                        process.wait()
+                self.assertNotEqual(status, 0)
+                self.assertEqual(phase, "ready\n")
+                self.assertIn("Close the other OK Player or restart the computer", error)
+                self.assertEqual(self.target.readlink(), self.previous)
+
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()
         self.install_while_open(NEW_BUILD)
@@ -364,7 +404,7 @@ int main(void) {
         self.confirmed_then_quit(release, record, take_back)
         build, error = self.opened(record)
         self.assertEqual(build, OLD_BUILD)
-        self.assertIn("was installed just now", error)
+        self.assertIn("A newer build is installed. Close OK Player", error)
 
     def test_an_offer_newer_than_the_build_installed_meanwhile_is_installed(self):
         release = self.release(build=NEW_BUILD + 1)
@@ -388,7 +428,7 @@ int main(void) {
         link = Path(f"builds/{NEW_BUILD + 1}/{name(NEW_BUILD + 1)}")
         build, error = self.opened(record)
         self.assertEqual(build, NEW_BUILD + 1)
-        self.assertIn("was installed just now", error)
+        self.assertIn("A newer build is installed. Close OK Player", error)
         self.assertEqual(self.target.readlink(), link)
 
     def test_a_link_that_leaves_the_builds_is_refused(self):
@@ -400,7 +440,7 @@ int main(void) {
         status, phase, error = self.apply(release)
         self.assertNotEqual(status, 0)
         self.assertEqual(phase, "")
-        self.assertIn("a file that is not its own", error)
+        self.assertIn("This copy cannot update itself", error)
 
     def test_a_damaged_build_is_not_updated_over(self):
         release = self.release()
@@ -411,8 +451,8 @@ int main(void) {
         status, phase, error = self.apply(release)
         self.assertNotEqual(status, 0)
         self.assertEqual(phase, "")
-        self.assertIn("a file that is not its own", error)
-        self.assertIn("Download OK Player again", error)
+        self.assertIn("This copy cannot update itself", error)
+        self.assertIn("Download OK Player and install it again", error)
         self.assertEqual(self.target.readlink(), self.previous)
 
     def test_release_replaced_after_staging_is_not_installed(self):
