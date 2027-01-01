@@ -105,6 +105,7 @@ struct OKPlayerTV: App {
                 await session.start()
             }
             .onChange(of: phase) { _, phase in
+                if phase != .active { updates.resignActive() }
                 session.setAsleep(phase == .background)
                 if phase == .background { TVLastErrand.run { [session] in await session.settled() } }
                 remote.setAsleep(phase == .background)

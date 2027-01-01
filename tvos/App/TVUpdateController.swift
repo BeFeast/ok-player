@@ -9,7 +9,8 @@ import UIKit
 final class TVUpdateController {
     #if OKP_UPDATE_TEST && targetEnvironment(simulator)
     private let box = TVUpdateMailbox(
-        directory: URL.cachesDirectory.appendingPathComponent("Update", isDirectory: true),
+        directory: URL.cachesDirectory.appendingPathComponent("Update", isDirectory: true)
+            .appendingPathComponent(ProcessInfo.processInfo.environment["OKP_UPDATE_SUITE"] ?? "UpdateTests"),
         defaults: UserDefaults(suiteName: ProcessInfo.processInfo.environment["OKP_UPDATE_SUITE"] ?? "UpdateTests") ?? .standard,
         installed: Int(ProcessInfo.processInfo.environment["OKP_UPDATE_BUILD"] ?? "") ?? 0)
     #else
@@ -18,6 +19,17 @@ final class TVUpdateController {
         defaults: .standard,
         installed: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0)
     #endif
+    private var pending: TVUpdateRequest?
+
+    /// Revoke permission before tvOS can suspend the polling task.
+    func resignActive() {
+        guard let request = pending else { return }
+        pending = nil
+        try? box.save(nil)
+        try? box.answer(request, .expired, at: now)
+        hide()
+    }
+
     private var window: UIWindow?
     private weak var previous: UIWindow?
     private var worker: Task<Void, Never>?
@@ -54,7 +66,12 @@ final class TVUpdateController {
             .first(where: { $0.activationState == .foregroundActive }),
               let key = scene.windows.first(where: \.isKeyWindow) else { throw TVFailure.storage }
         previous = key
+        #if os(tvOS)
+        let panel = TVUpdateWindow(windowScene: scene)
+        panel.onMenu = { [display] in display.cancel() }
+        #else
         let panel = UIWindow(windowScene: scene)
+        #endif
         panel.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: TVUpdatePanel(display: display))
         controller.view.backgroundColor = .clear
@@ -76,10 +93,15 @@ final class TVUpdateController {
         display.cancelled = false
         display.seconds = 15
         try show()
-        defer { hide() }
+        pending = request
+        defer {
+            pending = nil
+            hide()
+        }
         try box.answer(request, .shown, at: now)
         let deadline = ContinuousClock.now + .seconds(15)
         while true {
+            guard pending == request else { return }
             if session.privateSession && session.presentation != nil { return }
             if display.cancelled {
                 try box.answer(request, .cancelled, at: now)
@@ -106,7 +128,7 @@ final class TVUpdateController {
         }
         var resumeOnFailure = false
         defer {
-            if resumeOnFailure, session.opens == opened, active, !session.asleep { _ = session.pause(false) }
+            if resumeOnFailure, pending == request, session.opens == opened, active, !session.asleep { _ = session.pause(false) }
         }
         if let video = session.presentation {
             guard session.pause(true) else { throw TVFailure.storage }
@@ -115,7 +137,7 @@ final class TVUpdateController {
             session.keepPlace(playing: false)
             await session.placeIsKept()
         }
-        guard active, !session.asleep, session.opens == opened, session.policies == policy,
+        guard pending == request, active, !session.asleep, session.opens == opened, session.policies == policy,
               session.standing.item == state.item,
               session.presentation == nil || (!session.privateSession && session.standing.status == .paused &&
                   session.transport?.seeking == false && session.opening.picture != nil &&
@@ -137,7 +159,7 @@ final class TVUpdateController {
         try box.answer(request, .go, at: stamp, playing: playing && place != nil)
         // The installer terminates this process. If it never does, invalidate
         // permission and release the original player rather than strand the viewer.
-        while now < stamp + 30, active, session.opens == opened, box.request() == request {
+        while pending == request, now < stamp + 30, active, session.opens == opened, box.request() == request {
             try await Task.sleep(for: .milliseconds(200))
         }
         try box.answer(request, .expired, at: now)
@@ -165,6 +187,23 @@ final class TVUpdateController {
     }
 }
 
+#if os(tvOS)
+/// Menu must not reach the system during the switch from Cancel to the spinner,
+/// even for the instant in which the focus engine has no destination.
+private final class TVUpdateWindow: UIWindow {
+    var onMenu: (() -> Void)?
+
+    override func sendEvent(_ event: UIEvent) {
+        if let presses = event as? UIPressesEvent,
+           let menu = presses.allPresses.first(where: { $0.type == .menu }) {
+            if menu.phase == .ended { onMenu?() }
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+#endif
+
 @MainActor @Observable
 private final class TVUpdateDisplay {
     var seconds = 15
@@ -187,6 +226,11 @@ private struct TVUpdatePanel: View {
                         .onAppear { focused = true }
                 } else {
                     ProgressView("Updating…")
+                        #if os(tvOS)
+                        .focusable()
+                        .focused($focused)
+                        .onAppear { focused = true }
+                        #endif
                 }
             }
             .padding(48)
