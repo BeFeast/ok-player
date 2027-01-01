@@ -85,6 +85,8 @@ struct Host {
     no_newest: AtomicBool,
     /// It does not tell what was played last.
     no_played: AtomicBool,
+    /// It does not search.
+    no_search: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -154,6 +156,7 @@ impl Server {
             away: AtomicBool::new(false),
             no_newest: AtomicBool::new(false),
             no_played: AtomicBool::new(false),
+            no_search: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -292,6 +295,7 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         || host.away.load(Ordering::SeqCst)
         || host.no_newest.load(Ordering::SeqCst) && query.contains("DateCreated")
         || host.no_played.load(Ordering::SeqCst) && query.contains("DatePlayed")
+        || host.no_search.load(Ordering::SeqCst) && query.contains("searchTerm=")
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())
