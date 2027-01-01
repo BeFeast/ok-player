@@ -36,6 +36,8 @@ struct World {
     no_begun: AtomicBool,
     /// It says in which folders a title is.
     tells_folders: AtomicBool,
+    /// It fails when it is asked for that.
+    fails_places: AtomicBool,
     /// The library is closed to the account.
     closed: AtomicBool,
     /// The list of what is new was made, and is still on its way.
@@ -120,6 +122,8 @@ impl World {
                 row["UserData"]["PlaybackPositionTicks"] = 31_200_000_000u64.into();
             }
             return Some(page(rows, 0, 10));
+        } else if path.contains("/Ancestors") && self.fails_places.load(Ordering::SeqCst) {
+            return None;
         } else if path.contains("/Ancestors") && self.tells_folders.load(Ordering::SeqCst) {
             return Some(json!([folder(DISK, LIBRARY, "films"),
                 {"Id":hex(LIBRARY),"Name":"Films","Type":"CollectionFolder"}]));
@@ -1352,4 +1356,76 @@ fn history_does_not_bring_a_closed_library_back_to_a_search() {
     good(&mut client, found);
     let again = request(&mut client, history);
     assert!(again["searchItems"].to_string().contains("Anna"), "{again}");
+}
+
+/// A new title passes the checks of an ordinary list (#1919, #1947), and waits for them.
+#[test]
+fn a_new_title_is_told_only_when_an_ordinary_list_would_show_it() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    let mut shell = Shell::open(&mut client, 1);
+    assert_eq!(shell.titles(), ["Anna"]);
+    // Two albums, each under its artist. One artist is in the marked folder.
+    let album = |n: u128, artist: u128, above: u128, name: &str| {
+        let mut row = folder(artist, above, name);
+        row["Type"] = "MusicArtist".into();
+        fake.world.folders.lock().unwrap().push(row);
+        let mut album = folder(n, artist, name);
+        album["Type"] = "MusicAlbum".into();
+        fake.world.films.lock().unwrap().push(album);
+    };
+    fake.world.no_folders.store(true, Ordering::SeqCst);
+    album(5, 0x55, MARKED, "Secret songs");
+    album(6, 0x66, DISK, "Open songs");
+    fake.say("ItemsAdded", &[5, 6]);
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(client.news().number(), 0, "its folders are not known yet");
+    let (reply, fits) = shell.news(&mut client);
+    assert!(fits && !reply.to_string().contains("songs"), "{reply}");
+
+    fake.world.no_folders.store(false, Ordering::SeqCst);
+    until("the open album", || {
+        let (reply, fits) = shell.news(&mut client);
+        assert!(!reply.to_string().contains("Secret"), "{reply}");
+        if !fits {
+            shell = Shell::open(&mut client, 1);
+        }
+        shell.titles() == ["Anna", "Open songs"]
+    });
+}
+
+/// The server failed when it was asked where the new film is.
+#[test]
+fn a_new_film_whose_place_is_not_told_is_asked_for_again() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.tells_folders.store(true, Ordering::SeqCst);
+    let mut client = fake.client();
+    let policy = json!({"action":"visibility","show_adult":false,"private_libraries":[hex(0xa9)],
+        "libraries":true,"private_session":false,"live":true,"viewing":{"directory":fake.dir.path()}});
+    good(&mut client, policy);
+    until("the folders", || {
+        good(&mut client, json!({"action":"folders"}))["folders"] == "ready"
+    });
+    fake.connected(2);
+    good(&mut client, json!({"action":"recent","browse":true}));
+    good(&mut client, json!({"action":"movies","browse":true}));
+    let mut shell = Shell::open(&mut client, 1);
+    assert_eq!(shell.titles(), ["Anna"]);
+
+    fake.world.fails_places.store(true, Ordering::SeqCst);
+    fake.add(5, "Berta", DISK);
+    fake.say("ItemsAdded", &[5]);
+    thread::sleep(Duration::from_millis(1500));
+    let (reply, fits) = shell.news(&mut client);
+    assert!(fits && !reply.to_string().contains(&hex(5)), "{reply}");
+    assert!(reply["movies"].is_null(), "{reply}");
+
+    fake.world.fails_places.store(false, Ordering::SeqCst);
+    until("the film in its folder", || {
+        let (_, fits) = shell.news(&mut client);
+        assert!(fits, "the folder can be patched");
+        shell.titles() == ["Anna", "Berta"]
+    });
+    assert_eq!(films(&mut client), ["Anna", "Berta"]);
 }

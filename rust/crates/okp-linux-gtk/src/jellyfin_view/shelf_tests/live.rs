@@ -786,3 +786,121 @@ fn what_the_news_hide_leaves_an_open_search_that_cannot_be_asked_again() {
         );
     });
 }
+
+/// A library in one folder of the disk, while the server does not list its folders. It does not say
+/// where the second row is.
+fn a_library_with_an_unchecked_row(rows: usize, change: impl Fn(usize, &mut Value)) -> Server {
+    let server = a_library(rows);
+    let disk = format!("{:032x}", 0x71);
+    let folder = json!({"Id":disk,"Name":"Disk","Type":"Folder","IsFolder":true});
+    *server.host.all_folders.lock().unwrap() = vec![folder];
+    {
+        let mut folders = server.host.folders.lock().unwrap();
+        let rows = folders.get_mut(MOVIES).unwrap();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["ParentId"] = disk.clone().into();
+            change(index, row);
+        }
+        *server.host.items.lock().unwrap() = rows.clone();
+    }
+    server.host.fail_folders.store(true, Ordering::SeqCst);
+    server.host.unplaced.lock().unwrap().insert(number(1));
+    server
+}
+
+fn retry_labels(player: &Player) -> Vec<String> {
+    let buttons = crate::tests::descendants_with_class(
+        player.library.retry_pages.upcast_ref(),
+        "okp-library-secondary-btn",
+    );
+    let buttons = buttons
+        .into_iter()
+        .filter_map(|it| it.downcast::<gtk::Button>().ok());
+    buttons
+        .filter_map(|button| button.label())
+        .map(Into::into)
+        .collect()
+}
+
+/// The news have a folder read again behind its cards. What it says of itself is that of the new reading.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_read_again_says_whether_it_has_to_be_reloaded() {
+    on_gtk_thread(|| {
+        let server = a_library_with_an_unchecked_row(40, |_, _| {});
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.load_more();
+        player.settle();
+        assert_eq!(names(&player).len(), 39);
+        let marks = || {
+            let model = player.library.model.borrow();
+            let folder = &model.path[0];
+            (
+                folder.reload_folder,
+                folder.partial.keys().copied().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(marks(), (true, vec![0]));
+        {
+            let folder = &mut player.library.model.borrow_mut().path[0];
+            (folder.reload_folder, folder.partial) = (false, Default::default());
+        }
+        // The second page is complete, the first one is not.
+        player.library.read_behind(&unknown(&player));
+        player.settle();
+        assert_eq!(marks(), (true, vec![0]));
+        assert_eq!(retry_labels(&player), ["Reload folder"]);
+
+        server.host.unplaced.lock().unwrap().clear();
+        player.library.read_behind(&unknown(&player));
+        player.settle();
+        assert_eq!(names(&player).len(), 40);
+        assert_eq!(marks(), (false, Vec::new()));
+        assert!(retry_labels(&player).is_empty());
+    });
+}
+
+/// Films and songs in one folder. The queue has its songs for itself.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_reloaded_while_its_songs_play_keeps_the_next_song() {
+    on_gtk_thread(|| {
+        let server = a_library_with_an_unchecked_row(5, |index, row| {
+            if index > 1 {
+                row["Type"] = "Audio".into();
+                row["MediaType"] = "Audio".into();
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let player = start_player(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert!(player.library.model.borrow().path[0].reload_folder);
+        let first = player.library.model.borrow().path[0].entries[1].clone();
+        player.library.play_song(&first);
+        let queue = || {
+            let state = player.state.borrow();
+            let items = state.playlist.list().items().to_vec();
+            (items, state.current_url.clone())
+        };
+        player.until("the songs are queued", || queue().0.len() == 3);
+        player.settle();
+        let before = queue();
+        server.host.unplaced.lock().unwrap().clear();
+        player.library.read_folder_page(Some(0));
+        player.settle();
+        assert_eq!(names(&player).len(), 5);
+        assert!(!player.library.model.borrow().path[0].reload_folder);
+        assert!(queue() == before, "the queue is another one");
+        go_to_next_row(&player);
+        let PlaylistItem::Url(second) = &before.0[1] else {
+            panic!("a song of the server has an address");
+        };
+        player.until("the second song is next", || {
+            queue().1.as_ref() == Some(second)
+        });
+    });
+}
