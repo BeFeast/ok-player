@@ -20,13 +20,15 @@ struct SeekArea<Picture: View>: View {
     private var canSeek: Bool { state.can.seek && duration > 0 && model.link.phase == .connected }
     private var position: Double { model.link.position(at: now) }
     private var shown: Double { draft.target ?? position }
+    private var showsSpeeds: Bool { (pad?.speeds.count ?? 0) > 1 }
 
     var body: some View {
         VStack(spacing: 12) {
             picture
-                .frame(maxHeight: .infinity)
-                .opacity(pad == nil ? 1 : 0.15)
-                .overlay { if let pad, pad.speeds.count > 1 { SpeedList(pad: pad, width: width) } }
+                // The list of speeds needs the whole width, and a poster is narrow.
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(showsSpeeds ? 0 : 1)
+                .overlay { if let pad, showsSpeeds { SpeedList(pad: pad, width: width) } }
             VStack(spacing: 6) {
                 readout
                 if duration > 0 { FilmLine(position: position, target: draft.target, duration: duration).frame(height: 16) }
@@ -37,12 +39,14 @@ struct SeekArea<Picture: View>: View {
                         .animation(.snappy(duration: 0.2), value: pad.speed)
                 } else if canSeek, draft.origin == nil {
                     Text("Swipe here to seek. Slide up to slow down.").font(.footnote).foregroundStyle(Color(.textMuted))
-                        .lineLimit(2).multilineTextAlignment(.center).accessibilityHidden(true)
+                        .lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center).accessibilityHidden(true)
                 } else {
                     Color.clear
                 }
             }
             .frame(height: 44)
+            // One fixed line, so that nothing moves when a drag begins. Larger, its words would not fit.
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         }
         .background { GeometryReader { space in Color.clear.onAppear { width = space.size.width }.onChange(of: space.size.width) { width = $1 } } }
         .overlay { SidewaysDrag(onChange: drag) }
@@ -236,7 +240,8 @@ private struct Ruler: View, Animatable {
                 let seconds = index * mark
                 let isNamed = seconds.truncatingRemainder(dividingBy: label) == 0
                 fill(CGRect(x: x(seconds) - 0.5, y: 4, width: 1, height: isNamed ? 16 : 9), isNamed ? .text : .border)
-                if isNamed {
+                // A name at the edge would be cut off.
+                if isNamed, (28...max(28, Double(size.width) - 28)).contains(x(seconds)) {
                     canvas.draw(Text(TimeText.clock(seconds)).font(.caption2.monospacedDigit()).foregroundStyle(Color(.textMuted)),
                                 at: CGPoint(x: x(seconds), y: 32))
                 }
