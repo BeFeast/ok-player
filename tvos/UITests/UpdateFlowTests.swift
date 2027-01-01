@@ -4,6 +4,7 @@ import XCTest
 final class UpdateFlowTests: XCTestCase {
     private let app = XCUIApplication()
     private var port = ""
+    private let suite = UUID().uuidString
     private let remote = XCUIRemote.shared
     private var cancel: XCUIElement { app.buttons["Cancel"].firstMatch }
 
@@ -23,7 +24,7 @@ final class UpdateFlowTests: XCTestCase {
     }
 
     private func ask() async throws -> String {
-        let data = try await read("__request")
+        let data = try await read("__request/" + suite)
         return try XCTUnwrap(JSONDecoder().decode(Message.self, from: data).id)
     }
 
@@ -65,7 +66,7 @@ final class UpdateFlowTests: XCTestCase {
         addTeardownBlock { @MainActor [app] in app.terminate() }
         let scenario = source == .episode ? "episode" : (source == .resume ? "resume" : "zero")
         _ = try await read("__case/" + scenario)
-        app.launchEnvironment = ["OKP_INTRO_PORT": port, "OKP_UPDATE_SUITE": UUID().uuidString,
+        app.launchEnvironment = ["OKP_INTRO_PORT": port, "OKP_UPDATE_SUITE": suite,
                                  "OKP_UPDATE_BUILD": "101"]
         app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
         app.launch()
@@ -86,13 +87,13 @@ final class UpdateFlowTests: XCTestCase {
         _ = try await clock("playing", after: source == .resume || source == .episode ? 61 : 7)
     }
 
-    private func decline(_ key: XCUIRemote.Button, source: Source) async throws {
+    private func decline(_ key: XCUIRemote.Button, source: Source, longPress: Bool = false) async throws {
         try await open(source)
         let id = try await ask()
         _ = try await response(id, "shown")
         XCTAssertTrue(cancel.waitForExistence(timeout: 3))
         XCTAssertTrue(cancel.hasFocus)
-        remote.press(key)
+        if longPress { remote.press(key, forDuration: 1.2) } else { remote.press(key) }
         let answer = try await response(id, "cancelled")
         XCTAssertEqual(try XCTUnwrap(answer.retryAt) - XCTUnwrap(answer.at), 3600)
         try await Task.sleep(for: .milliseconds(600))
@@ -123,7 +124,7 @@ final class UpdateFlowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(go.at) - XCTUnwrap(shown.at), 15)
         XCTAssertEqual(go.playOn, paused ? nil : go.at)
         let before = try await clock("paused")
-        remote.press(.menu)
+        if paused { remote.press(.menu, forDuration: 1.2) } else { remote.press(.menu) }
         try await Task.sleep(for: .seconds(2))
         XCTAssertEqual(app.state, .runningForeground)
         _ = try await response(id, "go")
@@ -146,6 +147,28 @@ final class UpdateFlowTests: XCTestCase {
         }
     }
 
+    func testHomeRevokesGoAndRelaunchDoesNotRepeatIt() async throws {
+        try await open(.card)
+        let id = try await ask()
+        _ = try await response(id, "go", timeout: 24)
+        let before = try await clock("paused")
+        remote.press(.home)
+        _ = try await response(id, "expired")
+        _ = try await read("__clear")
+        app.activate()
+        let returned = try await clock("paused")
+        XCTAssertEqual(returned, before, accuracy: 2)
+        XCTAssertFalse(cancel.exists)
+        app.terminate()
+        app.launch()
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 25))
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertFalse(cancel.exists)
+        _ = try await response(id, "expired")
+    }
+
+    func testLongMenuOnHome() async throws { try await decline(.menu, source: .idle, longPress: true) }
     func testSelectDuringIntro() async throws { try await decline(.select, source: .card) }
     func testMenuDuringIntro() async throws { try await decline(.menu, source: .card) }
     func testMenuOnHome() async throws { try await decline(.menu, source: .idle) }

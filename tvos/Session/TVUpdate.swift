@@ -87,11 +87,13 @@ struct TVUpdateMailbox {
                                         status: status, retryAt: until,
                                         readyUntil: status == .go ? now + 30 : nil,
                                         playOn: status == .go && playing ? now : nil)
-        try JSONEncoder().encode(response).write(to: responseFile, options: .atomic)
         var handled = (defaults.dictionary(forKey: handledKey) as? [String: Int] ?? [:])
             .filter { $0.value >= now - 120 }
         handled[current.id.uuidString] = now
         defaults.set(handled, forKey: handledKey)
+        // A process may be stopped as soon as the installer reads the answer.
+        guard defaults.synchronize() else { throw TVFailure.storage }
+        try JSONEncoder().encode(response).write(to: responseFile, options: .atomic)
     }
 
     func save(_ place: TVUpdatePlace?) throws {

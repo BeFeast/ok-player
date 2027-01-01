@@ -34,24 +34,15 @@ class Jellyfin(intro.Jellyfin):
                 self.path = self.path.replace(remote.fake.EPISODE, remote.MOVIE)
         if uri.path == "/Items" and parse_qs(uri.query).get("ids", [""])[0].replace("-", "") == remote.MOVIE:
             return self.rows(self.server.fixture[0])
-        if uri.path.startswith("/__case/"):
-            # Each test gets a fresh defaults suite. Discard the previous suite's
-            # files before launch, but retain them across the simulated install.
-            container = subprocess.run(
-                ["xcrun", "simctl", "get_app_container", self.server.device, "com.befeast.okplayer.tv", "data"],
-                capture_output=True, text=True, timeout=10)
-            if container.returncode == 0 and container.stdout.strip():
-                directory = Path(container.stdout.strip()) / "Library/Caches/Update"
-                for name in ("request.json", "response.json"):
-                    (directory / name).unlink(missing_ok=True)
         if uri.path == "/__clear":
             self.server.events = []
             return self.reply({})
-        if uri.path == "/__request":
+        if uri.path.startswith("/__request/"):
             container = subprocess.check_output(
                 ["xcrun", "simctl", "get_app_container", self.server.device, "com.befeast.okplayer.tv", "data"],
                 text=True, timeout=10).strip()
-            self.server.directory = Path(container) / "Library/Caches/Update"
+            suite = str(uuid.UUID(uri.path.split("/")[-1])).upper()
+            self.server.directory = Path(container) / "Library/Caches/Update" / suite
             request = dict(version=1, id=str(uuid.uuid4()).upper(), build=102, createdAt=int(time.time()))
             (self.server.directory / "request.json").write_text(json.dumps(request))
             return self.reply(request)
