@@ -258,6 +258,7 @@ extension ReturnFocusTests {
     func testGridNine() throws { try reach(9) }
     func testGridTen() throws { try reach(10) }
     func testGridEleven() throws { try reach(11) }
+    func testGridTwelve() throws { try reach(12) }
     func testGridTwentyFive() throws { try reach(25) }
 
     func testGridMovies() {
