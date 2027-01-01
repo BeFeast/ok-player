@@ -210,9 +210,9 @@ private struct UserMenu: View {
         } label: {
             HStack(spacing: 6) {
                 UserMark(name: name)
-                Text(name).font(.subheadline.weight(.semibold)).lineLimit(1).frame(maxWidth: 130)
+                Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text)).lineLimit(1).frame(maxWidth: 130)
                 if model.userJob == nil {
-                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Color(.text)).accessibilityHidden(true)
                 } else {
                     ProgressView().controlSize(.small)
                 }
@@ -454,7 +454,8 @@ private struct LeadPicture: View {
     }
 
     private var picture: some View {
-        WidePicture(item: item)
+        // Another title begins without a picture. One that has none must not keep that of the title before.
+        WidePicture(item: item).id(item.id)
             // The clock and the buttons stand on it, dark on light or light on dark like everywhere.
             .overlay(alignment: .top) {
                 LinearGradient(colors: [Color(.canvas).opacity(0.7), Color(.canvas).opacity(0)], startPoint: .top, endPoint: .bottom).frame(height: 120)
@@ -466,7 +467,7 @@ private struct LeadPicture: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(heading).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text).opacity(0.85))
             Button { model.open(item) } label: {
-                Text(item.headline).font(.system(size: min(titleSize, 54), weight: .bold)).tracking(-0.9).lineLimit(2).minimumScaleFactor(0.6)
+                Text(item.headline).font(.system(size: min(titleSize, 54), weight: .bold)).tracking(-0.9).lineLimit(3).minimumScaleFactor(0.7)
                     .foregroundStyle(Color(.text)).multilineTextAlignment(.leading)
             }
             .buttonStyle(.plain)
