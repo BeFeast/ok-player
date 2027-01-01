@@ -373,6 +373,8 @@ impl DerefMut for ShellUrlResolver {
 
 #[derive(Default)]
 struct PlayerState {
+    /// Those that show the delay of the subtitle that is on.
+    delay_labels: Vec<glib::WeakRef<gtk::Label>>,
     youtube: std::rc::Weak<youtube_view::YoutubeView>,
     library: std::rc::Weak<jellyfin_view::LibrarySurface>,
     mpv: Option<Mpv>,
@@ -3265,7 +3267,6 @@ struct SettingsSubtitleSnapshot {
     has_media: bool,
     primary: String,
     secondary: String,
-    delay_seconds: f64,
 }
 
 struct ShortcutEditorRow {
