@@ -159,6 +159,8 @@ struct State {
     observed_paused: Option<bool>,
     /// Whether the engine holds the audio device through seeks (#1187).
     audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold,
+    /// The last seek, for which the audio output is left alone until the engine is there.
+    audio_seek: Option<u64>,
     /// libmpv's mute flag as last observed. Mute is engine-global and applied
     /// optimistically on dispatch, so, like pause, only a change in the
     /// engine's report may override it. The first report carries a mute the
@@ -967,6 +969,7 @@ impl Session {
                 armed: true,
                 observed_paused: None,
                 audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold::new(),
+                audio_seek: None,
                 observed_mute: None,
                 audio_metadata: None,
                 audio,
@@ -8739,6 +8742,7 @@ impl State {
             let replay_cache = &mut self.replay_cache;
             let isolated_po_tokens = &self.isolated_po_token_video_ids;
             let audio_device_hold = &mut self.audio_device_hold;
+            let audio_seek = &mut self.audio_seek;
             let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
@@ -9026,15 +9030,20 @@ impl State {
                 // Take the device back while the output is still silent, before
                 // the resume or the open that starts playing reaches the engine.
                 // An open that restores a paused position leaves the device alone.
-                let starts_playing = match resolved {
-                    PlayerCommand::SetPaused(paused) => !paused,
-                    PlayerCommand::Open(_) => !paused,
-                    _ => false,
+                let hold = match resolved {
+                    PlayerCommand::SetPaused(false) => audio_device_hold.before_playing(),
+                    PlayerCommand::Open(_) => audio_device_hold.before_opening(!paused),
+                    _ => None,
                 };
-                if starts_playing && let Some(held) = audio_device_hold.before_playing() {
+                if let Some(held) = hold {
                     let _ = engine.set_audio_device_hold(held);
                 }
-                forward(resolved, request_id)
+                let result = forward(resolved, request_id);
+                if matches!(resolved, PlayerCommand::Seek(_)) && result.is_ok() {
+                    audio_device_hold.seeking();
+                    *audio_seek = Some(request_id);
+                }
+                result
             })
         };
         if let CommandOutcome::Accepted { .. } = outcome
@@ -10949,6 +10958,9 @@ impl State {
                     self.tracks.pending_audio_request = None;
                 }
                 let result = if error < 0 {
+                    if self.audio_seek == Some(request_id) {
+                        self.audio_device_hold.arrived();
+                    }
                     if self.click_undo.is_some_and(|(id, _)| id == request_id) {
                         self.video_click.cancel();
                         self.click_undo = None;
@@ -10996,6 +11008,7 @@ impl State {
             MpvEvent::PlaybackRestart { .. } => {
                 okp_core::open_trace::mark("mpv playback-restart");
                 if self.is_current_load(entry) && !self.is_replaced_load(entry) {
+                    self.audio_device_hold.arrived();
                     self.presented_generation = Some(self.source_generation);
                     self.last_picture = self.machine.machine().snapshot().source.clone();
                 }
@@ -11315,7 +11328,10 @@ impl State {
         // Release the audio device once playback has settled paused, so a paused
         // player does not keep the output running (#1187).
         let settling = self.machine.machine().pause_request().is_some();
-        if let Some(held) = self.audio_device_hold.observe(playback.paused, settling) {
+        if let Some(held) =
+            self.audio_device_hold
+                .observe(playback.paused, settling, observation.seeking)
+        {
             let _ = engine.set_audio_device_hold(held);
         }
         self.machine
