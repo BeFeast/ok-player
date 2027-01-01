@@ -330,3 +330,22 @@ fn a_reading_that_nobody_waits_for_asks_nothing_more() {
         assert_eq!(desk.news.number(), 0, "what it read is not told");
     }
 }
+
+#[test]
+fn nobody_asks_on_for_a_reading_that_was_given_up_and_neither_do_its_helpers() {
+    use super::super::{server, visibility::Visibility};
+    let desk = Desk::new(Vec::new());
+    let (_peer, ..) = desk.accept();
+    server::while_wanted(Arc::new(|| false), || {
+        assert!(desk.server.get("/Items", &[]).is_err());
+        assert!(desk.server.get_short("/Items", &[]).is_err());
+        assert!(desk.server.ancestors(FILM).is_err());
+        let helpers = |_, _: &AtomicBool| match server::is_wanted() {
+            true => Err(Failure::InvalidRequest),
+            false => Ok(()),
+        };
+        assert!(Visibility::probe_parallel(&[FILM, OTHER], || true, helpers).is_ok());
+    });
+    desk.listener.set_nonblocking(true).unwrap();
+    assert!(desk.listener.accept().is_err(), "it asked");
+}

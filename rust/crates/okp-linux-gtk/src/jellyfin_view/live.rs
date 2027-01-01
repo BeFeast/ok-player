@@ -15,10 +15,10 @@ thread_local! {
 pub(super) struct Live {
     news: RefCell<News>,
     /// The number that the pages are right for.
-    seen: Cell<u64>,
+    pub(super) seen: Cell<u64>,
     /// The client was asked what is new. A page that was asked for now could be cut elsewhere than
     /// the rows that are on their way, so it waits.
-    asked: Cell<bool>,
+    pub(super) asked: Cell<bool>,
     page_waits: Cell<bool>,
     /// What changed is put between the rows on screen.
     pub(super) patching: Cell<bool>,
@@ -84,6 +84,9 @@ impl LibrarySurface {
     /// While the viewer is private the server does not see this player listen.
     pub(crate) fn private_switched(&self, private: bool) {
         self.live.news.borrow().rest(private);
+        if !private {
+            self.news_came(); // what was told meanwhile
+        }
     }
 
     /// The network and the sleep of the computer end the connection without a word.
@@ -135,11 +138,12 @@ impl LibrarySurface {
         !waits
     }
 
-    fn news_came(&self) {
+    pub(super) fn news_came(&self) {
         let number = self.live.news.borrow().number();
         if self.live.asked.get()
             || number == self.live.seen.get()
             || self.model.borrow().user.is_none()
+            || self.state.borrow().private_session
         {
             return;
         }
@@ -179,7 +183,7 @@ impl LibrarySurface {
             self.withdraw(reply);
         }
         // Other folders are hidden now, so an open search is asked for again. What it has found goes at
-        // once, and so do the rows that are known to be hidden.
+        // once.
         let set = reply["hiddenSet"].as_u64();
         let searches = set.is_some_and(|set| {
             std::mem::replace(&mut self.model.borrow_mut().hidden_set, set) != set
@@ -191,13 +195,6 @@ impl LibrarySurface {
             let mut model = self.model.borrow_mut();
             let covers = model.covers();
             let mut on_screen = searches && model.drop_found().is_some();
-            let hidden = list("hidden");
-            if !hidden.is_empty() {
-                for folder in &mut model.path {
-                    folder.entries.retain(|row| !hidden.contains(&row["id"]));
-                }
-                on_screen = true;
-            }
             for folder in &mut model.path {
                 if folder.since.is_some() {
                     folder.since = number;

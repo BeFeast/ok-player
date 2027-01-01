@@ -23,7 +23,7 @@ use uuid::Uuid;
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
 
-type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(super) type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 thread_local! {
     /// Whether anybody still waits for what this thread asks.
@@ -88,6 +88,11 @@ pub(super) fn while_wanted<T>(wanted: Wanted, work: impl FnOnce() -> T) -> T {
     let result = work();
     WANTED.set(before);
     result
+}
+
+/// What [`while_wanted`] was told, for the threads that help with the work.
+pub(super) fn wanted() -> Option<Wanted> {
+    WANTED.with_borrow(Clone::clone)
 }
 
 pub(super) fn is_wanted() -> bool {
@@ -505,9 +510,6 @@ impl Server {
                 })
                 .ok_or(Failure::Unavailable);
         }
-        if !is_wanted() {
-            return Err(Failure::Unavailable);
-        }
         let reply = self.get_from_server(path, params)?;
         LISTS.with_borrow_mut(|lists| {
             if let Lists::Kept(Tape(kept)) = lists {
@@ -582,9 +584,6 @@ impl Server {
     /// itself and with a set's members: the others can still be checked. A
     /// 503, a timeout and no connection are a server that is away.
     pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
-        if !is_wanted() {
-            return Err(Failure::Unavailable);
-        }
         let path = format!("/Items/{}/Ancestors", item.simple());
         let request = self
             .agent()
@@ -617,9 +616,6 @@ impl Server {
     }
 
     fn of_title(&self, path: &str, probe: bool) -> Result<Value, Failure> {
-        if !is_wanted() {
-            return Err(Failure::Unavailable);
-        }
         let reply = self
             .agent()
             .get(format!("{}{path}", self.base))
@@ -1198,7 +1194,7 @@ impl Server {
         usual: Duration,
     ) -> Result<Response<ureq::Body>, ureq::Error> {
         let left = turn_left().map_or(usual, |left| left.min(usual));
-        if left.is_zero() {
+        if left.is_zero() || !is_wanted() {
             return Err(ureq::Error::Timeout(ureq::Timeout::Global));
         }
         let config = request.config().timeout_global(Some(left));

@@ -454,3 +454,62 @@ fn a_frame_that_is_ready_too_late_does_not_cover_the_poster() {
         assert!(!player.library.model.borrow().making_still);
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_played_last_is_asked_for_again_when_it_did_not_come() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.host.no_played.store(true, Ordering::SeqCst);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let before = asked(&server, "DatePlayed");
+        assert!(before > 0);
+        server.host.no_played.store(false, Ordering::SeqCst);
+        player.until("another question", || asked(&server, "DatePlayed") > before);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_viewer_asks_for_no_news() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.settle();
+        player.state.borrow_mut().private_session = true;
+        player.library.live.seen.set(u64::MAX);
+        player.library.news_came();
+        assert!(!player.library.live.asked.get());
+        player.state.borrow_mut().private_session = false;
+        player.library.news_came();
+        assert!(player.library.live.asked.get());
+        player.settle();
+    });
+}
+
+/// The film stands on Home too, and that list is older.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_poster_that_is_gone_from_one_list_is_not_kept() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let mut model = player.library.model.borrow_mut();
+        let before = model.covers();
+        let row = &mut model.path[0].entries[0];
+        let id = row["id"].as_str().unwrap().to_owned();
+        for title in ["/artworkTag", "/video/artworkTag"] {
+            if let Some(tag) = row.pointer_mut(title) {
+                *tag = Value::Null;
+            }
+        }
+        assert_eq!(model.renew_covers(&before), [id]);
+        let now = model.covers();
+        assert!(model.renew_covers(&now).is_empty(), "asked for without end");
+    });
+}

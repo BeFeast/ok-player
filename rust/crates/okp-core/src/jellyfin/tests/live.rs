@@ -32,6 +32,12 @@ struct World {
     slow_folders: AtomicBool,
     /// It does not list films alone.
     no_films: AtomicBool,
+    /// It does not tell what is begun.
+    no_begun: AtomicBool,
+    /// The library is closed to the account.
+    closed: AtomicBool,
+    /// The list of what is new was made, and is still on its way.
+    slow_titles: AtomicBool,
     /// It does not list films and episodes together.
     no_titles: AtomicBool,
     /// This film was begun, unless it is 0.
@@ -95,7 +101,13 @@ impl World {
             }
             return Some(page(self.folders.lock().unwrap().clone(), start, limit));
         } else if path.starts_with("/UserItems/Resume") {
-            let begun = hex(self.resumes.load(Ordering::SeqCst).into());
+            if self.no_begun.load(Ordering::SeqCst) {
+                return None;
+            }
+            let begun = match self.closed.load(Ordering::SeqCst) {
+                true => hex(0),
+                false => hex(self.resumes.load(Ordering::SeqCst).into()),
+            };
             let films = self.films.lock().unwrap();
             let mut rows: Vec<_> = films
                 .iter()
@@ -110,6 +122,9 @@ impl World {
             return Some(page(Vec::new(), 0, 10));
         }
         let mut films = self.films.lock().unwrap().clone();
+        if self.closed.load(Ordering::SeqCst) {
+            films.clear();
+        }
         if query("includeItemTypes").as_deref() == Some("Movie") {
             if self.no_films.load(Ordering::SeqCst) {
                 return None;
@@ -127,6 +142,11 @@ impl World {
         }
         if let Some(ids) = query("ids") {
             films.retain(|film| ids.contains(film["Id"].as_str().unwrap()));
+        }
+        if query("sortBy").as_deref() == Some("DateCreated") {
+            while self.slow_titles.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         Some(page(films, start, limit))
     }
@@ -152,7 +172,10 @@ impl World {
         while self.silent.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
+        let library = format!("parentId={}", hex(LIBRARY));
+        let refused = self.closed.load(Ordering::SeqCst) && path.contains(&library);
         let (status, body) = match self.reply(&path) {
+            _ if refused => (401, String::new()),
             Some(body) => (200, body.to_string()),
             None => (500, String::new()),
         };
@@ -1054,4 +1077,112 @@ fn a_change_that_nobody_has_taken_yet_is_not_lost_by_the_next_one() {
     grown(&client, before);
     shell.news(&mut client);
     assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol", "Dora"]);
+}
+
+/// Two films of a library, one of them begun, and the library is closed to the account.
+fn closes(fake: &Fake, client: &mut Jellyfin) -> Value {
+    fake.world.closed.store(true, Ordering::SeqCst);
+    let page = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let refusal = good(client, page);
+    assert_eq!(refusal["accessDenied"], true, "{refusal}");
+    refusal
+}
+
+#[test]
+fn a_library_that_is_closed_takes_its_titles_off_every_shelf() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    let home = good(&mut client, json!({"action":"recent","browse":true}))["home"].clone();
+    assert!(home.to_string().contains("Berta"));
+    let refusal = closes(&fake, &mut client);
+    assert!(refusal["home"].is_object(), "{refusal}");
+    for name in ["Anna", "Berta"] {
+        assert!(!refusal.to_string().contains(name), "{refusal}");
+    }
+    for id in [1, 2] {
+        let row = request(&mut client, json!({"action":"row","id":hex(id)}));
+        assert!(row["error"].is_string(), "{row}");
+    }
+    // Open again, and read again.
+    fake.world.closed.store(false, Ordering::SeqCst);
+    good(&mut client, json!({"action":"resume","browse":true}));
+    let home = good(&mut client, json!({"action":"recent","browse":true}))["home"].clone();
+    assert!(home.to_string().contains("Anna") && home.to_string().contains("Berta"));
+}
+
+#[test]
+fn a_list_from_before_a_library_was_closed_does_not_bring_it_back() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    fake.world.slow_titles.store(true, Ordering::SeqCst);
+    let lists = || {
+        let log = fake.world.log.lock().unwrap();
+        log.iter()
+            .filter(|line| line.contains("DateCreated"))
+            .count()
+    };
+    let before = lists();
+    fake.add(2, "Berta", DISK);
+    fake.say("ItemsAdded", &[2]);
+    until("the question", || lists() > before);
+    thread::sleep(Duration::from_millis(100)); // the answer is made by now
+    closes(&fake, &mut client);
+    fake.world.slow_titles.store(false, Ordering::SeqCst);
+    for _ in 0..50 {
+        let reply = good(&mut client, json!({"action":"news"}));
+        let text = reply.to_string();
+        assert!(!text.contains("Anna") && !text.contains("Berta"), "{reply}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_begun_film_comes_back_although_the_server_failed_once() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    good(&mut client, json!({"action":"recent","browse":true}));
+    fake.remove(2);
+    fake.world.resumes.store(0, Ordering::SeqCst);
+    fake.say("ItemsRemoved", &[2]);
+    grown(&client, 0);
+    fake.world.no_begun.store(true, Ordering::SeqCst);
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .push(film(9, DISK, "Berta"));
+    fake.world.resumes.store(9, Ordering::SeqCst);
+    fake.say("ItemsAdded", &[9]);
+    thread::sleep(Duration::from_millis(1000)); // it has asked and was refused
+    fake.world.no_begun.store(false, Ordering::SeqCst);
+    until("the film", || {
+        good(&mut client, json!({"action":"news"}));
+        let home = good(&mut client, json!({"action":"recent","browse":true}))["home"].clone();
+        home["continuing"][0]["id"] == hex(9)
+    });
+}
+
+#[test]
+fn a_film_that_went_and_came_back_before_anybody_looked_is_named_anew() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta"), (3, "Carol")]);
+    let mut client = fake.client();
+    let mut shell = Shell::open(&mut client, 1);
+    fake.remove(2);
+    fake.say("ItemsRemoved", &[2]);
+    grown(&client, 0);
+    let before = client.news().number();
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .push(film(2, DISK, "Bertha"));
+    fake.say("ItemsAdded", &[2]);
+    grown(&client, before);
+    shell.news(&mut client);
+    assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol"]);
 }

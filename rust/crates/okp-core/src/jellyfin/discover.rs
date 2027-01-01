@@ -527,16 +527,6 @@ impl Catalogue {
         self.doubted.extend(shelves);
     }
 
-    /// The titles that were given and are hidden by now.
-    pub(super) fn hidden_rows(&self) -> Vec<Value> {
-        let rows = self.pages.values().flat_map(|page| &page.rows);
-        let hidden: HashSet<_> = rows
-            .filter(|row| self.is_hidden(row))
-            .filter_map(|row| row["id"].as_str())
-            .collect();
-        hidden.into_iter().map(Value::from).collect()
-    }
-
     /// Recently Added is read, and lists enough that this set does not hide.
     pub(super) fn fills_recent(&mut self, set: u64) {
         self.recent_for = set;
@@ -613,7 +603,6 @@ impl Catalogue {
     ) -> Result<Value, Failure> {
         let complete = reply["nextOffset"].is_null();
         let rows = reply["items"].as_array_mut().ok_or(Failure::InvalidReply)?;
-        self.doubted.remove(&shelf);
         if shelf != Shelf::Single {
             let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row["id"].clone()));
@@ -663,6 +652,7 @@ impl Catalogue {
                     || matches!(shelf, Shelf::Tracks(_, _, 1..))))
         {
             self.generation += 1;
+            self.doubted.remove(&shelf);
             self.pages.insert(
                 shelf,
                 Page {
@@ -1061,6 +1051,19 @@ impl Catalogue {
         })
     }
 
+    /// The same for a phone, which has the title in a list of its own. The server is asked about it
+    /// before it opens, so a shelf that is in doubt will do.
+    pub(super) fn row_to_ask(&self, id: &str) -> Result<&Value, Failure> {
+        self.row(id).or_else(|error| {
+            let mut rows = self
+                .doubted
+                .iter()
+                .filter_map(|shelf| self.pages.get(shelf));
+            let row = rows.find_map(|page| page.rows.iter().find(|row| row["id"] == id));
+            row.filter(|_| !self.folders.hides(id)).ok_or(error)
+        })
+    }
+
     /// The row of a title on a shelf that is `wanted`, hidden or not.
     fn listed(&self, id: &str, wanted: impl Fn(Shelf) -> bool) -> Result<&Value, Failure> {
         // Play the same point Home displays when another client advanced
@@ -1076,7 +1079,7 @@ impl Catalogue {
         self.pages
             .iter()
             .filter(|(key, _)| !matches!(key, Shelf::Music(..) | Shelf::Tracks(..)))
-            .filter(|(key, _)| wanted(**key))
+            .filter(|(key, _)| wanted(**key) && !self.doubted.contains(key))
             .flat_map(|(_, page)| &page.rows)
             // Folders and photos only grant access to the displayed image.
             .find(|row| row["id"] == id && row["folder"] != true && row["kind"] != "Photo")

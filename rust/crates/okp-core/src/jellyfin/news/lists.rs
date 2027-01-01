@@ -52,6 +52,23 @@ struct List {
     reading: u64,
 }
 
+/// Where a reading writes what it found out, for as long as that is wanted.
+struct Desk<'a> {
+    state: &'a Mutex<State>,
+    turn: u64,
+}
+
+impl Desk<'_> {
+    fn write(&self) -> Result<MutexGuard<'_, State>, Failure> {
+        let state = lock(self.state);
+        if state.turn == self.turn && server::is_wanted() {
+            Ok(state)
+        } else {
+            Err(Failure::Unavailable)
+        }
+    }
+}
+
 /// What was found out about a list and is not taken yet. The next change is added to it.
 enum Waits {
     Nothing,
@@ -74,7 +91,12 @@ impl List {
         match &self.news {
             None => Waits::Nothing,
             Some(News::Again) => Waits::Again,
-            Some(News::Patch(patch)) => Waits::Rows(patch.fresh.clone()),
+            Some(News::Patch(patch)) => {
+                // One that went can be back by now, as another film under the same number.
+                let here: HashSet<_> = patch.order.iter().collect();
+                let went = self.rows.iter().filter(|row| !here.contains(row));
+                Waits::Rows(patch.fresh.iter().chain(went).copied().collect())
+            }
         }
     }
 
@@ -119,6 +141,8 @@ struct State {
     begun_anew: Option<Tape>,
     /// One of these went, and what came for it was not there yet.
     begun_lost: bool,
+    /// Which reading may write here. A later one, and a library that was closed, end the one before.
+    turn: u64,
     /// Something is here that no shell was told of.
     owes: bool,
     gone: HashSet<Uuid>,
@@ -203,6 +227,7 @@ impl Lists {
     pub(in crate::jellyfin) fn forget_shelves(&self) {
         if let Some(mut state) = self.state() {
             (state.home, state.begun_anew) = (None, None);
+            state.turn += 1; // what is being read right now may be from before as well
         }
     }
 
@@ -361,6 +386,12 @@ impl Lists {
         let Some(state) = &self.0 else {
             return Ok(false);
         };
+        let turn = {
+            let mut state = lock(state);
+            state.turn += 1;
+            state.turn
+        };
+        let desk = Desk { state, turn };
         let visibility = server.visibility()?;
         if change.compare || !change.added.is_empty() || !change.updated.is_empty() {
             // A new film mostly comes in a new folder. In a marked one that is hidden as well, and
@@ -373,7 +404,7 @@ impl Lists {
                 return Err(Failure::FoldersUnavailable);
             }
             if folders.set() != set {
-                let mut state = lock(state);
+                let mut state = desk.write()?;
                 (state.hides_others, state.owes) = (true, true);
             }
         }
@@ -396,26 +427,23 @@ impl Lists {
             let newest = page?;
             let rows = newest.ids();
             let (_, _) = (newest.titles?, newest.films.transpose()?);
-            if !server::is_wanted() {
-                return Err(Failure::Unavailable); // the next connection has read it by now
-            }
-            let mut state = lock(state);
+            let mut state = desk.write()?;
             state.recent = Some(((browse, films), rows));
             (state.home, state.owes) = (Some(tape), true);
             told = true;
         }
         // A film whose file is replaced goes and comes back under another number, with its place.
         let begun = {
-            let mut state = lock(state);
+            let mut state = desk.write()?;
             state.gone.retain(|id| !change.added.contains(id));
             let begun = state.begun.as_ref().map(|(browse, rows)| {
                 let lost = rows.iter().any(|row| change.removed.contains(row));
                 (*browse, lost)
             });
             begun.and_then(|(browse, lost)| {
-                let came = !change.added.is_empty();
-                let late = state.begun_lost && came;
-                state.begun_lost = (state.begun_lost || lost) && !came;
+                // Until something came after it, and what is begun was read again since.
+                state.begun_lost |= lost;
+                let late = state.begun_lost && !change.added.is_empty();
                 (lost || late || change.compare).then_some(browse)
             })
         };
@@ -425,23 +453,23 @@ impl Lists {
                 super::super::catalogue(server, &visibility, None, true, None, browse, &nobody)
             });
             let (page, _) = page?;
-            self.read_begun(browse, &page);
-            if !server::is_wanted() {
-                return Err(Failure::Unavailable);
-            }
-            let mut state = lock(state);
+            let rows = page["items"].as_array().into_iter().flatten();
+            let rows = rows.filter_map(|row| id(row, "id")).collect();
+            let mut state = desk.write()?;
+            state.begun = Some((browse, rows));
+            state.begun_lost &= change.added.is_empty() && !change.compare;
             (state.begun_anew, state.owes) = (Some(tape), true);
             told = true;
         }
         if !change.removed.is_empty() {
-            let mut state = lock(state);
+            let mut state = desk.write()?;
             let gone = change.removed.difference(&change.added);
             state.gone.extend(gone);
             state.owes = true;
             told |= state.recent.is_some();
         }
 
-        told |= self.refresh_movies(state, server, &visibility, change)?;
+        told |= Self::refresh_movies(&desk, server, &visibility, change)?;
 
         let affected: Vec<_> = {
             let state = lock(state);
@@ -485,7 +513,7 @@ impl Lists {
                     Ok(news) => news,
                 }
             };
-            let mut state = lock(state);
+            let mut state = desk.write()?;
             let Some(folder) = state.folders.get_mut(&(root, parent)) else {
                 continue;
             };
@@ -504,14 +532,13 @@ impl Lists {
     }
 
     fn refresh_movies(
-        &self,
-        state: &Mutex<State>,
+        desk: &Desk<'_>,
         server: &Server,
         visibility: &super::super::Visibility,
         change: &Change,
     ) -> Result<bool, Failure> {
         let (browse, rows, whole, reading, waits) = {
-            let state = lock(state);
+            let state = desk.write()?;
             let Some((browse, list)) = &state.movies else {
                 return Ok(false);
             };
@@ -548,7 +575,7 @@ impl Lists {
         } else {
             Some(News::Again) // the next page would leave out a film, or give one twice
         };
-        let mut state = lock(state);
+        let mut state = desk.write()?;
         let Some((_, list)) = &mut state.movies else {
             return Ok(false);
         };

@@ -808,14 +808,12 @@ impl Model {
     /// A title that was listed has another picture now, or its first one: it takes the place of the
     /// old one, or of a frame that was made meanwhile. Gives what is to be asked for.
     fn renew_covers(&mut self, before: &HashMap<String, HashSet<String>>) -> Vec<String> {
-        // A list that names no picture says nothing about it. All of them together do.
-        let named = |tags: &HashSet<String>| -> HashSet<String> {
-            tags.iter().filter(|tag| !tag.is_empty()).cloned().collect()
-        };
         let is_new = |(id, tags): &(String, HashSet<String>)| {
+            let named = |tags: &HashSet<String>| tags.iter().any(|tag| !tag.is_empty());
             before.get(id).is_some_and(|known| {
-                let (known, now) = (named(known), named(tags));
-                !now.is_subset(&known) || now.is_empty() && !known.is_empty()
+                // Another picture, or none any more in one of the lists. The first lists that name none
+                // say nothing new.
+                !tags.is_subset(known) || named(known) && !named(tags)
             })
         };
         let renewed: Vec<_> = self
@@ -2920,22 +2918,33 @@ impl LibrarySurface {
         // before the second shelf is there. The answer comes at once and says nothing yet.
         self.follow_folders(turn, false);
         for &shelf in shelves {
-            self.send(shelf.request(), move |me, reply| {
-                if me.shelf_turn.get() != turn {
-                    return;
-                }
-                if let Some(error) = reply["error"].as_str() {
-                    if me.content.visible_child_name().as_deref() == Some("browse") {
-                        me.set_notice(Some(error));
-                    }
-                } else {
-                    me.take_shelf(turn, &reply);
-                }
-                if shelf == ShelfReply::Recent {
-                    me.recent_again(turn, &reply);
-                }
-            });
+            self.load_shelf(turn, shelf);
         }
+    }
+
+    fn load_shelf(&self, turn: u64, shelf: ShelfReply) {
+        self.send(shelf.request(), move |me, reply| {
+            if me.shelf_turn.get() != turn {
+                return;
+            }
+            if let Some(error) = reply["error"].as_str() {
+                if me.content.visible_child_name().as_deref() == Some("browse") {
+                    me.set_notice(Some(error));
+                }
+            } else {
+                me.take_shelf(turn, &reply);
+            }
+            if shelf == ShelfReply::Recent {
+                me.recent_again(turn, &reply);
+            } else if reply["error"].is_string() && reply["expired"] != true {
+                let me = Rc::downgrade(me);
+                glib::timeout_add_local_once(ASK_AGAIN, move || {
+                    if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                        me.load_shelf(turn, shelf);
+                    }
+                });
+            }
+        });
     }
 
     /// The server did not list its newest titles, or a part of them. Those that are shown stay, and it
