@@ -212,8 +212,11 @@ impl ResolvedUrlStream {
     }
 
     /// Title supplied to the engine for display when there is no page title.
-    pub fn display_only_title(&self) -> Option<&'static str> {
-        (self.is_youtube_vod() && self.title.is_none()).then_some("YouTube")
+    pub fn display_only_title(&self, engine_target: &str) -> Option<&'static str> {
+        (self.is_youtube_vod()
+            && self.title.is_none()
+            && (self.audio_url.is_some() || engine_target.starts_with("okpyt://")))
+        .then_some("YouTube")
     }
 
     /// Play the AV1 track instead of the H.264 one. False, and nothing changes, without one.

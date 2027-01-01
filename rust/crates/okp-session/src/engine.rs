@@ -1216,7 +1216,7 @@ fn prepare_resolved_load_with_loopback(
     if let Some(title) = resolved
         .title
         .as_deref()
-        .or_else(|| resolved.display_only_title())
+        .or_else(|| resolved.display_only_title(&target))
     {
         options.push(("force-media-title", title.to_owned()));
     }
@@ -2536,7 +2536,7 @@ mod tests {
         options.clear();
         let target = resolved_target(&stream, &cache, &mut options);
         assert!(target.starts_with("edl://"));
-        assert_eq!(stream.display_only_title(), Some("YouTube"));
+        assert_eq!(stream.display_only_title(&target), Some("YouTube"));
         assert!(!options.iter().any(|(name, _)| *name == "audio-file"));
 
         for (page, live, duration) in [

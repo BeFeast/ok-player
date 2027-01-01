@@ -1577,7 +1577,9 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
-                state.engine_title_is_display_only = resolved.display_only_title().is_some();
+                state.engine_title_is_display_only = target
+                    .as_deref()
+                    .is_some_and(|target| resolved.display_only_title(target).is_some());
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;

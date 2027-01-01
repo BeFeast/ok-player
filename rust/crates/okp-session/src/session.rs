@@ -7,7 +7,7 @@ pub use relaunch::JellyfinAuthorizer;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -5411,11 +5411,12 @@ impl State {
                             refused: false,
                             preparing: false,
                         });
+                        self.engine_title_is_display_only =
+                            resolved.display_only_title(&target).is_some();
                         self.resolved_engine_url = Some(target);
                         self.clip_stream = Some(ClipStream::resolved(resolved));
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
-                        self.engine_title_is_display_only = resolved.display_only_title().is_some();
                         if resolved.is_live {
                             self.handle_policy_flip(engine, "resolved stream is live");
                         }
@@ -13438,6 +13439,7 @@ mod tests {
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc;
 
         struct TestDir(PathBuf);
 
