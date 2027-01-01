@@ -1,0 +1,18 @@
+name: stable-gate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+jobs:
+  check:
+    runs-on: light
+    steps:
+      - name: Require owner approval link or stable fix
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -qiE '(owner-ok:|approved:|одобрено:|работает|окей|нормально).*(https?://|t3-thread://|decisions/|scoreboard)|(stable-fix:|fix\(stable\)|hotfix:)' || {
+            echo "Blocked: merge to stable (main) requires either an owner approval link (Owner-OK: <link>) or a stable regression fix marker (Stable-fix: <what broke in stable>)."
+            exit 1
+          }
