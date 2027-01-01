@@ -219,9 +219,11 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         let choices: [Int64?] = [3, nil]
         for choice in choices {
             let memory = JellyfinSubtitleMemory()
+            // The delay is that of the subtitle that is on, so it is moved after the choice.
+            let chosen = playing(1, selected: choice, delay: 0)
             let before = playing(1, selected: choice, delay: -2)
             var commands: [Command] = []
-            memory.observe(before, after: .track(choice)) { commands.append($0); return true }
+            memory.observe(chosen, after: .track(choice)) { commands.append($0); return true }
             memory.observe(before, after: .delay) { commands.append($0); return true }
             memory.settle { before }
             XCTAssertEqual(memory.choice(for: "film-1")?.delay, -2)

@@ -182,6 +182,119 @@ pub(crate) struct PendingLocalHandoff {
     pub(crate) phase: PendingLocalHandoffPhase,
 }
 
+/// The files that the viewer adds while a handoff waits, until the engine has answered for each.
+#[derive(Default)]
+pub(crate) struct AddedFiles(Vec<AddedFile>);
+
+struct AddedFile {
+    request_id: u64,
+    path: String,
+    /// The handoff did not know it before.
+    is_new: bool,
+    /// What was to be turned on before it: by the wait for the files, and by the commit. None once the viewer
+    /// has chosen something else.
+    before: Option<[Option<SelectedTrackIntent>; 2]>,
+}
+
+/// The choice and the files that a commit gives back.
+type Kept<'a> = (&'a mut SelectedTrackIntent, &'a mut Vec<String>);
+
+impl AddedFiles {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn adds(
+        &mut self,
+        path: &str,
+        request_id: u64,
+        waits: Option<&mut SelectedTrackIntent>,
+        commit: Option<Kept>,
+    ) {
+        if waits.is_none() && commit.is_none() {
+            self.0.clear();
+            return;
+        }
+        let waits = waits.map(|it| std::mem::replace(it, SelectedTrackIntent::Auto));
+        let mut is_new = false;
+        let commit = commit.map(|(intent, known)| {
+            is_new = !known.iter().any(|it| it == path);
+            if is_new {
+                known.push(path.to_owned());
+            }
+            let file = TrackDescriptor {
+                id: 0,
+                external: true,
+                external_filename: Some(path.to_owned()),
+                default: false,
+                title: None,
+                lang: None,
+                codec: None,
+            };
+            std::mem::replace(intent, SelectedTrackIntent::Match(file))
+        });
+        self.0.push(AddedFile {
+            request_id,
+            path: path.to_owned(),
+            is_new,
+            before: Some([waits, commit]),
+        });
+    }
+
+    /// The engine can still refuse a file, and then what was on before it is to come back.
+    pub(crate) fn can_give_back(&self) -> bool {
+        self.0.iter().any(|it| it.before.is_some())
+    }
+
+    /// The viewer has chosen something else. No answer changes that any more.
+    pub(crate) fn chosen(&mut self) {
+        for file in &mut self.0 {
+            file.before = None;
+        }
+    }
+
+    pub(crate) fn answered(
+        &mut self,
+        request_id: u64,
+        refused: bool,
+        waits: Option<&mut SelectedTrackIntent>,
+        commit: Option<Kept>,
+    ) {
+        let Some(at) = self.0.iter().position(|it| it.request_id == request_id) else {
+            return;
+        };
+        let file = self.0.remove(at);
+        if !refused {
+            // It is on, and no refusal of one that was added before it turns that back.
+            for file in &mut self.0[..at] {
+                file.before = None;
+            }
+            return;
+        }
+        let (intent, known) = commit.unzip();
+        if file.is_new
+            && let Some(known) = known
+        {
+            known.retain(|path| *path != file.path);
+        }
+        let Some(before) = file.before else { return };
+        // The one that was added after it takes its place, and would give this back.
+        if let Some(next) = self.0.get_mut(at) {
+            if next.before.is_some() {
+                next.before = Some(before);
+            }
+            return;
+        }
+        let [was_waiting, was_kept] = before;
+        for (now, was) in [(waits, was_waiting), (intent, was_kept)] {
+            if let (Some(now), Some(was)) = (now, was) {
+                *now = was;
+            }
+        }
+    }
+}
+
 /// Deferred subtitle selection wait while asynchronous `sub-add` attaches external
 /// subtitle tracks onto the newly loaded local file.
 pub(crate) struct PendingHandoffSubtitles {
@@ -233,7 +346,7 @@ fn is_stream_uri(path: &str) -> bool {
     path.starts_with("okpyt://") || path.starts_with("http://") || path.starts_with("https://")
 }
 
-fn to_descriptor(track: &okp_mpv::Track) -> TrackDescriptor {
+pub(crate) fn to_descriptor(track: &okp_mpv::Track) -> TrackDescriptor {
     TrackDescriptor {
         id: track.id,
         external: track.external,
@@ -778,10 +891,12 @@ pub(crate) fn restore_after_handoff_loaded(
 }
 
 /// Complete deferred primary/secondary subtitle selection once asynchronous
-/// `sub-add` entries appear in `observation.tracks` (or timeout).
+/// `sub-add` entries appear in `observation.tracks` and the engine has answered for the files that the
+/// viewer added meanwhile (or timeout).
 pub(crate) fn finish_pending_handoff_subtitles(
     engine: &dyn Engine,
     observation: &Observation,
+    added: &AddedFiles,
     pending: &mut Option<PendingHandoffSubtitles>,
     tracks: &mut TrackState,
 ) -> Result<bool, String> {
@@ -795,7 +910,7 @@ pub(crate) fn finish_pending_handoff_subtitles(
                 && t.external_filename.as_deref() == Some(path.as_str())
         })
     });
-    if !all_present && Instant::now() < state.deadline {
+    if (!all_present || added.can_give_back()) && Instant::now() < state.deadline {
         return Ok(false);
     }
     let state = pending.take().expect("checked above");
@@ -1000,6 +1115,72 @@ pub(crate) fn apply_preserved_after_rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1880. Files that are added while a handoff waits, and refused in any order: the choice from before them
+    /// is what comes back, unless the viewer has chosen since.
+    #[test]
+    fn files_that_are_refused_leave_the_choice_from_before_them() {
+        let was = SelectedTrackIntent::Off;
+        for refused in [[1, 2], [2, 1]] {
+            for chooses in [false, true] {
+                let (mut waits, mut kept) = (was.clone(), was.clone());
+                let mut known = vec!["/old.srt".to_owned()];
+                let mut files = AddedFiles::default();
+                for (id, path) in [(1, "/one.srt"), (2, "/two.srt")] {
+                    files.adds(path, id, Some(&mut waits), Some((&mut kept, &mut known)));
+                }
+                assert_eq!(known.len(), 3);
+                assert_ne!((&waits, &kept), (&was, &was));
+                let chosen = SelectedTrackIntent::Auto;
+                if chooses {
+                    files.chosen();
+                    (waits, kept) = (chosen.clone(), chosen.clone());
+                }
+                for id in refused {
+                    files.answered(id, true, Some(&mut waits), Some((&mut kept, &mut known)));
+                }
+                let expected = if chooses { &chosen } else { &was };
+                assert_eq!(
+                    (&waits, &kept),
+                    (expected, expected),
+                    "{refused:?} {chooses}"
+                );
+                assert_eq!(known, ["/old.srt"]);
+            }
+        }
+        // The first one is there, and only the second is refused: the first stays on.
+        let (mut waits, mut kept, mut known) = (was.clone(), was, Vec::new());
+        let mut files = AddedFiles::default();
+        files.adds(
+            "/one.srt",
+            1,
+            Some(&mut waits),
+            Some((&mut kept, &mut known)),
+        );
+        let first = kept.clone();
+        files.adds(
+            "/two.srt",
+            2,
+            Some(&mut waits),
+            Some((&mut kept, &mut known)),
+        );
+        files.answered(1, false, Some(&mut waits), Some((&mut kept, &mut known)));
+        files.answered(2, true, Some(&mut waits), Some((&mut kept, &mut known)));
+        assert_eq!(kept, first);
+        assert_eq!(known, ["/one.srt"]);
+        // The second one is there before the first is refused: the second stays on.
+        let mut files = AddedFiles::default();
+        let (mut waits, mut kept, mut known) = (SelectedTrackIntent::Off, first, Vec::new());
+        for (id, path) in [(1, "/one.srt"), (2, "/two.srt")] {
+            files.adds(path, id, Some(&mut waits), Some((&mut kept, &mut known)));
+        }
+        let second = kept.clone();
+        files.answered(2, false, Some(&mut waits), Some((&mut kept, &mut known)));
+        assert!(!files.can_give_back());
+        files.answered(1, true, Some(&mut waits), Some((&mut kept, &mut known)));
+        assert_eq!((waits, kept), (SelectedTrackIntent::Auto, second));
+        assert_eq!(known, ["/two.srt"]);
+    }
 
     #[test]
     fn build_file_local_options_includes_all_preserved_fields_and_suppresses_tracks_when_off() {
