@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-/// How long after one word of the end the next one follows, while a part is still asked for.
-const AGAIN: Duration = Duration::from_millis(100);
+/// The first and longest pauses between calls while a part is still asked for.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_millis(1600);
 /// The same while the server cannot be reached.
 const AWAY: Duration = Duration::from_millis(500);
 /// No answer takes longer. By then the server has ended the copy by itself.
@@ -46,13 +47,25 @@ impl FilmCopy {
     pub(super) fn end(&self, tell: impl Fn() -> bool) {
         self.close();
         let since = Instant::now();
-        while !self.is_free() && since.elapsed() < MOST {
+        self.end_with_clock(tell, || since.elapsed(), std::thread::sleep);
+    }
+
+    fn end_with_clock(
+        &self,
+        tell: impl Fn() -> bool,
+        elapsed: impl Fn() -> Duration,
+        wait: impl Fn(Duration),
+    ) {
+        let mut pause = FIRST_PAUSE;
+        while !self.is_free() && elapsed() < MOST {
             tell();
-            std::thread::sleep(AGAIN);
+            wait(pause.min(MOST.saturating_sub(elapsed())));
+            pause = (pause * 2).min(LONGEST_PAUSE);
         }
-        // Nothing can begin it any more. The last request may have done so after the word before.
-        while !tell() && since.elapsed() < MOST {
-            std::thread::sleep(AWAY);
+        // Even if polling reached its deadline, the final call must follow the last reply.
+        drop(self.turn.lock().unwrap_or_else(PoisonError::into_inner));
+        while !tell() && elapsed() < MOST {
+            wait(AWAY);
         }
     }
 
@@ -128,6 +141,43 @@ mod tests {
         copy.end(|| tries.fetch_add(1, Ordering::AcqRel) == 2 && server.end());
         assert!(!server.runs.load(Ordering::Acquire));
         assert_eq!(tries.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn ending_a_slow_copy_backs_off_and_finishes_after_the_reply() {
+        use std::cell::{Cell, RefCell};
+
+        let copy = FilmCopy::new(String::new());
+        copy.close();
+        let pending = RefCell::new(Some(copy.turn.lock().unwrap()));
+        let reply_at = Duration::from_secs(50);
+        let now = Cell::new(Duration::ZERO);
+        let calls = RefCell::new(Vec::new());
+
+        copy.end_with_clock(
+            || {
+                calls
+                    .borrow_mut()
+                    .push((now.get(), pending.borrow().is_some()));
+                true
+            },
+            || now.get(),
+            |pause| {
+                now.set(now.get() + pause);
+                if now.get() >= reply_at {
+                    pending.borrow_mut().take();
+                }
+            },
+        );
+
+        let calls = calls.into_inner();
+        assert_eq!(calls[0], (Duration::ZERO, true));
+        assert_eq!(calls[1], (Duration::from_millis(100), true));
+        let (last, pending) = calls[calls.len() - 1];
+        assert!(!pending);
+        assert!((reply_at..=reply_at + Duration::from_millis(1600)).contains(&last));
+        assert!(calls[..calls.len() - 1].iter().all(|&(_, pending)| pending));
+        assert!(calls.len() <= 40, "{} finish-copy calls", calls.len());
     }
 
     /// The server hears of the end just before a request begins the copy, which is answered soon.
