@@ -19,7 +19,6 @@ pub(crate) fn parse_launch_args_from_cwd(
         .collect::<Vec<_>>();
     let parsed = launch_args::parse(&utf8_args);
     let mut launch = LaunchArgs {
-        explicit: !args.is_empty(),
         directives: LaunchDirectives {
             resume_seconds: parsed.resume_seconds,
             subtitle: parsed.sub,
@@ -36,11 +35,18 @@ pub(crate) fn parse_launch_args_from_cwd(
 
     // Preserve non-UTF-8 POSIX paths. The portable parser intentionally handles strings only;
     // raw filesystem arguments still follow the existing path classification in the shell.
-    for arg in args.into_iter().filter(|arg| arg.to_str().is_none()) {
-        if !ok_player_uri::is_link(&arg) {
+    let mut options = true;
+    for arg in args {
+        if arg == "--" {
+            options = false;
+        } else if arg.to_str().is_none()
+            && (!options || !arg.as_encoded_bytes().starts_with(b"-"))
+            && !ok_player_uri::is_link(&arg)
+        {
             named.push(PlaylistItem::Local(absolute_arg(arg.into(), cwd)));
         }
     }
+    launch.explicit = !named.is_empty();
 
     // A file named with `..` would have other History entries than the same file opened elsewhere.
     // All are asked together: there is no window yet, and their disk may be silent.
