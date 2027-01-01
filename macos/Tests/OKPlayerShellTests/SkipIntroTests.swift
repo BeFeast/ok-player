@@ -57,7 +57,7 @@ final class SkipIntroTests: XCTestCase {
             XCTAssertTrue(layer.button.isHidden)
         }
         var length = -1.0
-        layer.ask = { length = $2; return -1 }
+        layer.ask = { _, _, told, _ in length = told; return -1 }
         layer.sessionChanged(at(40, .paused, length: nil))
         XCTAssertEqual(length, 0, "an unknown length is told as 0")
     }
@@ -77,12 +77,12 @@ final class SkipIntroTests: XCTestCase {
         let (layer, _, _) = layer()
         var commands: [Command] = [], presses = 0
         layer.dispatch = { commands.append($0) }
-        layer.ask = { if $3 { presses += 1 }; return 90.5 }
+        layer.ask = { _, _, _, pressed in if pressed { presses += 1 }; return 90.5 }
         layer.sessionChanged(at(40))
         layer.button.performClick(nil)
         XCTAssertEqual(commands, [.seek(seconds: 90.5, mode: .absolute, precision: .exact)])
         XCTAssertEqual(presses, 1)
-        layer.ask = { $3 ? -1 : 90.5 }
+        layer.ask = { _, _, _, pressed in pressed ? -1 : 90.5 }
         layer.sessionChanged(at(41))
         layer.button.performClick(nil)
         XCTAssertEqual(commands.count, 1)
