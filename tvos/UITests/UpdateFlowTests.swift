@@ -113,9 +113,19 @@ final class UpdateFlowTests: XCTestCase {
         XCTAssertFalse(cancel.exists)
     }
 
-    private func install(_ source: Source, paused: Bool) async throws {
+    /// `subtitles`: chosen before the update. They and the picture are on the screen after it, without Play.
+    private func install(_ source: Source, paused: Bool, subtitles: Bool = false) async throws {
         try await open(source)
-        if paused {
+        if subtitles {
+            openList("Subtitles", with: "Off", in: app)
+            chooseRow("English", of: ["Off", "English", "English · Commentary"], in: app)
+            _ = try await read("__clear")
+            try await Task.sleep(for: .milliseconds(1500))
+            let data = try await read("__events")
+            let plays = try JSONDecoder().decode([[String]].self, from: data).contains { $0.first == "playing" }
+            if plays { remote.press(.playPause) }
+            _ = try await clock("paused")
+        } else if paused {
             remote.press(.playPause)
             _ = try await clock("paused")
         }
@@ -145,6 +155,7 @@ final class UpdateFlowTests: XCTestCase {
             XCTAssertEqual(later, after, accuracy: 0.5)
             let data = try await read("__events")
             XCTAssertFalse(try JSONDecoder().decode([[String]].self, from: data).contains { $0.first == "playing" })
+            if subtitles { _ = try lineAlone("paused after the update") }
         } else {
             _ = try await clock("playing", after: after + 2)
         }
@@ -188,4 +199,5 @@ final class UpdateFlowTests: XCTestCase {
     func testFromResume() async throws { try await install(.resume, paused: false) }
     func testEpisodeDetails() async throws { try await install(.episode, paused: false) }
     func testPaused() async throws { try await install(.card, paused: true) }
+    func testPausedWithSubtitles() async throws { try await install(.card, paused: true, subtitles: true) }
 }

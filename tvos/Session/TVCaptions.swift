@@ -51,6 +51,8 @@ enum TVSubtitleChoice: Equatable {
 /// Decides, a few times in a second, what to tell the viewer and when to choose the track again.
 struct TVCaptionWatch {
     static let loading = "Loading subtitles…"
+    /// A server reads the whole file to take out the subtitles in it: two minutes for 14 GB.
+    static let slow = "The server is reading the subtitles from the file. The first time can take several minutes."
     #if os(tvOS)
     static let failed = "The subtitles did not load. Turn them off and on again to retry."
     #else
@@ -62,6 +64,8 @@ struct TVCaptionWatch {
     private var selection: Int?
     private var loadingSince: ContinuousClock.Instant?
     private var failedSince: ContinuousClock.Instant?
+    /// The text of the viewer's track is still on its way after the first note. A phone says so until it comes.
+    private(set) var isSlow = false
 
     /// A renewed request for status must not repeat an earlier error.
     mutating func showLoadingAgain() { loadingSince = nil }
@@ -79,6 +83,7 @@ struct TVCaptionWatch {
                        at now: ContinuousClock.Instant = .now) -> (note: String?, again: Bool) {
         if captions.late != late { waits = true }
         late = captions.late
+        isSlow = false
         let again = waits && shown
         if again { waits = false }
         let current = chosen ? track : nil
@@ -98,7 +103,10 @@ struct TVCaptionWatch {
         guard captions.loading, shown, failedSince == nil else { return (nil, again) }
         let since = loadingSince ?? now
         loadingSince = since
-        return (since.duration(to: now) < .seconds(8) ? Self.loading : nil, again)
+        let waited = since.duration(to: now)
+        isSlow = waited >= .seconds(8)
+        // The second note leaves the picture clear too, and the lines come by themselves.
+        return (!isSlow ? Self.loading : waited < .seconds(18) ? Self.slow : nil, again)
     }
 }
 

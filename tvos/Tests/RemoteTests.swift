@@ -476,6 +476,27 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(session.remoteState().title, "Arrival")
     }
 
+    func testPhoneLogDistinguishesRemoteCommandsFromLocalControls() async throws {
+        let session = await makeSession()
+        let player = TVRemotePlayer(session: session, household: TVHousehold(session: session)) { _ in }
+        var lines: [String] = []
+        player.logCommand = { lines.append($0) }
+        XCTAssertFalse(player.run(.track("private-id")))
+        _ = await choose(session, "film")
+        let shown = try XCTUnwrap(session.presentation)
+        let transport = FakeTransport()
+        session.attach(transport, for: shown)
+        session.report(shown, phase: .playing, seconds: 1, hasVideo: true)
+        XCTAssertTrue(player.run(.pause))
+        XCTAssertTrue(player.run(.play))
+        XCTAssertTrue(session.pause(true))
+        XCTAssertEqual(lines, [
+            "source=phone-remote action=track accepted=false before=idle after=idle",
+            "source=phone-remote action=pause accepted=true before=playing after=paused",
+            "source=phone-remote action=play accepted=true before=paused after=playing"
+        ])
+    }
+
     func testCommandsMoveThePlayerAndWhatATVLacksDoesNothing() async throws {
         let session = await makeSession()
         XCTAssertFalse(session.run(.pause))

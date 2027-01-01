@@ -40,6 +40,14 @@ struct TVTracks: Decodable, Equatable {
     var note: String?
 }
 
+/// What the viewer chose for one film, for the next start of the app after an update. Nil: nothing was chosen.
+struct TVKeptTracks: Codable, Equatable {
+    /// The id of the core. Another file does not have it, and then it changes nothing.
+    var sound: String?
+    /// The name of the track. Empty: off.
+    var subtitles: String?
+}
+
 /// The subtitles that the player has on, and not the ones that were asked for.
 struct TVSubtitlesOn: Equatable {
     /// Nil: none.

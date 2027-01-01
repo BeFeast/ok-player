@@ -39,8 +39,9 @@ class Film(remote.Server):
         return super().streams()[:2] + [dict(text, Index=2), dict(text, Index=3, Title="Commentary")]
 
     def text(self, index):
+        """Without a gap between two lines: a film that is paused anywhere has one."""
         clock = lambda second: f"00:{second // 60:02}:{second % 60:02}"
-        return "\n".join(f"{n + 1}\n{clock(n)},000 --> {clock(n)},900\nSecond {n}.\n" for n in range(remote.SECONDS))
+        return "\n".join(f"{n + 1}\n{clock(n)},000 --> {clock(n + 1)},000\nSecond {n}.\n" for n in range(remote.SECONDS))
 
 
 class Jellyfin(remote.Jellyfin):

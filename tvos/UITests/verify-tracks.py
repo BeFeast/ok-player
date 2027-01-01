@@ -49,8 +49,16 @@ class Jellyfin(lines.Jellyfin):
             event, second = uri.path.split("/")[-2:]
             events.append((event, float(second)))
             return self.reply({})
+        if uri.path.startswith("/__case/"):
+            self.server.events = self.server.cases[uri.path.split("/")[-1]] = []
+            return self.reply({})
         if uri.path == "/__looks":
             return self.reply([sum(event == "playing" for event, _ in events)])
+        if uri.path == "/__state":
+            last = max((at for at, (event, _) in enumerate(events) if event == "stream"), default=0)
+            stood = [second for event, second in events[last:] if event == "paused"]
+            return self.reply({"parts": sum(event == "part" for event, _ in events[last:]),
+                               "heard": sum(event == "heard" for event, _ in events), "paused": stood[-1] if stood else None})
         sound = parse_qs(uri.query).get("AudioStreamIndex", [None])[0]
         if uri.path.endswith("/master.m3u8"):
             events.append(("stream", sound))
@@ -81,7 +89,7 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
-        server.events = []
+        server.events, server.cases = [], {}
         server.film, server.text_delay = Film("ffmpeg", Path(folder), "h264", 0), 0
         server.fixture = (remote.fake.movie(remote.SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
@@ -90,11 +98,11 @@ def main():
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
              "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/TrackMenuTests",
-             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST",
+             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST OKP_TRACKS_TEST",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=HERE.parent, env=env)
         server.film.stop()
         server.shutdown()
-    wrong = judge(server.events)
+    wrong = judge(server.cases.get("remote", []))
     if wrong:
         print(f"FAIL {wrong}", flush=True)
     return result.returncode or bool(wrong)

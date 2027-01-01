@@ -1,54 +1,63 @@
 import AVFoundation
 import AVKit
 import Observation
+import UIKit
 
-/// What a phone reads and moves. AVKit keeps owning the picture and the Siri Remote.
 @MainActor
-private final class PlayerTransport: TVTransport {
+private final class PlayerEngine: TVEngine {
     private let player: AVPlayer
-    private var target: Double?
-    private var seeks = 0
+    private(set) var stop: TVStop?
+    private var observers: [NSObjectProtocol] = []
+    #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
+    private var hearing: [NSKeyValueObservation] = []
+    #endif
 
-    init(_ player: AVPlayer, from start: Double) {
+    init(_ player: AVPlayer) {
         self.player = player
-        target = start > 0 ? start : nil
+        observers = [NotificationCenter.default.addObserver(
+            forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
+        ) { [weak self] note in
+            let isCall = note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason == .setRateCalled
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.stop = self.player.rate != 0 ? nil : isCall ? .call : .system
+            }
+        }]
+        #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
+        // Every moment that can be heard, also one between two looks.
+        let hear: @Sendable (AVPlayer) -> Void = { player in
+            guard player.timeControlStatus == .playing, !player.isMuted else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { introSample("heard", player) } }
+        }
+        hearing = [player.observe(\.timeControlStatus) { player, _ in hear(player) },
+                   player.observe(\.isMuted) { player, _ in hear(player) }]
+        #endif
     }
 
-    var position: Double {
-        let now = player.currentTime().seconds
-        return target ?? (now.isFinite ? max(0, now) : 0)
-    }
-    var duration: Double? {
-        player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-    }
-    var seeking: Bool { target != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
-    var paused: Bool { player.timeControlStatus == .paused }
-    private(set) var pausedByViewer = false
-    func setPaused(_ paused: Bool) {
-        pausedByViewer = paused
-        paused ? player.pause() : player.play()
-    }
-    func seek(to seconds: Double) {
-        // Now, not when the task runs: the phone's reply already shows it.
-        let mine = aim(at: seconds)
-        Task { await move(to: seconds, mine) }
-    }
+    deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
 
-    /// The stream itself opens at the resume point. Until then that is the position.
-    func opened() { if seeks == 0 { target = nil } }
-
-    private func aim(at seconds: Double) -> Int {
-        target = seconds
-        seeks += 1
-        return seeks
+    var isReady: Bool { player.currentItem?.status == .readyToPlay }
+    var isPaused: Bool { player.timeControlStatus == .paused }
+    var isPlaying: Bool { player.timeControlStatus == .playing }
+    var seconds: Double { player.currentTime().seconds }
+    var length: Double? { player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+    var isMuted: Bool {
+        get { player.isMuted }
+        set { player.isMuted = newValue }
     }
-
-    private func move(to seconds: Double, _ mine: Int) async {
-        let margin = CMTime(seconds: 1, preferredTimescale: 600)
-        _ = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                              toleranceBefore: margin, toleranceAfter: margin)
-        // A newer seek keeps its own target.
-        if mine == seeks { target = nil }
+    var canPlay: Bool {
+        isReady && player.status != .failed && player.currentItem?.error == nil
+            && UIApplication.shared.applicationState == .active
+            && length.map { seconds < $0 - 0.2 } ?? true
+    }
+    func play() {
+        stop = nil
+        player.play()
+    }
+    func pause() { player.pause() }
+    func jump(to seconds: Double, within margin: Double) async {
+        let margin = CMTime(seconds: margin, preferredTimescale: 600)
+        _ = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: margin, toleranceAfter: margin)
     }
 }
 
@@ -203,6 +212,9 @@ private final class CaptionMenu {
 /// the stream back. The screen shows `controller` and what is published here.
 @MainActor @Observable
 final class VideoRunner {
+    /// One for the app: another sound opens the film again, and that is the same time of playing.
+    private static var playLimit = TVPlayLimit(ProcessInfo.processInfo.arguments)
+
     let session: TVSession
     let request: TVPresentation
     /// Made when it is first shown: SwiftUI can make a runner that it then throws away.
@@ -314,7 +326,7 @@ final class VideoRunner {
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
         prepare(player)
-        let transport = PlayerTransport(player, from: session.place)
+        let transport = TVPlayerTransport(PlayerEngine(player), from: session.place)
         controller.player = player
         #if os(tvOS)
         listSounds()
@@ -345,9 +357,12 @@ final class VideoRunner {
                 transport.opened()
                 session.reached(.ready, request)
             }
+            if Self.playLimit?.isOver(paused: transport.paused, playing: transport.playing) == true {
+                transport.setPaused(true)
+            }
             let visible = controller.isReadyForDisplay
             let away = isAway()
-            let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
+            let moves = watch.moves(to: player.currentTime().seconds, playing: transport.playing)
             if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
                 #if os(tvOS)
@@ -359,20 +374,23 @@ final class VideoRunner {
                 session.checkUpdateAtPicture(request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
+                #if os(tvOS)
+                await transport.settle()
+                #endif
             }
             #if os(tvOS)
             intro?.refresh()
             #endif
             session.rememberPlace(request)
-            let playing = player.timeControlStatus == .playing
+            let playing = transport.playing
             #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
             if shown && playing { introSample("playing", player) }
-            #if OKP_UPDATE_TEST
+            #if OKP_UPDATE_TEST || OKP_TRACKS_TEST
             if shown && player.timeControlStatus == .paused { introSample("paused", player) }
             #endif
             #endif
             session.keepPlaceInTurn(request, playing: playing)
-            let paused = player.timeControlStatus == .paused && (visible || away)
+            let paused = transport.paused && (visible || away)
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = TVWatch.waits(visible: visible, playing: playing, paused: paused, away: away, moves: moves)
             waited.observe(waiting)
@@ -420,6 +438,7 @@ final class VideoRunner {
         session.showSubtitles = { [weak menu] in menu?.choose($0) }
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
+        var settled: [Int] = []
         while !Task.isCancelled, controller.player === player {
             if var captions = await session.captions(request), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
@@ -476,8 +495,15 @@ final class VideoRunner {
                     item.select(nil, in: group)
                     item.select(option, in: group)
                 }
+                // The track was chosen, or its text has come, after the picture.
+                let drawn = [on ?? -1, captions.late, captions.loading ? 1 : 0]
+                if session.opening.picture != nil, !captions.loading, drawn != settled {
+                    settled = drawn
+                    await (session.transport as? TVPlayerTransport)?.settle()
+                }
                 if self.note != note { self.note = note }
-                let problem = !chosen || captions.loading ? nil
+                let problem = !chosen ? nil
+                    : captions.loading ? (watch.isSlow ? TVCaptionWatch.slow : nil)
                     : captions.failed ? "The subtitles did not load. Choose them again to retry."
                     : captions.silent == true ? "There are no lines in these subtitles." : nil
                 session.shows(TVSubtitlesOn(name: on.map { names[$0] }, loading: chosen && captions.loading, problem: problem), request)

@@ -1,6 +1,30 @@
 import XCTest
 @testable import TVSession
 
+final class PlayLimitTests: XCTestCase {
+    func testThePlayerIsPausedInTimeAlsoWhenTheSoundChangesMeanwhile() throws {
+        XCTAssertNil(TVPlayLimit(["app"]))
+        XCTAssertNil(TVPlayLimit(["--pause-after=0"]))
+        XCTAssertNil(TVPlayLimit(["--pause-after=x"]))
+        var limit = try XCTUnwrap(TVPlayLimit(["app", "--pause-after=15"]))
+        let start = ContinuousClock.now
+        func over(_ second: Int, paused: Bool = false, playing: Bool = true) -> Bool {
+            limit.isOver(paused: paused, playing: playing, at: start + .seconds(second))
+        }
+        XCTAssertFalse(over(0, playing: false), "nothing is heard yet")
+        XCTAssertFalse(over(10))
+        XCTAssertFalse(over(20, playing: false), "another sound loads")
+        XCTAssertFalse(over(24))
+        XCTAssertTrue(over(25))
+        XCTAssertTrue(over(26), "until it is paused")
+        XCTAssertFalse(over(27, paused: true, playing: false))
+        XCTAssertFalse(over(40), "a new time")
+        XCTAssertFalse(over(50, paused: true, playing: false))
+        XCTAssertFalse(over(56), "a pause ends the time")
+        XCTAssertTrue(over(71))
+    }
+}
+
 final class CaptionTests: XCTestCase {
     func testTheNoteFollowsTheTrackOfTheViewerAndDoesNotStay() {
         var watch = TVCaptionWatch()
@@ -22,10 +46,15 @@ final class CaptionTests: XCTestCase {
         var watch = TVCaptionWatch()
         let pending = TVCaptions(tracks: 1, loading: true)
         XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
-        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(8)).note)
+        XCTAssertFalse(watch.isSlow)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(8)).note, TVCaptionWatch.slow)
+        XCTAssertTrue(watch.isSlow)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(18)).note)
         XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(120)).note)
+        XCTAssertTrue(watch.isSlow, "a phone still says why")
         let arrived = TVCaptions(tracks: 1, late: 1)
         XCTAssertTrue(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(121)).again)
+        XCTAssertFalse(watch.isSlow)
         XCTAssertFalse(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(122)).again)
     }
 
@@ -48,12 +77,12 @@ final class CaptionTests: XCTestCase {
         var watch = TVCaptionWatch()
         let pending = TVCaptions(tracks: 2, loading: true)
         _ = watch.look(pending, chosen: true, shown: true, track: 0, at: start)
-        XCTAssertNil(watch.look(pending, chosen: true, shown: true, track: 0, at: start + .seconds(9)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, track: 0, at: start + .seconds(18)).note)
         var rows = TVCaptionRows(names: ["A", "B"], chosen: "A", loading: true)
         XCTAssertEqual(rows.trouble, TVCaptionWatch.loading)
         rows.chosen = nil
         XCTAssertNil(rows.trouble)
-        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, track: 1, at: start + .seconds(10)).note,
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, track: 1, at: start + .seconds(19)).note,
                        TVCaptionWatch.loading)
     }
 
@@ -62,10 +91,10 @@ final class CaptionTests: XCTestCase {
         let start = ContinuousClock.now
         let pending = TVCaptions(tracks: 1, loading: true)
         _ = watch.look(pending, chosen: true, shown: true, at: start)
-        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(10)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(18)).note)
         watch.showLoadingAgain()
-        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(11)).note, TVCaptionWatch.loading)
-        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(19)).note)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(19)).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(37)).note)
     }
 
     func testChoosingTheFailedTrackAgainStartsANewAttemptButOpeningControlsDoesNot() {
