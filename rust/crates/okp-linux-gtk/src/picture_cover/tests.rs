@@ -197,6 +197,60 @@ fn a_song_does_not_show_the_last_picture_of_the_film_before() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_does_not_show_the_last_picture_of_a_private_film() {
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        let (film, song) = (window.film("film.mkv"), window.song());
+        window.until("the window", |window| window.layers.width() > 0);
+        crate::playback::set_private_session(&mut window.state.borrow_mut(), true);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        crate::playback::set_private_session(&mut window.state.borrow_mut(), false);
+        window.open(&song);
+        window.next_frame();
+        window.for_a_while(|window| assert_eq!(window.pixel(), BLACK));
+        assert!(window.plays(&song));
+        assert_eq!(window.pixel(), BLACK, "a song has no picture");
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn music_hides_the_picture_of_a_parked_film_until_it_returns() {
+    use okp_core::media_lanes::MediaLane;
+
+    on_gtk_thread(|| {
+        let window = Window::new(true);
+        let (film, song) = (window.film("film.mkv"), window.song());
+        window.until("the window", |window| window.layers.width() > 0);
+        window.open(&film);
+        window.until("the picture of the film", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+        assert!(crate::music_lane::start_lane(
+            &window.state,
+            MediaLane::Music,
+            vec![PlaylistItem::Local(song.clone())],
+            0,
+            0.0,
+        ));
+        window.next_frame();
+        window.for_a_while(|window| assert_eq!(window.pixel(), BLACK));
+        assert!(window.plays(&song));
+        assert_eq!(
+            crate::music_lane::swap_lanes(&window.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        window.until("the parked film returns", |window| {
+            window.plays(&film) && window.pixel() == RED
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn the_next_film_is_black_until_its_first_picture() {
     on_gtk_thread(|| {
         let window = Window::new(true);
