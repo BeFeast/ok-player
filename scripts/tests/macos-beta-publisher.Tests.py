@@ -2,6 +2,7 @@
 """Test the release admission checks before the operator's signing key is loaded."""
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -210,6 +211,214 @@ class MacReleaseAdmission(unittest.TestCase):
         self.make_receipt(build="10.01")
         with self.assertRaisesRegex(ValueError, "invalid build"):
             publisher.describe(self.root, SOURCE)
+
+
+class MacWhatsNewPublication(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="okp-macos-wn-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        pin = patch.object(publisher, "KEYCHAIN_SHA256", hashlib.sha256(FIXTURE).hexdigest(), create=True)
+        pin.start()
+        self.addCleanup(pin.stop)
+
+    def make_receipt(self, build="4470.1942"):
+        helper = MacReleaseAdmission()
+        helper.root = self.root
+        return helper.make_receipt(build=build)
+
+    def _run_publish_with_fake_store(self, whats_new_file=None):
+        put_order = []
+        objects = {}
+
+        class FakeStore:
+            def read(self, key, limit=512 * 1024 * 1024, missing=False):
+                if key in objects:
+                    return objects[key]
+                if missing:
+                    return None
+                raise KeyError(key)
+
+            def put(self, key, data, immutable=False):
+                put_order.append(key)
+                objects[key] = data
+
+        class FakeVerifier:
+            def __init__(self, home, key):
+                pass
+
+            def verify(self, data, sig):
+                pass
+
+        common = publisher.appimage_publisher()
+        with patch.object(publisher, "require_main_source"), \
+             patch.object(publisher, "appimage_publisher", return_value=common), \
+             patch.object(common, "Verifier", FakeVerifier), \
+             patch.object(common, "Store", FakeStore), \
+             patch.object(common, "sign", side_effect=lambda data, *_a: b"sig:" + hashlib.sha256(data).digest()), \
+             patch.object(publisher.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.dict(os.environ, {"OKP_GPG_PRIVATE_KEY": "fake-key"}, clear=False):
+            publisher.publish(self.root, SOURCE, whats_new_file=whats_new_file)
+        return put_order, objects
+
+    def test_whats_new_uploaded_strictly_before_latest_json_without_changing_latest_schema(self):
+        self.make_receipt(build="4470.1942")
+        notes_file = self.root / "notes.txt"
+        notes_file.write_text(
+            "- Первая строка обновления простыми словами.\n"
+            "- Вторая строка без лишних подробностей.\n"
+            "- Третья строка не должна попасть.\n",
+            encoding="utf-8",
+        )
+        put_order, objects = self._run_publish_with_fake_store(whats_new_file=notes_file)
+        wn_key = "ok-player/macos/builds/4470.1942/whats-new.json"
+        latest_key = "ok-player/macos/beta/latest.json"
+        self.assertIn(wn_key, put_order)
+        self.assertIn(latest_key, put_order)
+        self.assertLess(put_order.index(wn_key), put_order.index(latest_key))
+        wn = json.loads(objects[wn_key].decode("utf-8"))
+        self.assertEqual(wn, {
+            "schema": 1,
+            "build": "4470.1942",
+            "source": SOURCE,
+            "ru": [
+                "Первая строка обновления простыми словами.",
+                "Вторая строка без лишних подробностей.",
+            ],
+        })
+        self.assertIsInstance(wn["build"], str)
+        latest = json.loads(objects[latest_key].decode("utf-8"))
+        self.assertNotIn("whats_new", latest)
+        self.assertNotIn("ru", latest)
+
+    def test_missing_whats_new_omits_file_and_does_not_block_release(self):
+        self.make_receipt(build="4470.1942")
+        put_order, objects = self._run_publish_with_fake_store(whats_new_file=None)
+        self.assertNotIn("ok-player/macos/builds/4470.1942/whats-new.json", objects)
+        self.assertIn("ok-player/macos/beta/latest.json", put_order)
+
+    def test_validator_rejects_private_details_and_overlong_lines(self):
+        cleaned = publisher.normalize_whats_new_ru([
+            "Исправление #1912 для приватной сессии.",
+            "Путь /tmp/example/path и адрес example.internal и 10.0.0.1.",
+            "English-only line without Cyrillic.",
+            "А" * 141,
+            "Чистая строка для пользователя.",
+        ])
+        self.assertEqual(cleaned, ["Чистая строка для пользователя."])
+
+    def test_06_whats_new_conflict_and_storage_error_never_stop_release(self):
+        self.make_receipt(build="4470.1942")
+        notes_file = self.root / "notes.txt"
+        notes_file.write_text("Новая строка после правки описания.\n", encoding="utf-8")
+        wn_key = "ok-player/macos/builds/4470.1942/whats-new.json"
+        old_bytes = b'{"schema":1,"build":"4470.1942","source":"' + SOURCE.encode() + b'","ru":["\xd0\xa1\xd1\x82\xd0\xb0\xd1\x80\xd1\x8b\xd0\xb9 \xd1\x82\xd0\xb5\xd0\xba\xd1\x81\xd1\x82"]}\n'
+
+        # 6a. Conflict: existing whats-new.json stays untouched, latest.json still publishes
+        put_order = []
+        objects = {wn_key: old_bytes}
+
+        class ConflictStore:
+            def read(self, key, limit=512 * 1024 * 1024, missing=False):
+                if key in objects:
+                    return objects[key]
+                if missing:
+                    return None
+                raise KeyError(key)
+
+            def put(self, key, data, immutable=False):
+                put_order.append(key)
+                objects[key] = data
+
+        class FakeVerifier:
+            def __init__(self, home, key):
+                pass
+            def verify(self, data, sig):
+                pass
+
+        common = publisher.appimage_publisher()
+        with patch.object(publisher, "require_main_source"), \
+             patch.object(publisher, "appimage_publisher", return_value=common), \
+             patch.object(common, "Verifier", FakeVerifier), \
+             patch.object(common, "Store", ConflictStore), \
+             patch.object(common, "sign", side_effect=lambda data, *_a: b"sig:" + hashlib.sha256(data).digest()), \
+             patch.object(publisher.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.dict(os.environ, {"OKP_GPG_PRIVATE_KEY": "fake-key"}, clear=False):
+            publisher.publish(self.root, SOURCE, whats_new_file=notes_file)
+        self.assertEqual(objects[wn_key], old_bytes)
+        self.assertIn("ok-player/macos/beta/latest.json", put_order)
+
+        # 6b. Storage error on whats-new.json upload does not stop release
+        put_order2 = []
+        objects2 = {}
+
+        class FlakyWhatsNewStore:
+            def read(self, key, limit=512 * 1024 * 1024, missing=False):
+                if key in objects2:
+                    return objects2[key]
+                if missing:
+                    return None
+                raise KeyError(key)
+
+            def put(self, key, data, immutable=False):
+                if key.endswith("/whats-new.json"):
+                    raise OSError("temporary storage error")
+                put_order2.append(key)
+                objects2[key] = data
+
+        with patch.object(publisher, "require_main_source"), \
+             patch.object(publisher, "appimage_publisher", return_value=common), \
+             patch.object(common, "Verifier", FakeVerifier), \
+             patch.object(common, "Store", FlakyWhatsNewStore), \
+             patch.object(common, "sign", side_effect=lambda data, *_a: b"sig:" + hashlib.sha256(data).digest()), \
+             patch.object(publisher.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.dict(os.environ, {"OKP_GPG_PRIVATE_KEY": "fake-key"}, clear=False):
+            publisher.publish(self.root, SOURCE, whats_new_file=notes_file)
+        self.assertIn("ok-player/macos/beta/latest.json", put_order2)
+
+    def test_07_non_list_ru_and_invalid_utf8_treated_as_no_text(self):
+        bad_json = self.root / "bad-ru.json"
+        bad_json.write_text(json.dumps({"ru": "Строка текста"}, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(publisher.load_whats_new_ru(self.root, whats_new_file=bad_json), [])
+
+        bad_utf8 = self.root / "bad-utf8.txt"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd\xc0")
+        self.assertEqual(publisher.load_whats_new_ru(self.root, whats_new_file=bad_utf8), [])
+
+    def test_09_extracts_ru_from_merged_pr_body_via_commit_pull_api(self):
+        pr_body = (
+            "## Summary\nInternal details.\n\n"
+            "## Что нового\n"
+            "- English line ignored.\n"
+            "- Первая строка из описания PR.\n"
+            "- Вторая строка из описания PR.\n"
+            "## Testing\nMore details.\n"
+        )
+        seen_urls = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, _limit=None):
+                return json.dumps({"body": pr_body}, ensure_ascii=False).encode("utf-8")
+
+        def fake_urlopen(req, timeout=20):
+            seen_urls.append(req.full_url)
+            return FakeResp()
+
+        with patch.dict(os.environ, {
+            "GITHUB_API_URL": "https://forge.example/api/v1",
+            "GITHUB_REPOSITORY": "BeFeast/ok-player",
+            "GITHUB_TOKEN": "tok",
+        }, clear=False), patch.object(publisher.urllib.request, "urlopen", side_effect=fake_urlopen):
+            lines = publisher.resolve_whats_new_ru(self.root, SOURCE)
+        self.assertEqual(seen_urls, [f"https://forge.example/api/v1/repos/BeFeast/ok-player/commits/{SOURCE}/pull"])
+        self.assertEqual(lines, [
+            "Первая строка из описания PR.",
+            "Вторая строка из описания PR.",
+        ])
 
 
 if __name__ == "__main__":
