@@ -1907,7 +1907,7 @@ final class JellyfinLibrary {
         guard directory === page || grid === page || album else { return }
         if let retry, page.missingPages[retry] == nil { return }
         if retry != nil, page.reloadFolder {
-            guard !page.loading, musicSession.playing !== page else { return }
+            guard !page.loading, !musicSession.uses(page.node) else { return }
             page.restart(page.sort)
             fetchChildren(page, in: root)
             return
@@ -2574,11 +2574,11 @@ final class JellyfinLibrary {
             return
         }
         page.renewing = true
-        readAgain(page, in: root, from: 0, rows: [], missing: [:], hidden: hiddenSet)
+        readAgain(page, in: root, from: 0, rows: [], missing: [:], reload: false, hidden: hiddenSet)
     }
 
     private func readAgain(_ page: JellyfinDirectory, in root: JellyfinDirectory, from offset: Int,
-                           rows: [JellyfinNode], missing: [Int: String], hidden: Int) {
+                           rows: [JellyfinNode], missing: [Int: String], reload: Bool, hidden: Int) {
         var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id,
                                       "offset": offset]
         if let sort = page.sort { request["sort"] = sort.rawValue }
@@ -2615,19 +2615,20 @@ final class JellyfinLibrary {
             }
             // Other folders are hidden by now, and one of these rows may be in them.
             guard hidden == hiddenSet else {
-                readAgain(page, in: root, from: 0, rows: [], missing: [:], hidden: hiddenSet)
+                readAgain(page, in: root, from: 0, rows: [], missing: [:], reload: false, hidden: hiddenSet)
                 return
             }
             let rows = rows + entries
             var missing = missing
             missing[offset] = reply.missing
+            let reload = reload || reply.reloadFolder == true
             if let next = reply.nextOffset, rows.count < page.count {
-                readAgain(page, in: root, from: next, rows: rows, missing: missing, hidden: hidden)
+                readAgain(page, in: root, from: next, rows: rows, missing: missing, reload: reload, hidden: hidden)
                 return
             }
             page.renewing = false
             page.since = reply.news
-            page.renew(rows, next: reply.nextOffset, missing: missing)
+            page.renew(rows, next: reply.nextOffset, missing: missing, reload: reload)
             if page.wantsMore || musicSession.awaits(page) {
                 page.wantsMore = false
                 goOn(with: page, in: root)
