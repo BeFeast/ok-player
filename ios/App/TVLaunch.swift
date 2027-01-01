@@ -6,13 +6,14 @@ import UIKit
 @MainActor @Observable
 final class TVLaunch {
     var destination = "" { didSet { if destination != oldValue { cancel() } } }
-    func name(for id: String) -> String { names[id] ?? TVShortcut.defaultName }
+    func name(for id: String) -> String { memory.shortcutName(for: id) }
     func setName(_ value: String, for id: String) {
-        names[id] = value
-        UserDefaults.standard.set(names, forKey: "tvShortcutNames")
+        memory.setShortcutName(value, for: id)
         cancel()
     }
-    private var names = UserDefaults.standard.dictionary(forKey: "tvShortcutNames") as? [String: String] ?? [:]
+    let openers = HomeOpeners()
+    /// A link that wants to be the way to open a TV. Nothing is kept before the viewer has agreed.
+    var offer: OpenerOffer?
     let memory = OpeningMemory(build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
     private(set) var status: String?
     var problem: String?
@@ -20,6 +21,8 @@ final class TVLaunch {
     private var reply: TVShortcut.Result?
     private var job: Task<Void, Never>?
     private var attempt = UUID()
+    /// The viewer stopped it in Shortcuts.
+    private var wasStopped = false
 
     func cancel() {
         attempt = UUID()
@@ -37,9 +40,30 @@ final class TVLaunch {
         }
     }
 
-    func send(_ item: BrowseItem?, from start: PlayRequest.Start, to tv: RememberedPlayer, model: AppModel) {
+    func receive(opener url: URL, players: [RememberedPlayer]) {
+        offer = nil
+        switch OpenerOffer.read(url, players: players) {
+        case .success(let asked): offer = asked
+        case .failure(let why): problem = why.message
+        }
+    }
+
+    /// The viewer has agreed.
+    func accept(_ offer: OpenerOffer) -> Bool {
+        cancel()
+        guard openers.save(offer) else {
+            problem = "This iPhone could not save the token. Unlock it and open the link again."
+            return false
+        }
+        memory.startAnew(offer.player.id)
+        return true
+    }
+
+    /// `byItself`: without the button, the app goes to Shortcuts only when that has worked before.
+    func send(_ item: BrowseItem?, from start: PlayRequest.Start, to tv: RememberedPlayer, byItself: Bool = false, model: AppModel) {
         cancel()
         problem = nil
+        wasStopped = false
         let current = attempt
         let phonePolicy = model.link.isOwn ? model.own.session.policies : nil
         let source = model.link.player?.id
@@ -65,18 +89,29 @@ final class TVLaunch {
             guard valid(), model.active else { return }
             let neededWake = client == nil
             if neededWake {
-                guard await wake(tv, model.autoOpening), valid() else { return }
-                status = "Waiting for \(tv.name)…"
-                let end = ContinuousClock.now + .seconds(25)
-                while valid(), .now < end {
-                    if let player = await connect() { client = player; break }
-                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                memory.attempted(tv.id)
+                status = "Opening OK Player on \(tv.name)…"
+                var home: (() async -> Bool)?
+                if let opener = openers.opener(for: tv.id) { home = { await opener.open() } }
+                var byShortcut: (() async -> Bool)?
+                if !byItself || memory.usesShortcutByItself(tv.id) { byShortcut = { await self.wake(tv, model.autoOpening) } }
+                let opened = await TVOpening.open(home: home, shortcut: byShortcut, valid: valid) { patience -> PlayerClient? in
+                    if patience > 0 { self.status = "Waiting for \(tv.name)…" }
+                    let end = ContinuousClock.now + .seconds(patience)
+                    repeat {
+                        if let player = await connect() { return player }
+                        do { try await Task.sleep(for: .milliseconds(500)) } catch { return nil }
+                    } while valid() && .now < end
+                    return nil
                 }
+                client = opened.player
+                // Only what came after Shortcuts says something about the shortcut.
+                if valid(), opened.way == .shortcut { memory.note(client == nil ? .playerSilent : .playerAnswered, for: tv.id) }
             }
             guard valid(), model.active else { return }
-            if neededWake { memory.note(client == nil ? .playerSilent : .playerAnswered, for: tv.id) }
             guard let client else {
-                problem = "\(tv.name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV."
+                // Shortcuts has told its own trouble already, and a Cancel there needs no words.
+                if problem == nil, !wasStopped { problem = "\(tv.name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV." }
                 return
             }
             do {
@@ -143,7 +178,6 @@ final class TVLaunch {
         shortcut = callback
         status = "Opening OK Player on \(tv.name)…"
         let end = ContinuousClock.now + .seconds(60)
-        memory.attempted(tv.id)
         opening.leavesForShortcuts()
         let opened = await UIApplication.shared.open(url)
         if !opened { opening.staysHere() }
@@ -152,7 +186,9 @@ final class TVLaunch {
         while !Task.isCancelled, .now < end {
             switch reply {
             case .success: return true
-            case .cancel: return false
+            case .cancel:
+                wasStopped = true
+                return false
             case .error:
                 memory.note(.shortcutFailed, for: tv.id)
                 setupHint(tv, otherwise: "Shortcuts could not run “\(configured)”. Check its name and Apple TV actions.")

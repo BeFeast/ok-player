@@ -79,4 +79,12 @@ The shortcut receives no film information. The phone searches the TV's Jellyfin 
 
 When the app is opened in the Wi-Fi network of the chosen TV and the TV does not answer, it says "Opening OK Player on" with the name, and after three seconds with **Cancel** it does so by itself (`AutoOpening.swift`). That happens once after the app was opened: not after a return from Shortcuts, a lost connection, Cancel or a failure, and not within ten minutes after any attempt. **Open automatically** on Home turns it off. A shortcut that did not work is not tried by itself again for a day, or until the button has worked once or another build was installed. Whatever plays on the TV in another app is interrupted, because the phone cannot see it.
 
+A service in the home network can do this without Shortcuts. It is set up by a link, which the viewer has to allow:
+
+```
+okplayerremote://opener?player=<id of the TV>&url=<https address, percent-encoded>&token=<token>
+```
+
+The phone sends `POST` to that address with `Authorization: Bearer <token>` and no body, and takes any 2xx within ten seconds as "order taken". It follows no redirect. The service comes first and the shortcut second, when the service refuses, is silent, or OK Player does not answer within 25 seconds after it. Only an answer of OK Player counts as success, for both. The address and the token are in the Keychain of this phone, and **Remove** on Home or forgetting the TV deletes them. By itself the app goes to Shortcuts only after the button has led to an answer that way once.
+
 While the chosen TV does not answer, every tab has **Open on** with its name, and Home has it beside each remembered TV. It opens the app without selecting a film. The phone connects by itself then and stays on the same tab. A phone can connect while the TV is still signing in. A temporary library refusal retries the search for up to 30 seconds, never Play. TV search returns at most 36 results. If a common episode title is missing, open the show on the TV and choose the episode there.
