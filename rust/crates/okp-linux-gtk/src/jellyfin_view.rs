@@ -2698,21 +2698,14 @@ impl LibrarySurface {
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
         let account = self.account.take();
-        if !expired
-            && let Some(account) = account
-                .as_ref()
-                .cloned()
-                .or_else(|| self.parked_account.take())
-            && let Err(error) = self
-                .state
-                .borrow_mut()
-                .server_film
-                .memory
-                .choices
-                .remove_subtitle_editions(&account, None)
-        {
-            eprintln!("Could not remove stored Jellyfin subtitles: {error}");
-        }
+        let forget_subtitles = (!expired)
+            .then(|| {
+                account
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| self.parked_account.take())
+            })
+            .flatten();
         if expired && account.is_some() {
             crate::music_lane::retire_jellyfin_but_parked_film(&self.state);
             if self.show_adult.get() {
@@ -2722,6 +2715,22 @@ impl LibrarySurface {
             *self.parked_account.borrow_mut() = account;
         } else {
             crate::music_lane::retire_jellyfin(&self.state);
+        }
+        if let Some(account) = forget_subtitles {
+            let reply = crate::file_choices::remove_stored_subtitles(
+                &mut self.state.borrow_mut(),
+                account,
+                None,
+            );
+            let toast = self.status_toast.borrow().clone();
+            glib::spawn_future_local(async move {
+                if let Err(error) = crate::file_choices::subtitle_storage_result(reply).await {
+                    eprintln!("Could not remove stored Jellyfin subtitles: {error}");
+                    if let Some(toast) = toast {
+                        toast.show("Signed out, but saved subtitles could not be removed");
+                    }
+                }
+            });
         }
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();

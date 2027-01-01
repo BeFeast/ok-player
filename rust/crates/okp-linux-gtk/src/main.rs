@@ -2887,7 +2887,9 @@ fn run_player_application() -> glib::ExitCode {
         .build();
 
     let runtime = Rc::new(RefCell::new(None::<AppRuntime>));
+    let command_runtime = Rc::clone(&runtime);
     app.connect_command_line(move |app, command_line| {
+        let runtime = &command_runtime;
         // Do not present the dying window or put a new request into its queue.
         // Presenting can even realize another engine before the scheduled quit.
         if runtime
@@ -2924,6 +2926,16 @@ fn run_player_application() -> glib::ExitCode {
     // run() unregisters the application, after which is_remote() is unavailable.
     let remote = app.is_remote();
     let result = run_with_os_args(&app);
+    if let Some(runtime) = runtime.borrow_mut().take() {
+        let worker = {
+            let mut state = runtime.state.borrow_mut();
+            crate::file_choices::settle_server_film(&mut state);
+            state.server_film.finish_storage()
+        };
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
     // The primary can also disconnect after registration, during forwarding.
     // Our command-line handler returns only success or retry, never failure.
     if remote && result == glib::ExitCode::FAILURE {

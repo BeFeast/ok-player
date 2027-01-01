@@ -1200,6 +1200,13 @@ fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() 
         let server = Server::start(vec![film(FILM, "One"), film(OTHER, "Two")]);
         let folder = tempfile::tempdir().unwrap();
         let player = start_player(&server, folder.path());
+        player
+            .state
+            .borrow_mut()
+            .server_film
+            .memory
+            .choices
+            .use_background_storage();
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         let source = folder.path().join("local.eng.srt");
@@ -1246,7 +1253,9 @@ fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() 
         let path = stored().unwrap();
         assert!(path.is_file());
         player.library.sign_out();
-        assert!(!path.exists());
+        after_polls(&player, "sign-out removed the stored file", || {
+            !path.exists()
+        });
     });
 }
 

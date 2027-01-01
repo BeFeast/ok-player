@@ -22,7 +22,11 @@ use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod background;
+use background::Background;
 
 const LIMIT: usize = 1000;
 const LARGEST_FILE: u64 = 1 << 20;
@@ -349,6 +353,7 @@ pub struct SubtitleChoices {
     /// The time that each film has in the file since it was last written from here.
     written: BTreeMap<String, f64>,
     try_write: bool,
+    background: Option<Background>,
 }
 
 /// No other player writes while this is held.
@@ -390,8 +395,79 @@ impl SubtitleChoices {
         self.try_write = true;
     }
 
+    /// Use a serial disk worker for hosts whose event loop must never wait for the store.
+    pub fn use_background_storage(&mut self) {
+        if self.file.is_some() && self.background.is_none() {
+            self.background = Some(Background::start(self.storage_handle()));
+        }
+    }
+
+    pub fn has_background_storage(&self) -> bool {
+        self.background.is_some()
+    }
+
+    /// Close the queue and return a handle to drain after leaving the event loop.
+    pub fn finish_background_storage(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let background = self.background.take()?;
+        self.file = None;
+        self.legacy = None;
+        Some(background.finish())
+    }
+
+    /// Enqueue an operation behind pending choice writes and removals.
+    pub fn on_storage_worker(&self, work: impl FnOnce(&mut Self) + Send + 'static) {
+        if let Some(background) = &self.background {
+            background.send(work);
+        } else {
+            work(&mut self.storage_handle());
+        }
+    }
+
+    /// Request the choice for this film. An older reply is discarded when the film changes.
+    pub(super) fn choice_ready(&mut self, film: &str) -> bool {
+        self.background
+            .as_mut()
+            .is_none_or(|worker| worker.refresh(film))
+    }
+
+    pub(super) fn has_snapshot(&self, film: &str) -> bool {
+        self.background
+            .as_ref()
+            .is_none_or(|worker| worker.has_snapshot(film))
+    }
+
+    /// An import worker has confirmed that this asset is committed to the store.
+    pub fn stored_subtitle_saved(&mut self, film: &str, id: String) {
+        if let Some(worker) = &mut self.background {
+            worker.saved_asset(film, id);
+        }
+    }
+
+    /// Discard the previous snapshot before applying a store removal.
+    pub fn invalidate_snapshot(&mut self) {
+        if let Some(worker) = &mut self.background {
+            worker.invalidate();
+        }
+    }
+
+    pub(super) fn cached_kept(&self, film: &str, id: &str) -> Option<bool> {
+        self.background
+            .as_ref()
+            .map(|worker| worker.has_kept(film, id))
+    }
+
+    pub(super) fn reset_choices(&mut self) {
+        self.unsaved.clear();
+        self.written.clear();
+        self.invalidate_snapshot();
+    }
+
     #[must_use]
     pub fn choice(&self, film: &str) -> Option<Choice> {
+        if let Some(worker) = &self.background {
+            return worker.choice(film);
+        }
+
         let file = self.file.as_deref();
         let films = file.and_then(|file| read_store(file, self.legacy.as_deref()).ok());
         let entry = films.as_ref().and_then(|films| films.get(film));
@@ -467,7 +543,7 @@ impl SubtitleChoices {
 
     /// The choices go only under the lock: another player that has just read the file would put its
     /// films back. It is taken before anything of the history is gone.
-    pub(super) fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
+    pub fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
         let Some(file) = self.file.as_deref() else {
             return Ok(LockToClear(None));
         };
@@ -486,7 +562,7 @@ impl SubtitleChoices {
     }
 
     /// They go with the history, also from a file that could not be understood.
-    pub(super) fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
+    pub fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
         self.unsaved.clear();
         self.written.clear();
         let (Some(file), Some(mut lock)) = (self.file.as_deref(), lock.0) else {
@@ -510,6 +586,10 @@ impl SubtitleChoices {
     }
 
     pub(super) fn save(&mut self) {
+        if let Some(worker) = &mut self.background {
+            worker.save(std::mem::take(&mut self.unsaved));
+            return;
+        }
         let Some(file) = self.file.as_deref().filter(|_| !self.unsaved.is_empty()) else {
             return;
         };

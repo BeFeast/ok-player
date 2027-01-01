@@ -1274,8 +1274,80 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
     });
 }
 
-pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let result = clear_history_state(&mut state.borrow_mut());
+pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Rc<StatusToast>) {
+    let (locked, lock_reply) = mpsc::channel();
+    let (finished, completion) = mpsc::channel();
+    {
+        let mut current = state.borrow_mut();
+        if !current.server_film.memory.choices.has_background_storage() {
+            let result = clear_history_state(&mut current);
+            drop(current);
+            report_history_clear(state, status_toast, result);
+            return;
+        }
+        if current.server_film.history_clear.is_some() {
+            return;
+        }
+        let (commit, decision) = mpsc::channel();
+        current.server_film.history_clear = Some(commit);
+        current
+            .server_film
+            .memory
+            .choices
+            .on_storage_worker(move |store| {
+                let lock = match store.lock_to_clear() {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        let _ = locked.send(Err(error));
+                        return;
+                    }
+                };
+                // Keep the lock and the clear in the same queue item. New reads and writes
+                // stay behind the clear while GTK commits the History change.
+                if locked.send(Ok(())).is_ok() && decision.recv().is_ok() {
+                    let _ = finished.send(store.clear(lock));
+                }
+            });
+    }
+    let state = Rc::clone(state);
+    let toast = Rc::clone(status_toast);
+    glib::spawn_future_local(async move {
+        let locked = crate::file_choices::subtitle_storage_result(lock_reply).await;
+        let mut committed = false;
+        let outcome = {
+            let mut state = state.borrow_mut();
+            let commit = state.server_film.history_clear.take();
+            locked.and_then(|()| {
+                clear_history_entries(&mut state, |state| {
+                    let commit =
+                        commit.ok_or_else(|| std::io::Error::other("History clear cancelled"))?;
+                    commit
+                        .send(())
+                        .map_err(|_| std::io::Error::other("subtitle storage worker stopped"))?;
+                    committed = true;
+                    state.server_film.memory.reset_choices();
+                    Ok(())
+                })
+            })
+        };
+        let cleanup = if committed {
+            crate::file_choices::subtitle_storage_result(completion).await
+        } else {
+            Ok(())
+        };
+        report_history_clear(
+            &state,
+            &toast,
+            outcome.and_then(|removed| cleanup.map(|()| removed)),
+        );
+    });
+}
+
+fn report_history_clear(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    result: std::io::Result<usize>,
+) {
     // What was watched on the YouTube page is part of the history too.
     let youtube = state.borrow().youtube.upgrade();
     let youtube_cleared = result.is_err() || youtube.is_none_or(|view| view.clear_watched());
@@ -1302,7 +1374,14 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 /// is handed to the shared store, which keeps it out of History until the user
 /// opens it again, as on macOS (#1042).
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
-    let subtitles = state.server_film.memory.lock_to_clear()?;
+    let lock = state.server_film.memory.lock_to_clear()?;
+    clear_history_entries(state, |state| state.server_film.memory.clear(lock))
+}
+
+fn clear_history_entries(
+    state: &mut PlayerState,
+    clear_subtitles: impl FnOnce(&mut PlayerState) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
     crate::playlist_ops::keep_pictures_with_history(state); // none of what plays from here on
@@ -1325,7 +1404,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     // So are the subtitles chosen for them.
     state.server_film.suppress_stored(state.source_generation);
     state.server_film.forget_late();
-    let subtitles = state.server_film.memory.clear(subtitles);
+    let subtitles = clear_subtitles(state);
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.

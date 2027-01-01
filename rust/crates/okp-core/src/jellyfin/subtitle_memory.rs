@@ -783,9 +783,15 @@ impl SubtitleMemory {
 
     /// The film that is open goes on as it is, and is kept again once it is opened anew.
     pub fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
+        self.reset_choices();
+        self.choices.clear(lock)
+    }
+
+    /// Forget live choices after a history clear was accepted.
+    pub fn reset_choices(&mut self) {
         self.first.clear();
         self.second.clear();
-        self.choices.clear(lock)
+        self.choices.reset_choices();
     }
 
     /// For hosts that clear subtitle choices in one call.
@@ -812,6 +818,9 @@ impl SubtitleMemory {
     }
 
     fn asked_at(&mut self, request: Request, now: &Playing, sample_delay: bool) -> Vec<Action> {
+        if let Some(film) = now.film.key() {
+            self.choices.choice_ready(film);
+        }
         if let Request::Second(id) = request {
             // A delay that nobody owns belongs to the one that was on alone.
             if now.selected.is_none() {
@@ -900,6 +909,13 @@ impl SubtitleMemory {
     }
 
     fn observe_at(&mut self, now: &Playing, sample_delay: bool) -> Vec<Action> {
+        if now
+            .film
+            .key()
+            .is_some_and(|film| !self.choices.choice_ready(film))
+        {
+            return Vec::new();
+        }
         if let Some((id, looks)) = self.first.second_asked {
             let waits = id != now.other && looks > 0;
             self.first.second_asked = waits.then(|| (id, looks - 1));
@@ -1055,6 +1071,9 @@ impl Rules {
         let Some(film) = now.film.key().filter(|_| !playback.cleared) else {
             return;
         };
+        if !choices.has_snapshot(film) {
+            return;
+        }
         let choice = choices.choice(film).unwrap_or_default();
         #[cfg(test)]
         if let Some(meanwhile) = AFTER_READ.take() {
@@ -1391,7 +1410,13 @@ impl Rules {
         let Some(listing) = now.listing.as_ref() else {
             return;
         };
-        if playback.ready || now.film == Film::Unknown {
+        if playback.ready
+            || now.film == Film::Unknown
+            || now
+                .film
+                .key()
+                .is_some_and(|film| !choices.has_snapshot(film))
+        {
             return;
         }
         playback.ready = true;

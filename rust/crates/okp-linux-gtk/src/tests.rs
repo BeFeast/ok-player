@@ -10570,7 +10570,7 @@ fn clear_history_from_settings_keeps_the_playing_file_out_until_reopened() {
             history: history::HistoryStore::open_test(history_path.clone()),
             ..PlayerState::default()
         }));
-        let toast = StatusToast::new();
+        let toast = Rc::new(StatusToast::new());
         let save_progress = |at: f64| {
             record_progress_sample(
                 &mut state.borrow_mut(),

@@ -187,6 +187,7 @@ pub(crate) struct ServerFilm {
     late: Vec<(u64, u64, StoreImport)>,
     known_items: VecDeque<(String, SubtitleEdition)>,
     stored_suppressed: Option<u64>,
+    pub(crate) history_clear: Option<Sender<()>>,
 }
 
 impl ServerFilm {
@@ -196,6 +197,12 @@ impl ServerFilm {
 
     pub(crate) fn close_stored(&mut self) {
         self.stored = None;
+    }
+
+    pub(crate) fn finish_storage(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.close_stored();
+        self.history_clear.take();
+        self.memory.choices.finish_background_storage()
     }
 
     /// The history is cleared: nothing from before it is kept after it.
@@ -880,7 +887,10 @@ struct StoreImport {
 #[derive(Debug)]
 enum StoredResult {
     Restored(Vec<StoredSubtitle>),
-    Saved { source: PathBuf, stored: PathBuf },
+    Saved {
+        source: PathBuf,
+        file: StoredSubtitle,
+    },
 }
 
 impl Drop for StoredOpening {
@@ -897,6 +907,11 @@ impl StoredOpening {
         private_switches: u64,
         already: Vec<(PathBuf, PathBuf)>,
     ) -> Self {
+        // Earlier removals must be visible before this opening can read or import files.
+        let (ready, ordered) = mpsc::channel();
+        choices.on_storage_worker(move |_| {
+            let _ = ready.send(());
+        });
         let choices = choices.storage_handle();
         let (imports, work) = mpsc::channel::<StoreImport>();
         let (answer, results) = mpsc::channel();
@@ -905,7 +920,7 @@ impl StoredOpening {
         let wanted = edition.clone();
         std::thread::spawn(move || {
             let current = || !stop.load(Ordering::Acquire);
-            if !current() {
+            if ordered.recv().is_err() || !current() {
                 return;
             }
             let (open, mut files) = match choices.open_subtitle_edition_while(&wanted, current) {
@@ -937,10 +952,7 @@ impl StoredOpening {
                 match choices.store_subtitle_while(&open, &path, origin, &language, current) {
                     Ok(Some(file)) => {
                         if answer
-                            .send(StoredResult::Saved {
-                                source: path,
-                                stored: file.path,
-                            })
+                            .send(StoredResult::Saved { source: path, file })
                             .is_err()
                         {
                             break;
@@ -1027,8 +1039,15 @@ fn restore_stored(state: &mut PlayerState, now: &mut Playing) {
                     crate::playlist_ops::restore_stored_subtitle(state, file, cancelled.clone());
                 }
             }
-            Ok(StoredResult::Saved { source, stored }) => {
-                let copy = (open.edition.key(), source.clone());
+            Ok(StoredResult::Saved { source, file }) => {
+                let key = open.edition.key();
+                state
+                    .server_film
+                    .memory
+                    .choices
+                    .stored_subtitle_saved(&key, file.id);
+                let stored = file.path;
+                let copy = (key, source.clone());
                 state.server_film.copies.insert(copy, stored.clone());
                 // The import reply recorded the viewer's choice. The track list can
                 // still show the previous selection while the engine publishes its update.
@@ -1222,7 +1241,9 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
     let state = &*state;
     let mpv = state.mpv.as_ref()?;
     let listing = state.server_film.listing.clone();
-    let film = if in_private(state) {
+    let film = if in_private(state)
+        || state.server_film.stored_suppressed == Some(state.source_generation)
+    {
         SubtitleFilm::Nobody
     } else {
         let library = state.library.upgrade();
@@ -1433,4 +1454,32 @@ pub(crate) fn subtitle_delay(state: &PlayerState) -> f64 {
     let observed = || state.mpv.as_ref().map(Mpv::observed_subtitle_delay);
     let chosen = state.choices.file.chosen.subtitle_delay;
     chosen.or_else(observed).unwrap_or(0.0)
+}
+
+pub(crate) async fn subtitle_storage_result<T>(
+    reply: Receiver<std::io::Result<T>>,
+) -> std::io::Result<T> {
+    loop {
+        match reply.try_recv() {
+            Ok(result) => return result,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(std::io::Error::other("subtitle storage worker stopped"));
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::timeout_future(Duration::from_millis(16)).await,
+        }
+    }
+}
+
+pub(crate) fn remove_stored_subtitles(
+    state: &mut PlayerState,
+    account: String,
+    item: Option<String>,
+) -> Receiver<std::io::Result<()>> {
+    let choices = &mut state.server_film.memory.choices;
+    choices.invalidate_snapshot();
+    let (answer, reply) = mpsc::channel();
+    choices.on_storage_worker(move |store| {
+        let _ = answer.send(store.remove_subtitle_editions_on_worker(&account, item.as_deref()));
+    });
+    reply
 }

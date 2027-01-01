@@ -2168,3 +2168,98 @@ fn a_kept_subtitle_rejected_by_the_engine_falls_back_to_settings() {
         "use the Settings language after the failed load"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delayed_subtitle_index_leaves_the_poll_free_and_restores_the_choice() {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("subtitles.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&index)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let picked = json!({"film": {
+        "used": time(), "delay": 0, "pick": {"embedded": {"id": 2, "language": "rus"}}
+    }});
+    let (allow_read, disk) = mpsc::channel();
+    let (answered, answer) = mpsc::channel();
+    let writer_index = index.clone();
+    let writer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let try_open = || {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&writer_index)
+        };
+        let mut fifo: File = loop {
+            match try_open() {
+                Ok(fifo) => break fifo,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("Index was never requested: {error}"),
+            }
+        };
+        let _ = disk.recv_timeout(Duration::from_secs(2));
+        let text = picked.to_string();
+        let replacement = writer_index.with_extension("new");
+        fs::write(&replacement, &text).unwrap();
+        fs::rename(replacement, writer_index).unwrap();
+        answered.send(()).unwrap();
+        fifo.write_all(text.as_bytes()).unwrap();
+    });
+
+    let mut player = Player::new("");
+    player.memory.choices = SubtitleChoices::at(index.clone());
+    player.memory.choices.use_background_storage();
+    player.open(&["eng", "rus"]);
+    let returned_before_disk = answer.try_recv().is_err();
+    allow_read.send(()).ok();
+    writer.join().unwrap();
+    assert!(
+        returned_before_disk,
+        "subtitle poll waited for the index to answer"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while player.now.selected != Some(2) && Instant::now() < deadline {
+        player.look();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(player.now.selected, Some(2));
+
+    let replacement = index.with_extension("updated");
+    fs::write(
+        &replacement,
+        json!({"film": {"used": time(), "delay": 0, "pick": {"off": {}}}}).to_string(),
+    )
+    .unwrap();
+    fs::rename(replacement, index).unwrap();
+    let updated = |player: &Player| {
+        player
+            .memory
+            .remembered(&player.now.film)
+            .is_some_and(|choice| choice.pick == Some(Pick::Off))
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !updated(&player) && Instant::now() < deadline {
+        player.look();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        updated(&player),
+        "the cached choice did not refresh after a write"
+    );
+}

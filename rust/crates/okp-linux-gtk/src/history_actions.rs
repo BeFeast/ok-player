@@ -67,6 +67,7 @@ fn record_trash_answer(
 struct HistoryRemoval {
     removed: bool,
     subtitle_error: Option<std::io::Error>,
+    pending_subtitles: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
 }
 
 impl HistoryRemoval {
@@ -89,6 +90,7 @@ fn forget_history_source(
     let active = current_history_source(state).as_ref() == Some(source);
     let removed = state.history.remove_source_persisted(source, active)?;
     let mut subtitle_error = None;
+    let mut pending_subtitles = None;
     if let PlaylistItem::Url(location) = source
         && okp_core::jellyfin::is_direct_play(location)
     {
@@ -105,12 +107,18 @@ fn forget_history_source(
             if active {
                 state.server_film.suppress_stored(state.source_generation);
             }
-            subtitle_error = state
-                .server_film
-                .memory
-                .choices
-                .remove_subtitle_editions(&edition.account, Some(&edition.item))
-                .err();
+            let reply = crate::file_choices::remove_stored_subtitles(
+                state,
+                edition.account,
+                Some(edition.item),
+            );
+            match reply.try_recv() {
+                Ok(result) => subtitle_error = result.err(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending_subtitles = Some(reply),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    subtitle_error = Some(std::io::Error::other("subtitle storage worker stopped"));
+                }
+            }
         }
     }
     if removed && active {
@@ -132,6 +140,7 @@ fn forget_history_source(
     Ok(HistoryRemoval {
         removed,
         subtitle_error,
+        pending_subtitles,
     })
 }
 
@@ -144,7 +153,7 @@ pub(crate) fn remove_history_source(
     let outcome = forget_history_source(&mut state.borrow_mut(), source);
 
     match outcome {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
             if let Some(error) = &outcome.subtitle_error {
                 eprintln!("Failed to remove saved subtitles after History removal: {error}");
             }
@@ -156,7 +165,22 @@ pub(crate) fn remove_history_source(
             {
                 surface.refresh(&window, state, Rc::clone(status_toast));
             }
-            status_toast.show(outcome.message());
+            if let Some(reply) = outcome.pending_subtitles.take() {
+                let toast = Rc::clone(status_toast);
+                glib::spawn_future_local(async move {
+                    outcome.subtitle_error = crate::file_choices::subtitle_storage_result(reply)
+                        .await
+                        .err();
+                    if let Some(error) = &outcome.subtitle_error {
+                        eprintln!(
+                            "Failed to remove saved subtitles after History removal: {error}"
+                        );
+                    }
+                    toast.show(outcome.message());
+                });
+            } else {
+                status_toast.show(outcome.message());
+            }
         }
         Err(error) => {
             eprintln!("Failed to persist History removal: {error}");
@@ -797,6 +821,62 @@ pub(crate) mod tests {
             "Item is out of History, but saved subtitles could not be removed"
         );
         assert!(stored.exists());
+    }
+
+    #[test]
+    fn delayed_subtitle_cleanup_leaves_gtk_responsive_and_reports_the_result() {
+        let main = glib::MainContext::new();
+        main.with_thread_default(|| {
+            for corrupt in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let (mut state, source, stored) = expired_jellyfin_subtitle(folder.path());
+                if corrupt {
+                    fs::write(folder.path().join("jellyfin-subtitles.json"), b"{broken").unwrap();
+                }
+                state.server_film.memory.choices.use_background_storage();
+                let (released, disk) = std::sync::mpsc::channel();
+                state
+                    .server_film
+                    .memory
+                    .choices
+                    .on_storage_worker(move |_| {
+                        let _ = disk.recv_timeout(Duration::from_secs(5));
+                    });
+
+                let mut removal = forget_history_source(&mut state, &source).unwrap();
+                assert!(removal.removed);
+                let reply = removal
+                    .pending_subtitles
+                    .take()
+                    .expect("GTK must return before cleanup");
+                assert!(stored.exists());
+
+                let heartbeat = Rc::new(Cell::new(false));
+                let tick = Rc::clone(&heartbeat);
+                main.spawn_local(async move { tick.set(true) });
+                while !heartbeat.get() {
+                    main.iteration(true);
+                }
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                released.send(()).unwrap();
+
+                removal.subtitle_error = main
+                    .block_on(crate::file_choices::subtitle_storage_result(reply))
+                    .err();
+                assert_eq!(removal.subtitle_error.is_some(), corrupt);
+                assert_eq!(stored.exists(), corrupt);
+                if corrupt {
+                    assert_eq!(
+                        removal.message(),
+                        "Item is out of History, but saved subtitles could not be removed"
+                    );
+                }
+            }
+        })
+        .unwrap();
     }
 
     #[test]

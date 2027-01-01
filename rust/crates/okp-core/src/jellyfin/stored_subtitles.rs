@@ -456,6 +456,19 @@ impl SubtitleChoices {
         account: &str,
         item: Option<&str>,
     ) -> io::Result<()> {
+        self.remove_editions(account, item, false)
+    }
+
+    /// Wait on the storage worker so the final result can be shown to the viewer.
+    pub fn remove_subtitle_editions_on_worker(
+        &mut self,
+        account: &str,
+        item: Option<&str>,
+    ) -> io::Result<()> {
+        self.remove_editions(account, item, true)
+    }
+
+    fn remove_editions(&mut self, account: &str, item: Option<&str>, wait: bool) -> io::Result<()> {
         let Some(file) = self.file.clone() else {
             return Ok(());
         };
@@ -467,7 +480,12 @@ impl SubtitleChoices {
             item: item.map(str::to_owned),
         };
         let noted = note_removal(&file, &wish);
-        match lock(&file, LOCK_TRIES) {
+        let locked = if wait {
+            lock_while(&file, &|| true).map(|lock| lock.expect("removal remains current"))
+        } else {
+            lock(&file, LOCK_TRIES)
+        };
+        match locked {
             Ok(_lock) => {
                 let mut films = read_store(&file, self.legacy.as_deref())?;
                 if noted.is_err() {
@@ -476,7 +494,7 @@ impl SubtitleChoices {
                 finish_removals(&file, &mut films)?;
                 reconcile(&root(&file), &films)
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if !wait && error.kind() == io::ErrorKind::WouldBlock => {
                 noted?;
                 self.finish_removals_soon()
             }
@@ -540,16 +558,26 @@ impl SubtitleChoices {
         let Some(file) = self.file.as_deref() else {
             return false;
         };
+        if let Some(kept) = self.cached_kept(film, id) {
+            return kept;
+        }
         digest_name(film)
             && digest_name(id)
             && !has_removals(file)
             && read_store(file, self.legacy.as_deref()).is_ok_and(|films| {
-                films.get(film).is_some_and(|entry| {
-                    assets(entry).any(|asset| {
-                        asset.id == id && root(file).join(film).join(asset.name()).is_file()
-                    })
-                })
+                Self::kept_ids(file, film, films.get(film)).any(|kept| kept == id)
             })
+    }
+
+    pub(super) fn kept_ids<'a>(
+        file: &'a Path,
+        film: &'a str,
+        entry: Option<&'a Value>,
+    ) -> impl Iterator<Item = String> + 'a {
+        entry.into_iter().flat_map(assets).filter_map(move |asset| {
+            (digest_name(film) && root(file).join(film).join(asset.name()).is_file())
+                .then_some(asset.id)
+        })
     }
 }
 
@@ -566,7 +594,7 @@ enum Removal {
     All,
 }
 
-fn removals(file: &Path) -> PathBuf {
+pub(super) fn removals(file: &Path) -> PathBuf {
     file.with_file_name("jellyfin-subtitle-removals")
 }
 
@@ -586,7 +614,7 @@ fn wish_at(path: &Path) -> Option<Removal> {
     serde_json::from_slice(&fs::read(path).ok().filter(|_| is_whole)?).ok()
 }
 
-fn has_removals(file: &Path) -> bool {
+pub(super) fn has_removals(file: &Path) -> bool {
     let wishes = fs::read_dir(removals(file)).into_iter().flatten();
     wishes.flatten().any(|it| wish_at(&it.path()).is_some())
 }
