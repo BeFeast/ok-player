@@ -97,6 +97,23 @@ final class AutoOpeningTests: XCTestCase {
         XCTAssertTrue(memory.opensItself("tv", at: then))
     }
 
+    @MainActor func testASuccessOfShortcutsWithoutAnAnswerOfThePlayerProvesNothing() {
+        let name = "AutoOpeningTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let memory = OpeningMemory(defaults: defaults, build: "12"), then = Date(timeIntervalSince1970: 1_800_000_000)
+        memory.attempted("tv", at: then)
+        memory.note(.playerSilent, for: "tv", at: then)
+        XCTAssertFalse(memory.isBroken("tv", at: then))
+        XCTAssertFalse(memory.opensItself("tv", at: then + 60))
+        XCTAssertTrue(memory.opensItself("tv", at: then + 600))
+        memory.note(.shortcutFailed, for: "tv", at: then)
+        memory.note(.playerSilent, for: "tv", at: then)
+        XCTAssertTrue(memory.isBroken("tv", at: then), "it does not mend a broken one either")
+        memory.note(.playerAnswered, for: "tv", at: then)
+        XCTAssertFalse(memory.isBroken("tv", at: then))
+    }
+
     @MainActor func testATVThatIsLostLaterIsNotOpened() async {
         let phone = Phone()
         phone.facts.phase = .connected

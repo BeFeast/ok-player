@@ -74,7 +74,7 @@ final class TVLaunch {
                 }
             }
             guard valid(), model.active else { return }
-            if neededWake, client != nil { memory.shortcut(worked: true, for: tv.id) }
+            if neededWake { memory.note(client == nil ? .playerSilent : .playerAnswered, for: tv.id) }
             guard let client else {
                 problem = "\(tv.name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV."
                 return
@@ -154,7 +154,7 @@ final class TVLaunch {
             case .success: return true
             case .cancel: return false
             case .error:
-                memory.shortcut(worked: false, for: tv.id)
+                memory.note(.shortcutFailed, for: tv.id)
                 setupHint(tv, otherwise: "Shortcuts could not run “\(configured)”. Check its name and Apple TV actions.")
                 return false
             case nil: break
@@ -162,7 +162,7 @@ final class TVLaunch {
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return false }
         }
         if !Task.isCancelled {
-            memory.shortcut(worked: false, for: tv.id)
+            memory.note(.shortcutFailed, for: tv.id)
             setupHint(tv, otherwise: "Shortcuts did not return in time. Try again.")
         }
         return false
