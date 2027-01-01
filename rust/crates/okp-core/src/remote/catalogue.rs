@@ -18,6 +18,8 @@ use uuid::Uuid;
 /// Titles kept for page headings and for what plays now.
 const MAX_KNOWN: usize = 4096;
 const MAX_QUERY: usize = 200;
+/// Letters of a description. A list has dozens of titles.
+const MAX_OVERVIEW: usize = 800;
 const MAX_CURSORS: usize = 256;
 
 /// Pages of photos that are read for one page of a phone.
@@ -748,6 +750,15 @@ fn video(row: &Value, name_series: bool) -> Option<Value> {
     }
     if let Some(progress) = positive("progress") {
         item.insert("progress".into(), progress.min(1.0).into());
+    }
+    if let Some(text) = row["overview"].as_str().map(str::trim)
+        && !text.is_empty()
+    {
+        let mut overview: String = text.chars().take(MAX_OVERVIEW).collect();
+        if overview.len() < text.len() {
+            overview.push('…');
+        }
+        item.insert("overview".into(), overview.into());
     }
     if row["artwork"] == true && row["posterHidden"] != true {
         item.insert("artwork".into(), library_artwork(id).into());

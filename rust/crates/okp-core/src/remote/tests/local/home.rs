@@ -252,3 +252,20 @@ fn a_refused_library_leaves_a_gap_and_the_only_one_says_why() {
     let next = phone.browse("jellyfin.next");
     assert_eq!(next["error"]["code"], "unavailable", "{next}");
 }
+
+/// The page of a film on the phone says what it is about (#2027).
+#[test]
+fn a_title_brings_its_description_and_a_long_one_is_cut() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut there = untouched();
+    there[0]["Overview"] = " A ferry and a storm. ".into();
+    there[1]["Overview"] = "ж".repeat(900).into();
+    there.push(row(1, 13, "Ebb", "Movie"));
+    let server = Server::start(films(), there);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    let list = phone.browse("jellyfin.movies");
+    assert_eq!(list["items"][0]["overview"], "A ferry and a storm.");
+    let long = list["items"][1]["overview"].as_str().unwrap();
+    assert_eq!((long.chars().count(), long.ends_with('…')), (801, true));
+    assert!(list["items"][2].get("overview").is_none());
+}
