@@ -2877,6 +2877,13 @@ impl Mpv {
         self.command_async(&["set", "pause", if paused { "yes" } else { "no" }])
     }
 
+    /// Set pause in load order and return the prior engine flag.
+    pub fn replace_paused_sync(&self, paused: bool) -> Result<bool, MpvError> {
+        let previous = self.reader().get_flag("pause")?.unwrap_or(false);
+        self.command(&["set", "pause", if paused { "yes" } else { "no" }])?;
+        Ok(previous)
+    }
+
     pub fn stop(&self) -> Result<(), MpvError> {
         self.forget_audio_metadata();
         self.command_async(&["stop"])
