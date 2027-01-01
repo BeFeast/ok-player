@@ -14,7 +14,7 @@ struct HomeView: View {
     }
 
     @Environment(AppModel.self) private var model
-    /// The large picture has gone under the top of the screen.
+    /// The large picture has begun to go under the top of the screen, and its words follow.
     @State private var isPast = false
 
     private var hasPicture: Bool { showsRows && model.home.standing == .shown && model.home.arrangement.lead != nil }
@@ -129,7 +129,8 @@ struct HomeView: View {
             LeadPicture(item: item, role: arrangement.role)
                 .background {
                     GeometryReader { space in
-                        let gone = space.frame(in: .global).maxY < 110
+                        // Before its words reach the clock.
+                        let gone = space.frame(in: .global).minY < -50
                         Color.clear.onChange(of: gone, initial: true) { _, gone in isPast = gone }
                     }
                 }
