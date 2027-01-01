@@ -905,3 +905,63 @@ fn a_folder_that_is_reloaded_while_its_songs_play_keeps_the_next_song() {
         });
     });
 }
+
+/// The queue of the last start waits for Play, and the library is followed again. What the server tells
+/// belongs to the pages, and the queue stays as it is. So does one that comes back after a private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_queue_that_came_back_stays_as_it_was_when_new_films_come() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let watched = reported(film(FILM, "A Night at Sea"), 60.0);
+        server.host.items.lock().unwrap().push(watched.clone());
+        let mut folders = server.host.folders.lock().unwrap();
+        folders.get_mut(MOVIES).unwrap().push(watched);
+        drop(folders);
+        let directory = tempfile::tempdir().unwrap();
+        let place = Player::watched(&server, directory.path());
+        server.host.peers.lock().unwrap().clear();
+
+        let player = Player::plain_start(directory.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        let waits = |player: &Player| {
+            crate::queue_resume::poll_queue_resume(&player.state);
+            player.paused_at(place)
+        };
+        player.until("the film is back", || waits(&player));
+        server.listens(&player);
+        let rows = || player.state.borrow().playlist.list().items().to_vec();
+        let (stream, before) = (player.stream(), rows());
+        assert_eq!(before.len(), 2);
+        let on_home = |id: &str| {
+            let model = player.library.model.borrow();
+            model.home_movies.iter().any(|film| film.id == id)
+        };
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
+        player.until("the new film", || on_home(NEW));
+        player.settle();
+        assert_eq!(player.stream(), stream);
+        assert!(rows() == before, "the queue has changed");
+        assert!(waits(&player));
+
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        assert!(crate::playback::switch_private_session(&player.state));
+        player.play_song("guest.wav");
+        server.host.peers.lock().unwrap().clear();
+        let later = number(900);
+        server
+            .host
+            .items
+            .lock()
+            .unwrap()
+            .insert(0, film(&later, "Film 900"));
+        assert!(!crate::playback::switch_private_session(&player.state));
+        player.library.resume_queue(None);
+        player.until("what came meanwhile", || on_home(&later));
+        player.until("the film waits again", || waits(&player));
+        let after = rows();
+        assert_eq!(after.len(), 2);
+        assert!(after[1] == before[1]);
+    });
+}

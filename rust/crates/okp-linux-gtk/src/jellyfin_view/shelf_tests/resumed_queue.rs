@@ -46,7 +46,7 @@ impl Player {
         state.last_load_diagnostic.as_ref().unwrap().message.clone()
     }
 
-    fn playback(&self) -> PlaybackState {
+    pub(super) fn playback(&self) -> PlaybackState {
         let state = self.state.borrow();
         state.mpv.as_ref().unwrap().observed_playback_state()
     }
@@ -72,7 +72,7 @@ impl Player {
     }
 
     /// Watch the film up to 60 seconds and close the window. A file is next.
-    fn watched(server: &Server, folder: &Path) -> f64 {
+    pub(super) fn watched(server: &Server, folder: &Path) -> f64 {
         let player = Self::plain_start(folder);
         player.sign_in(server);
         player.open(FILM);
@@ -4344,7 +4344,7 @@ fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
 #[ignore = "needs a display server"]
 fn update_press_resumes_a_restored_jellyfin_film_unless_the_viewer_acts_during_lookup() {
     on_gtk_thread(|| {
-        for action in ["nothing", "pause", "seek", "close"] {
+        for action in ["nothing", "pause", "seek", "close", "sign out"] {
             let server = server();
             let folder = tempfile::tempdir().unwrap();
             let saved = Player::watched(&server, folder.path());
@@ -4375,6 +4375,14 @@ fn update_press_resumes_a_restored_jellyfin_film_unless_the_viewer_acts_during_l
                 _ => {}
             }
             player.sign_in(&server);
+            if action == "sign out" {
+                // The film waits for its account again, and does not go on when the viewer is back.
+                player.library.sign_out();
+                player.settle();
+                assert!(player.state.borrow().play_on.is_none());
+                assert!(okp_core::jellyfin::is_resume_placeholder(&player.stream()));
+                player.sign_in(&server);
+            }
             if action == "close" {
                 player.settle();
                 assert!(player.state.borrow().playlist.list().is_empty());

@@ -499,6 +499,39 @@ fn an_address_that_breaks_off_says_so_and_goes_on_there() {
     }
 }
 
+/// Pause was pressed while the address opened. That press is over when Play is pressed: the connection
+/// that is lost later has its card, and Retry plays on from the place that the viewer sought.
+#[test]
+fn a_pause_during_the_opening_is_over_when_the_connection_is_lost_later() {
+    let _lock = engine_lock();
+    let mut web = Web::plays(vec![whole(90), breaks_at(200, 60)], RepeatMode::Off);
+    web.until("the first one plays", |web| web.at() > 0.3);
+    let jump = || Command::Playlist {
+        action: PlaylistAction::Jump { index: 1 },
+    };
+    web.session.dispatch(&jump());
+    web.session.dispatch(&Command::SetPaused { paused: true });
+    web.until("the second one waits", |web| {
+        web.row() == 1 && web.session.snapshot().status == Status::Paused
+    });
+    assert!(web.at() < 1.0, "{}", web.at());
+    web.seek(57.0);
+    web.until("the place", |web| (56.5..57.5).contains(&web.at()));
+    assert_eq!(web.session.snapshot().status, Status::Paused);
+    web.session.dispatch(&Command::SetPaused { paused: false });
+    web.until("a card", |web| !web.failures.is_empty() && web.ended());
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert_eq!(web.row(), 1);
+    web.host.lock().unwrap().pages[1].wall = None;
+    web.failures.clear();
+    web.session.dispatch(&jump());
+    web.until("it goes on", |web| {
+        web.session.snapshot().status == Status::Playing && web.at() > 55.5
+    });
+    assert!(web.at() < 63.5, "{}", web.at());
+    assert_eq!(web.failures, [] as [&str; 0]);
+}
+
 #[test]
 fn named_http_media_keeps_its_title_when_the_connection_breaks() {
     let _lock = engine_lock();
