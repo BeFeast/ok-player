@@ -32,6 +32,8 @@ pub(super) struct Share {
     sent: Vec<Point>,
     waiting: Option<(Point, u64)>,
     told: Option<Point>,
+    /// The place of `told` is there, and the time of its viewing is not yet.
+    undated: bool,
 }
 
 impl Point {
@@ -40,11 +42,13 @@ impl Point {
         self.finished || self.ticks >= length / 10 * 9
     }
 
-    /// Whether the server has written it.
-    fn is_written(self, data: &Value, length: u64) -> bool {
+    /// Whether `data` is what the server has after it was `before` and wrote this.
+    fn is_written(self, data: &Value, before: &Value, length: u64) -> bool {
         let (ticks, played) = (data["position"].as_u64(), data["played"] == true);
         let is_over = played && ticks == Some(0) && self.is_near_the_end(length);
-        is_over || !self.finished && !played && ticks == Some(self.ticks)
+        // A place says nothing about whether the film was seen before.
+        let is_there = ticks == Some(self.ticks) && data["played"] == before["played"];
+        is_over || !self.finished && is_there
     }
 }
 
@@ -87,6 +91,7 @@ impl Share {
             sent: Vec::new(),
             waiting: None,
             told: None,
+            undated: false,
         };
         // It was opened again before the last place got through.
         Some(match earlier {
@@ -99,9 +104,14 @@ impl Share {
         self.waiting.is_some()
     }
 
+    fn has(&self, point: Point, data: &Value) -> bool {
+        point.is_written(data, &self.baseline, self.length)
+    }
+
     fn knows(&self, data: &Value) -> bool {
-        let mine = |point: &Point| point.is_written(data, self.length);
-        self.baseline == *data || self.sent.iter().any(mine)
+        // The answer to its date can be lost too.
+        let dated = self.undated && self.told.is_some_and(|point| self.has(point, data));
+        dated || self.baseline == *data || self.sent.iter().any(|point| self.has(*point, data))
     }
 
     fn write(&self, server: &Server, item: Uuid, point: Point, when: u64) -> Result<(), Failure> {
@@ -115,7 +125,7 @@ impl Share {
             server.post("/Sessions/Playing/Stopped", Some(payload))?;
         } else {
             let payload = json!({
-                "PlaybackPositionTicks":point.ticks, "Played":false, "LastPlayedDate":utc(when),
+                "PlaybackPositionTicks":point.ticks, "LastPlayedDate":utc(when),
             });
             server.post(&user_data(item), Some(payload))?;
         }
@@ -132,7 +142,7 @@ impl Share {
         let Some((point, when)) = self.waiting else {
             return Ok(true);
         };
-        if self.told == Some(point) {
+        if self.told == Some(point) && !self.undated {
             self.waiting = None;
             return Ok(true);
         }
@@ -147,28 +157,38 @@ impl Share {
         if !self.knows(&data) {
             return Ok(false);
         }
-        if !(self.sent.contains(&point) && point.is_written(&data, self.length)) {
+        // The clock of this device can be wrong.
+        let when = when.min(server.now());
+        let is_there = self.told == Some(point) || self.sent.contains(&point);
+        if !(is_there && self.has(point, &data)) {
             if !wanted() {
                 return Ok(false);
             }
             self.sent.push(point);
             self.write(server, item, point, when)?;
             data = stamp(server, item)?;
-            if !point.is_written(&data, self.length) {
+            if !self.has(point, &data) {
                 return Ok(false);
             }
         }
         // For a stop the server writes the time of the request, and this one can be late.
-        if timestamp(&data["date"]).unwrap_or(0).abs_diff(when) > 2 && wanted() {
-            server.post(&user_data(item), Some(json!({"LastPlayedDate":utc(when)})))?;
-            data = stamp(server, item)?;
-            if !point.is_written(&data, self.length) {
-                return Ok(false);
-            }
-        }
+        self.undated = timestamp(&data["date"]).unwrap_or(0).abs_diff(when) > 2;
         self.baseline = data;
         self.sent.clear();
         self.told = Some(point);
+        if self.undated && wanted() {
+            match server.post(&user_data(item), Some(json!({"LastPlayedDate":utc(when)}))) {
+                // Some accounts may not write it. The place is there.
+                Ok(_) | Err(Failure::Denied) => {}
+                Err(error) => return Err(error),
+            }
+            let data = stamp(server, item)?;
+            if !self.has(point, &data) {
+                return Ok(false);
+            }
+            self.baseline = data;
+        }
+        self.undated = false;
         self.waiting = None;
         Ok(true)
     }
@@ -200,7 +220,7 @@ impl Viewing {
         self.share_waiting(server)?;
         let told = self.places.with(|kept| {
             let share = kept.shares.get(&item)?;
-            (share.waiting.is_none() && share.told == Some(point)).then_some(())
+            (share.told == Some(point)).then_some(())
         });
         reply["reported"] = told.is_some().into();
         Ok(())
@@ -275,15 +295,21 @@ mod tests {
     #[test]
     fn only_near_its_end_may_the_server_take_a_place_for_another_one() {
         let (length, at) = (1000, |ticks, finished| Point { ticks, finished });
+        let data = |ticks: u64, played: bool| json!({"position":ticks,"played":played});
         let is = |point: Point, ticks: u64, played: bool| {
-            point.is_written(&json!({"position":ticks,"played":played}), length)
+            point.is_written(&data(ticks, played), &data(300, false), length)
         };
         assert!(is(at(500, false), 500, false));
         assert!(is(at(950, false), 0, true) && is(at(950, false), 950, false));
         assert!(is(at(1000, true), 0, true));
         assert!(!is(at(40, false), 0, false), "somebody has cleared it");
         assert!(!is(at(500, false), 0, true) && !is(at(500, false), 600, false));
-        assert!(!is(at(500, false), 500, true), "marked as watched");
+        assert!(
+            !is(at(500, false), 500, true),
+            "marked as watched meanwhile"
+        );
         assert!(!is(at(1000, true), 0, false));
+        let seen = data(0, true);
+        assert!(at(500, false).is_written(&data(500, true), &seen, length));
     }
 }

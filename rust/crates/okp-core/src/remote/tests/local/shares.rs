@@ -130,10 +130,32 @@ fn the_server_hears_of_every_pause_and_of_the_stop() {
     assert_eq!(tv.user_data("Played"), true);
     assert_ne!(tv.user_data("LastPlayedDate"), "2099-01-01T00:00:00Z");
 
-    // Seen once more, from the start. The server would clear a place there.
+    // Seen once more, from the start. For a stop there the server would clear the place.
     let film = tv.opens();
     tv.pauses(&film, 240.0);
-    assert_eq!((tv.there(), tv.user_data("Played")), (240, json!(false)));
+    assert_eq!((tv.there(), tv.user_data("Played")), (240, json!(true)));
+}
+
+#[test]
+fn what_the_viewer_said_about_a_film_stays() {
+    let tv = Tv::new(true);
+    {
+        let mut titles = tv.server.titles.lock().unwrap();
+        titles[0]["UserData"] = json!({"PlaybackPositionTicks":0,"Played":true,"IsFavorite":true,
+            "PlayCount":3,"LastPlayedDate":"2020-01-01T00:00:00Z"});
+    }
+    let film = tv.opens();
+    tv.pauses(&film, 1200.0);
+    tv.pauses(&film, 1500.0);
+    assert_eq!(tv.there(), 1500);
+    let said = ["Played", "IsFavorite", "PlayCount"].map(|key| tv.user_data(key));
+    assert_eq!(said, [json!(true), json!(true), json!(3)]);
+}
+
+#[test]
+fn a_film_that_is_left_in_its_credits_is_up_to_the_server() {
+    let tv = Tv::new(true);
+    let film = tv.opens();
     // Left in the credits: what that means is up to the server.
     tv.sample(&film, 5700.0, true, false);
     tv.sample(&film, 5700.0, false, true);
@@ -156,6 +178,34 @@ fn a_late_report_has_the_time_of_the_viewing() {
     let date = tv.user_data("LastPlayedDate");
     let date = crate::project_health::parse_utc_timestamp(date.as_str().unwrap()).unwrap();
     assert!(watched.abs_diff(date) <= 1, "{watched} {date}");
+}
+
+#[test]
+fn a_clock_that_is_ahead_dates_nothing_into_the_future() {
+    let tv = Tv::new(true);
+    let film = tv.opens();
+    *tv.server.date.lock().unwrap() = Some("Thu, 01 Jan 2026 12:00:00 GMT".into());
+    tv.pauses(&film, 1200.0);
+    let date = tv.user_data("LastPlayedDate").as_str().unwrap().to_owned();
+    assert!(date.starts_with("2026-01-01T1"), "{date}");
+    assert!(*date <= *"2026-01-01T12:00:00Z", "{date}");
+}
+
+#[test]
+fn only_the_time_is_told_again_when_the_place_is_there() {
+    let tv = Tv::new(true);
+    let film = tv.opens();
+    tv.sample(&film, 5700.0, true, false);
+    tv.fails(&[PLACE]);
+    assert_eq!(tv.sample(&film, 5700.0, false, true)["reported"], true);
+    let late = json!("2099-01-01T00:00:00Z");
+    assert_eq!(tv.user_data("LastPlayedDate"), late);
+    tv.fails(&[]);
+    tv.comes_back();
+    assert_ne!(tv.user_data("LastPlayedDate"), late);
+    let told = tv.server.told();
+    let stops = told.iter().filter(|line| line.contains(STOPPED));
+    assert_eq!(stops.count(), 1);
 }
 
 #[test]

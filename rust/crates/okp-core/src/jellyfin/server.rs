@@ -13,7 +13,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -263,12 +263,33 @@ pub(super) struct Server {
     /// How long a request for a list may take.
     pub(super) patience: Duration,
     stopped: AtomicBool,
+    /// Seconds by which the clock of this device is ahead of the server's, by its last answer.
+    ahead: AtomicI64,
     /// The sign-in that this is of.
     pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
     // Record calls before network scheduling can reorder them across a deadline.
     #[cfg(test)]
     pub(super) ancestry_requests: std::sync::Mutex<Vec<Uuid>>,
+}
+
+fn unix_now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap_or_default().as_secs()
+}
+
+/// `Fri, 01 Jan 2027 15:04:05 GMT` in seconds since 1970.
+fn http_date(text: &str) -> Option<u64> {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let mut parts = text.split_once(", ")?.1.split(' ');
+    let (day, month, year) = (parts.next()?, parts.next()?, parts.next()?);
+    let time = parts.next().filter(|_| parts.next() == Some("GMT"))?;
+    let month = MONTHS
+        .find(month)
+        .filter(|at| month.len() == 3 && at % 3 == 0)?
+        / 3
+        + 1;
+    crate::project_health::parse_utc_timestamp(&format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
@@ -374,6 +395,7 @@ impl Server {
             user: None,
             patience: Duration::from_secs(12),
             stopped: AtomicBool::new(false),
+            ahead: AtomicI64::new(0),
             term: Default::default(),
             visibility: RwLock::default(),
             #[cfg(test)]
@@ -1215,12 +1237,23 @@ impl Server {
         let config = request.config().timeout_global(Some(left));
         let asked = Instant::now();
         let reply = config.build().call();
+        let date = reply.as_ref().ok().and_then(|it| it.headers().get("Date"));
+        if let Some(date) = date.and_then(|it| http_date(it.to_str().ok()?)) {
+            let ahead = unix_now() as i64 - date as i64;
+            self.ahead.store(ahead, Ordering::Relaxed);
+        }
         // A host that is switched off can end as a refused connection, and only after a while.
         let waited = asked.elapsed() > Duration::from_secs(2);
         if reply.is_err() && waited || matches!(reply, Err(ureq::Error::Timeout(_))) {
             end_turn();
         }
         reply
+    }
+
+    /// The time as the server has it, in seconds since 1970.
+    pub(super) fn now(&self) -> u64 {
+        let ahead = self.ahead.load(Ordering::Relaxed);
+        unix_now().saturating_add_signed(-ahead)
     }
 
     /// Ask for the account, which needs the sign-in and nothing else.
@@ -1293,6 +1326,19 @@ impl Server {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn the_date_of_an_answer_is_read() {
+        let date = http_date("Fri, 01 Jan 2027 15:04:05 GMT");
+        assert_eq!(date, Some(1_798_815_845));
+        for other in [
+            "",
+            "Fri, 01 anF 2027 15:04:05 GMT",
+            "Fri, 01 Jan 2027 15:04:05 CET",
+        ] {
+            assert_eq!(http_date(other), None, "{other}");
+        }
+    }
 
     /// The connection breaks in the middle of an answer. That is quick, and the next one may do.
     #[test]

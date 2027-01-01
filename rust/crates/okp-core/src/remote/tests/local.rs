@@ -27,6 +27,8 @@ struct Server {
     busy: Arc<Mutex<Vec<String>>>,
     /// The questions whose answers are lost on the way.
     silent: Arc<Mutex<Vec<String>>>,
+    /// What its clock says, when that is not the time.
+    date: Arc<Mutex<Option<String>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -60,6 +62,7 @@ impl Server {
             refused: Arc::default(),
             busy: Arc::default(),
             silent: Arc::default(),
+            date: Arc::default(),
         };
         let image_delay = server.image_delay.clone();
         let image_peak = server.image_peak.clone();
@@ -71,6 +74,7 @@ impl Server {
         let refused = Arc::clone(&server.refused);
         let busy = Arc::clone(&server.busy);
         let silent = Arc::clone(&server.silent);
+        let date = Arc::clone(&server.date);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -144,9 +148,11 @@ impl Server {
                 } else {
                     ("200 OK", reply.to_string())
                 };
+                let date = date.lock().unwrap().clone();
+                let date = date.map(|it| format!("Date: {it}\r\n")).unwrap_or_default();
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{date}Content-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
