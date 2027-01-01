@@ -110,8 +110,8 @@ private struct TVBanner: View {
 }
 
 /// What plays and the way to another player sit above the tab bar on every tab. The lists end where the panel
-/// begins: a page that a navigation stack has opened does not learn of an inset around the stack, and its last
-/// rows would stay under the panel.
+/// begins: an inset around a navigation stack does not reach the lists in it, and their last rows would stay under
+/// the panel.
 private struct TabChrome: ViewModifier {
     var namesPlayer = true
     @State private var isTyping = false
