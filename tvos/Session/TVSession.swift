@@ -158,7 +158,7 @@ final class TVSession {
     /// The app is off the screen, or the Apple TV sleeps.
     private(set) var asleep = false
     /// The video opens paused, because it was on when the app left the screen.
-    @ObservationIgnored private(set) var holds = false
+    private(set) var holds = false
     /// How long opening a video again after sleep is tried, and the pause between attempts.
     @ObservationIgnored var retryLimit = Duration.seconds(15)
     @ObservationIgnored var retryPause = Duration.seconds(1)
@@ -761,6 +761,12 @@ extension TVSession {
         releaseStream(presentation)
         opening = TVOpening()
         countsAnew = true
+    }
+
+    /// A still may bridge a reconnect, never a change of title, account or visibility.
+    func allowsReturnFrame(_ request: TVPresentation, policy: Int) -> Bool {
+        presentation?.id == request.id && user != nil && policies == policy &&
+            !privateSession && streamRefusal == nil
     }
 
     /// The viewer wants it to play.

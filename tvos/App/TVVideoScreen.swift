@@ -40,7 +40,23 @@ struct TVVideoScreen: View {
                 NativePlayer(controller: runner.controller)
                     .id(runner.screen)
                     .ignoresSafeArea()
-                if runner.loading {
+                if runner.loading, let frame = runner.returnFrame, !session.asleep {
+                    ZStack(alignment: .bottomLeading) {
+                        Color.black
+                        Image(decorative: frame.image, scale: 1)
+                            .resizable().scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        HStack {
+                            if session.holds { Image(systemName: "pause.fill") }
+                            else { ProgressView() }
+                            Text(Duration.seconds(frame.position).formatted(.time(pattern: .hourMinuteSecond)))
+                                .monospacedDigit()
+                        }
+                        .padding().background(.black.opacity(0.72), in: Capsule()).padding(72)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                } else if runner.loading {
                     VStack(spacing: 25) {
                         ProgressView()
                         Text(request.item.title).font(.headline).lineLimit(2)
@@ -64,6 +80,9 @@ struct TVVideoScreen: View {
         }
         .preferredColorScheme(.dark)
         .task(id: Run(attempt: runner.attempt, asleep: session.asleep)) { await runner.run() }
+        .onChange(of: runner.failure == nil && runner.returnFrame != nil) { _, allowed in
+            if !allowed { runner.forgetFrame() }
+        }
         .onChange(of: session.asleep) { _, asleep in
             if asleep { runner.fellAsleep() }
         }
@@ -76,7 +95,7 @@ struct TVVideoScreen: View {
         }
         .onExitCommand { runner.finish(.stopped) }
         .onPlayPauseCommand { session.playPressed() }
-        .onDisappear { runner.finish(.stopped) }
+        .onDisappear { runner.forgetFrame(); runner.finish(.stopped) }
     }
 
     private struct Run: Equatable {

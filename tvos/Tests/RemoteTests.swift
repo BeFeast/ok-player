@@ -262,6 +262,25 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(session.presentation)
     }
 
+    func testReturnFrameBelongsOnlyToTheSameNonPrivatePresentation() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film")
+        let original = try XCTUnwrap(session.presentation)
+        let policy = session.policies
+        session.setAsleep(true)
+        session.setAsleep(false)
+        XCTAssertTrue(session.allowsReturnFrame(original, policy: policy))
+        XCTAssertFalse(session.allowsReturnFrame(original, policy: policy + 1))
+        _ = await choose(session, "episode")
+        XCTAssertFalse(session.allowsReturnFrame(original, policy: policy))
+        await session.setPrivate(true)
+        _ = await choose(session, "film")
+        let hidden = try XCTUnwrap(session.presentation)
+        XCTAssertFalse(session.allowsReturnFrame(hidden, policy: session.policies))
+        await session.signOut()
+        XCTAssertFalse(session.allowsReturnFrame(hidden, policy: session.policies))
+    }
+
     func testClosedTitleAfterSleepStopsAtTheFirstRefusal() async throws {
         let session = await makeSession()
         _ = await choose(session, "film")
@@ -275,6 +294,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(url)
         XCTAssertEqual(plays.count, 1)
         XCTAssertEqual(session.remoteState().message, "Closed")
+        XCTAssertFalse(session.allowsReturnFrame(shown, policy: session.policies))
     }
 
     func testAServerThatStaysAwayAfterSleepIsReportedInTime() async throws {

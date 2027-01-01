@@ -1,5 +1,8 @@
 import AVFoundation
 import AVKit
+#if os(tvOS)
+import CoreImage
+#endif
 import Observation
 
 /// What a phone reads and moves. AVKit keeps owning the picture and the Siri Remote.
@@ -230,9 +233,40 @@ final class VideoRunner {
         attempt += 1
     }
 
+    #if os(tvOS)
+    @ObservationIgnored private var frames: AVPlayerItemVideoOutput?
+    private var still: (image: CGImage, policy: Int, position: Double)?
+
+    var returnFrame: (image: CGImage, position: Double)? {
+        guard let still, session.allowsReturnFrame(request, policy: still.policy) else { return nil }
+        return (still.image, still.position)
+    }
+
+    func forgetFrame() { still = nil }
+
+    private func rememberFrame() {
+        guard controller.isReadyForDisplay, let player = controller.player,
+              session.allowsReturnFrame(request, policy: session.policies),
+              let pixel = frames?.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil)
+        else { return }
+        // Sample the decoded picture, never the AVKit controls or the subtitle overlay.
+        // Keep only a screen-sized SDR still in memory, without changing the display mode.
+        let source = CIImage(cvPixelBuffer: pixel)
+        let scale = min(1, 1920 / source.extent.width, 1080 / source.extent.height)
+        let image = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let frame = CIContext().createCGImage(image, from: image.extent.integral,
+                                                    format: .RGBA8, colorSpace: rgb) else { return }
+        still = (frame, session.policies, session.place)
+    }
+    #endif
+
     /// The app has left the screen.
     func fellAsleep() {
         guard failure == nil else { return }
+        #if os(tvOS)
+        rememberFrame()
+        #endif
         releasePlayer()
         // Now, while nobody looks. Made after the sleep, it would hold the picture back a little.
         renewScreen()
@@ -269,6 +303,15 @@ final class VideoRunner {
             return
         }
         let player = AVPlayer(url: url)
+        #if os(tvOS)
+        if !session.privateSession, let item = player.currentItem {
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            item.add(output)
+            frames = output
+        }
+        #endif
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
@@ -304,6 +347,9 @@ final class VideoRunner {
             let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
             if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
+                #if os(tvOS)
+                forgetFrame()
+                #endif
                 session.reached(.picture, request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
@@ -491,6 +537,9 @@ final class VideoRunner {
     }
 
     private func releasePlayer() {
+        #if os(tvOS)
+        frames = nil
+        #endif
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
