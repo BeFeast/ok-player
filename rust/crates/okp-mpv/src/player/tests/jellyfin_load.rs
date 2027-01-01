@@ -4,7 +4,7 @@ use super::{Mpv, MpvEvent, TrackKind, enter_real_mpv_case, unique_temp_dir};
 use okp_core::jellyfin::{self, Jellyfin};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -89,7 +89,8 @@ fn respond(mut socket: TcpStream, media: &[u8], row: &Value, next: &Mutex<Option
         return;
     };
     let mut range = None;
-    for line in reader.lines() {
+    let mut posted = 0;
+    for line in reader.by_ref().lines() {
         let line = line.unwrap();
         if line.is_empty() {
             break;
@@ -97,8 +98,12 @@ fn respond(mut socket: TcpStream, media: &[u8], row: &Value, next: &Mutex<Option
         let (key, value) = line.split_once(':').unwrap();
         if key.eq_ignore_ascii_case("range") {
             range = Some(value.trim().to_owned());
+        } else if key.eq_ignore_ascii_case("content-length") {
+            posted = value.trim().parse().unwrap();
         }
     }
+    // What is left unread resets the connection, and then the answer can be lost.
+    std::io::copy(&mut reader.take(posted), &mut std::io::sink()).unwrap();
     if path.starts_with("/Videos/") {
         let range = range.as_deref().unwrap().strip_prefix("bytes=").unwrap();
         let (from, to) = range.split_once('-').unwrap();
