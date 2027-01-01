@@ -47,7 +47,7 @@ public final class HomeShelves {
         }
         rows.removeAll { $0.items.isEmpty }
         let folder = self.rows.first { $0.folder.role == Shelf.Role.resume.rawValue }?.folder
-        return Arrangement(lead: lead, role: role, upNext: Array(next.prefix(1)) + begun + next.dropFirst(), begun: more ? folder : nil, rows: rows)
+        return Arrangement(lead: lead, role: role, upNext: Array(next.prefix(1)) + begun + Array(next.dropFirst()), begun: more ? folder : nil, rows: rows)
     }
 
     /// The rows as the last start of the app left them.
