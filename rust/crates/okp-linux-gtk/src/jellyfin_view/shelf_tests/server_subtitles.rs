@@ -125,6 +125,172 @@ fn a_file_added_to_a_jellyfin_film_just_before_a_song_returns_with_the_film() {
     });
 }
 
+/// #1879: the copies that are kept for the next opening of a film.
+fn kept_copies(folder: &Path) -> Vec<String> {
+    let mut kept = Vec::new();
+    let films = fs::read_dir(folder.join("jellyfin-subtitle-files"));
+    for film in films.into_iter().flatten().flatten() {
+        for file in fs::read_dir(film.path()).into_iter().flatten().flatten() {
+            let name = file.file_name().into_string().unwrap();
+            // The lock of the film, and what is still being written, have a dot in front.
+            if !name.starts_with('.') {
+                kept.push(name);
+            }
+        }
+    }
+    kept
+}
+
+/// #1879: a film that came back with the player plays before its account is known, and the viewer adds a file.
+/// It is kept once the account is there, but not over a private session or a cleared history in between.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_is_added_before_the_account_is_known_is_kept() {
+    for between in ["nothing", "private", "cleared"] {
+        on_gtk_thread(move || {
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            // Nobody has signed in yet, as far as the film can tell.
+            let account = player.library.hide_account();
+            film_has_loaded(&player);
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            let toast = crate::StatusToast::new();
+            let is_there = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                files(&player).iter().any(|it| Path::new(it) == file)
+            };
+            after_polls(&player, "the engine has the file", is_there);
+            assert_eq!(kept_copies(folder.path()), [""; 0]);
+            match between {
+                "private" => short_private_session(&player),
+                "cleared" => player.state.borrow_mut().server_film.forget_late(),
+                _ => {}
+            }
+            player.library.show_account(account);
+            if between == "nothing" {
+                after_polls(&player, "it is kept", || {
+                    kept_copies(folder.path()).len() == 1
+                });
+            } else {
+                let since = Instant::now();
+                after_polls(&player, "a while", || {
+                    since.elapsed() > Duration::from_secs(1)
+                });
+                assert_eq!(kept_copies(folder.path()), [""; 0], "{between}");
+            }
+        });
+    }
+}
+
+/// #1879: the film loads again and still has the file that was added. The copy of it in the store is no
+/// second subtitle beside it, and it is the one to come when the file itself has gone.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_loads_again_has_an_added_file_once() {
+    for gone in [false, true] {
+        on_gtk_thread(move || {
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            let toast = crate::StatusToast::new();
+            let kept = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                kept_copies(folder.path()).len() == 1
+            };
+            after_polls(&player, "it is kept", kept);
+            if gone {
+                fs::remove_file(&file).unwrap();
+            }
+            retry(&player);
+            let once = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                let files = files(&player);
+                files.len() == 1 && (Path::new(&files[0]) == file) != gone
+            };
+            let what = format!("it is there once, gone: {gone}");
+            after_polls(&player, &what, once);
+            // The store answers from another thread, maybe after the file itself is there.
+            let since = Instant::now();
+            after_polls(&player, "the store has answered", || {
+                since.elapsed() > Duration::from_secs(2)
+            });
+            assert!(once(), "{what}, also later");
+        });
+    }
+}
+
+/// #1879: a file that the viewer adds to a film of the library is kept, but none that has to do with a
+/// private session: added in one, or before it or in it with the answer of the engine on the other side.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_of_a_private_session_is_never_kept_for_the_film() {
+    // Whether the session is private when the file is added, and when the engine answers.
+    for (added, answered) in [(false, false), (true, true), (true, false), (false, true)] {
+        on_gtk_thread(move || {
+            let said = format!("private when added: {added}, when answered: {answered}");
+            let server = Server::start(vec![film(FILM, "One")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            // The film is known, and its folder is open.
+            let store = folder.path().join("jellyfin-subtitle-files");
+            after_polls(&player, "the store is open", || store.is_dir());
+            let file = folder.path().join("mine.srt");
+            fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+            if added {
+                crate::playback::switch_private_session(&player.state);
+            }
+            assert!(crate::playlist_ops::load_subtitle_path(
+                &player.state,
+                file.clone()
+            ));
+            if added != answered {
+                crate::playback::switch_private_session(&player.state);
+            }
+            let toast = crate::StatusToast::new();
+            let is_there = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                files(&player).iter().any(|it| Path::new(it) == file)
+            };
+            after_polls(&player, "the engine has the file", is_there);
+            let keeps = !added && !answered;
+            if keeps {
+                after_polls(&player, "it is kept", || {
+                    !kept_copies(folder.path()).is_empty()
+                });
+            } else {
+                // Also not when the film goes on in public.
+                if answered {
+                    crate::playback::switch_private_session(&player.state);
+                }
+                let since = Instant::now();
+                after_polls(&player, "a while", || {
+                    since.elapsed() > Duration::from_secs(1)
+                });
+                assert_eq!(kept_copies(folder.path()), [""; 0], "{said}");
+                let index = fs::read_to_string(folder.path().join("jellyfin-subtitles.json"));
+                assert!(!index.unwrap_or_default().contains("kept"), "{said}");
+            }
+        });
+    }
+}
+
 fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
     on_gtk_thread(move || {
         let films = vec![with_files(FILM, &[HEBREW, RUSSIAN])];
@@ -1019,5 +1185,145 @@ fn a_film_that_opens_again_is_loaded_with_its_subtitle_and_the_rule_keeps_out_of
             crate::file_choices::loaded(state, film.clone(), None);
             assert_eq!(state.choices.follows_the_rule(), by_the_rule, "{asked}");
         }
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn an_imported_jellyfin_subtitle_returns_after_reopening_and_goes_on_sign_out() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One"), film(OTHER, "Two")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let source = folder.path().join("local.eng.srt");
+        fs::write(&source, "1\n00:00:00,000 --> 00:00:50,000\nKept\n\n").unwrap();
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            source.clone()
+        ));
+
+        let toast = crate::StatusToast::new();
+        after_polls(&player, "the accepted import has a stored copy", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            let index = folder.path().join("jellyfin-subtitles.json");
+            fs::read(index)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|index| {
+                    Some(index.as_object()?.values().any(|entry| {
+                        entry["files"][0]["id"].is_string()
+                            && entry["pick"]["kept"]["id"].is_string()
+                    }))
+                })
+                == Some(true)
+        });
+        fs::remove_file(source).unwrap();
+
+        open_on_page(&player, &[OTHER]);
+        film_has_loaded(&player);
+        assert!(files(&player).is_empty());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let stored = || {
+            crate::track_popovers::read_tracks(&player.state)
+                .into_iter()
+                .find(|track| track.kind == TrackKind::Subtitle && track.selected)
+                .and_then(|track| track.external_filename)
+                .map(PathBuf::from)
+                .filter(|path| path.starts_with(folder.path().join("jellyfin-subtitle-files")))
+        };
+        after_polls(&player, "the stored file is selected again", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            stored().is_some()
+        });
+        let path = stored().unwrap();
+        assert!(path.is_file());
+        player.library.sign_out();
+        assert!(!path.exists());
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_slow_subtitle_and_a_held_index_do_not_stall_the_window() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(folder.path().join("jellyfin-subtitles.json.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let before = Instant::now();
+        crate::playlist_ops::refresh_history(&player.state);
+        assert!(
+            before.elapsed() < Duration::from_millis(90),
+            "the window waited for the subtitle index"
+        );
+        drop(lock);
+
+        let fifo = folder.path().join("waiting.srt");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(crate::playlist_ops::load_subtitle_path(
+            &player.state,
+            fifo.clone()
+        ));
+        let mut writer = None;
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.is_none() {
+            writer = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .ok();
+            assert!(
+                Instant::now() < deadline,
+                "subtitle reader did not open the pipe"
+            );
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let responsive = Rc::new(std::cell::Cell::new(false));
+        let still_responsive = responsive.clone();
+        glib::idle_add_local_once(move || still_responsive.set(true));
+        player.until(
+            "window dispatches an idle callback before the pipe closes",
+            || {
+                crate::playlist_ops::refresh_history(&player.state);
+                responsive.get()
+            },
+        );
+        assert!(files(&player).is_empty());
+        use std::io::Write;
+        writer
+            .unwrap()
+            .write_all(b"1\n00:00:00,000 --> 00:00:50,000\nDelayed\n\n")
+            .unwrap();
+        let toast = crate::StatusToast::new();
+        after_polls(
+            &player,
+            "the file arrives after the window responded",
+            || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                !files(&player).is_empty()
+            },
+        );
     });
 }

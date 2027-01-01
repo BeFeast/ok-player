@@ -1260,12 +1260,15 @@ async fn load_subtitles(
     if !current() {
         return Err(CHANGED.to_owned());
     }
-    if !load_subtitle_path(state, path.to_path_buf()) {
+    if !load_subtitle_import(
+        state,
+        subtitle_import::ExternalSubtitleImport::scribe(path.to_path_buf()),
+    ) {
         // The player keeps a refused file for later, and this one is about to go.
         state
             .borrow_mut()
             .pending_subtitles
-            .retain(|pending| pending != path.as_os_str());
+            .retain(|pending| pending.path().as_os_str() != path.as_os_str());
         return Err("The player could not add the subtitles. Try again.".to_owned());
     }
     state.borrow_mut().scribe_send.subtitles.push(path);

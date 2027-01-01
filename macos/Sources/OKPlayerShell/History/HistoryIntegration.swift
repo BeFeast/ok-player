@@ -453,6 +453,7 @@ extension HistoryIntegration {
             if MainActor.assumeIsolated({ app?.jellyfinSubtitleMemory.clear() }) == false {
                 app?.jellyfinLibrary.subtitleChoicesRemain()
             }
+            MainActor.assumeIsolated { app?.jellyfinStoredSubtitles.forget() }
             app?.system.clearRecentDocuments()
             app?.browser.chrome.youTube?.historyCleared()
             // What is being sent would come back into the list.

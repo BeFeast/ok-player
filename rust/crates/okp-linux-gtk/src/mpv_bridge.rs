@@ -2140,9 +2140,12 @@ pub(crate) fn apply_launch_subtitles(
             if !state
                 .pending_subtitles
                 .iter()
-                .any(|existing| existing == path)
+                .any(|existing| existing.path() == path)
             {
-                state.pending_subtitles.push(path.clone());
+                defer_subtitle(
+                    &mut state,
+                    subtitle_import::ExternalSubtitleImport::local(path.clone()),
+                );
             }
         }
     }

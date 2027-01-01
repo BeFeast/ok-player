@@ -91,6 +91,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
     @MainActor lazy var jellyfinSubtitleListing = JellyfinSubtitleListing()
     @MainActor lazy var jellyfinSubtitleMemory = JellyfinSubtitleMemory()
+    @MainActor lazy var jellyfinStoredSubtitles =
+        JellyfinStoredSubtitles(store: JellyfinSubtitleMemory.store(of: jellyfinSubtitleMemory))
     @MainActor lazy var scribeJobs: ScribeJobs = {
         let directory = SessionConfig.forApp().configDir
         let jobs = ScribeJobs(directory: directory)
@@ -1019,6 +1021,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         history.sessionChanged(batch)
         MainActor.assumeIsolated {
             jellyfinSubtitleFiles.clearUnlessPlaying(client.store.snapshot.source?.location)
+            if client.store.privateSession || client.store.snapshot.source?.isJellyfinStream != true {
+                jellyfinStoredSubtitles.close()
+            }
             updateFocus()
         }
         validatePictureSearch?()
@@ -1220,6 +1225,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saveVideo.shutdown()
         MainActor.assumeIsolated {
             jellyfinSubtitlePreloader.stop()
+            jellyfinStoredSubtitles.close()
             jellyfinSubtitleFiles.clearUnlessPlaying(nil)
             cadenceProbe?.stop()
             cadenceProbe = nil

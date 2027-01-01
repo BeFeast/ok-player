@@ -475,7 +475,7 @@ struct PlayerState {
     text_direction: Option<okp_session::text_direction::TextDirection>,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
-    pending_subtitles: Vec<PathBuf>,
+    pending_subtitles: Vec<playlist_ops::DeferredSubtitle>,
     pending_subtitles_overruled: bool,
     subtitle_commands: std::collections::VecDeque<playlist_ops::PendingSubtitleCommand>,
     m3u_opening: playlist_ops::M3uOpening,
