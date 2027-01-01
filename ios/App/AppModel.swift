@@ -41,6 +41,10 @@ final class AppModel {
     let root: PagedList
     /// The rows of Home.
     let home: HomeShelves
+    /// Home as the last start left it.
+    @ObservationIgnored private let homeMemory = HomeMemory(file: .cachesDirectory.appending(path: "Home/home.json"))
+    /// Where the large pictures are, until the player has said it again.
+    private var savedServer: String?
     /// The accounts of the chosen player that this phone may use. Nil for one without a choice.
     private(set) var playerUsers: PlayerUsers?
     /// An account is being opened or added.
@@ -48,6 +52,9 @@ final class AppModel {
     var userProblem: String?
     private struct Lists: Equatable { var player: String?; var user: String? }
     @ObservationIgnored private var listsOf: Lists?
+    /// The account of this phone whose rows are on the screen.
+    @ObservationIgnored private var savedUser: String?
+    @ObservationIgnored private var waitingPlay: Task<Void, Never>?
     private(set) var remembered: [RememberedPlayer]
     /// Remembered players that answered although Bonjour does not show them, for example over an overlay network.
     private(set) var answering: Set<String> = []
@@ -92,6 +99,12 @@ final class AppModel {
         } else if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
             link.choose(player)
         }
+        artwork.keeps = { [weak self] in self.map { !($0.link.isOwn && $0.own.session.privateSession) } ?? false }
+        artwork.tidy()
+        // Who watches here is in the keychain. When that cannot be read, nobody is known to have signed out.
+        if (try? own.users.load()) != nil { homeMemory.keep(only: own.users.list.map(\.id), of: own.player.id) }
+        showSavedHome()
+        savedUser = own.users.currentID
         // Settings says how the library of this phone is doing, whatever is chosen.
         Task { await own.session.start() }
     }
@@ -186,7 +199,41 @@ final class AppModel {
 
     func reloadHome() async {
         guard link.phase == .connected, !link.isOwn || own.session.isOpen else { return }
+        let (player, user, server) = (link.player?.id, homeUser, pictureServer)
         await home.reload()
+        // A failure, somebody else, or nobody that can be named: then the last good one stays.
+        guard !Task.isCancelled, let player, player == link.player?.id, user == homeUser, home.gaps.isEmpty, !home.isSaved,
+              home.standing == .shown || home.standing == .empty, link.isOwn ? !own.session.privateSession : user != nil || !link.sharesAccounts else { return }
+        homeMemory.save(home.saved(server: server), player, user: user)
+    }
+
+    /// Whose lists Home shows.
+    private var homeUser: String? { link.isOwn ? own.users.currentID : link.state?.user }
+
+    /// The server with the large pictures, as the chosen player uses it.
+    var pictureServer: String? {
+        let known = link.isOwn ? own.session.address : playerUsers?.server ?? ""
+        return known.isEmpty ? savedServer : known
+    }
+
+    /// What the last start left, until the player answers. `user`: whose, when that is known.
+    private func showSavedHome(of user: String?? = nil) {
+        savedServer = nil
+        guard let player = link.player?.id, !(link.isOwn && own.session.privateSession) else { return }
+        if link.isOwn {
+            guard let current = own.users.currentID, let saved = homeMemory.load(player, user: current) else { return }
+            home.show(saved)
+            savedServer = saved.server
+        } else if let user {
+            guard let saved = homeMemory.load(player, user: user) else { return }
+            home.show(saved)
+            savedServer = saved.server
+        } else if let (user, saved) = homeMemory.last(player) {
+            // Somebody else may be open there by now. Then these go at once.
+            if let user { listsOf = Lists(player: player, user: user) }
+            home.show(saved)
+            savedServer = saved.server
+        }
     }
 
     /// Nothing of another player, another account or other libraries stays on the screen.
@@ -249,7 +296,12 @@ final class AppModel {
         tvLaunch.cancel()
         remembered = memory.players
         if link.player?.id != player.id { clearLists() }
+        let isOther = link.player?.id != player.id
         link.choose(player)
+        if isOther {
+            listsOf = nil
+            showSavedHome()
+        }
         goHome()
     }
 
@@ -281,6 +333,7 @@ final class AppModel {
             tvLaunch.destination = ""
             clearLists()
             link.choose(own.player.player)
+            showSavedHome()
         }
         goHome()
         Task { await own.session.start() }
@@ -302,7 +355,10 @@ final class AppModel {
             return
         }
         let (player, user) = (link.player?.id, link.state?.user)
-        if let listsOf, listsOf != Lists(player: player, user: user) { clearLists() }
+        if let listsOf, listsOf != Lists(player: player, user: user) {
+            clearLists()
+            if let user { showSavedHome(of: user) }
+        }
         listsOf = Lists(player: player, user: user)
         let users = try? await link.accounts { try await $0.users() }
         guard link.player?.id == player else { return }
@@ -380,7 +436,20 @@ final class AppModel {
     func ownLibraryChanged() {
         guard link.isOwn else { return }
         tvLaunch.cancel()
-        clearLists()
+        if own.session.error == nil { homeMemory.keep(only: own.users.list.map(\.id), of: own.player.id) }
+        // Right after a start the saved rows are of the same account and the same libraries.
+        if home.isSaved, savedUser == own.users.currentID, !own.session.privateSession {
+            root.clear()
+        } else {
+            clearLists()
+            if savedUser != own.users.currentID {
+                showSavedHome()
+            } else if let user = savedUser {
+                // Other libraries of the same account. The old rows show what may not be chosen any more.
+                homeMemory.save(nil, own.player.id, user: user)
+            }
+        }
+        savedUser = own.users.currentID
         if own.session.isOpen { link.resume() }
     }
 
@@ -398,6 +467,8 @@ final class AppModel {
         }
         secrets.remove(player.id)
         memory.forget(player.id)
+        homeMemory.forget(player.id)
+        artwork.forgetAll()
         remembered = memory.players
         if link.player?.id == player.id {
             link.choose(nil)
@@ -423,12 +494,39 @@ final class AppModel {
         return playPlace.map { "\(verb) on \($0)" } ?? verb
     }
 
+    /// What plays, if it is this title.
+    func playing(_ item: BrowseItem) -> PlayerState? {
+        guard link.hasItem, let state = link.state, state.item?.title == item.title, state.status == .playing || state.status == .paused else { return nil }
+        return state
+    }
+
+    /// The button of a title. While that plays, it stops it and goes on, and begins nothing anew.
+    func press(_ item: BrowseItem) {
+        if let now = playing(item) { link.send(now.status == .playing ? .pause : .play) } else { play(item) }
+    }
+
     /// A tap on a title in a list.
     func open(_ item: BrowseItem) {
         if item.hasPage { sheet = .title(item) } else { play(item) }
     }
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        if link.phase == .connecting, playbackTV == nil {
+            // The rows are there before the connection is. The tap counts.
+            waitingPlay?.cancel()
+            let chosen = link.player?.id
+            waitingPlay = Task {
+                for _ in 0..<40 where link.phase == .connecting && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)) }
+                guard !Task.isCancelled, chosen == link.player?.id else { return }
+                begin(item, from: start)
+            }
+            return
+        }
+        waitingPlay?.cancel()
+        begin(item, from: start)
+    }
+
+    private func begin(_ item: BrowseItem, from start: PlayRequest.Start) {
         tvLaunch.cancel()
         // The banner about the TV, and a film on this phone, are under its page.
         if case .title = sheet { sheet = nil }

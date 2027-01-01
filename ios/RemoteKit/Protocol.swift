@@ -212,8 +212,8 @@ public struct PlayerState: Decodable, Equatable, Sendable {
     }
 }
 
-public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
-    public enum Kind: String, Sendable { case folder, video }
+public struct BrowseItem: Codable, Hashable, Identifiable, Sendable {
+    public enum Kind: String, Codable, Sendable { case folder, video }
 
     public var id: String
     public var kind: Kind
@@ -259,6 +259,25 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         guard let subtitle else { return false }
         return !(subtitle.count == 4 && subtitle.allSatisfy(\.isNumber))
     }
+    /// The show and the number of an episode. Players write them under its name: 56 Days · S1 E3.
+    private var episode: (show: String, number: String)? {
+        guard isEpisode, let subtitle, let gap = subtitle.range(of: " · ", options: .backwards) else { return nil }
+        let number = subtitle[gap.upperBound...]
+        guard number.range(of: #"^S\d+ E\d+"#, options: .regularExpression) != nil else { return nil }
+        return (String(subtitle[..<gap.lowerBound]), String(number))
+    }
+    /// What it is known by: the film, or the show of an episode.
+    public var headline: String { episode?.show ?? title }
+    /// On one line under that: S1 E3 · Open Wide, or 2008 · 1h 47m.
+    public var facts: String {
+        if let episode { return "\(episode.number) · \(title)" }
+        return [subtitle, TimeText.short(duration)].compactMap { $0 }.joined(separator: " · ")
+    }
+    /// What is left of it: 1h 06m left. Nil when it was not begun.
+    public var left: String? {
+        guard let duration, let progress, progress > 0, progress < 1 else { return nil }
+        return TimeText.short(max(60, duration * (1 - progress))).map { "\($0) left" }
+    }
     /// There is a place to go on from.
     public var isBegun: Bool { (progress ?? 0) > 0 }
 
@@ -282,8 +301,8 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
     }
 }
 
-public struct BrowsePage: Decodable, Equatable, Sendable {
-    public enum Layout: String, Sendable { case list, posters, videos }
+public struct BrowsePage: Codable, Equatable, Sendable {
+    public enum Layout: String, Codable, Sendable { case list, posters, videos }
 
     public var title: String
     public var layout: Layout

@@ -15,26 +15,65 @@ public final class HomeShelves {
         public var items: [BrowseItem]
     }
 
-    /// The one title that is shown large, and the rows without it.
+    /// The one title that is shown large, what to go on with under it, and the rows after that.
     public struct Arrangement: Equatable, Sendable {
         public var lead: BrowseItem?
-        /// What is said above the large title: the row it was in.
+        /// The row it was in.
         public var role: Shelf.Role
-        public var heading: String
+        /// The next episode, then what else was begun.
+        public var upNext: [BrowseItem]
+        /// The folder with everything that was begun, when there is more than the large title.
+        public var begun: BrowseItem?
         public var rows: [Shelf]
     }
 
-    /// What was begun last stands large. Without it the next episode does, then something new.
+    /// What was begun last stands large. Without it the next episode does, then a suggestion, then something new.
     public var arrangement: Arrangement {
         var rows = shelves
-        guard let index = rows.firstIndex(where: { $0.items.contains { $0.kind == .video } }),
-              let place = rows[index].items.firstIndex(where: { $0.kind == .video }) else {
-            return Arrangement(lead: nil, role: .other, heading: "", rows: rows)
+        func take(_ role: Shelf.Role) -> Shelf? { rows.firstIndex { $0.role == role }.map { rows.remove(at: $0) } }
+        var (begun, next) = (take(.resume)?.items ?? [], take(.next)?.items ?? [])
+        var (lead, role): (BrowseItem?, Shelf.Role) = (nil, .other)
+        let more = begun.count > 1
+        if !begun.isEmpty {
+            (lead, role) = (begun.removeFirst(), .resume)
+        } else if !next.isEmpty {
+            (lead, role) = (next.removeFirst(), .next)
+        } else {
+            for wanted in [Shelf.Role.suggested, .recent, .other] {
+                guard lead == nil, let index = rows.firstIndex(where: { $0.role == wanted && $0.items.contains { $0.kind == .video } }),
+                      let place = rows[index].items.firstIndex(where: { $0.kind == .video }) else { continue }
+                (lead, role) = (rows[index].items.remove(at: place), wanted)
+            }
         }
-        let shelf = rows[index]
-        rows[index].items.remove(at: place)
         rows.removeAll { $0.items.isEmpty }
-        return Arrangement(lead: shelf.items[place], role: shelf.role, heading: shelf.title, rows: rows)
+        let folder = self.rows.first { $0.folder.role == Shelf.Role.resume.rawValue }?.folder
+        return Arrangement(lead: lead, role: role, upNext: Array(next.prefix(1)) + begun + next.dropFirst(), begun: more ? folder : nil, rows: rows)
+    }
+
+    /// The rows as the last start of the app left them.
+    public struct Saved: Codable, Equatable, Sendable {
+        fileprivate struct Row: Codable, Equatable, Sendable {
+            var folder: BrowseItem
+            var page: BrowsePage
+        }
+        fileprivate var rows: [Row]
+        /// Where the large pictures come from.
+        public var server: String?
+    }
+
+    /// The rows are from an earlier start, and the player has not answered yet.
+    public private(set) var isSaved = false
+
+    /// Nil when there is nothing worth keeping.
+    public func saved(server: String?) -> Saved? {
+        let kept = rows.compactMap { row in row.page.flatMap { $0.items.isEmpty ? nil : Saved.Row(folder: row.folder, page: $0) } }
+        return kept.isEmpty ? nil : Saved(rows: kept, server: server)
+    }
+
+    public func show(_ saved: Saved) {
+        clear()
+        rows = saved.rows.map { Row(folder: $0.folder, page: $0.page) }
+        isSaved = true
     }
 
     /// A row that did not load, by its title, and why.
@@ -133,6 +172,7 @@ public final class HomeShelves {
         guard current == run else { return }
         isLoading = false
         isLoaded = !Task.isCancelled
+        if isLoaded { isSaved = false }
     }
 
     /// Another player, another account or other libraries: nothing from before may stay, nor come later.
@@ -141,6 +181,7 @@ public final class HomeShelves {
         rows = []
         problem = nil
         isLoaded = false
+        isSaved = false
         isLoading = false
     }
 

@@ -220,7 +220,7 @@ struct ItemsView: View {
 }
 
 /// A folder opens, a film shows its page, and a web video plays.
-private struct ItemButton<Label: View>: View {
+struct ItemButton<Label: View>: View {
     @Environment(AppModel.self) private var model
     var item: BrowseItem
     @ViewBuilder var label: Label

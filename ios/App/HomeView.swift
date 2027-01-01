@@ -14,6 +14,10 @@ struct HomeView: View {
     }
 
     @Environment(AppModel.self) private var model
+    /// The large picture has gone under the top of the screen.
+    @State private var isPast = false
+
+    private var hasPicture: Bool { showsRows && model.home.standing == .shown && model.home.arrangement.lead != nil }
 
     var body: some View {
         @Bindable var model = model
@@ -21,8 +25,11 @@ struct HomeView: View {
             content
                 .background(Color(.canvas).ignoresSafeArea())
                 .navigationTitle(title)
+                .modifier(BarOverPicture(isOn: hasPicture && !isPast))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    // The picture goes up to the top. Its own title stands on it.
+                    if hasPicture { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1).accessibilityHidden(true) } }
                     if let name = model.listUser {
                         ToolbarItem(placement: .topBarLeading) { UserMenu(name: name) }
                     }
@@ -83,14 +90,15 @@ struct HomeView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.link.isOwn, !model.own.session.isOpen {
+        if !showsRows {
             // The sign-in itself, so nothing has to be looked for.
             OwnLibraryView()
         } else if model.home.standing != .shown, !isConnected {
             StartView()
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if hasPicture { lead }
                     if model.offeredUser != nil {
                         OfferedUser().buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 4)
                             .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous)).padding(.horizontal, 16)
@@ -98,12 +106,33 @@ struct HomeView: View {
                     rows
                     OtherLibraries()
                 }
-                .padding(.vertical, 8)
+                .padding(.top, hasPicture ? 0 : 8)
+                .padding(.bottom, 16)
             }
+            .ignoresSafeArea(.container, edges: hasPicture ? .top : [])
             .refreshable {
                 await model.reloadRoot()
                 await model.reloadHome()
             }
+        }
+    }
+
+    /// The sign-in of this phone is checked with every start. Until then the rows of before stand here.
+    private var showsRows: Bool {
+        let own = model.own.session
+        return !model.link.isOwn || own.isOpen || (model.home.isSaved && own.error == nil)
+    }
+
+    @ViewBuilder private var lead: some View {
+        let arrangement = model.home.arrangement
+        if let item = arrangement.lead {
+            LeadPicture(item: item, role: arrangement.role)
+                .background {
+                    GeometryReader { space in
+                        let gone = space.frame(in: .global).maxY < 110
+                        Color.clear.onChange(of: gone, initial: true) { _, gone in isPast = gone }
+                    }
+                }
         }
     }
 
@@ -132,6 +161,19 @@ struct HomeView: View {
                 }
             }
             .accessibilityIdentifier("home-empty")
+        }
+    }
+}
+
+/// White words and no veil of its own while the top of the screen is a picture.
+private struct BarOverPicture: ViewModifier {
+    var isOn: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.scrollEdgeEffectHidden(isOn, for: .top).toolbarColorScheme(isOn ? .dark : nil, for: .navigationBar)
+        } else {
+            content.toolbarBackground(isOn ? .hidden : .automatic, for: .navigationBar).toolbarColorScheme(isOn ? .dark : nil, for: .navigationBar)
         }
     }
 }
@@ -216,93 +258,270 @@ struct UserMark: View {
     }
 }
 
-/// The rows as they look. It gets everything it shows, so another design can take its place.
+/// What to go on with, in a picture as wide as the screen, then what is next and what is new, all on the first page.
 private struct HomeRows: View {
     var arrangement: HomeShelves.Arrangement
     var gaps: [HomeShelves.Gap]
     var tryAgain: () -> Void
 
     var body: some View {
-        if let lead = arrangement.lead { LeadCard(item: lead, heading: [.resume, .next].contains(arrangement.role) ? arrangement.heading : "Start here",
-                                                isBegun: arrangement.role == .resume) }
-        ForEach(arrangement.rows) { shelf in
-            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters,
-                     all: [.resume, .recent].contains(shelf.role) ? BrowseItem(id: shelf.id, kind: .folder, title: shelf.title) : nil)
-                .accessibilityIdentifier("home-\(shelf.role.rawValue)")
-        }
-        ForEach(gaps) { gap in
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("\(gap.title) did not load. \(gap.problem.detail)").font(.footnote).foregroundStyle(Color(.warning))
-                Spacer(minLength: 0)
-                Button("Try again", action: tryAgain).font(.footnote.weight(.semibold)).frame(minHeight: 44)
+        VStack(alignment: .leading, spacing: 8) {
+            if !arrangement.upNext.isEmpty {
+                HomeRow(title: "Up next", all: arrangement.begun) {
+                    ForEach(arrangement.upNext) { NextCard(item: $0) }
+                }
+                .accessibilityIdentifier("home-next")
             }
+            ForEach(arrangement.rows) { shelf in
+                HomeRow(title: title(of: shelf), all: BrowseItem(id: shelf.id, kind: .folder, title: title(of: shelf))) {
+                    ForEach(shelf.items) { item in
+                        ItemButton(item: item) { HomeCover(item: item, isWide: shelf.layout == .videos) }
+                    }
+                }
+                .accessibilityIdentifier("home-\(shelf.role.rawValue)")
+            }
+            ForEach(gaps) { gap in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text("\(gap.title) did not load. \(gap.problem.detail)").font(.footnote).foregroundStyle(Color(.warning))
+                    Spacer(minLength: 0)
+                    Button("Try again", action: tryAgain).font(.footnote.weight(.semibold)).frame(minHeight: 44)
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func title(of shelf: HomeShelves.Shelf) -> String { shelf.role == .recent ? "Recently added" : shelf.title }
+}
+
+/// A heading, the way to all of it, and what scrolls sideways under it.
+private struct HomeRow<Cells: View>: View {
+    var title: String
+    var all: BrowseItem?
+    @ViewBuilder var cells: Cells
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(title).font(.title3.bold()).foregroundStyle(Color(.text)).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 12)
+                if let all {
+                    NavigationLink("See all", value: all).font(.subheadline).foregroundStyle(Color(.link)).frame(minHeight: 44)
+                        .accessibilityLabel("See all: \(title)")
+                }
+            }
+            .frame(minHeight: 44)
             .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) { cells }.padding(.horizontal, 16)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// A poster with its name and what it is.
+private struct HomeCover: View {
+    var item: BrowseItem
+    var isWide: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ArtworkView(value: item.artwork, ratio: isWide ? ArtworkView.wide : ArtworkView.poster, icon: item.kind == .folder ? "tv" : "film", radius: 12)
+                .overlay(alignment: .bottom) { PlaceLine(progress: item.progress) }
+                .padding(.bottom, 6)
+            Text(item.headline).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text))
+            if !item.facts.isEmpty { Text(item.facts).font(.footnote).foregroundStyle(Color(.textMuted)) }
+        }
+        .lineLimit(1)
+        .frame(width: isWide ? 176 : 112)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// An episode or a film to go on with. The round button plays it, the rest says what it is.
+private struct NextCard: View {
+    @Environment(AppModel.self) private var model
+    var item: BrowseItem
+
+    private var detail: String { item.isEpisode ? item.facts : item.left ?? item.facts }
+
+    var body: some View {
+        let now = model.playing(item)
+        Button { model.open(item) } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                ArtworkView(value: item.artwork, ratio: 176 / 99, radius: 14)
+                    .overlay(alignment: .bottom) { PlaceLine(progress: item.progress) }
+                    .padding(.bottom, 6)
+                Text(item.headline).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text))
+                if !detail.isEmpty { Text(detail).font(.footnote).foregroundStyle(Color(.textMuted)) }
+            }
+            .lineLimit(1)
+            .frame(width: 176)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.title), \(detail)")
+        .contextMenu {
+            Button("Play", systemImage: "play") { model.play(item) }
+            Button("Play from the beginning", systemImage: "arrow.counterclockwise") { model.play(item, from: .beginning) }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button { model.press(item) } label: {
+                Image(systemName: now?.status == .playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17)).foregroundStyle(now == nil ? Color(red: 0.063, green: 0.137, blue: 0.267) : .white)
+                    .frame(width: 44, height: 44)
+                    .background(now == nil ? AnyShapeStyle(.white.opacity(0.94)) : AnyShapeStyle(Color(.accent)), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 41)
+            .padding(.trailing, 8)
+            .accessibilityLabel("\(now?.status == .playing ? "Pause" : "Play"): \(item.title)")
         }
     }
 }
 
-/// The title to go on with, large, and one tap from playing.
-private struct LeadCard: View {
+/// How far a title was watched, on its picture.
+private struct PlaceLine: View {
+    var progress: Double?
+
+    var body: some View {
+        if let progress, progress > 0 {
+            ProgressBar(value: progress, track: .white.opacity(0.45)).padding(.horizontal, 8).padding(.bottom, 6)
+        }
+    }
+}
+
+private struct ProgressBar: View {
+    var value: Double
+    var track: Color
+
+    var body: some View {
+        GeometryReader { space in
+            ZStack(alignment: .leading) {
+                track
+                Color(.accent).frame(width: max(4, space.size.width * min(value, 1)))
+            }
+        }
+        .frame(height: 4)
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+}
+
+/// The title to go on with, in a picture that begins at the top of the screen, and one tap from playing.
+private struct LeadPicture: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 36
     var item: BrowseItem
-    var heading: String
-    var isBegun: Bool
+    var role: HomeShelves.Shelf.Role
+
+    private var now: PlayerState? { model.playing(item) }
+
+    private var heading: String {
+        if now != nil { return "On \(model.playPlace ?? "this iPhone") now" }
+        switch role {
+        case .resume: return "Continue watching"
+        case .next: return "Next episode"
+        default: return "Nothing watched yet. Start here"
+        }
+    }
 
     private var action: String {
         if let now { return now.status == .playing ? "Pause" : "Play" }
-        return model.playLabel(isBegun: isBegun)
-    }
-
-    /// What plays, if it is this title. The button then stops and goes on, and begins nothing anew.
-    private var now: PlayerState? {
-        guard model.link.hasItem, let state = model.link.state, state.item?.title == item.title,
-              state.status == .playing || state.status == .paused else { return nil }
-        return state
-    }
-
-    private func press() {
-        if let now { model.link.send(now.status == .playing ? .pause : .play) } else { model.play(item) }
+        return model.playLabel(isBegun: role == .resume)
     }
 
     var body: some View {
-        Button { model.open(item) } label: { ArtworkView(value: item.artwork, ratio: 0.88, radius: 26) }
-            .buttonStyle(.plain)
-            .accessibilityLabel("About \(item.title)")
-            .overlay(alignment: .bottom) { words }
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .padding(.horizontal, 16)
-            .contextMenu {
-                Button("Play from the beginning", systemImage: "arrow.counterclockwise") { model.play(item, from: .beginning) }
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 120)
+            words
+        }
+        .frame(maxWidth: .infinity, minHeight: 392, alignment: .leading)
+        .background { picture }
+        .contentShape(Rectangle())
+        .onTapGesture { model.open(item) }
+        .contextMenu {
+            Button("Play from the beginning", systemImage: "arrow.counterclockwise") { model.play(item, from: .beginning) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("home-lead")
+    }
+
+    private var picture: some View {
+        WidePicture(item: item)
+            // The clock and the buttons stand on it, in white.
+            .overlay(alignment: .top) {
+                LinearGradient(colors: [Color(red: 0.024, green: 0.043, blue: 0.11).opacity(0.69), .clear], startPoint: .top, endPoint: .bottom).frame(height: 120)
             }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("home-lead")
+            .clipped()
     }
 
     private var words: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(now == nil ? heading : "On \(model.playPlace ?? "this iPhone") now").font(.subheadline.weight(.semibold)).opacity(0.85)
-            Text(item.title).font(.largeTitle.bold()).lineLimit(2).minimumScaleFactor(0.6)
-            if let subtitle = item.subtitle { Text(subtitle).font(.subheadline).lineLimit(1).opacity(0.85) }
-            if let progress = item.progress, progress > 0 {
-                ProgressView(value: progress).tint(Color(.accent)).padding(.top, 6).accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 0) {
+            Text(heading).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text).opacity(0.85))
+            Button { model.open(item) } label: {
+                Text(item.headline).font(.system(size: min(titleSize, 54), weight: .bold)).tracking(-0.9).lineLimit(2).minimumScaleFactor(0.6)
+                    .foregroundStyle(Color(.text)).multilineTextAlignment(.leading)
             }
-            if let left = TimeText.stopped(duration: item.duration, progress: item.progress) {
-                Text(left).font(.subheadline).monospacedDigit().opacity(0.85)
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+            .accessibilityHint("Shows what it is about")
+            if !item.facts.isEmpty {
+                Text(item.facts).font(.subheadline).lineLimit(1).foregroundStyle(Color(.text).opacity(0.85)).padding(.top, 4)
             }
-            Button(action: press) {
-                Label(action, systemImage: now?.status == .playing ? "pause.fill" : "play.fill").lineLimit(1).frame(maxWidth: .infinity)
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(spacing: 14))
+            layout {
+                Button { model.press(item) } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: now?.status == .playing ? "pause.fill" : "play.fill").accessibilityHidden(true)
+                        Text(action).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Color(.onAccent))
+                    .padding(.horizontal, 17)
+                    .frame(minHeight: 44)
+                    .background(Color(.accent), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("\(action): \(item.title)")
+                .accessibilityIdentifier("home-play")
+                place
             }
-            .buttonStyle(FilledButton())
-            .padding(.top, 8)
-            .accessibilityLabel("\(action): \(item.title)")
-            .accessibilityIdentifier("home-play")
+            .padding(.top, 12)
         }
-        .foregroundStyle(.white)
-        .padding(18)
-        .padding(.top, 90)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // White words need a dark ground on any picture, in both appearances.
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.75), .black.opacity(0.92)], startPoint: .top, endPoint: .bottom))
+        .background {
+            LinearGradient(stops: [.init(color: Color(.canvas).opacity(0), location: 0), .init(color: Color(.canvas).opacity(0.8), location: 0.5),
+                                   .init(color: Color(.canvas), location: 0.92)], startPoint: .top, endPoint: .bottom)
+                .padding(.top, -120)
+        }
+    }
+
+    /// The place as it moves while it plays, otherwise what is left.
+    @ViewBuilder private var place: some View {
+        if let now, let duration = now.duration, duration > 0 {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let position = model.link.position(at: context.date)
+                line(position / duration, "\(TimeText.clock(position)) of \(TimeText.clock(duration))")
+            }
+        } else if let progress = item.progress, let left = item.left {
+            line(progress, left)
+        }
+    }
+
+    private func line(_ value: Double, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ProgressBar(value: value, track: Color(.border).opacity(0.5))
+            Text(text).font(.footnote).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(Color(.text).opacity(0.85))
+        }
+        .frame(minWidth: 70, maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 

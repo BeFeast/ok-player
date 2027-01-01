@@ -177,6 +177,13 @@ public enum TimeText {
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
     }
 
+    /// A length for a narrow place: 1h 06m, 47 min.
+    public static func short(_ seconds: Double?) -> String? {
+        guard let seconds, seconds.isFinite, seconds >= 60 else { return nil }
+        let minutes = Int((min(seconds, 359_999) / 60).rounded())
+        return minutes < 60 ? "\(minutes) min" : String(format: "%dh %02dm", minutes / 60, minutes % 60)
+    }
+
     /// How long a title is: 1 h 58 min.
     public static func length(_ seconds: Double?) -> String? {
         guard let seconds, seconds.isFinite, seconds >= 60 else { return nil }
@@ -195,6 +202,20 @@ public enum TimeText {
         guard let duration, duration.isFinite, duration > 0, let progress, progress > 0, progress < 1 else { return nil }
         let minutes = max(1, Int((min(duration, 359_999) * (1 - progress) / 60).rounded()))
         return minutes < 60 ? "\(minutes) min left" : minutes % 60 == 0 ? "\(minutes / 60) h left" : "\(minutes / 60) h \(minutes % 60) min left"
+    }
+}
+
+/// Pictures that fill the width of a phone. What a player passes on is made for a small cover.
+public enum WideArtwork {
+    /// The best first. A film has a picture for backgrounds, an episode only a frame of its own.
+    public static func addresses(of item: BrowseItem, server: String?) -> [String] {
+        guard let server, server.hasPrefix("https://"), item.id.hasPrefix("jellyfin.video.") else { return [] }
+        let id = item.id.dropFirst("jellyfin.video.".count)
+        guard !id.isEmpty, id.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { return [] }
+        let base = server.hasSuffix("/") ? String(server.dropLast()) : server
+        return (item.isEpisode ? ["Primary"] : ["Backdrop/0", "Primary"]).map {
+            "\(base)/Items/\(id)/Images/\($0)?format=Jpg&quality=85&maxWidth=1290"
+        }
     }
 }
 

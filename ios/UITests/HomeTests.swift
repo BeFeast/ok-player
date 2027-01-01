@@ -97,11 +97,17 @@ final class HomeTests: XCTestCase {
         signIn()
 
         // Home has what was watched and what follows.
-        see(app.staticTexts["Continue Watching"], "a row of Home")
+        see(app.staticTexts["Continue watching"], "what stands large")
         see(app.buttons["home-play"], "one tap goes on with a film")
         see(app.staticTexts["Last Local"], "the film that was begun")
-        see(app.staticTexts["Next Episode"], "another row")
+        see(app.staticTexts["Up next"], "the row under it")
         see(item("The Answer"), "the episode after the last one")
+        // The next start has all that at once, before anything was asked.
+        sleep(2)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["home-play"].waitForExistence(timeout: 2), "the saved Home")
+        XCTAssertFalse(app.otherElements["home-loading"].exists)
         openMovies()
         assertFilms("Last Local", not: "Northbound")
 
@@ -124,7 +130,7 @@ final class HomeTests: XCTestCase {
         see(app.switches["private-session"], "so is the Private Session")
         pair()
         // A player from before Home still has Continue Watching.
-        see(app.staticTexts["Continue Watching"], "the row of an older player")
+        see(app.staticTexts["Continue watching"], "what an older player has to go on with")
         XCTAssertFalse(item("The Answer").exists, "it belongs to this iPhone")
         XCTAssertFalse(item("Home Videos").exists, "a library of this iPhone")
         openMovies()

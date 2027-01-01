@@ -43,7 +43,10 @@ struct PlayerBar: View {
                     ArtworkView(value: item.artwork, ratio: 1, radius: 6).frame(width: 40, height: 40)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.text))
-                        Text(subtitle(item, state)).font(.caption).foregroundStyle(Color(state.status == .error ? .danger : .textMuted))
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(subtitle(item, state, at: context.date)).font(.caption).monospacedDigit()
+                                .foregroundStyle(Color(state.status == .error ? .danger : .textMuted))
+                        }
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
@@ -70,11 +73,13 @@ struct PlayerBar: View {
         .overlay(alignment: .bottom) { ProgressLine() }
     }
 
-    private func subtitle(_ item: NowPlayingItem, _ state: PlayerState) -> String {
+    private func subtitle(_ item: NowPlayingItem, _ state: PlayerState, at now: Date) -> String {
         switch state.status {
         case .error: return state.message ?? "This video did not play."
         case .opening: return "Opening…"
-        default: return item.subtitle ?? ""
+        default:
+            guard let duration = state.duration, duration > 0 else { return item.subtitle ?? "" }
+            return "\(TimeText.clock(model.link.position(at: now))) of \(TimeText.clock(duration))"
         }
     }
 
@@ -113,7 +118,12 @@ struct PlayerLabel: View {
             Text(model.playbackTV.map { "Play on " + $0.name } ?? model.link.player?.name ?? "Nothing chosen yet")
                 .fontWeight(.semibold)
             // The films and the places of the lists are theirs.
-            if let user = model.listUser { Text(user).foregroundStyle(Color(.textMuted)) }
+            // Home says it at its top.
+            if let user = model.listUser, !(model.tab == .home && model.settingsPages == 0) {
+                Text(user).foregroundStyle(Color(.textMuted))
+            } else if model.link.phase == .connected, !model.link.isOwn {
+                Text("Connected").foregroundStyle(Color(.textMuted))
+            }
             if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
