@@ -64,6 +64,8 @@ final class HomeTests: XCTestCase {
     }
 
     private func pair() {
+        // It stands below the players and this iPhone.
+        for _ in 1...3 where !app.buttons["add-by-address"].isHittable { app.swipeUp() }
         app.buttons["add-by-address"].tap()
         let address = app.textFields["address"]
         see(address, "a field for the address")

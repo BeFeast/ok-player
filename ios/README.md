@@ -21,7 +21,7 @@ swift test                                   # the logic, on macOS
 OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release build
 ```
 
-`OKP_IOS_BUILD=<number>` sets the build number. Colours are generated from `brand/palette.json` on every build. The icon is checked in; `swift tools/make-icon.swift` draws it again from the brand mark.
+`OKP_IOS_BUILD=<number>` sets the build number. `OKP_IOS_SETUP=1` makes a setup build, see [Pairing without a finger on the screen](#pairing-without-a-finger-on-the-screen). Colours are generated from `brand/palette.json` on every build. The icon is checked in; `swift tools/make-icon.swift` draws it again from the brand mark.
 
 `CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
 
@@ -34,7 +34,7 @@ CI builds neither this app nor the Apple TV app.
 ## Screens
 
 - The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait, so Home stays one tap away.
-- **Home** has this phone, its choice of libraries and its server, the players in the network, and every library without a tab. The line above the other tabs names what is chosen and leads there.
+- **Home** begins with the players in the network, then the remembered ones that are away, this phone with its choice of libraries and its server, and every library without a tab. Without a player it says what to open and where to turn remotes on, and the list fills by itself. An address is typed only as the last way, at the end of the list. The line above the other tabs names what is chosen and leads there.
 - **Send Feedback** is in the corner of every list and on Home. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
 ## This iPhone
@@ -48,6 +48,17 @@ CI builds neither this app nor the Apple TV app.
 - **Locked screen and Picture in Picture.** A film that plays goes on: behind the locked screen with its sound, on the Home Screen in Picture in Picture. A film that is paused out of sight gives its stream back after 20 seconds, because nothing keeps a silent app running. Play, or coming back, opens it again at its place. `VideoPresence` tells a closed film from a floating one, and `TVWatch` tells one that plays out of sight from one that got stuck.
 - **Subtitles.** The core serves the text subtitles of a film as for an Apple TV (`tvos/README.md`). The menu of the system player has one row for each language, so the player has a button of ours at the top with every track (`SubtitleButton`). It comes and goes with the buttons of AVKit, which tells about them only by `prefersStatusBarHidden`. A track that did not load says so and can be chosen again. The choice, Off too, comes back with the next stream of the film. The app says when they are loading, when they did not load, when a film has none, and when they are pictures, which cannot be shown.
 - **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
+
+## Pairing without a finger on the screen
+
+A build made with `OKP_IOS_SETUP=1` can be paired from the computer that installed it. Other Release builds have none of this code. Nothing happens unless the environment of the launch asks for it, which a link or another app cannot set.
+
+1. Start the app with `OKP_PAIR_ADDRESS=<address:port>`, for example with `xcrun devicectl device process launch --terminate-existing --environment-variables`. It asks the player for a code, as the screen does.
+2. Wait for `waiting for the code` in `Library/Caches/RemoteSetup.txt`. Every line has the time, an id of this launch and the step.
+3. Within 60 seconds copy the six letters that the player shows, without a line break, to `Library/Caches/PairCode.txt`. The app removes the file as it reads it, and one from before that line is not taken.
+4. The last line is `paired`, `wrong code`, `no answer`, `no code in time` or `failed:` with the reason. There is one try for each launch. Neither the code nor the address is written down.
+
+`OKP_PAIR_CHECK=play` or `pause`, with the address or without it, sends this one command to the chosen player and writes what it answers.
 
 ## Without a player
 
@@ -64,6 +75,7 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 - The phone remembers the SHA-256 of the player's own certificate and checks it on every connection (`Transport.swift`). A request is signed after the handshake, for the certificate of that connection. With such a key there is never a signed request over plain HTTP; one unsigned `GET /v1/info` only chooses the words when the player is not found (`Finding.swift`).
 - The key is stored before the last step of a pairing. If the reply is lost, the next connection asks the player whether it took the key.
 - A token from an app of version 1 keeps working over plain HTTP. It is never sent, only signs, and one new pairing replaces it. A player that sends no `session` needs an update.
+- A search that fails, is not allowed or finds nothing gives way to a new one (`Discovery.swift`), and a player that was closed while the app was away leaves the list.
 - Of the addresses a player reports, only private and overlay IPv4 ones are remembered. Typed ones stay as they are.
 - Volume and full screen are shown only if the player lists them in `capabilities`. A player that sends no list keeps both.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
