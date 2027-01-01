@@ -45,12 +45,7 @@ final class TVUpdateController {
         updateTrace("start build=\(box.installed) place=\(place != nil) signedIn=\(session.user != nil) opens=\(session.opens)")
         #endif
         worker = Task {
-            if let place {
-                while !active && !session.asleep && place.at > 0 && okp_update_fresh(UInt64(place.at)) {
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                await restore(place, session: session)
-            }
+            if let place { await restore(place, session: session) }
             while !Task.isCancelled {
                 if active, !session.asleep, !(session.privateSession && session.presentation != nil),
                    let request = try? box.next(at: now) {
@@ -180,12 +175,13 @@ final class TVUpdateController {
         #if OKP_UPDATE_TEST && targetEnvironment(simulator)
         updateTrace("restore active=\(active) id=\(launch == place.id) build=\(box.installed == place.build) account=\(accountKey(session) == place.account) age=\(now - place.at) asleep=\(session.asleep)")
         #endif
-        guard active, let account = accountKey(session), place.at > 0,
-              place.matches(launch: launch, installed: box.installed, account: account),
-              okp_update_fresh(UInt64(place.at)), !session.privateSession, !session.asleep else { return }
+        guard place.at > 0, launch == place.id, box.installed == place.build else { return }
         let mayPlay = process.arguments.contains("--play-on=\(place.at)")
         await session.restoreUpdate(item: place.item, position: place.position, wanted: {
-            self.active && self.accountKey(session) == account && okp_update_fresh(UInt64(place.at))
+            okp_update_fresh(UInt64(place.at))
+        }, active: { self.active }, sameAccount: {
+            guard let account = self.accountKey(session) else { return false }
+            return place.matches(launch: launch, installed: self.box.installed, account: account)
         }) { revision, at, duration in
             #if OKP_UPDATE_TEST && targetEnvironment(simulator)
             updateTrace("picture playOn=\(mayPlay) sameFile=\(place.revision == revision) from=\(place.position) at=\(at)")
