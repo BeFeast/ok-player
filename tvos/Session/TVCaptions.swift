@@ -1,6 +1,6 @@
 import Foundation
 
-/// The subtitles of the open video, as the core tells about them. AVKit has the menu.
+/// The subtitles of the open video, as the core tells about them.
 struct TVCaptions: Decodable, Equatable {
     /// Tracks to choose from, without those for only the foreign lines of a film.
     var tracks = 0
@@ -15,6 +15,8 @@ struct TVCaptions: Decodable, Equatable {
     var late = 0
     /// Tracks with only the foreign lines of a film.
     var forced: Int?
+    /// The chosen track has not one line.
+    var silent: Bool?
 
     /// Not offered yet. On an Apple TV the film with a drawn track had grey blacks and was softer than
     /// the film itself, and the menu does not say so.
@@ -46,19 +48,6 @@ enum TVSubtitleChoice: Equatable {
     case picture(Int)
 }
 
-/// The menu of AVKit has one row for each language and shows the first track of it. The others,
-/// such as commentary or SDH, cannot be chosen there.
-enum TVCaptionMenu {
-    /// Whether the video needs a menu of its own, with a row for each track.
-    static func isOwn(_ tracks: [(language: String?, isForced: Bool)]) -> Bool {
-        let languages = tracks.filter { !$0.isForced }.map { track -> String in
-            let code = track.language?.split(separator: "-").first?.lowercased() ?? ""
-            return code == "und" ? "" : code
-        }
-        return Set(languages).count < languages.count
-    }
-}
-
 /// Decides, a few times in a second, what to tell the viewer and when to choose the track again.
 struct TVCaptionWatch {
     static let loading = "Loading subtitles…"
@@ -70,25 +59,46 @@ struct TVCaptionWatch {
 
     private var late = 0
     private var waits = false
+    private var selection: Int?
+    private var loadingSince: ContinuousClock.Instant?
     private var failedSince: ContinuousClock.Instant?
+
+    /// A renewed request for status must not repeat an earlier error.
+    mutating func showLoadingAgain() { loadingSince = nil }
+
+    /// Only an explicit choice starts a fresh attempt on the same track.
+    mutating func retrySelection() {
+        loadingSince = nil
+        failedSince = nil
+    }
 
     /// `chosen`: the viewer has a track on, not one that the system shows by itself for the few
     /// foreign lines of a film. `shown`: the film has its first picture. Choosing a track again
     /// before that makes the player go back, and a slow encoder starts over: 25 s instead of 11.
-    mutating func look(_ captions: TVCaptions, chosen: Bool, shown: Bool,
+    mutating func look(_ captions: TVCaptions, chosen: Bool, shown: Bool, track: Int = 0,
                        at now: ContinuousClock.Instant = .now) -> (note: String?, again: Bool) {
         if captions.late != late { waits = true }
         late = captions.late
         let again = waits && shown
         if again { waits = false }
-        guard chosen, captions.failed else {
+        let current = chosen ? track : nil
+        if current != selection || (!captions.loading && !captions.failed) {
+            selection = current
+            loadingSince = nil
             failedSince = nil
-            return (chosen && captions.loading ? Self.loading : nil, again)
         }
-        let since = failedSince ?? now
-        failedSince = since
-        // Long enough to read. The film goes on under it.
-        return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+        guard chosen else { return (nil, again) }
+        // Use wall time, including pauses. Automatic retries stay in the same
+        // attempt until the track succeeds or the viewer changes the selection.
+        if captions.failed {
+            let since = failedSince ?? now
+            failedSince = since
+            return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+        }
+        guard captions.loading, shown, failedSince == nil else { return (nil, again) }
+        let since = loadingSince ?? now
+        loadingSince = since
+        return (since.duration(to: now) < .seconds(8) ? Self.loading : nil, again)
     }
 }
 
@@ -97,12 +107,18 @@ struct TVCaptionWatch {
 struct TVCaptionRows: Equatable {
     var names: [String]
     var chosen: String?
+    var loading = false
     /// The text of the chosen track did not come.
     var failed = false
+    var silent = false
     var pictures = 0
 
     /// Under the row that is on.
-    var trouble: String? { failed && chosen != nil ? "Did not load. Choose it again to retry." : nil }
+    var trouble: String? {
+        guard chosen != nil else { return nil }
+        if loading { return TVCaptionWatch.loading }
+        return failed ? "Did not load. Choose it again to retry." : silent ? "There are no lines in it." : nil
+    }
 
     /// A row that cannot be chosen, about the tracks that are not there.
     var remark: String? {

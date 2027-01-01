@@ -334,6 +334,9 @@ which `mute` belongs to, nor `fullscreen`, and no YouTube folder. A command the
 player does not list still gives 200 with the unchanged state, so an app that does
 not read the list shows a control without effect and no error.
 
+`tracks` says that the player names its sounds and subtitles in the state and changes
+them. A phone shows these lists only for a player that has it.
+
 ## `GET /v1/state`
 
 ```json
@@ -351,6 +354,22 @@ number and, while muted, the level that comes back. `duration` is null when it i
 not known. The phone asks once a
 second while its screen is open and moves the position itself in between.
 
+With `tracks` among the capabilities the state has them while something is open:
+
+```json
+"tracks":{"audio":[{"id":"3f…","name":"Russian · Dubbed"},{"id":"a0…","name":"English"}],
+ "subtitles":[{"id":"77…","name":"Off"},{"id":"1c…","name":"Hebrew"}],
+ "audio_on":"3f…","subtitles_on":"77…","pending":null,"note":null,"problem":null}
+```
+
+`audio_on` and `subtitles_on` are what is on, not what was asked for. `pending` is a
+track that was chosen and is not on yet; another sound can take as long as opening the
+film. `problem` is one sentence for a while after a choice that did not work, and the
+track from before is on again then. `note` is one sentence about subtitles that cannot be
+chosen. "Off" is a row like any other, and without subtitles the list is empty. An `id` is opaque,
+16 hex digits, and belongs to one film: a command that comes after the next film has
+opened finds no such track and changes nothing.
+
 ## `POST /v1/command`
 
 `{"id":"<uuid>","action":"seek","value":120}` → 200 with the state. A repeated
@@ -365,6 +384,7 @@ reply usually shows it.
 | `skip` | seconds, negative goes back |
 | `volume` | 0 to 100 |
 | `mute`, `fullscreen` | boolean |
+| `track` | the `id` of a row in `tracks` |
 
 ## `GET /v1/browse?node=…&cursor=…`
 
@@ -386,10 +406,29 @@ can hold videos, such as home videos, is a folder with the role `library` and it
 Collections are listed only while the player hides nothing, adult content included, because a
 collection can name a title of any library and folder. A phone lists a folder whose role it does not know by its title.
 
+`node=home` is the phone's first screen: folders in the order of their rows, each read with
+a request of its own.
+
+| Role | What its folder lists |
+|---|---|
+| `continue` | as above |
+| `next` | one episode for each show, the one after the last that was watched |
+| `recent` | the newest films, and the newest episode of each show with the cover of the show |
+| `suggested` | films like the last one that was watched; the `title` of the page names it |
+
+They cover the same libraries as `continue`. An empty list means that there is nothing, and the
+phone leaves the row out. A Private Session of a phone that lists for itself leaves all but
+`recent` empty. The top level does not name them, so a phone that does not know them shows what it
+always did. A player from before these rows answers `home` with an error, and the phone then
+reads `continue` from the top level.
+
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
 page or null; only cursors the player gave out are accepted for account feeds.
+`missing` is there only when the player had to leave something out of this page that it could
+not check, for example collections: a sentence that the phone shows with the list. It can come
+with a page without items, and asking again can find everything.
 An `artwork` that starts with `/` is read from the player with a
 signed request. One that starts with `https://` is a public picture the phone loads itself.
 

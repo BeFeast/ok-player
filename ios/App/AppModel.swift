@@ -30,6 +30,8 @@ final class AppModel {
     }
     let artwork = ArtworkStore()
     let root: PagedList
+    /// The rows of Home.
+    let home: HomeShelves
     private(set) var remembered: [RememberedPlayer]
     /// Remembered players that answered although Bonjour does not show them, for example over an overlay network.
     private(set) var answering: Set<String> = []
@@ -37,8 +39,8 @@ final class AppModel {
     /// The app starts at Home.
     var tab = Tab.home
     var homePath = NavigationPath()
-    /// Folders of Home on the screen. One gives way to the next, so for a moment there are two or none.
-    var homeFolders = 0
+    /// Pages of Settings on the screen. One gives way to the next, so for a moment there are two or none.
+    var settingsPages = 0
     /// The screen from which the viewer opened the feedback form.
     @ObservationIgnored private(set) var feedbackScreen: Data?
 
@@ -57,6 +59,7 @@ final class AppModel {
         self.own = own
         remembered = memory.players
         root = PagedList { try await link.browse(node: nil, cursor: $0) }
+        home = HomeShelves { try await link.browse(node: $0) }
         discovery.onChange = { [weak self] in
             guard let self else { return }
             self.link.setDiscovered(self.discovery.players)
@@ -73,7 +76,7 @@ final class AppModel {
         } else if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
             link.choose(player)
         }
-        // Home says how the library of this phone is doing, whatever is chosen.
+        // Settings says how the library of this phone is doing, whatever is chosen.
         Task { await own.session.start() }
     }
 
@@ -95,7 +98,7 @@ final class AppModel {
     var listsID: String { "\(link.player?.id ?? "") \(link.isOwn ? own.session.policies : 0)" }
 
     var tabs: [CatalogTab] { Catalog.tabs(root.items) }
-    /// Folders without a tab of their own. Home lists them.
+    /// Folders without a tab of their own. Home lists them under its rows.
     var otherFolders: [BrowseItem] {
         guard let more = tabs.first(where: { $0.kind == .more }) else { return [] }
         return [more.shelf].compactMap { $0 } + more.folders
@@ -165,6 +168,17 @@ final class AppModel {
         await root.reload()
     }
 
+    func reloadHome() async {
+        guard link.phase == .connected, !link.isOwn || own.session.isOpen else { return }
+        await home.reload()
+    }
+
+    /// Nothing of another player, another account or other libraries stays on the screen.
+    private func clearLists() {
+        root.clear()
+        home.clear()
+    }
+
     // MARK: Players
 
     struct PlayerEntry: Identifiable {
@@ -217,25 +231,25 @@ final class AppModel {
     func use(_ player: RememberedPlayer) {
         tvLaunch.cancel()
         remembered = memory.players
-        if link.player?.id != player.id { root.clear() }
+        if link.player?.id != player.id { clearLists() }
         link.choose(player)
-        openLibrary()
+        goHome()
     }
 
-    private func openLibrary() {
+    func goHome() {
         sheet = nil
         homePath = NavigationPath()
-        tab = .movies
-    }
-
-    func goHome(_ route: HomeView.Route? = nil) {
-        sheet = nil
-        homePath = NavigationPath()
-        if let route { homePath.append(route) }
         tab = .home
     }
 
-    func pairAgain() { goHome(link.player.map { .pair(id: $0.id) }) }
+    /// The page for what is set up once, or one under it. Back leads to Home.
+    func openSettings(_ page: HomeView.Route? = nil) {
+        goHome()
+        homePath.append(HomeView.Route.settings)
+        if let page { homePath.append(page) }
+    }
+
+    func pairAgain() { openSettings(link.player.map { .pair(id: $0.id) }) }
 
     func openFeedback() {
         // Before the form covers it. The viewer decides whether it goes along; a private session offers it not at all.
@@ -248,10 +262,10 @@ final class AppModel {
         tvLaunch.cancel()
         if !link.isOwn {
             tvLaunch.destination = ""
-            root.clear()
+            clearLists()
             link.choose(own.player.player)
         }
-        openLibrary()
+        goHome()
         Task { await own.session.start() }
     }
 
@@ -259,7 +273,7 @@ final class AppModel {
     func ownLibraryChanged() {
         guard link.isOwn else { return }
         tvLaunch.cancel()
-        root.clear()
+        clearLists()
         if own.session.isOpen { link.resume() }
     }
 
@@ -280,7 +294,7 @@ final class AppModel {
         remembered = memory.players
         if link.player?.id == player.id {
             link.choose(nil)
-            root.clear()
+            clearLists()
         }
     }
 
@@ -327,7 +341,7 @@ final class AppModel {
 
     static var phoneName: String { UIDevice.current.name }
 
-    static func openSettings() {
+    static func openSystemSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
 }

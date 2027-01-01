@@ -8,7 +8,7 @@ okp-remote-check player [OPTIONS]
   --port N           default 0, a free port; the first line of output names it
   --bind ADDRESS     default 127.0.0.1
   --name NAME        default Desk
-  --platform NAME    default linux
+  --platform NAME    default linux; tvos has tracks, and no volume or full screen
   --id UUID          default a new one, or the kept one
   --keep FILE        keep the certificate, the id and the paired phones in FILE
   --code CODE        always this code: BCDFGH for version 2, 123456 for version 1

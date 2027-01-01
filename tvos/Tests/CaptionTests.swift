@@ -17,6 +17,72 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
     }
 
+    func testSlowSubtitlesLeaveThePictureClearAndStillArrive() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(8)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(120)).note)
+        let arrived = TVCaptions(tracks: 1, late: 1)
+        XCTAssertTrue(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(121)).again)
+        XCTAssertFalse(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(122)).again)
+    }
+
+    func testALateFailureIsToldOnceAcrossAutomaticRetries() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        let failure = TVCaptions(tracks: 1, failed: true)
+        _ = watch.look(pending, chosen: true, shown: true, at: start)
+        XCTAssertEqual(watch.look(failure, chosen: true, shown: true, at: start + .seconds(300)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(308)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(309)).note)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(310)).note)
+        _ = watch.look(pending, chosen: false, shown: true, at: start + .seconds(311))
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(312)).note, TVCaptionWatch.loading)
+    }
+
+    func testTheMenuKeepsTheStatusAfterTheNoteAndANewTrackGetsItsOwnTime() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 2, loading: true)
+        _ = watch.look(pending, chosen: true, shown: true, track: 0, at: start)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, track: 0, at: start + .seconds(9)).note)
+        var rows = TVCaptionRows(names: ["A", "B"], chosen: "A", loading: true)
+        XCTAssertEqual(rows.trouble, TVCaptionWatch.loading)
+        rows.chosen = nil
+        XCTAssertNil(rows.trouble)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, track: 1, at: start + .seconds(10)).note,
+                       TVCaptionWatch.loading)
+    }
+
+    func testAskingAgainGivesTheSameTrackAnotherEightSeconds() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let pending = TVCaptions(tracks: 1, loading: true)
+        _ = watch.look(pending, chosen: true, shown: true, at: start)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(10)).note)
+        watch.showLoadingAgain()
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(11)).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(19)).note)
+    }
+
+    func testChoosingTheFailedTrackAgainStartsANewAttemptButOpeningControlsDoesNot() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let failure = TVCaptions(tracks: 1, failed: true)
+        let pending = TVCaptions(tracks: 1, loading: true)
+        _ = watch.look(failure, chosen: true, shown: true, at: start)
+        watch.showLoadingAgain()
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(12)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(13)).note)
+        watch.retrySelection()
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(14)).note, TVCaptionWatch.loading)
+        XCTAssertEqual(watch.look(failure, chosen: true, shown: true, at: start + .seconds(90)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(99)).note)
+    }
+
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
         XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)
@@ -56,19 +122,6 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(TVCaptions(pictures: 1).drawable, [])
     }
 
-    func testTwoTracksOfALanguageNeedAMenuOfTheirOwn() {
-        func isOwn(_ languages: String?..., forced: String...) -> Bool {
-            TVCaptionMenu.isOwn(languages.map { ($0, false) } + forced.map { ($0, true) })
-        }
-        XCTAssertFalse(isOwn())
-        XCTAssertFalse(isOwn("en", "ru", "he", nil))
-        XCTAssertTrue(isOwn("ru", "en", "en"))
-        XCTAssertTrue(isOwn("en", "en-US"))
-        XCTAssertTrue(isOwn(nil, nil))
-        XCTAssertTrue(isOwn(nil, "und"))
-        XCTAssertFalse(isOwn("en", forced: "en"))
-    }
-
     func testOffInTheMenuOfTheAppIsKeptUntilATrackIsOn() {
         var memory = TVCaptionMemory()
         XCTAssertNil(memory.keep(nil), "the settings of the device decide")
@@ -83,22 +136,25 @@ final class CaptionTests: XCTestCase {
         memory.applied(.track("English"))
         XCTAssertNil(memory.keep(nil), "a track that is not there any more is not Off")
         XCTAssertTrue(memory.isAskedFor("English"))
-        XCTAssertFalse(memory.isAskedFor("English (Forced)"), "the system shows that one by itself")
-        memory.applied(.track("English (Forced)"))
-        XCTAssertTrue(memory.isAskedFor("English (Forced)"))
-        XCTAssertEqual(memory.keep("English (Forced)"), .track("English (Forced)"))
+        XCTAssertFalse(memory.isAskedFor("English · Forced"), "the system shows that one by itself")
+        memory.applied(.track("English · Forced"))
+        XCTAssertTrue(memory.isAskedFor("English · Forced"))
+        XCTAssertEqual(memory.keep("English · Forced"), .track("English · Forced"))
         XCTAssertEqual(memory.keep("Russian"), .track("Russian"), "chosen in the menu of AVKit")
-        XCTAssertFalse(memory.isAskedFor("English (Forced)"))
+        XCTAssertFalse(memory.isAskedFor("English · Forced"))
     }
 
     func testTheMenuOfAPhonePromisesOnlyWhatItCanShow() {
-        var rows = TVCaptionRows(names: ["English", "English (SDH)"], chosen: nil, failed: true)
+        var rows = TVCaptionRows(names: ["English", "English · SDH"], chosen: nil, failed: true)
         XCTAssertNil(rows.trouble, "nothing is on")
         XCTAssertNil(rows.remark)
-        rows.chosen = "English (SDH)"
+        rows.chosen = "English · SDH"
         XCTAssertEqual(rows.trouble, "Did not load. Choose it again to retry.")
         rows.failed = false
         XCTAssertNil(rows.trouble)
+        rows.silent = true
+        XCTAssertEqual(rows.trouble, "There are no lines in it.")
+        rows.silent = false
         rows.pictures = 1
         XCTAssertEqual(rows.remark, "1 more is pictures, which this iPhone cannot show")
         rows.pictures = 3

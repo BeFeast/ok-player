@@ -1144,3 +1144,19 @@ fn review_1667_quick_connect_keeps_an_approval_during_an_outage() {
     assert!(reply["user"].is_string(), "{reply}");
     calls.join().unwrap();
 }
+
+#[test]
+fn tvrestore_rechecks_the_title_before_rebuilding_the_row() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    assert_eq!(login(&mut client, &address), json!({"user":"Ada"}));
+    let ask = json!({"action":"tvrestore","id":ID});
+    assert!(request(&mut client, ask.clone())["error"].is_string());
+    client.scope = Scope::Configured;
+    assert_eq!(request(&mut client, ask)["items"][0]["id"], ID);
+    assert!(client.catalogue.title(ID).is_ok());
+    assert_eq!(calls.join().unwrap().len(), 2);
+}
