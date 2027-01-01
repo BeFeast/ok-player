@@ -152,6 +152,7 @@ mod settings_switch;
 mod settings_window;
 mod shell_css;
 mod signed_appimage;
+mod skip_intro;
 mod thumbnails;
 mod toast_text;
 mod top_bar;
@@ -1275,6 +1276,7 @@ struct StatePollContext {
     empty_surface: EmptySurface,
     lyrics_surface: LyricsSurface,
     media_state_overlay: MediaStateOverlay,
+    skip_intro: Rc<skip_intro::SkipIntro>,
     window_bounds: Rc<RefCell<Option<PlayerWindowBounds>>>,
     mpris_snapshot: Arc<Mutex<MprisSnapshot>>,
     mpris_signals: mpsc::Sender<MprisSignal>,
