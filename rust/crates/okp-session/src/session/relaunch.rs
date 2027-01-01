@@ -161,6 +161,8 @@ pub(super) struct Relaunch {
     pub(super) restoring: Option<(PlaylistItem, f64)>,
     // The film may go on by itself when it is back, as it played before an update.
     pub(super) play_on: Option<PlayOn>,
+    // The open of the page that went on by itself so, by `user_open_serial`.
+    went_on: Option<u64>,
     // The last launch ended in the ordinary way and outside a private session.
     quit_in_public: bool,
     // The last change of the library that Up Next went through.
@@ -861,6 +863,7 @@ impl State {
         self.reopen_after_private(engine);
         self.ask_for_rows_again();
         self.poll_page();
+        self.play_on_from_page(engine);
         self.poll_restoring(engine);
         let guest = self.history.is_private() || self.playlist.is_guest();
         if guest && self.relaunch.is_reading_page() {
@@ -1506,6 +1509,55 @@ impl State {
         {
             // A saved queue that was not shown is replaced, as by any other open.
             self.relaunch.discard_queue();
+        }
+    }
+
+    /// The YouTube video that played before an update came back as a page that waits for Play. It goes on
+    /// as by the viewer's own Play, and YouTube is asked once. The minute from the press is for this
+    /// decision, and not for how long the address takes.
+    fn play_on_from_page(&mut self, engine: &dyn Engine) {
+        if self.relaunch.play_on.is_none() {
+            return;
+        }
+        let Some(place) = self.page_to_play(&Command::TogglePause {}) else {
+            return;
+        };
+        // A film of the library opens by itself when its server answers: then `poll_restoring` decides.
+        let front = self.playlist.list().current();
+        if front.is_none_or(crate::playlist::is_of_library) {
+            return;
+        }
+        let (Some(play_on), Some(front)) = (
+            self.relaunch.play_on.take(),
+            self.playlist.list().current().cloned(),
+        ) else {
+            return;
+        };
+        // Nothing is open, so only History can say where its end is.
+        let duration = self.history.duration_of(&front);
+        if !self.history.is_private()
+            && play_on.goes_on(
+                std::time::SystemTime::now(),
+                (&front, place),
+                Some(&front),
+                place,
+                duration,
+            )
+        {
+            let _ = self.play_page(engine, place);
+            self.relaunch.went_on = Some(self.user_open_serial);
+        }
+    }
+
+    /// Pause, while the address of a page that went on by itself is looked up. The viewer has not asked
+    /// for this film, and it waits for Play again. During a lookup of their own there is nothing to pause.
+    pub(super) fn pause_before_it_plays(&mut self, engine: &dyn Engine) -> Option<DispatchResult> {
+        let by_itself = self.relaunch.went_on == Some(self.user_open_serial);
+        let looked_up = self.machine.machine().status() == PlaybackStatus::Opening;
+        if by_itself && looked_up {
+            self.cancel_page(engine)
+        } else {
+            None
         }
     }
 

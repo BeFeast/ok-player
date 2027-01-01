@@ -429,6 +429,12 @@ impl HistoryStore {
         self.data.resume_position(&source.history_key())
     }
 
+    /// How long `source` is, when History knows it.
+    pub(crate) fn duration_of(&self, source: &PlaylistItem) -> Option<f64> {
+        let record = self.data.files.get(&source.history_key())?;
+        Some(record.duration).filter(|all| all.is_finite() && *all > 0.0)
+    }
+
     /// Whether History has an entry for `source`, whatever is in it.
     pub(crate) fn knows(&self, source: &PlaylistItem) -> bool {
         self.data.files.contains_key(&source.history_key())

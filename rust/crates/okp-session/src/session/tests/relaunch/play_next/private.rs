@@ -415,6 +415,45 @@ fn play_after_a_start_without_the_server_keeps_the_film_at_its_place() {
     }
 }
 
+/// #1957: a film that played before an update goes on by itself also when its server answers only later,
+/// once the engine shows it. Without the press it comes back paused.
+#[test]
+fn a_film_goes_on_after_an_update_when_its_server_answers_later() {
+    for pressed in [false, true] {
+        let player = Player::new();
+        let (session, engine) = plays_a_film(&player);
+        quits(session);
+        player.library.lock().unwrap().fails(503);
+        drop(engine);
+        let (session, engine) = player.starts_without_a_queue(true);
+        if pressed {
+            assert_eq!(session.dispatch(&press(5)), DispatchResult::Applied {});
+        }
+        session.dispatch(&Command::RestoreQueue {});
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens(&engine), 0, "pressed: {pressed}");
+        player.library.lock().unwrap().fails(0);
+        player.signs_in(&session);
+        assert!(
+            wait_for(|| session.snapshot().status == Status::Opening),
+            "pressed: {pressed}"
+        );
+        report_loaded(&session, &engine);
+        engine.publish(|_| {}, vec![MpvEvent::PlaybackRestart { path: None }]);
+        let goes = || {
+            let commands = engine.forwarded();
+            commands.contains(&Command::SetPaused { paused: false })
+        };
+        if pressed {
+            assert!(wait_for(goes));
+        } else {
+            thread::sleep(Duration::from_millis(200));
+            assert!(!goes());
+        }
+        assert_eq!(opens(&engine), 1, "pressed: {pressed}");
+    }
+}
+
 #[test]
 fn private_switches_keep_the_middle_file_and_every_row_in_order() {
     for mixed in [false, true] {
