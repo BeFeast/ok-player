@@ -10,6 +10,7 @@ struct TVHome: View {
     @State private var artwork: TVArtwork
     @State private var continuing: [TVCard] = []
     @State private var recent: [TVCard] = []
+    @State private var removed: Set<String> = []
     @State private var selected: TVCard?
     @State private var details: TVCard?
     @State private var problem: String?
@@ -214,7 +215,10 @@ struct TVHome: View {
               !Task.isCancelled, var shown = details, shown.id == card.id else { return }
         shown.overview = row.overview ?? shown.overview
         shown.duration = row.duration ?? shown.duration
-        if !continuing.contains(where: { $0.id == card.id }) && !recent.contains(where: { $0.id == card.id }) && shown.position == card.position { shown.position = row.position ?? shown.position }
+        if !removed.contains(card.id), !continuing.contains(where: { $0.id == card.id }),
+           shown.position == card.position {
+            shown.position = row.position ?? shown.position
+        }
         details = shown
     }
 
@@ -275,7 +279,8 @@ struct TVHome: View {
     }
 
     private func updateShelves(previous: Set<String>, continuing rows: [TVCard], recent films: [TVCard]) {
-        let shelves = TVShelves(previous: previous, continuing: rows, recent: films)
+        let shelves = TVShelves(previous: previous, continuing: rows, recent: films, removed: removed)
+        removed = shelves.removed
         continuing = shelves.continuing
         recent = shelves.recent
         if let card = details { details = shelves.details(for: card) }

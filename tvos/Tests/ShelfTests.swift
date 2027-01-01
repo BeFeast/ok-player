@@ -56,6 +56,19 @@ final class ShelfTests: XCTestCase {
         XCTAssertTrue(late.details(for: next).resume)
     }
 
+    func testSecondRefreshCannotRestoreStaleResumeButRewatchingCan() {
+        let stale = TVCard(id: "a", title: "Arrival", duration: 1200, position: 1190)
+        let first = TVShelves(previous: ["a"], continuing: [], recent: [stale])
+        let second = TVShelves(previous: [], continuing: [], recent: [stale], removed: first.removed)
+        XCTAssertEqual(second.banner(for: "a")?.position, 0)
+        XCTAssertFalse(second.details(for: stale).resume)
+        let replay = TVCard(id: "a", title: "Arrival", duration: 1200, position: 40)
+        let third = TVShelves(previous: [], continuing: [replay], recent: [stale], removed: second.removed)
+        XCTAssertTrue(third.removed.isEmpty)
+        XCTAssertEqual(third.banner(for: "a"), replay)
+        XCTAssertEqual(third.details(for: stale).position, 40)
+    }
+
     func testEmptyContinueClearsBannerWithoutLosingOtherRecentPositions() {
         let other = TVCard(id: "b", title: "Sea", position: 30)
         let empty = TVShelves(previous: ["a"], continuing: [], recent: [])

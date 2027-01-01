@@ -73,9 +73,11 @@ struct TVShelves {
     let recent: [TVCard]
     let removed: Set<String>
 
-    init(previous: Set<String>, continuing: [TVCard], recent: [TVCard]) {
+    init(previous: Set<String>, continuing: [TVCard], recent: [TVCard], removed earlier: Set<String> = []) {
         let shown = Set(continuing.map(\.id))
-        let removed = previous.subtracting(shown)
+        // A later refresh can still list the old server position. A new Continue entry
+        // takes precedence as soon as the viewer starts watching again.
+        let removed = earlier.union(previous).subtracting(shown)
         self.continuing = continuing
         self.removed = removed
         self.recent = recent.filter { !shown.contains($0.id) }.map { card in
