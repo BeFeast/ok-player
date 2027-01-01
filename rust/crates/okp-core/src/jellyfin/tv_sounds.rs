@@ -71,6 +71,12 @@ pub(super) fn only(source: &Value, index: i64) -> Value {
     source
 }
 
+/// MP4 files carry a name for the part of a player that reads the track, such as `SoundHandler` or
+/// `GPAC ISO Audio Handler`. It tells the viewer nothing.
+fn is_handler(title: &str) -> bool {
+    title.to_lowercase().trim_end().ends_with("handler")
+}
+
 /// The language and the title. Where two would read the same, the channels and the codec too, and in
 /// the end a number.
 fn names(rows: &[&Value]) -> Vec<String> {
@@ -78,7 +84,8 @@ fn names(rows: &[&Value]) -> Vec<String> {
         .iter()
         .map(|row| {
             let language = Language::of_code(row["Language"].as_str().unwrap_or(""));
-            let title = shown_title(row).map(plain);
+            let title = shown_title(row).filter(|title| !is_handler(title));
+            let title = title.map(plain);
             match (language, title) {
                 (Some(language), Some(title)) if title.contains(language.name()) => title,
                 (Some(language), Some(title)) => format!("{} · {title}", language.name()),
@@ -146,6 +153,8 @@ mod tests {
             (6, "heb", "עברית", "aac", 2),
             (7, "und", "https://example.com/x", "aac", 2),
             (8, "", "", "aac", 2),
+            (9, "fra", "GPAC ISO Audio Handler", "aac", 2),
+            (10, "deu", "SoundHandler", "aac", 2),
         ]);
         let sounds = Sounds::of("film", &film, None);
         let names: Vec<_> = sounds.tracks.iter().map(|t| t.name.as_str()).collect();
@@ -160,6 +169,8 @@ mod tests {
                 "Hebrew · עברית",
                 "Audio · Stereo · AAC",
                 "Audio · Stereo · AAC 2",
+                "French",
+                "German",
             ]
         );
     }
