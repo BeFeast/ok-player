@@ -88,6 +88,8 @@ struct Page {
     stalls: Option<usize>,
     /// What a new connection gets: this answer, or none at all when it is empty.
     refuses: Option<&'static str>,
+    /// A request for this byte or a later one is not found. A connection that began before it goes on.
+    refuses_from: Option<usize>,
     /// The first attempt to resume at or beyond the wall gets HTTP 503.
     unavailable_once: bool,
 }
@@ -176,6 +178,12 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
     let size = page.body.len() + page.lie;
     let ranges = !page.gzip && !page.chunked && page.lie == 0;
     let from = range.filter(|_| ranges).unwrap_or(0);
+    if page.refuses_from.is_some_and(|first| from >= first) {
+        return write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
     if page.wall.is_some_and(|wall| from >= wall) {
         if page.once {
             host.lock().unwrap().pages[number].wall = None;
@@ -985,6 +993,112 @@ fn mp4_with_a_picture() -> Arc<[u8]> {
         let sound = ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"];
         made("film.mp4", &[&made_of[..], &how, &sound].concat()).into()
     }))
+}
+
+const GAP: usize = 32 * 1024 * 1024;
+
+/// That film with a gap in its bytes after about so many seconds, as other tools leave one. It is too wide
+/// to read over, so the demuxer asks the server for what lies behind it, and nobody has to seek. Returns
+/// also where that is.
+fn mp4_with_a_gap(seconds: usize) -> (Arc<[u8]>, usize) {
+    let mut film = mp4_with_a_picture().to_vec();
+    let number =
+        |film: &[u8], at: usize| u32::from_be_bytes(film[at..at + 4].try_into().unwrap()) as usize;
+    let find = |film: &[u8], name: &[u8], from: usize| {
+        let mut parts = film[from..].windows(4);
+        parts.position(|it| it == name).map(|at| at + from)
+    };
+    let data = find(&film, b"mdat", 0).unwrap();
+    let mut chunks = Vec::new();
+    let mut from = 0;
+    while let Some(table) = find(&film[..data], b"stco", from) {
+        let count = number(&film, table + 8);
+        chunks.extend((0..count).map(|n| table + 12 + n * 4));
+        from = table + 4;
+    }
+    assert!(chunks.len() > 100, "{}", chunks.len());
+    let wanted = data + (film.len() - data) / 900 * seconds;
+    let starts = chunks.iter().map(|at| number(&film, *at));
+    let cut = starts.filter(|start| *start >= wanted).min().unwrap();
+    for at in chunks {
+        let start = number(&film, at);
+        if start >= cut {
+            film[at..at + 4].copy_from_slice(&((start + GAP) as u32).to_be_bytes());
+        }
+    }
+    let size = number(&film, data - 4) + GAP;
+    film[data - 4..data].copy_from_slice(&(size as u32).to_be_bytes());
+    film.splice(cut..cut, std::iter::repeat_n(0, GAP));
+    (film.into(), cut + GAP)
+}
+
+/// #2038: the server has the file no more when the film asks for its next part. Nobody has sought, and
+/// ffmpeg says only what the server answered.
+#[test]
+fn a_film_whose_next_part_is_refused_has_not_ended() {
+    let _lock = engine_lock();
+    for (gap, seek) in [(12, None), (60, Some(40.0))] {
+        let (body, behind) = mp4_with_a_gap(gap);
+        let film = Page {
+            body,
+            refuses_from: Some(behind),
+            ..Page::default()
+        };
+        let missing = Page {
+            refuses: Some("404 Not Found"),
+            ..Page::default()
+        };
+        let mut web = Web::plays(vec![film, whole(3), missing], RepeatMode::Off);
+        if let Some(seek) = seek {
+            web.seek(seek);
+            web.until("it plays there", |web| web.at() > seek + 0.4);
+        }
+        web.until("a card", |web| {
+            assert_eq!(web.row(), 0, "{gap}: the next row plays");
+            !web.failures.is_empty() && web.ended()
+        });
+        assert_eq!(web.failures, [WEB_BROKE_OFF], "{gap}");
+        assert_eq!(web.completed, [], "{gap}");
+        let reason = web.session.snapshot().end_reason;
+        assert_eq!(reason, Some(EndReason::Error), "{gap}");
+        let place = web.furthest;
+        assert!(
+            (gap as f64 / 2.0..gap as f64 * 1.5).contains(&place),
+            "{gap}: {place}"
+        );
+        if seek.is_some() {
+            let kept = || web.history(0);
+            assert!(
+                wait_for(|| kept().is_some_and(|(_, at)| (place - at).abs() < 2.0)),
+                "{place}: {:?}",
+                kept()
+            );
+        }
+        assert!(web.history(0).is_none_or(|(watched, _)| !watched), "{gap}");
+        // The file is back, and Retry goes on there.
+        web.host.lock().unwrap().pages[0].refuses_from = None;
+        web.failures.clear();
+        let action = PlaylistAction::Jump { index: 0 };
+        web.session.dispatch(&Command::Playlist { action });
+        web.until("it goes on", |web| {
+            web.session.snapshot().status == Status::Playing && web.at() > 0.5
+        });
+        // And its honest end is one, also when the server refuses something else.
+        let path = web.sources[2].location.replace(".wav", ".srt");
+        web.session.dispatch(&Command::AddSubtitle { path });
+        web.until("the subtitle is asked for", |web| {
+            let host = web.host.lock().unwrap();
+            host.opened.iter().any(|(page, _)| *page == 2)
+        });
+        web.seek(899.5);
+        web.until("the next row", |web| web.row() == 1);
+        // The subtitle has a message of its own.
+        let breaks = |web: &Web| web.failures.iter().any(|message| is_break(message));
+        assert!(!breaks(&web), "{gap}: {:?}", web.failures);
+        assert!(wait_for(|| web
+            .history(0)
+            .is_some_and(|(watched, _)| watched)));
+    }
 }
 
 /// The file on the server is not whole. A seek to what is not there says that it stopped, and nothing of
