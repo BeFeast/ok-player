@@ -388,6 +388,27 @@ pub fn normalize_keyword(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Most Russian texts write е for ё, and some do not. A word is the same word either way.
+fn one_spelling(text: &str) -> String {
+    text.to_lowercase().replace('ё', "е")
+}
+
+/// See [`YoutubeUserState::hidden_words`].
+#[derive(Clone, Debug, Default)]
+pub struct HiddenWords(Vec<String>);
+
+impl HiddenWords {
+    /// Whether one of them is anywhere in `text`.
+    #[must_use]
+    pub fn hide(&self, text: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let text = one_spelling(text);
+        self.0.iter().any(|word| text.contains(word.as_str()))
+    }
+}
+
 const STOPWORDS: &[&str] = &[
     "this", "that", "with", "from", "your", "what", "when", "where", "have", "will", "about",
     "into", "they", "them", "than", "then", "just", "more", "most", "best", "video", "official",
@@ -595,6 +616,12 @@ impl YoutubeUserState {
             .get(video_id)
             .map(|mark| mark.state)
             .filter(|state| *state != ViewedOverride::Cleared)
+    }
+
+    /// The words that the viewer does not want to see in a title, to hold against many videos.
+    #[must_use]
+    pub fn hidden_words(&self) -> HiddenWords {
+        HiddenWords(self.hidden_keywords().map(one_spelling).collect())
     }
 
     /// Active hidden keywords.

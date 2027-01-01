@@ -95,10 +95,10 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
             continue;
         }
         if kind == "Subtitle"
-            && let Some((name, format)) = names.get(&index)
+            && let Some(name) = names.get(&index)
         {
             // The words of the menus of the player.
-            let label = format.map_or_else(|| name.clone(), |format| format!("{name} · {format}"));
+            let label = subtitles::label(name);
             result.push(json!({"index":index,"label":label,"external":external}));
             continue;
         }

@@ -179,10 +179,167 @@ fn play_before_the_server_answers_keeps_the_film_at_its_place() {
                 let (session, engine) = player.starts(true);
                 assert_back(&session, &engine, &rows, 0);
             } else {
+                // Next was not for this film, so it comes back as it would have without a press.
+                let asked = !matches!(
+                    command,
+                    Command::Playlist {
+                        action: PlaylistAction::Next {}
+                    }
+                );
+                assert_eq!(playlist(&session).play_asked, asked, "{said}");
                 player.library.lock().unwrap().fails(0);
-                assert_back(&session, &engine, &rows, 0);
+                if asked {
+                    assert_plays(&session, &engine, &rows, &said);
+                } else {
+                    assert_back(&session, &engine, &rows, 0);
+                }
             }
         }
+    }
+}
+
+/// The film in front opens at its place and plays. Nobody has pressed anything since.
+fn assert_plays(session: &Session, engine: &FakeState, rows: &[String], said: &str) {
+    assert!(
+        wait_for(|| session.snapshot().status == Status::Opening),
+        "{said}"
+    );
+    let queue = playlist(session);
+    assert_eq!(titles(session), rows, "{said}");
+    assert!(!queue.play_asked, "{said}");
+    assert_eq!(queue.waiting_at, None, "{said}");
+    let commands = engine.forwarded();
+    let last = commands.iter().rev().find_map(|command| match command {
+        Command::Open { resume_from, .. } => Some(*resume_from),
+        _ => None,
+    });
+    assert_eq!(last, Some(Some(77.0)), "{said}");
+    report_loaded(session, engine);
+    assert!(
+        wait_for(|| session.snapshot().status == Status::Playing),
+        "{said}: {:?}",
+        session.snapshot().status
+    );
+}
+
+/// "Film" waits at 77 s for a server that does not answer.
+fn film_that_waits() -> (Player, Session, Arc<FakeState>) {
+    let player = Player::new();
+    let (session, engine) = plays_a_film(&player);
+    mac_private(&player, &session, true);
+    session.dispatch(&private(false));
+    player.library.lock().unwrap().fails(503);
+    assert!(wait_for(|| playlist(&session).waiting_at == Some(77)));
+    assert!(!playlist(&session).play_asked);
+    (player, session, engine)
+}
+
+/// The same, and Play was pressed.
+fn asked_to_play() -> (Player, Session, Arc<FakeState>) {
+    let (player, session, engine) = film_that_waits();
+    session.drain_events();
+    session.dispatch(&Command::TogglePause {});
+    assert!(playlist(&session).play_asked);
+    (player, session, engine)
+}
+
+/// #1913: Home shows that the press was heard, so the shell has to be told without asking.
+#[test]
+fn the_shell_is_told_that_play_was_asked_for_and_when_that_is_over() {
+    let (_player, session, _) = asked_to_play();
+    let told = |asked: bool| {
+        session.drain_events().iter().any(|event| {
+            matches!(event, Event::PlaylistChanged { playlist }
+                if playlist.play_asked == asked && playlist.waiting_at == Some(77))
+        })
+    };
+    assert!(wait_for(|| told(true)));
+    lock(&session.shared.state)
+        .relaunch
+        .play_was_asked_long_ago();
+    session.shared.signal.notify();
+    assert!(wait_for(|| told(false)));
+}
+
+/// #1913: the film does not start by itself once the viewer has turned to something else, or long after.
+#[test]
+fn a_press_of_play_is_forgotten_when_the_viewer_does_something_else_and_after_a_while() {
+    for what in ["paused", "late"] {
+        let (player, session, engine) = asked_to_play();
+        match what {
+            "paused" => {
+                session.dispatch(&Command::SetPaused { paused: true });
+            }
+            _ => {
+                lock(&session.shared.state)
+                    .relaunch
+                    .play_was_asked_long_ago();
+                session.shared.signal.notify();
+            }
+        }
+        assert!(wait_for(|| !playlist(&session).play_asked), "{what}");
+        player.library.lock().unwrap().fails(0);
+        assert!(
+            wait_for(|| session.snapshot().status == Status::Opening),
+            "{what}"
+        );
+        report_loaded(&session, &engine);
+        assert!(
+            wait_for(|| session.snapshot().status == Status::Paused),
+            "{what}"
+        );
+    }
+}
+
+/// #1913: a close takes the film out of the way with or without a press of Play before it.
+#[test]
+fn a_close_after_a_press_of_play_leaves_nothing_that_opens_by_itself() {
+    for asked in [false, true] {
+        let (player, session, engine) = film_that_waits();
+        if asked {
+            session.dispatch(&Command::TogglePause {});
+        }
+        assert_eq!(playlist(&session).play_asked, asked);
+        let before = opens(&engine);
+        session.dispatch(&Command::Close {});
+        player.library.lock().unwrap().fails(0);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens(&engine), before, "asked: {asked}");
+        assert!(!playlist(&session).play_asked, "asked: {asked}");
+    }
+}
+
+/// #1913: a file that was opened since plays on when the server is back.
+#[test]
+fn a_press_of_play_does_not_take_the_place_of_what_was_opened_since() {
+    let (player, session, engine) = asked_to_play();
+    player.opens_a_file(&session, &engine);
+    let before = opens(&engine);
+    let open = session.snapshot().source;
+    player.library.lock().unwrap().fails(0);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(session.snapshot().source, open);
+    assert_eq!(opens(&engine), before);
+    assert!(!playlist(&session).play_asked);
+}
+
+/// #1913: nor does it bring back a film after a sign-out, or into a private session.
+#[test]
+fn a_press_of_play_ends_with_a_sign_out_and_with_a_private_session() {
+    for signs_out in [false, true] {
+        let (player, session, engine) = asked_to_play();
+        let before = opens(&engine);
+        if signs_out {
+            let change = LibraryChange::SignedOut;
+            act(&session, PlaylistAction::LibraryChanged { change });
+            player.library.lock().unwrap().signs_out();
+        } else {
+            mac_private(&player, &session, true);
+        }
+        player.library.lock().unwrap().fails(0);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens(&engine), before, "signs out: {signs_out}");
+        assert!(!playlist(&session).play_asked, "signs out: {signs_out}");
     }
 }
 

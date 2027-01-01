@@ -342,6 +342,16 @@ impl TrackState {
                 .filter(move |track| track.kind == kind)
         };
         let secondary_id = self.effective_secondary_subtitle_id(snapshot);
+        // A film of a server has the words of its page, also for the tracks inside it.
+        let inside: Vec<_> = of_kind(TrackKind::Subtitle)
+            .filter(|track| !track.external)
+            .map(|track| (track.id, track.lang.as_deref()))
+            .collect();
+        let served = snapshot
+            .source
+            .as_ref()
+            .map(|source| okp_core::jellyfin::inside_subtitle_labels(&source.location, &inside));
+        let served = served.unwrap_or_default();
         let mut audio: Vec<TrackChoice> = of_kind(TrackKind::Audio)
             .map(|track| self.choice(track, None))
             .collect();
@@ -376,7 +386,13 @@ impl TrackState {
             selected: !has_primary,
             audio_detail: None,
         })
-        .chain(of_kind(TrackKind::Subtitle).map(|track| self.choice(track, secondary_id)))
+        .chain(of_kind(TrackKind::Subtitle).map(|track| {
+            let mut choice = self.choice(track, secondary_id);
+            if let Some(label) = served.get(&track.id).filter(|_| !track.external) {
+                choice.label.clone_from(label);
+            }
+            choice
+        }))
         .collect();
         disambiguate(&mut subtitles, false);
         let scale = self.scale();

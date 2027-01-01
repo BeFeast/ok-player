@@ -700,6 +700,14 @@ impl Session {
         Self::new_inner(config, true)
     }
 
+    #[cfg(feature = "loopback-fixtures")]
+    #[doc(hidden)]
+    pub fn disable_url_previews_for_tests(&self) {
+        let mut state = lock(&self.shared.state);
+        state.url_resolver.disable_title_lookup_for_tests();
+        state.url_posters = crate::url_poster::SessionUrlPosters::new(None);
+    }
+
     fn new_inner(config: &SessionConfig, allow_loopback_okpyt: bool) -> Result<Self, String> {
         validate_config(config)?;
         let mut commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
@@ -1487,6 +1495,12 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let mut checkpoint = None;
         let page = state.page_to_play(command);
+        if matches!(
+            command,
+            Command::Close {} | Command::SetPaused { paused: true }
+        ) {
+            state.relaunch.forget_play_asked();
+        }
         let result = match command.route() {
             _ if page.is_some() => {
                 let place = page.unwrap_or_default();
@@ -5202,6 +5216,7 @@ impl State {
             subs_deadline,
             prepared_wake,
             scheduler_wake,
+            self.relaunch.play_asked_until(),
         ]
         .into_iter()
         .flatten()
@@ -15133,6 +15148,23 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 }),
                 DispatchResult::Applied {}
             );
+        }
+
+        /// Opening a YouTube address asks for its title beside `yt-dlp`. In a test that request must
+        /// end in the test double: if it goes around it, this fails.
+        #[test]
+        fn the_title_of_a_youtube_address_is_never_asked_from_the_real_youtube() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Film","duration":15,"url":"http://127.0.0.1:9/film.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            session.dispatch(&open_url_cmd("https://www.youtube.com/watch?v=NoRequest01"));
+            wait_for_resolved_open(&session, &engine, tmp.path());
+            let asked = okp_core::youtube_access::titles_asked;
+            assert!(wait_for(|| asked().iter().any(|id| id == "NoRequest01")));
         }
 
         #[test]

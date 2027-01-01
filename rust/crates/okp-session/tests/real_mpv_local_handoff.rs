@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::app::{AppIdentity, Platform};
+use okp_core::managed_tools::{ManagedTool, ToolSpec};
 use okp_session::SCHEMA_VERSION;
 use okp_session::Session;
 use okp_session::protocol::{
@@ -1519,6 +1520,14 @@ exit 1
 #[test]
 fn enforces_privacy_account_live_profile_isolation_limits_and_cleanup() {
     let _guard = engine_lock();
+    let first_url = "https://www.youtube.com/watch?v=polc1111111";
+    let second_url = "https://www.youtube.com/watch?v=polc2222222";
+    let live_url = "https://www.youtube.com/watch?v=live1111111";
+    let slow_url = "https://www.youtube.com/watch?v=slow1111111";
+    let account_url = "https://www.youtube.com/watch?v=acct1111111";
+    for url in [first_url, second_url, live_url, slow_url, account_url] {
+        okp_core::youtube_captions::remember_for_tests(url, &[]);
+    }
     let fx = fixtures();
     let mut routes = HashMap::new();
     routes.insert("/1080p.mp4".to_owned(), fx.vod_1080p.clone());
@@ -1572,13 +1581,14 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
 
         let session =
             Session::new(&session_config(root.path(), cache_dir.clone())).expect("session");
+        session.disable_url_previews_for_tests();
         configure_yt_dlp(&session, &yt_dlp);
 
         // Private mode suppresses caching completely.
         session.dispatch(&Command::History {
             action: HistoryAction::SetPrivate { enabled: true },
         });
-        open_and_play(&session, "https://www.youtube.com/watch?v=polc1111111");
+        open_and_play(&session, first_url);
         assert_eq!(
             replay_query(&session).active_source_state,
             ReplayCacheSourceState::ExcludedPrivate
@@ -1590,7 +1600,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         session.dispatch(&Command::History {
             action: HistoryAction::SetPrivate { enabled: false },
         });
-        open_and_play(&session, "https://www.youtube.com/watch?v=live1111111");
+        open_and_play(&session, live_url);
         assert!(wait_until(Duration::from_secs(8), || {
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::ExcludedIneligible
@@ -1599,7 +1609,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         assert!(!log.exists());
 
         // CancelDownload cancels active job and cleans staging.
-        open_and_play(&session, "https://www.youtube.com/watch?v=slow1111111");
+        open_and_play(&session, slow_url);
         assert!(wait_until(Duration::from_secs(10), || {
             let _ = replay_query(&session);
             slow_ready.exists()
@@ -1616,7 +1626,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         }));
 
         // Cache entry A then entry B, verify pin protection under Clear and eviction under SetLimit.
-        open_and_play(&session, "https://www.youtube.com/watch?v=polc1111111");
+        open_and_play(&session, first_url);
         assert!(wait_until(Duration::from_secs(15), || {
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
@@ -1627,7 +1637,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         let one_size = view_one.used_bytes;
 
         // Cache second distinct URL (polc2222222).
-        open_and_play(&session, "https://www.youtube.com/watch?v=polc2222222");
+        open_and_play(&session, second_url);
         assert!(wait_until(Duration::from_secs(15), || {
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
@@ -1671,9 +1681,10 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         let profile_b = TestDir::new("profile_b");
         let cfg_b = session_config(profile_b.path(), profile_b.path().join("cache_b"));
         let session_b = Session::new(&cfg_b).expect("profile b session");
+        session_b.disable_url_previews_for_tests();
         configure_yt_dlp(&session_b, &yt_dlp);
         assert_eq!(replay_query(&session_b).entry_count, 0);
-        open_and_play(&session_b, "https://www.youtube.com/watch?v=polc2222222");
+        open_and_play(&session_b, second_url);
         let snap_b = wait_snapshot(&session_b, Duration::from_secs(10), |s| {
             s.status == Status::Playing && s.time_pos.unwrap_or(0.0) >= 0.2
         });
@@ -1686,15 +1697,24 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         let root = TestDir::new("account_isolated");
         let cache_dir = root.path().join("cache");
         let log = root.path().join("account_dl.log");
-        let managed_dir = root.path().join("data/tools/yt-dlp");
-        let deno_dir = root.path().join("data/tools/deno");
-        fs::create_dir_all(&managed_dir).expect("create managed yt-dlp dir");
-        fs::create_dir_all(&deno_dir).expect("create managed deno dir");
-        let managed_yt_dlp = managed_dir.join("yt-dlp");
-        write_executable(&deno_dir.join("deno"), "#!/usr/bin/env bash\nexit 0\n");
+        let data_dir = root.path().join("data");
+        let checked_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let install_recently_checked_tool = |spec: ToolSpec, script: &str| {
+            let tool_dir = data_dir.join("tools").join(spec.name);
+            let executable = ManagedTool::in_dir(tool_dir.clone(), spec).executable_path();
+            fs::create_dir_all(executable.parent().unwrap()).expect("create managed tool dir");
+            write_executable(&executable, script);
+            fs::write(
+                tool_dir.join("state.json"),
+                format!("{{\"checked_at\":{checked_at}}}"),
+            )
+            .expect("record recent managed tool check");
+        };
+        install_recently_checked_tool(ToolSpec::deno().unwrap(), "#!/usr/bin/env bash\nexit 0\n");
         let script = format!(
             r#"#!/usr/bin/env bash
 set -eu
+if [[ "$#" == 1 && "$1" == "--version" ]]; then exit 0; fi
 is_dump=0
 paths=""
 for ((i=1; i<=$#; i++)); do
@@ -1711,10 +1731,11 @@ exit 1
             stream_url = stream_url,
             log = log.display(),
         );
-        write_executable(&managed_yt_dlp, script);
+        install_recently_checked_tool(ToolSpec::yt_dlp().unwrap(), &script);
 
         let session =
             Session::new(&session_config(root.path(), cache_dir.clone())).expect("account session");
+        session.disable_url_previews_for_tests();
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::System,
             executable: None,
@@ -1729,7 +1750,7 @@ exit 1
         session.dispatch(&Command::YoutubeAccess {
             action: YoutubeAccessAction::Account { connected: true },
         });
-        session.dispatch(&open_url_cmd("https://www.youtube.com/watch?v=acct1111111"));
+        session.dispatch(&open_url_cmd(account_url));
 
         let answered = wait_until(Duration::from_secs(6), || {
             let _ = session.snapshot();

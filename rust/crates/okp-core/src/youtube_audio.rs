@@ -188,7 +188,7 @@ fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), Fault> {
     if !(1..=MAX_BYTES).contains(&sound.length) {
         return Err(Fault::Broken);
     }
-    let agent = ureq::Agent::new_with_config(
+    let agent = crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(PATIENCE))
             .timeout_connect(Some(Duration::from_secs(8)))

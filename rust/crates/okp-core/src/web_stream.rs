@@ -11,6 +11,11 @@
 //! seen only while the file is still open, so the player holds it at its end for that one look. A look
 //! at how much was read would not do: the last picture of a file can be large, and play for long.
 //!
+//! A server can also refuse the next part of a file that nobody has sought in: the demuxer opens a
+//! connection of its own for what lies further on. The log then has the status alone, which could as well
+//! be that of a cover or of a subtitle. So it needs the same signs as a lost connection: both bytes and
+//! time of the file are left. The demuxer reads ahead, and what it has still plays after the refusal.
+//!
 //! A server that does not name a size leaves nothing to compare with: that break stays an end.
 
 /// What is left of a file at its honest end: indexes, tags and padding, and what one read holds.
@@ -258,6 +263,9 @@ pub struct LastSeen {
     pub landing: Landing,
     /// The file was held at its end, and nothing of it had come since the last seek.
     pub nothing_came: bool,
+    /// The server has answered a request with an error at any time. The log does not say which one, so
+    /// unlike [`Self::lost`] it says nothing of a file that still plays.
+    pub refused: bool,
 }
 
 impl LastSeen {
@@ -336,7 +344,8 @@ impl LastSeen {
         // After an unlanded seek, the clock and byte count can still describe
         // the data from before the seek, including a previously cached tail.
         let unlanded = far(self.landing.target());
-        if self.lost && (unlanded || unread && far(self.position)) {
+        let cut_short = unread && far(self.position);
+        if self.lost && unlanded || (self.lost || self.refused) && cut_short {
             WebEnd::Lost
         } else if self.nothing_came && unlanded {
             WebEnd::Stopped
@@ -403,6 +412,7 @@ mod tests {
             asked: false,
         },
         nothing_came: false,
+        refused: false,
     };
 
     /// A seek to 240 seconds from 60, and what the clock showed since.
@@ -689,6 +699,58 @@ mod tests {
                 LastSeen {
                     position: None,
                     ..BROKEN
+                },
+            ),
+        ] {
+            assert_eq!(seen.end(), WebEnd::Whole, "{what}");
+        }
+    }
+
+    /// BROKEN, and the log has nothing but an HTTP status.
+    const REFUSED: LastSeen = LastSeen {
+        lost: false,
+        refused: true,
+        ..BROKEN
+    };
+
+    #[test]
+    fn a_refusal_is_a_break_when_time_and_bytes_are_left() {
+        assert_eq!(REFUSED.end(), WebEnd::Lost);
+        let mut seen = REFUSED;
+        seen.held(None, None, None, false);
+        assert_eq!(seen.end(), WebEnd::Lost, "after the look at the end");
+    }
+
+    /// A cover or a subtitle was refused, and nothing says that the film is not whole.
+    #[test]
+    fn a_refusal_of_something_else_is_no_break() {
+        for (what, seen) in [
+            (
+                "all of it came",
+                LastSeen {
+                    read: BROKEN.size,
+                    ..REFUSED
+                },
+            ),
+            (
+                "played to its end",
+                LastSeen {
+                    position: Some(599.0),
+                    ..REFUSED
+                },
+            ),
+            (
+                "no size",
+                LastSeen {
+                    size: None,
+                    ..REFUSED
+                },
+            ),
+            (
+                "no length",
+                LastSeen {
+                    duration: None,
+                    ..REFUSED
                 },
             ),
         ] {

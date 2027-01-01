@@ -94,6 +94,10 @@ extension PlayerApp {
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
         }
+        jellyfinLibrary.mayAnswerChanged = { [weak self] in
+            guard let self, !shuttingDown else { return }
+            showWaiting()
+        }
         jellyfinLibrary.namesScenesChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             prepareScenes()
@@ -257,6 +261,7 @@ struct LibrarySearch: View {
 
     @State private var results: [JellyfinTitle] = []
     @State private var typed = ""
+    @State private var hiddenSet = 0
     private var cards: [LibrarySearchCard] {
         var watched: [HistoryEntry] = []
         if !chrome.isPrivate, case .sections(let sections) = history.content {
@@ -338,6 +343,11 @@ struct LibrarySearch: View {
                 typed = text
                 results = []
                 if !chrome.isPrivate { history.setSearch(text) }
+            }
+            // One of these can be hidden now, and the server may not answer.
+            if library.hiddenSet != hiddenSet {
+                hiddenSet = library.hiddenSet
+                results = []
             }
             guard !text.isEmpty, library.user != nil else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }

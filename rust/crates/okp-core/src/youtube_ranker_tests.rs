@@ -168,6 +168,36 @@ fn time_of_day_moves_quick_news_up_in_the_morning_and_deep_dives_in_the_evening(
 }
 
 #[test]
+fn a_hidden_word_counts_with_either_spelling_wherever_it_is_in_the_title() {
+    for word in ["зелёный", "зеленый"] {
+        let mut state = YoutubeUserState::default();
+        let mark = KeywordMark {
+            hidden: true,
+            updated_at_unix: NOW,
+        };
+        state.hidden_keywords.insert(word.to_owned(), mark);
+        let videos = vec![
+            card("vidGreen001", "ЗЕЛЕНЫЙ чай", CH_C, Some(600), Some(1)),
+            card("vidGreen002", "Про «Зелёный» чай", CH_C, Some(600), Some(1)),
+            card("vidBlack001", "Чёрный чай", CH_C, Some(600), Some(1)),
+        ];
+        let mut cache = subscriptions(videos.clone());
+        let found = "чай".to_owned();
+        cache_with(FeedKey::search(&found), videos.clone(), &mut cache);
+        cache_with(FeedKey::Channel(CH_C.to_owned()), videos, &mut cache);
+        for feed in [
+            FeedKind::ForMe,
+            FeedKind::AllSubscriptions,
+            FeedKind::Search(found.clone()),
+            FeedKind::Channel(CH_C.to_owned()),
+        ] {
+            let result = run(&query(feed.clone()), &cache, &state, 12);
+            assert_eq!(ids(&result.items), ["vidBlack001"], "{word} {feed:?}");
+        }
+    }
+}
+
+#[test]
 fn taste_signals_hidden_keywords_and_muted_channels_shape_for_me() {
     let mut state = YoutubeUserState::default();
     let signal = |target, polarity| TasteSignal {
