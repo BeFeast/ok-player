@@ -454,6 +454,7 @@ fn parse_mkv_cues(
 ) -> Result<(Vec<(f64, u64)>, HashMap<u64, Vec<MkvSubCuePos>>), Failure> {
     let mut points = Vec::new();
     let mut sub_cues: HashMap<u64, Vec<MkvSubCuePos>> = HashMap::new();
+    let mut sub_cue_dur_count: HashMap<u64, usize> = HashMap::new();
     let scale_s = scale_ns as f64 / 1e9;
     for entry in ebml_children(bytes) {
         let (id, cue) = entry?;
@@ -484,6 +485,9 @@ fn parse_mkv_cues(
                         if sub_track_numbers.contains(&ct) {
                             let list = sub_cues.entry(ct).or_default();
                             if list.len() < MAX_INDEX_ENTRIES {
+                                if ebml_field(pos_body, 0xb2)?.is_some() {
+                                    *sub_cue_dur_count.entry(ct).or_default() += 1;
+                                }
                                 list.push(MkvSubCuePos {
                                     time_s: time,
                                     cluster_offset: offset,
@@ -504,6 +508,13 @@ fn parse_mkv_cues(
     }
     points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     points.dedup_by(|a, b| a.1 == b.1);
+    // Only trust per-block CueRelativePosition when the muxer wrote CueDuration (0xb2) on
+    // >= 90% of subtitle cues (mkvmerge's full-subtitle-cue signature). Sparse/keyframe-only
+    // Cues omit CueDuration and fall back to cluster scanning so no lines are silently dropped.
+    sub_cues.retain(|ct, list| {
+        let with_dur = sub_cue_dur_count.get(ct).copied().unwrap_or(0);
+        !list.is_empty() && with_dur * 10 >= list.len() * 9
+    });
     for list in sub_cues.values_mut() {
         list.sort_by(|a, b| {
             a.time_s
@@ -1974,5 +1985,191 @@ pub(super) mod tests {
             .unwrap();
         let bomb = enc.finish().unwrap();
         assert!(decompress_mkv_payload(&bomb, &MkvCompression::Zlib).is_err());
+    }
+
+    #[test]
+    fn mkv_cue_relative_position_reads_only_subtitle_blocks_not_video_payload() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let tracks = mkv_elem(
+            TRACKS,
+            &mkv_elem(
+                0xae,
+                &[
+                    mkv_elem(0xd7, &[2]),
+                    mkv_elem(0x83, &[0x11]),
+                    mkv_elem(0x86, b"S_TEXT/UTF8"),
+                ]
+                .concat(),
+            ),
+        );
+        // Put 256 KiB of fake video SimpleBlock between Cluster timestamp and subtitle BlockGroup.
+        let ts = mkv_elem(0xe7, &0_u16.to_be_bytes());
+        let big_video = mkv_elem(0xa3, &mkv_block(1, 0, &vec![0x55; 256 * 1024]));
+        let bg = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 1000, b"Direct cue")),
+                mkv_elem(0x9b, &2000_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let rel_pos = (ts.len() + big_video.len()) as u64;
+        let c0 = mkv_elem(CLUSTER, &[ts, big_video, bg].concat());
+
+        let dummy_cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &1000_u32.to_be_bytes()),
+                    mkv_elem(
+                        0xb7,
+                        &[
+                            mkv_elem(0xf7, &[2]),
+                            mkv_elem(0xf1, &0_u64.to_be_bytes()),
+                            mkv_elem(0xf0, &rel_pos.to_be_bytes()),
+                            mkv_elem(0xb2, &2000_u16.to_be_bytes()),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let c0_pos = (info.len() + tracks.len() + dummy_cues.len()) as u64;
+        let cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &1000_u32.to_be_bytes()),
+                    mkv_elem(
+                        0xb7,
+                        &[
+                            mkv_elem(0xf7, &[2]),
+                            mkv_elem(0xf1, &c0_pos.to_be_bytes()),
+                            mkv_elem(0xf0, &rel_pos.to_be_bytes()),
+                            mkv_elem(0xb2, &2000_u16.to_be_bytes()),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let mkv = Arc::new([ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat());
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let mkv_ref = Arc::clone(&mkv);
+        let bytes_ref = Arc::clone(&bytes_read);
+        let rr: RangeRead = Arc::new(move |from, to| {
+            let slice = mkv_ref
+                .get(from as usize..to as usize)
+                .ok_or(Failure::InvalidReply)?;
+            bytes_ref.fetch_add(slice.len() as u64, Ordering::Relaxed);
+            Ok(slice.to_vec())
+        });
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv");
+        bytes_read.store(0, Ordering::Relaxed);
+        let (out, reported_bytes) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].lines, "Direct cue");
+        // Must NOT have read the 256 KiB video payload!
+        assert!(
+            reported_bytes < 8192 && bytes_read.load(Ordering::Relaxed) < 8192,
+            "expected kilobyte direct read, got {reported_bytes}"
+        );
+    }
+
+    #[test]
+    fn mkv_sparse_cues_without_cue_duration_falls_back_to_cluster_scan() {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let tracks = mkv_elem(
+            TRACKS,
+            &mkv_elem(
+                0xae,
+                &[
+                    mkv_elem(0xd7, &[2]),
+                    mkv_elem(0x83, &[0x11]),
+                    mkv_elem(0x86, b"S_TEXT/UTF8"),
+                ]
+                .concat(),
+            ),
+        );
+        let ts = mkv_elem(0xe7, &0_u16.to_be_bytes());
+        let bg1 = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 1000, b"First indexed")),
+                mkv_elem(0x9b, &1500_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let bg2 = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 3000, b"Second unindexed")),
+                mkv_elem(0x9b, &1500_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let rel_pos_1 = ts.len() as u64;
+        let c0 = mkv_elem(CLUSTER, &[ts, bg1, bg2].concat());
+        // Sparse Cues: only indexes bg1 and omits CueDuration (0xb2).
+        let dummy_cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &1000_u32.to_be_bytes()),
+                    mkv_elem(
+                        0xb7,
+                        &[
+                            mkv_elem(0xf7, &[2]),
+                            mkv_elem(0xf1, &0_u64.to_be_bytes()),
+                            mkv_elem(0xf0, &rel_pos_1.to_be_bytes()),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let c0_pos = (info.len() + tracks.len() + dummy_cues.len()) as u64;
+        let cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &1000_u32.to_be_bytes()),
+                    mkv_elem(
+                        0xb7,
+                        &[
+                            mkv_elem(0xf7, &[2]),
+                            mkv_elem(0xf1, &c0_pos.to_be_bytes()),
+                            mkv_elem(0xf0, &rel_pos_1.to_be_bytes()),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let mkv = [ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat();
+        let rr = reader_for(mkv.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv");
+        let (out, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        assert_eq!(
+            out.len(),
+            2,
+            "must fall back to cluster scan and return BOTH cues"
+        );
+        assert_eq!(out[0].lines, "First indexed");
+        assert_eq!(out[1].lines, "Second unindexed");
     }
 }

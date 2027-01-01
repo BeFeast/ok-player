@@ -2153,6 +2153,91 @@ mod tests {
         assert!(load(&url, &lists[0].replace("subtitles-0", "subtitles-9"), "").contains("404"));
     }
 
+    #[test]
+    fn prefetched_video_segments_do_not_skip_subtitles_at_current_position() {
+        let id = Uuid::new_v4();
+        let master = format!("/Videos/{}/master.m3u8?PlaySessionId=abc", id.simple());
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let range_read: super::super::tv_range_subtitles::RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = serde_json::json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 1_800_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let subtitles = Subtitles::of(
+            &source,
+            "edition",
+            super::super::tv_subtitles::Clock::Film,
+            false,
+        )
+        .with_range_reader(&source, range_read);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &master,
+            at(60.0),
+            subtitles,
+            move |path, _| {
+                if path.contains("/Subtitles/") {
+                    // Simulate slow Jellyfin full-file extraction.
+                    thread::sleep(Duration::from_secs(5));
+                    return Err(Failure::Unavailable);
+                }
+                let body = if path.contains("master.m3u8") {
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nmain.m3u8\n".to_owned()
+                } else if path.contains("main.m3u8") {
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhls1/main/20.mp4?runtimeTicks=1200000000\n#EXT-X-ENDLIST\n".to_owned()
+                } else {
+                    "video".to_owned()
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body))
+                    .unwrap())
+            },
+            || {},
+        )
+        .unwrap();
+        let url: Uri = proxy.url().parse().unwrap();
+        let master_body = load(&url, url.path(), "");
+        let video_list = master_body.lines().last().unwrap();
+        let video_playlist = load(&url, video_list, "");
+        let video_seg_120s = video_playlist
+            .lines()
+            .find(|l| l.ends_with(".mp4"))
+            .unwrap();
+        // AVPlayer prefetches video 60 s ahead (at 120 s) while viewer is still at 60 s.
+        assert!(load(&url, video_seg_120s, "").starts_with("HTTP/1.1 200"));
+
+        let sub_list_url = master_body
+            .lines()
+            .find_map(|l| l.strip_prefix("#EXT-X-MEDIA:")?.split("URI=\"").nth(1))
+            .map(|u| u.trim_end_matches('"').to_owned())
+            .unwrap();
+        let sub_list = load(&url, &sub_list_url, "");
+        let part_10 = sub_list
+            .lines()
+            .filter(|l| l.ends_with(".vtt"))
+            .nth(10)
+            .unwrap();
+        let vtt_10 = load(&url, part_10, "");
+        assert!(
+            vtt_10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "prefetched video at 120s must not skip subtitles at 60s: {vtt_10}"
+        );
+    }
+
     fn at(start: f64) -> Opening {
         Opening {
             start,
