@@ -1189,6 +1189,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         state.storyboard_frames.clear();
+        state.chapter_thumbnails.clear();
         state.storyboard_fetch_started = false;
         state.thumbnail_request_key = None; // the pictures of a file are made again
     }
