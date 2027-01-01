@@ -792,9 +792,17 @@ impl Model {
         let folders = self.path.iter().map(|folder| &folder.entries);
         let mut covers: HashMap<_, HashSet<_>> = HashMap::new();
         for row in shelves.into_iter().chain(folders).flatten() {
-            for title in [row, &row["video"], &row["seriesPoster"]] {
+            // A film in a folder names its picture one step deeper than one on a shelf.
+            let inner = &row["video"]["artworkTag"];
+            let own = if inner.is_string() {
+                inner
+            } else {
+                &row["artworkTag"]
+            };
+            let series = &row["seriesPoster"];
+            for (title, tag) in [(row, own), (series, &series["artworkTag"])] {
                 if let Some(id) = title["id"].as_str() {
-                    let tag = title["artworkTag"].as_str().unwrap_or_default();
+                    let tag = tag.as_str().unwrap_or_default();
                     covers
                         .entry(id.to_owned())
                         .or_default()

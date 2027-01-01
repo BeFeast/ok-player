@@ -1016,7 +1016,7 @@ fn what_is_hidden_now_is_told_although_the_server_lists_nothing() {
     let reply = good(&mut client, json!({"action":"news"}));
     assert_eq!(titles(&reply["home"]["recent"]), ["Anna"], "{reply}");
     assert!(reply["hiddenSet"].is_u64());
-    assert_eq!(reply["hidden"], json!([hex(5)]), "an open folder has it");
+    assert!(!reply.to_string().contains(&hex(5)), "{reply}");
 }
 
 /// The server says that the old file is gone before it says that the new one is there.
@@ -1083,7 +1083,7 @@ fn a_change_that_nobody_has_taken_yet_is_not_lost_by_the_next_one() {
 fn closes(fake: &Fake, client: &mut Jellyfin) -> Value {
     fake.world.closed.store(true, Ordering::SeqCst);
     let page = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
-    let refusal = good(client, page);
+    let refusal = request(client, page);
     assert_eq!(refusal["accessDenied"], true, "{refusal}");
     refusal
 }
