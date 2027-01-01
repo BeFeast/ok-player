@@ -1041,12 +1041,27 @@ impl ShellQueueResume {
     /// comes back. Returns the thread that writes, which publishes nothing once
     /// `grace` has passed.
     pub fn quit(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
-        let writer = self.keep(front, grace);
+        self.quit_with_play_on(front, grace, false)
+    }
+
+    /// Publish the permission mark only after the playing queue is saved.
+    pub fn quit_with_play_on(
+        &mut self,
+        front: &FrontQueue<'_>,
+        grace: Duration,
+        was_playing: bool,
+    ) -> Option<JoinHandle<()>> {
+        let writer = self.keep(front, grace, was_playing);
         self.has_quit = true;
         writer
     }
 
-    fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
+    fn keep(
+        &mut self,
+        front: &FrontQueue<'_>,
+        grace: Duration,
+        was_playing: bool,
+    ) -> Option<JoinHandle<()>> {
         let deadline = Instant::now() + grace;
         self.remove_doomed();
         self.take_rows_out(TRIED);
@@ -1109,11 +1124,14 @@ impl ShellQueueResume {
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
-                if let Some(queue) = queue
-                    && let Err(error) =
-                        save(&profile, &queue, deadline, &taken_back, Fingerprint::of)
-                {
-                    eprintln!("Could not keep the queue: {}", error.kind());
+                if let Some(queue) = queue {
+                    match save(&profile, &queue, deadline, &taken_back, Fingerprint::of) {
+                        Ok(()) if was_playing && !*lock(&taken_back) => {
+                            let _ = crate::play_on::leave_mark(&profile);
+                        }
+                        Ok(()) => {}
+                        Err(error) => eprintln!("Could not keep the queue: {}", error.kind()),
+                    }
                 }
             })
             .ok()

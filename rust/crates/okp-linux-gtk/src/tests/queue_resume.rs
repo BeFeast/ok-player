@@ -50,6 +50,11 @@ impl Run {
             panic!("not a link");
         };
         begin_queue_resume(&state, launch.explicit);
+        crate::queue_resume::begin_play_on(
+            &mut state.borrow_mut(),
+            launch.explicit,
+            launch.play_on.as_deref(),
+        );
         let delivery = Rc::new(RefCell::new(launch_args::LaunchDelivery::with_startup(
             LaunchRequest::Args(launch),
         )));
@@ -4946,4 +4951,55 @@ fn an_unseen_queue_outlives_two_immediate_refusals_in_private() {
         next.items(),
         [folder.item(0), folder.item(1), folder.item(2)]
     );
+}
+
+#[test]
+fn update_launch_restores_at_saved_place_and_only_plays_with_fresh_permission() {
+    for (label, age, paused, private, position, plays) in [
+        ("fresh", Some(0), false, false, 37.0, true),
+        ("ordinary", None, false, false, 37.0, false),
+        ("expired", Some(61), false, false, 37.0, false),
+        ("paused", Some(0), true, false, 37.0, false),
+        ("near end", Some(0), false, false, 116.0, false),
+        ("private", Some(0), false, true, 37.0, false),
+    ] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        assert!(seek_absolute(&run.state, position));
+        run.until("at the position to save", |run| run.position() >= position);
+        if paused {
+            crate::mpris::set_playback_paused(&run.state, true);
+            run.until("paused before quit", |run| run.playback().paused);
+        }
+        if private {
+            run.private(true);
+        }
+        run.stop();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let flag = age.map(|age| format!("--play-on={}", now - age));
+        let args: Vec<_> = flag.as_deref().map(Path::new).into_iter().collect();
+        let run = Run::start(folder.root.path(), &args);
+        run.until_loaded();
+        run.until("the saved seek is visible", |run| {
+            (run.position() - position).abs() < 2.0
+        });
+        if plays {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while run.playback().paused {
+                assert!(Instant::now() < deadline, "the film stays paused");
+                run.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            for _ in 0..10 {
+                run.poll();
+                assert!(run.playback().paused, "{label}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(run.index(), Some(1), "{label}");
+    }
 }

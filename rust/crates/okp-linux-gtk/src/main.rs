@@ -423,6 +423,7 @@ struct PlayerState {
     page_end: Option<(u64, okp_session::repeat_round::PageEnd)>,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
+    play_on: Option<queue_resume::PlayOnLaunch>,
     /// The queue that waited when a private session began, as it was.
     put_away: Option<queue_resume::PutAway>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
@@ -662,6 +663,7 @@ struct LaunchArgs {
     /// The command line named something, even if nothing in it could be opened. Such a start
     /// never brings back the queue of the last one.
     explicit: bool,
+    play_on: Option<String>,
     items: Vec<PlaylistItem>,
     playlists: Vec<PathBuf>,
     subtitles: Vec<PathBuf>,
