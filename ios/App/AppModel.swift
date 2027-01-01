@@ -15,7 +15,7 @@ final class AppModel {
     let link: PlayerLink
     /// The player inside this app.
     let own: OwnLibrary
-    let discovery = PlayerDiscovery()
+    let discovery = PlayerDiscovery { BonjourBrowser() }
     let artwork = ArtworkStore()
     let root: PagedList
     private(set) var remembered: [RememberedPlayer]
@@ -245,6 +245,7 @@ final class AppModel {
         case .noPlayer:
             switch discovery.status {
             case .denied: return .localNetworkDenied
+            case .failed: return .searchFailed
             default: return discovery.players.isEmpty ? .noPlayers : nil
             }
         case .connecting, .connected: return root.items.isEmpty ? root.problem : nil

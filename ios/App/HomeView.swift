@@ -18,12 +18,14 @@ struct HomeView: View {
         @Bindable var model = model
         NavigationStack(path: $model.homePath) {
             List {
-                ownSection
-                if model.link.isOwn { otherLibraries }
                 runningSection
                 if !model.missing.isEmpty { missingSection }
                 if !model.link.isOwn { otherLibraries }
+                ownSection
+                if model.link.isOwn { otherLibraries }
                 Section {
+                    NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
+                        .accessibilityIdentifier("add-by-address")
                     Button(action: model.openFeedback) { Label("Send Feedback", systemImage: "exclamationmark.bubble") }
                         .accessibilityIdentifier("home-feedback")
                 }
@@ -107,19 +109,22 @@ struct HomeView: View {
                 }
                 .padding(.vertical, 4)
             } else if model.running.isEmpty {
-                HStack(spacing: 12) {
+                let problem = model.discovery.status == .failed ? RemoteProblem.searchFailed : .noPlayers
+                HStack(alignment: .top, spacing: 12) {
                     ProgressView()
-                    Text("Looking for players…").foregroundStyle(Color(.textMuted))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(problem.title).font(.headline)
+                        Text(problem.detail).font(.subheadline).foregroundStyle(Color(.textMuted))
+                    }
                 }
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("looking")
             }
             ForEach(model.running) { entry in
                 Button { open(entry) } label: { row(entry) }
             }
-            NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
-                .accessibilityIdentifier("add-by-address")
-        } header: { Text("Control a player") } footer: {
-            if model.running.isEmpty { Text(RemoteProblem.noPlayers.detail) }
-        }
+        } header: { Text("Control a player") }
         .listRowBackground(Color(.surface))
     }
 
@@ -127,13 +132,18 @@ struct HomeView: View {
         Section {
             ForEach(model.missing) { player in
                 Button { model.use(player) } label: {
-                    PlayerRow(name: player.name, platform: player.platform, detail: (isChosen(player.id) ? model.linkStatus : nil) ?? "Not found now", isChosen: isChosen(player.id))
+                    PlayerRow(name: player.name, platform: player.platform, detail: missingDetail(player), isChosen: isChosen(player.id))
                 }
                 .swipeActions { forget(player) }
                 .contextMenu { forget(player) }
             }
         } header: { Text("Remembered") } footer: { Text("Swipe left to forget a player.") }
         .listRowBackground(Color(.surface))
+    }
+
+    /// A player that is away comes back by itself as soon as it is open.
+    private func missingDetail(_ player: RememberedPlayer) -> String {
+        isChosen(player.id) && model.link.phase == .needsPairing ? "Not paired" : "Open OK Player on \(player.name)"
     }
 
     private func isChosen(_ id: String) -> Bool { model.link.player?.id == id }
