@@ -17,21 +17,28 @@ final class SkipIntroTests: XCTestCase {
         osc.addSubview(controls)
         let layer = SkipIntroLayer()
         layer.install(in: root, above: osc, controls: controls)
+        layer.ask = { _, seconds, _, _ in seconds < 90 ? 90.5 : -1 }
         return (layer, root, controls)
+    }
+
+    private func at(_ seconds: Double, _ status: Status = .playing, _ location: String = "okpjellyfin://a/Film",
+                    length: Double? = 1400) -> SessionSnapshot {
+        SessionSnapshot(status: status, source: MediaSource(kind: .url, location: location),
+                        timePos: seconds, duration: length)
     }
 
     func testItIsThereOnlyWhileTheCoreOffersIt() {
         let (layer, _, _) = layer()
         XCTAssertTrue(layer.button.isHidden)
-        layer.offered = true
+        layer.sessionChanged(at(40))
         XCTAssertFalse(layer.button.isHidden)
-        layer.offered = false
+        layer.sessionChanged(at(95))
         XCTAssertTrue(layer.button.isHidden)
     }
 
     func testItStaysWithTheControlsHiddenAndClearOfThemWhenTheyCome() {
         let (layer, root, controls) = layer()
-        layer.offered = true
+        layer.sessionChanged(at(40))
         root.layoutSubtreeIfNeeded()
         // Three lines of subtitles at their ordinary size reach up to a quarter of the picture.
         XCTAssertEqual(layer.button.frame.minY, 180)
@@ -42,9 +49,48 @@ final class SkipIntroTests: XCTestCase {
         XCTAssertGreaterThan(layer.button.frame.minY, controls.frame.maxY + 100)
     }
 
+    func testItIsAskedOnlyForAnOpenJellyfinFilm() {
+        let (layer, _, _) = layer()
+        for none in [at(40, .opening), at(40, .ended), at(40, .playing, "https://a/film.mkv"), SessionSnapshot()] {
+            layer.ask = { _, _, _, _ in XCTFail("asked"); return 90.5 }
+            layer.sessionChanged(none)
+            XCTAssertTrue(layer.button.isHidden)
+        }
+        var length = -1.0
+        layer.ask = { length = $2; return -1 }
+        layer.sessionChanged(at(40, .paused, length: nil))
+        XCTAssertEqual(length, 0, "an unknown length is told as 0")
+    }
+
+    func testMarksThatComeLateShowTheButtonWhileTheFilmIsPaused() {
+        let (layer, _, _) = layer()
+        var answer = -1.0
+        layer.ask = { _, _, _, _ in answer }
+        layer.sessionChanged(at(40, .paused))
+        XCTAssertTrue(layer.button.isHidden)
+        answer = 90.5
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+        XCTAssertFalse(layer.button.isHidden)
+    }
+
+    func testAPressGoesExactlyWhereTheCoreSaysAndNowhereWithoutAnAnswer() {
+        let (layer, _, _) = layer()
+        var commands: [Command] = [], presses = 0
+        layer.dispatch = { commands.append($0) }
+        layer.ask = { if $3 { presses += 1 }; return 90.5 }
+        layer.sessionChanged(at(40))
+        layer.button.performClick(nil)
+        XCTAssertEqual(commands, [.seek(seconds: 90.5, mode: .absolute, precision: .exact)])
+        XCTAssertEqual(presses, 1)
+        layer.ask = { $3 ? -1 : 90.5 }
+        layer.sessionChanged(at(41))
+        layer.button.performClick(nil)
+        XCTAssertEqual(commands.count, 1)
+    }
+
     func testASidePanelMovesItAndASmallWindowHasNoRoom() {
         let (layer, root, _) = layer()
-        layer.offered = true
+        layer.sessionChanged(at(40))
         layer.panelWidth = 366
         root.layoutSubtreeIfNeeded()
         XCTAssertEqual(layer.button.frame.maxX, 1280 - 366 - 24)
@@ -65,7 +111,7 @@ final class SkipIntroTests: XCTestCase {
         XCTAssertFalse(layer.button.handleKey(try key(36), focus: nil), "nothing is offered")
         layer.button.performClick(nil)
         XCTAssertEqual(skips, 0)
-        layer.offered = true
+        layer.sessionChanged(at(40))
         layer.button.performClick(nil)
         XCTAssertEqual(skips, 1)
         XCTAssertTrue(layer.button.acceptsFirstMouse(for: nil))
@@ -82,7 +128,7 @@ final class SkipIntroTests: XCTestCase {
     func testReturnBelongsToAFocusedControlAndWithACommandKeyToTheMenus() throws {
         let (layer, _, _) = layer()
         layer.button.onSkip = { XCTFail("skipped") }
-        layer.offered = true
+        layer.sessionChanged(at(40))
         for other in [NSButton(), NSTextView(), NSTableView(), NSView()] {
             XCTAssertFalse(layer.button.handleKey(try key(36), focus: other), "\(other)")
         }
@@ -100,8 +146,9 @@ final class SkipIntroTests: XCTestCase {
         let root = try XCTUnwrap(window.contentView), osc = NSView(frame: root.bounds)
         root.addSubview(osc)
         let layer = SkipIntroLayer()
+        layer.ask = { _, _, _, _ in 90.5 }
         layer.install(in: root, above: osc, controls: NSView())
-        layer.offered = true
+        layer.sessionChanged(at(40))
         var skips = 0, commands: [Command] = []
         layer.button.onSkip = { skips += 1 }
         let player = PlayerCommands()

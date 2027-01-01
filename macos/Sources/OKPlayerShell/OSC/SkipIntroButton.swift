@@ -1,4 +1,5 @@
 import AppKit
+import COKPCore
 
 /// Where «Skip intro» lies over the picture.
 struct SkipIntroPlace: Equatable {
@@ -101,13 +102,22 @@ final class SkipIntroButton: NSButton {
     }
 }
 
-/// Puts the button into the window and keeps it clear of the controls, the subtitles and the side panel.
+/// Asks the core whether a skip is offered, puts the button into the window and keeps it clear of the
+/// controls, the subtitles and the side panel.
 final class SkipIntroLayer {
     let button = SkipIntroButton()
+    var dispatch: ((Command) -> Void)?
+    /// `okp_jellyfin_skip_intro`: where a press leads at this place, or less than 0 for no button.
+    var ask: (_ location: String, _ seconds: Double, _ length: Double, _ pressed: Bool) -> Double = {
+        okp_jellyfin_skip_intro($0, $1, $2, $3)
+    }
     /// The core offers a skip now.
-    var offered = false { didSet { update() } }
+    private(set) var offered = false { didSet { if offered != oldValue { update() } } }
     /// The video is the whole window: no library, no small player, no music, no failure card.
-    var allowed = true { didSet { update() } }
+    var allowed = true { didSet { if allowed != oldValue { poll() } } }
+    private var film: (location: String, seconds: Double, length: Double)?
+    /// The marks may come while the film is paused, when the session has nothing to report.
+    private var timer: Timer?
     var panelWidth: CGFloat = 0 { didSet { update() } }
     private weak var root: NSView?
     private weak var controls: NSView?
@@ -116,11 +126,49 @@ final class SkipIntroLayer {
     private var bottom: NSLayoutConstraint!
     private var resized: NSObjectProtocol?
 
-    deinit { resized.map(NotificationCenter.default.removeObserver) }
+    deinit {
+        timer?.invalidate()
+        resized.map(NotificationCenter.default.removeObserver)
+    }
+
+    func sessionChanged(_ snapshot: SessionSnapshot) {
+        if snapshot.status == .playing || snapshot.status == .paused, let source = snapshot.source,
+           source.isJellyfinStream, let seconds = snapshot.timePos {
+            film = (source.location, seconds, snapshot.duration ?? 0)
+        } else {
+            film = nil
+        }
+        poll()
+    }
+
+    private func poll() {
+        if let film, allowed {
+            offered = ask(film.location, film.seconds, film.length, false) >= 0
+            if timer == nil {
+                let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in self?.poll() }
+                timer.tolerance = 0.1
+                self.timer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            offered = false
+            timer?.invalidate()
+            timer = nil
+        }
+        update()
+    }
+
+    private func skip() {
+        guard let film else { return }
+        let end = ask(film.location, film.seconds, film.length, true)
+        offered = false
+        if end >= 0 { dispatch?(.seek(seconds: end, mode: .absolute, precision: .exact)) }
+    }
 
     func install(in root: NSView, above osc: NSView, controls: NSView) {
         self.root = root
         self.controls = controls
+        button.onSkip = { [weak self] in self?.skip() }
         button.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(button, positioned: .above, relativeTo: osc)
         trailing = button.trailingAnchor.constraint(equalTo: root.trailingAnchor)

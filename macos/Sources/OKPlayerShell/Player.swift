@@ -255,6 +255,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         history.firstRun.openButton.allowsKeyFocus = verification?.control != "welcome_focus_disabled"
         skipIntro.install(in: root, above: osc, controls: osc.panel)
         skipIntro.button.video = videoArea
+        skipIntro.dispatch = { [weak self] command in _ = self?.client?.dispatch(command) }
         upNext.install(in: root, below: browser.tabs, above: osc.panel)
         lyrics.install(in: root, above: videoArea, below: osc)
         lyrics.syncsActiveLine = verification?.control != "lyrics_active_highlight_disabled"
@@ -1164,6 +1165,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         syncSkipIntro()
+        skipIntro.sessionChanged(presented)
         screenshots.sessionChanged(presented)
         tracks.sessionChanged(snapshot)
         prompt.isHidden = snapshot.source != nil || !statusLayer.display.isClear
