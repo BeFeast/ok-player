@@ -36,6 +36,9 @@ final class TrackPickerTests: XCTestCase {
         }
         continueAfterFailure = false
         app.launch()
+        see(app.buttons["start-player"], "Home leads to the players")
+        app.buttons["start-player"].tap()
+        see(app.buttons["this-iphone"], "Settings")
         for _ in 1...3 where !app.buttons["add-by-address"].isHittable { app.swipeUp() }
         app.buttons["add-by-address"].tap()
         let address = app.textFields["address"]
@@ -45,6 +48,9 @@ final class TrackPickerTests: XCTestCase {
         let code = app.textFields["code"]
         see(code, "a field for the code")
         code.typeText("KTWZBX")
+        // Pairing ends on Home.
+        see(app.buttons["home-play"], "what the TV has to go on with")
+        app.tabBars.buttons["Movies"].tap()
         see(row("Northbound"), "the films of the TV")
         row("Northbound").tap()
         let audio = app.buttons["audio"], subtitles = app.buttons["subtitles"]
