@@ -423,6 +423,8 @@ struct PlayerState {
     page_end: Option<(u64, okp_session::repeat_round::PageEnd)>,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
+    play_on: Option<queue_resume::PlayOnLaunch>,
+    play_on_page: Option<u64>,
     /// The queue that waited when a private session began, as it was.
     put_away: Option<queue_resume::PutAway>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
@@ -662,6 +664,7 @@ struct LaunchArgs {
     /// The command line named something, even if nothing in it could be opened. Such a start
     /// never brings back the queue of the last one.
     explicit: bool,
+    play_on: Option<String>,
     items: Vec<PlaylistItem>,
     playlists: Vec<PathBuf>,
     subtitles: Vec<PathBuf>,
@@ -2282,12 +2285,17 @@ const INTERACTIVE_TOAST_DWELL: Duration = Duration::from_millis(5000);
 /// How often an interactive toast looks whether the viewer is at it.
 const TOAST_HOLD_CHECK: Duration = Duration::from_millis(100);
 
+type ToastAction = Box<dyn Fn()>;
+
 struct StatusToast {
     revealer: gtk::Revealer,
     thumbnail: gtk::Image,
     label: gtk::Label,
     path_button: gtk::Button,
     path_label: gtk::Label,
+    /// One thing to do about what the toast tells, as Undo.
+    action: gtk::Button,
+    on_action: Rc<RefCell<Option<ToastAction>>>,
     reveal_path: Rc<RefCell<Option<PathBuf>>>,
     reveal_jobs: Rc<FileRevealJobs>,
     hide_source: Rc<RefCell<Option<glib::SourceId>>>,
@@ -2335,6 +2343,24 @@ impl StatusToast {
         message.set_hexpand(true);
         message.append(&label);
         message.append(&path_button);
+
+        // Without the focus: GTK gives it to a toast when the button that had it goes away, and
+        // then Enter would undo what was just done.
+        let action = gtk::Button::new();
+        action.add_css_class("okp-status-toast-path");
+        action.set_has_frame(false);
+        action.set_focusable(false);
+        action.set_visible(false);
+        message.append(&action);
+        let on_action = Rc::new(RefCell::new(None::<ToastAction>));
+        let pressed = Rc::clone(&on_action);
+        action.connect_clicked(move |action| {
+            action.set_visible(false);
+            let run = pressed.borrow_mut().take();
+            if let Some(run) = run {
+                run();
+            }
+        });
 
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         content.add_css_class("okp-status-toast");
@@ -2404,6 +2430,8 @@ impl StatusToast {
             label,
             path_button,
             path_label,
+            action,
+            on_action,
             reveal_path,
             reveal_jobs,
             hide_source: Rc::new(RefCell::new(None)),
@@ -2419,6 +2447,15 @@ impl StatusToast {
         self.thumbnail.set_visible(false);
         self.thumbnail.set_paintable(None::<&gdk::Paintable>);
         self.show_message(message);
+    }
+
+    /// A message with a button that stays as long as a saved path does.
+    fn show_with_action(&self, message: &str, name: &str, run: impl Fn() + 'static) {
+        self.show(message);
+        self.action.set_label(name);
+        self.action.set_visible(true);
+        self.on_action.replace(Some(Box::new(run)));
+        self.reveal(true);
     }
 
     /// A diagnostic the user did not ask for and has to read, rather than a
@@ -2441,6 +2478,7 @@ impl StatusToast {
         // no longer be able to replace it once they finish.
         self.reveal_jobs.invalidate();
         let display_path = toast_display_path(path);
+        self.forget_action();
         self.label.set_text("Saved to");
         self.path_label.set_text(&display_path);
         self.path_button.set_tooltip_text(Some(&display_path));
@@ -2473,12 +2511,18 @@ impl StatusToast {
     /// Every replacement orphans the reveals the previous toast owned, so the invalidation lives
     /// here rather than at each caller.
     fn show_message_for(&self, message: &str, dwell: Duration) {
+        self.forget_action();
         self.reveal_jobs.invalidate();
         self.reveal_path.borrow_mut().take();
         self.path_button.set_visible(false);
         self.path_button.set_sensitive(true);
         self.label.set_text(&bounded_toast_message(message));
         self.reveal_for(false, dwell);
+    }
+
+    fn forget_action(&self) {
+        self.action.set_visible(false);
+        self.on_action.borrow_mut().take();
     }
 
     fn reveal(&self, interactive: bool) {
@@ -2503,6 +2547,8 @@ impl StatusToast {
 
         let revealer = self.revealer.clone();
         let path_button = self.path_button.clone();
+        let action = self.action.clone();
+        let on_action = Rc::clone(&self.on_action);
         let reveal_path = Rc::clone(&self.reveal_path);
         let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
@@ -2531,6 +2577,8 @@ impl StatusToast {
             revealer.set_can_target(false);
             revealer.set_sensitive(false);
             path_button.set_visible(false);
+            action.set_visible(false);
+            on_action.borrow_mut().take();
             reveal_path.borrow_mut().take();
             hide_source.borrow_mut().take();
             glib::ControlFlow::Break

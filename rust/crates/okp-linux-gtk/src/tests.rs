@@ -5442,6 +5442,7 @@ fn load_launch_args_uses_explicit_playlist_for_multiple_items() {
         subtitles: Vec::new(),
         directives: LaunchDirectives::default(),
         explicit: true,
+        ..LaunchArgs::default()
     };
 
     assert!(load_launch_args(&state, &launch));
