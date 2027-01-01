@@ -905,3 +905,134 @@ fn a_folder_that_is_reloaded_while_its_songs_play_keeps_the_next_song() {
         });
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn new_episodes_follow_recent_on_home_and_play_when_clicked() {
+    on_gtk_thread(|| {
+        let server = a_library(2);
+        let directory = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(directory.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(1000)
+            .default_height(900)
+            .build();
+        let toast = Rc::new(crate::StatusToast::new());
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        let player = Player::with(
+            &server,
+            directory.path(),
+            Rc::clone(&state),
+            Rc::clone(&surface.library),
+        );
+        server.listens(&player);
+        surface.open_browse(IdlePage::Welcome, &window, state, toast);
+        settle_main_loop(20);
+
+        let rails = || {
+            crate::tests::descendants_with_class(
+                surface.welcome_host.upcast_ref(),
+                "okp-home-section-title",
+            )
+            .into_iter()
+            .filter(gtk::Widget::is_mapped)
+            .map(|heading| heading.downcast::<gtk::Label>().unwrap())
+            .filter(|heading| {
+                matches!(
+                    heading.text().as_str(),
+                    "Recently added" | "New episodes" | "New episodes and videos"
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let names = || rails().iter().map(|label| label.text()).collect::<Vec<_>>();
+        assert_eq!(names(), ["Recently added"]);
+
+        let add_recent = |item: Value| {
+            let id = item["Id"].as_str().unwrap().to_owned();
+            server.library_changed("ItemsAdded", &id, |items| items.push(item));
+            player.until("the new title arrives in recent", || {
+                let model = player.library.model.borrow();
+                model
+                    .shelves
+                    .recent
+                    .first()
+                    .is_some_and(|row| row["id"] == id)
+            });
+            player.settle();
+            settle_main_loop(20);
+        };
+        let add_episode = |id: &str, series: &str, number: u64| {
+            let mut episode = film(id, "The episode");
+            episode["Type"] = "Episode".into();
+            episode["SeriesName"] = series.into();
+            episode["SeriesId"] = format!("{number:032x}").into();
+            episode["ParentIndexNumber"] = 1.into();
+            episode["IndexNumber"] = 3.into();
+            add_recent(episode);
+        };
+        add_episode(EPISODE, "Tides", 21);
+        assert_eq!(names(), ["Recently added", "New episodes"]);
+
+        let episode_cards = || {
+            let heading = rails().pop().unwrap();
+            let section = heading.parent().unwrap().parent().unwrap();
+            crate::tests::descendants_with_class(&section, "okp-home-movie-card")
+                .into_iter()
+                .map(|card| card.downcast::<gtk::Button>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = episode_cards();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].tooltip_text().as_deref(), Some("Tides"));
+        assert!(before[0].grab_focus());
+
+        add_episode(NEW, "Harbour", 22);
+        let after = episode_cards();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].tooltip_text().as_deref(), Some("Harbour"));
+        assert_eq!(after[1], before[0]);
+        assert_eq!(
+            gtk::prelude::RootExt::focus(&window),
+            Some(after[1].clone().upcast())
+        );
+        after[0].emit_clicked();
+        player.settle();
+        let (_, item, _) = okp_core::jellyfin::resume_pin(&player.stream())
+            .expect("an item from this server plays");
+        assert_eq!(item.simple().to_string(), NEW);
+
+        let video_id = number(22);
+        let mut video = film(&video_id, "A home video");
+        video["Type"] = "Video".into();
+        add_recent(video);
+        assert_eq!(names(), ["Recently added", "New episodes and videos"]);
+        assert_eq!(
+            episode_cards()[0].tooltip_text().as_deref(),
+            Some("A home video")
+        );
+
+        let remove = |id: &str| {
+            server.library_changed("ItemsRemoved", id, |items| {
+                items.retain(|item| item["Id"] != id);
+            });
+            player.until("the title leaves recent", || {
+                let model = player.library.model.borrow();
+                model.shelves.recent.iter().all(|row| row["id"] != id)
+            });
+            player.settle();
+            settle_main_loop(20);
+        };
+        remove(&video_id);
+        assert_eq!(names(), ["Recently added", "New episodes"]);
+        remove(NEW);
+        remove(EPISODE);
+        assert_eq!(names(), ["Recently added"]);
+        window.destroy();
+    });
+}

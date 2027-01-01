@@ -1,6 +1,6 @@
 use std::time::{Instant, SystemTime};
 
-use crate::signed_updates::Release;
+use crate::signed_updates::{Release, SAME_NUMBER};
 
 use super::{Channel, FOCUS_THROTTLE};
 
@@ -10,6 +10,8 @@ pub struct AppImageUpdateLifecycle {
     channel: Channel,
     offer: Option<Release>,
     problem: Option<String>,
+    /// This build has the number that the channel is at, and did not come from it.
+    apart: bool,
     last_check: Option<SystemTime>,
     last_automatic: Option<Instant>,
     work: Option<AppImageWork>,
@@ -40,6 +42,7 @@ impl AppImageUpdateLifecycle {
             channel,
             offer: None,
             problem: None,
+            apart: false,
             last_check: None,
             last_automatic: None,
             work: None,
@@ -63,6 +66,7 @@ impl AppImageUpdateLifecycle {
         }
         self.channel = channel;
         self.offer = None;
+        self.apart = false;
         self.last_check = None;
         self.skipped = false;
         true
@@ -98,7 +102,13 @@ impl AppImageUpdateLifecycle {
         }
         self.work = None;
         self.last_check = Some(now);
+        self.apart = matches!(&result, Err(problem) if problem == SAME_NUMBER);
         match result {
+            Err(_) if self.apart => {
+                self.offer = None;
+                self.skipped = false;
+                None
+            }
             Ok(offer) => {
                 self.skipped = offer.as_ref().is_some_and(|release| {
                     skipped_build.is_some_and(|build| build.trim() == release.build.to_string())
@@ -157,6 +167,13 @@ impl AppImageUpdateLifecycle {
                 offer.build,
                 if self.skipped { " (skipped)" } else { "" },
             ),
+            _ if self.apart => format!(
+                "This build did not come from the {} channel. The next update will appear here.",
+                match self.channel {
+                    Channel::Beta => "Beta",
+                    Channel::Stable => "Stable",
+                }
+            ),
             _ if self.last_check.is_some() => "You’re up to date.".to_owned(),
             _ => "No update check yet.".to_owned(),
         };
@@ -176,5 +193,53 @@ impl AppImageUpdateLifecycle {
                 "Install & Relaunch"
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(build: u32) -> Release {
+        serde_json::from_value(serde_json::json!({
+            "source": "fixture", "build": build, "version": format!("0.11.0-beta.0.{build}"),
+            "filename": "fixture", "sha256": "digest", "size": 1, "schema": 1, "channel": "beta",
+            "platform": "linux-appimage", "fingerprint": "fixture", "key": "fixture",
+            "provenance_sha256": "fixture"
+        }))
+        .unwrap()
+    }
+
+    fn checked(
+        updates: &mut AppImageUpdateLifecycle,
+        result: Result<Option<Release>, String>,
+    ) -> AppImageUpdateView {
+        assert!(updates.start_check(false, Instant::now()).is_some());
+        updates.finish_check(result, None, SystemTime::now());
+        updates.view()
+    }
+
+    #[test]
+    fn a_channel_at_the_number_of_another_build_is_no_failed_check_and_no_offer() {
+        let calm =
+            "This build did not come from the Beta channel. The next update will appear here.";
+        let mut updates = AppImageUpdateLifecycle::new(Channel::Beta);
+        assert!(checked(&mut updates, Ok(Some(release(101)))).can_install);
+
+        let view = checked(&mut updates, Err(SAME_NUMBER.to_owned()));
+        assert_eq!(view.status, calm);
+        assert!(!view.has_offer && !view.can_install && view.can_check);
+        assert!(updates.start_install().is_none());
+
+        // A real failure is still one, and does not keep the calm words.
+        let view = checked(&mut updates, Err("Offline".to_owned()));
+        assert_eq!(view.status, "Offline");
+
+        checked(&mut updates, Err(SAME_NUMBER.to_owned()));
+        let view = checked(&mut updates, Ok(Some(release(102))));
+        assert!(view.status.contains("Build 102") && view.can_install);
+
+        let view = checked(&mut updates, Ok(None));
+        assert_ne!(view.status, calm);
     }
 }
