@@ -83,7 +83,17 @@ struct TVHome: View {
             await Task.yield()
             guard !Task.isCancelled, restoreKey == key, key == "hero" || selected == nil || origin == key || origin == nil,
                   !libraries, details == nil, session.presentation == nil else { return }
-            resetHomeFocus(in: homeScope)
+            // Resetting a whole scope can send an already focused card to the header
+            // while its row is moving. Only ask for a reset if focus was lost.
+            if focus == nil { resetHomeFocus(in: homeScope) }
+            if focus != key { focus = key }
+            // The focus engine can fall back to the first button during the
+            // row transition. Do not redirect a viewer who chose another card.
+            guard key != "hero" else { return }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, restoreKey == key, origin == key,
+                  focus == nil || focus == "hero", !libraries, details == nil,
+                  session.presentation == nil else { return }
             focus = key
         }
         .onChange(of: libraries) { _, _ in details = nil; restoreKey = nil }
@@ -308,6 +318,7 @@ struct TVHome: View {
 
     private func updateShelves(previous: Set<String>, continuing rows: [TVCard], recent films: [TVCard]) {
         let shelves = TVShelves(previous: previous, continuing: rows, recent: films, removed: removed)
+        let oldIndex = continuing.firstIndex { "continue:" + $0.id == origin }
         removed = shelves.removed
         continuing = shelves.continuing
         recent = shelves.recent
@@ -315,7 +326,10 @@ struct TVHome: View {
         selected = origin.flatMap { shelves.returnCard(for: $0) } ?? shelves.banner(for: selected?.id)
         if let selected, !libraries, origin != nil {
             let key = (rows.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
-            if origin != key {
+            // Reordering the paused film also replaces its focusable view, even
+            // when its key survives. Reapply focus after the row has laid out.
+            let moved = oldIndex != continuing.firstIndex { "continue:" + $0.id == key }
+            if origin != key || moved {
                 let wasOnCard = focus == origin || focus == nil
                 origin = key
                 if details == nil && wasOnCard && restoreKey != "hero" { restoreKey = key }
@@ -330,15 +344,25 @@ struct TVHome: View {
         let previous = Set(continuing.map(\.id))
         let data = await connection.ask(library: ["browse": ["node": "jellyfin.continue"]])
         guard !Task.isCancelled else { return }
+        // When every recent film was also in Continue, the filtered recent row
+        // is empty. Keep the old buttons until we have their replacements.
+        var pendingRows: [TVCard]?
         if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
-            updateShelves(previous: previous, continuing: page.cards, recent: recent)
-            if first { focusFirstCard() }
+            if !first && page.cards.isEmpty && recent.isEmpty {
+                pendingRows = page.cards
+            } else {
+                updateShelves(previous: previous, continuing: page.cards, recent: recent)
+                if first { focusFirstCard() }
+            }
         } else { problem = "Could not load Continue Watching." }
         let latest = await connection.requestData(["action": "recent", "browse": true, "films": true], as: TVCard.Latest.self)
         guard !Task.isCancelled else { return }
         if let latest, latest.filmsMissing != true {
-            updateShelves(previous: previous, continuing: continuing, recent: latest.cards)
-        } else { problem = "Could not load Recently Added." }
+            updateShelves(previous: previous, continuing: pendingRows ?? continuing, recent: latest.cards)
+        } else {
+            if let pendingRows { updateShelves(previous: previous, continuing: pendingRows, recent: recent) }
+            problem = "Could not load Recently Added."
+        }
         if continuing.isEmpty && recent.isEmpty && (session.awaitingFolderIndex || problem != nil) {
             problem = "Could not check your libraries. Try again."
         }
