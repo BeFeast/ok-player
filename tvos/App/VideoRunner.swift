@@ -374,9 +374,6 @@ final class VideoRunner {
             let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
             if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
-                #if os(tvOS)
-                forgetFrame()
-                #endif
                 session.reached(.picture, request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
@@ -385,10 +382,6 @@ final class VideoRunner {
             let playing = player.timeControlStatus == .playing
             session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)
-            #if os(tvOS)
-            if paused && visible { sampleFrame(leaving: false) }
-            else if playing && sampledAt != nil { forgetFrame() }
-            #endif
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = TVWatch.waits(visible: visible, playing: playing, paused: paused, away: away, moves: moves)
             waited.observe(waiting)
@@ -399,6 +392,16 @@ final class VideoRunner {
                 return
             }
             if loading != waiting { loading = waiting }
+            #if os(tvOS)
+            // A decoded picture can precede playback. Keep the return frame until
+            // the loading overlay is gone, even if sound starts before the picture.
+            if restoring {
+                if !loading { forgetFrame() }
+            } else if playing && sampledAt != nil {
+                forgetFrame()
+            }
+            if paused && visible { sampleFrame(leaving: false) }
+            #endif
             let phase: TVPlayback.Phase = waiting ? .loading : (playing ? .playing : .paused)
             // Report the first few seconds closely, then only once per minute.
             let interval = progress.seconds < 6 ? 1.0 : 60.0
@@ -407,7 +410,11 @@ final class VideoRunner {
                 session.report(request, phase: phase, seconds: progress.seconds, hasVideo: visible)
             }
             // Closely until the picture is there, so that the measured times are right.
-            do { try await Task.sleep(for: .milliseconds(shown ? 250 : 50)) } catch { return }
+            var lookClosely = !shown
+            #if os(tvOS)
+            lookClosely = lookClosely || restoring
+            #endif
+            do { try await Task.sleep(for: .milliseconds(lookClosely ? 50 : 250)) } catch { return }
         }
     }
 
