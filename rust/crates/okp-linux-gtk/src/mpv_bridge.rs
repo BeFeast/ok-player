@@ -2182,7 +2182,26 @@ pub(crate) fn connect_state_poll(
     // Edges libmpv does not announce through its update callback (#1277).
     let mut redraw_edges = VideoRedrawEdges::default();
     let mut playback_poster_cache = PlaybackPosterCache::default();
-    let shown_open_serial = Cell::new(state.borrow().player_open_serial);
+    let shown_open_serial = Rc::new(Cell::new(state.borrow().player_open_serial));
+    let disk_poll = {
+        let state_ref = Rc::downgrade(&state);
+        let empty_surface = empty_surface.clone();
+        let shown_open_serial = Rc::clone(&shown_open_serial);
+        let status_toast = status_toast.clone();
+        crate::playlist_ops::wake_for_playlist_disk(
+            &glib::MainContext::default(),
+            &state,
+            move |outcome| {
+                if let Some(message) = outcome.toast {
+                    status_toast.show(message);
+                }
+                if let Some(state) = state_ref.upgrade() {
+                    bring_player_forward(&state, &empty_surface, &shown_open_serial);
+                }
+            },
+        )
+    };
+    window.connect_destroy(move |_| disk_poll.abort());
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -2688,6 +2707,7 @@ pub(crate) fn connect_state_poll(
 /// what is known (#1663).
 struct PlaybackPosterCache {
     key: Option<(u64, u64)>,
+    /// The active file's poster and the decoded artwork shown in the docked bar.
     poster: Option<String>,
     texture: Option<gdk::Texture>,
     texture_key: String,

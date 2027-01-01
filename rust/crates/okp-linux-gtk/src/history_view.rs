@@ -1215,6 +1215,9 @@ pub(crate) fn open_history_source(
         let mut state = state.borrow_mut();
         crate::playlist_ops::chooses_a_read(&mut state);
         state.open_nothing_message = MISSING_HISTORY_FILE_NOTICE;
+        if let Some(wake) = &state.playlist_disk_waker {
+            state.playlist.set_disk_waker(Arc::clone(wake));
+        }
         state.playlist.open_remembered(path, Duration::ZERO);
     }
     crate::playlist_ops::poll_playlist(state)
