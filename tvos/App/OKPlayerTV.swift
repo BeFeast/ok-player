@@ -30,7 +30,8 @@ struct OKPlayerTV: App {
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
-        _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
+        let users = TVUsers(items: TVKeychainItems(service: "com.befeast.okplayer.tv.jellyfin"), handedOver: TVEnrollment().take)
+        _session = State(initialValue: TVSession(store: users, address: config?["Server"] ?? "",
                                                device: TVDevice(places: Self.places(), opensHome: true), recordPlayback: TVReceipt.record,
                                                send: connection.send))
     }
@@ -131,13 +132,21 @@ struct OKPlayerTV: App {
                         .pairingCode(remote)
                 }
             }
-            .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
+            .alert("Sign out \(session.user ?? "") on this Apple TV?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
                 Button("Sign Out", role: .destructive) { Task { await session.signOut() } }
             } message: {
-                Text("This removes the saved account from this Apple TV.")
+                Text((session.users?.list.count ?? 0) > 1 ? "Their sign-in and their places in films go from this Apple TV. The other users stay."
+                     : "This removes the saved account from this Apple TV.")
             }
         }
+    }
+
+    /// Somebody else watches from now on. Home begins anew with their libraries.
+    private func change(_ work: @escaping () async -> Void) {
+        session.cancelUpdateRestore()
+        libraries = false
+        Task { await work() }
     }
 
     private var header: some View {
@@ -159,6 +168,16 @@ struct OKPlayerTV: App {
             if !showingRemote { Button("Phone Remote") { session.cancelUpdateRestore(); showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
                 Menu {
+                    if let users = session.users {
+                        Section("Jellyfin user") {
+                            ForEach(users.list) { other in
+                                Button { change { await session.use(other.id) } } label: {
+                                    if other.id == users.current?.id { Label(other.name, systemImage: "checkmark") } else { Text(other.name) }
+                                }
+                            }
+                            Button("Add User", systemImage: "person.badge.plus") { change { await session.addUser() } }
+                        }
+                    }
                     Button("Refresh") { session.cancelUpdateRestore(); Task { await session.refresh() } }
                         .disabled(session.status != nil)
                     Button("Sign Out", role: .destructive) { session.cancelUpdateRestore(); confirmingSignOut = true }
@@ -178,6 +197,7 @@ extension View {
 
 private struct SignInScreen: View {
     @Bindable var session: TVSession
+    private var users: TVUsers? { session.users }
 
     var body: some View {
         VStack(spacing: 34) {
@@ -191,12 +211,21 @@ private struct SignInScreen: View {
                 ProgressView()
                 Text(status).font(.title3)
             } else {
-                Text("Connect to Jellyfin").font(.title)
+                Text(users?.isAdding == true ? "Add a Jellyfin user" : "Connect to Jellyfin").font(.title)
                 if let message = session.error {
                     Text(message).foregroundStyle(Color(.warning))
                         .multilineTextAlignment(.center)
                 }
-                if session.saved || session.error != nil {
+                if let users, !users.isAdding {
+                    // One of them cannot be opened now, or has signed out.
+                    ForEach(users.list.filter { $0.id != users.current?.id }) { user in
+                        Button(user.name, systemImage: "person.crop.circle") {
+                            session.cancelUpdateRestore()
+                            Task { await session.use(user.id) }
+                        }.systemLabel()
+                    }
+                }
+                if session.saved || (session.error != nil && users?.isAdding != true) {
                     Button("Try Again") { session.cancelUpdateRestore(); Task { await session.retry() } }.systemLabel()
                 }
                 if session.saved {
@@ -217,6 +246,10 @@ private struct SignInScreen: View {
                     Button("Quick Connect") { session.cancelUpdateRestore(); Task { await session.pair() } }
                         .disabled(session.address.isEmpty)
                         .systemLabel()
+                    if users?.isAdding == true {
+                        Button("Cancel") { Task { await session.cancelAdding() } }.systemLabel()
+                            .accessibilityIdentifier("cancel-adding")
+                    }
                 }
             }
         }

@@ -187,6 +187,10 @@ impl Profile {
         self.pages.clone()
     }
 
+    pub(super) fn name(&self) -> String {
+        format!("{PREFIX}{}.json", self.book.identity)
+    }
+
     pub(super) fn load(identity: &str, directory: PathBuf, days: u16) -> Self {
         let mut profile = Self {
             pages: Pages {

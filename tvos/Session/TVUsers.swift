@@ -26,6 +26,8 @@ final class TVUsers: TVStore {
         let id: String
         var name: String?
         var grant: TVGrant
+        /// The file with their places, once the core has said it.
+        var document: String?
     }
     private struct Book: Codable {
         var version = 1
@@ -42,8 +44,13 @@ final class TVUsers: TVStore {
     @ObservationIgnored private var book: Book?
     /// The name of a sign-in that is not saved yet.
     @ObservationIgnored private var name: String?
+    @ObservationIgnored private var document: String?
+    /// An operator can hand a grant over at launch. It is saved before its source goes.
+    @ObservationIgnored private let handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)?
 
-    init(items: TVSecretItems) { self.items = items }
+    init(items: TVSecretItems, handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) {
+        (self.items, self.handedOver) = (items, handedOver)
+    }
 
     var current: TVUser? { isAdding ? nil : list.first { $0.id == currentID } }
 
@@ -52,10 +59,16 @@ final class TVUsers: TVStore {
     func load() throws -> TVGrant? {
         source = .none
         let book = try open()
-        guard !isAdding, let entry = book.users.first(where: { $0.id == book.current }) else { return nil }
+        if !isAdding, let handedOver, let from = try handedOver({ try self.save($0) }) {
+            source = from
+            return try current(of: open())
+        }
+        guard !isAdding, let grant = current(of: book) else { return nil }
         source = .keychain
-        return entry.grant
+        return grant
     }
+
+    private func current(of book: Book) -> TVGrant? { book.users.first { $0.id == book.current }?.grant }
 
     /// Nil takes away the one in use, and nobody else.
     func save(_ grant: TVGrant?) throws {
@@ -65,13 +78,14 @@ final class TVUsers: TVStore {
             if let index = book.users.firstIndex(where: { $0.id == id }) {
                 book.users[index].grant = grant
                 book.users[index].name = name ?? book.users[index].name
+                book.users[index].document = document ?? book.users[index].document
             } else {
-                book.users.append(Entry(id: id, name: name, grant: grant))
+                book.users.append(Entry(id: id, name: name, grant: grant, document: document))
             }
             book.current = id
-            (isAdding, name) = (false, nil)
+            (isAdding, name, document) = (false, nil, nil)
         } else {
-            name = nil
+            (name, document) = (nil, nil)
             guard !isAdding else { return }
             book.users.removeAll { $0.id == book.current }
             book.current = nil
@@ -81,11 +95,23 @@ final class TVUsers: TVStore {
 
     /// The server may have another name for somebody by now.
     func signedIn(as name: String) {
-        self.name = name
+        (self.name, document) = (name, nil)
+        note { $0.name = name }
+    }
+
+    func keepsPlaces(in document: String) {
+        self.document = document
+        note { $0.document = document }
+    }
+
+    func document(of id: String) -> String? { book?.users.first { $0.id == id }?.document }
+
+    /// The next launch learns what could not be written now.
+    private func note(_ change: (inout Entry) -> Void) {
         guard !isAdding, var book, let index = book.users.firstIndex(where: { $0.id == book.current }) else { return }
-        guard book.users[index].name != name else { return }
-        book.users[index].name = name
-        // The next launch learns it again.
+        let before = book.users[index]
+        change(&book.users[index])
+        guard (before.name, before.document) != (book.users[index].name, book.users[index].document) else { return }
         try? write(book)
     }
 
@@ -94,13 +120,13 @@ final class TVUsers: TVStore {
     func choose(_ id: String) throws {
         var book = try open()
         guard book.users.contains(where: { $0.id == id }) else { return }
-        (isAdding, name) = (false, nil)
+        (isAdding, name, document) = (false, nil, nil)
         book.current = id
         try write(book)
     }
 
-    func beginAdding() { (isAdding, name) = (true, nil) }
-    func cancelAdding() { (isAdding, name) = (false, nil) }
+    func beginAdding() { (isAdding, name, document) = (true, nil, nil) }
+    func cancelAdding() { (isAdding, name, document) = (false, nil, nil) }
 
     // MARK: The book
 
@@ -166,4 +192,5 @@ private extension UUID {
 
 extension TVStore {
     func signedIn(as name: String) {}
+    func keepsPlaces(in document: String) {}
 }

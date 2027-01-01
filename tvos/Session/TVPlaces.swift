@@ -86,6 +86,22 @@ final class TVPlaces: @unchecked Sendable {
         }
     }
 
+    /// One account of several has left. `name` is its document. Without one, as after an update, it is every
+    /// document that belongs to none of the others, if all of theirs are known.
+    func forget(_ name: String?, keeping others: [String?]) async {
+        await work { [self] in
+            let kept = Set(others.compactMap { $0 })
+            guard name != nil || kept.count == others.count else { return }
+            let goes = { (document: String) in name.map { $0 == document } ?? !kept.contains(document) }
+            // The copy goes first, or the next `restore` would bring the file back.
+            if let before = copy.load() {
+                let after = before.filter { !goes($0.key) }
+                if after != before { copy.save(after) }
+            }
+            for file in documents() where goes(file.lastPathComponent) { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+
     private func clear() {
         for file in documents() {
             // It stays marked until all of them are gone.

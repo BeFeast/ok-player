@@ -1714,3 +1714,18 @@ fn an_apple_tv_takes_a_place_only_for_the_file_it_belongs_to() {
     *server.files.lock().unwrap() = vec![file("extended"), file("third")];
     assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
 }
+
+/// A device with several accounts removes the places of one of them by it (#2028).
+#[test]
+fn the_document_with_the_places_of_an_account_is_named() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, reply) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 600.0, true, false);
+    let files = std::fs::read_dir(folder.path()).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(files, [reply["document"].as_str().unwrap()]);
+    assert!(phone.shows(folder.path(), &[1, 3], true)["document"].is_null());
+}

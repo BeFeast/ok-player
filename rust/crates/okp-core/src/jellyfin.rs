@@ -950,6 +950,9 @@ impl Jellyfin {
                         if let Some(profile) = self.viewing.preference_profile() {
                             reply["preferenceProfile"] = profile.into();
                         }
+                        if let Some(document) = self.viewing.document() {
+                            reply["document"] = document.into();
+                        }
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
                         }

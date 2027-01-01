@@ -173,6 +173,13 @@ impl Viewing {
         Some(digest(&format!("display-preferences\0{identity}")))
     }
 
+    /// The file of this account in the folder for the places. A device with several accounts removes one
+    /// of them by it.
+    pub(super) fn document(&self) -> Option<String> {
+        let document = |kept: &mut Kept| kept.profile.as_ref().map(store::Profile::name);
+        self.places.with(document)
+    }
+
     pub(super) fn reset(&mut self) {
         // Keep the handle of the shells, with the cancellation of reports, and failed opt-outs
         // across a sign-out. Every playback grant and all viewing data are discarded.
