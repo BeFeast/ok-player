@@ -220,7 +220,7 @@ struct Site {
 }
 
 fn http_agent(patience: Duration) -> ureq::Agent {
-    ureq::Agent::new_with_config(
+    okp_core::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(patience))
             .http_status_as_error(false)
