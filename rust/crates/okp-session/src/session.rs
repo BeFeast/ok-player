@@ -696,6 +696,14 @@ impl Session {
         Self::new_inner(config, true)
     }
 
+    #[cfg(feature = "loopback-fixtures")]
+    #[doc(hidden)]
+    pub fn disable_url_previews_for_tests(&self) {
+        let mut state = lock(&self.shared.state);
+        state.url_resolver.disable_title_lookup_for_tests();
+        state.url_posters = crate::url_poster::SessionUrlPosters::new(None);
+    }
+
     fn new_inner(config: &SessionConfig, allow_loopback_okpyt: bool) -> Result<Self, String> {
         validate_config(config)?;
         let mut commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;

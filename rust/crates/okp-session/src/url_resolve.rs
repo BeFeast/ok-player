@@ -421,6 +421,8 @@ pub struct SessionUrlResolver {
     ejs_failed_until: HashMap<EjsBrokerKey, Instant>,
     direct_signed_player: Arc<DirectSignedPlayer>,
     signed_player_cache: Arc<SignedPlayerCache>,
+    #[cfg(feature = "loopback-fixtures")]
+    skip_public_title_lookup: bool,
 }
 
 struct DirectSignedTask {
@@ -503,6 +505,8 @@ impl SessionUrlResolver {
             ejs_failed_until: HashMap::new(),
             direct_signed_player: Arc::default(),
             signed_player_cache: Arc::default(),
+            #[cfg(feature = "loopback-fixtures")]
+            skip_public_title_lookup: false,
         }
     }
 
@@ -2102,8 +2106,17 @@ impl SessionUrlResolver {
         Some(receiver)
     }
 
+    #[cfg(feature = "loopback-fixtures")]
+    pub(crate) fn disable_title_lookup_for_tests(&mut self) {
+        self.skip_public_title_lookup = true;
+    }
+
     /// Start a best-effort title lookup. Its mailbox belongs to this open only.
     pub(crate) fn lookup_title(&self, video_id: String) {
+        #[cfg(feature = "loopback-fixtures")]
+        if self.skip_public_title_lookup {
+            return;
+        }
         let updates = Arc::clone(&self.updates);
         let notify = Arc::clone(&self.notify);
         let _ = thread::Builder::new()
