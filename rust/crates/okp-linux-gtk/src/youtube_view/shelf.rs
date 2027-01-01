@@ -448,6 +448,16 @@ impl YoutubeView {
             cards.push(card);
         }
         fit_height(&line, &cards);
+        // At the end of the strip the place of the card that goes stays free until the next one comes:
+        // without it the strip would be shorter for a moment, and everything in it would move.
+        let strip = line
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>();
+        if let Some(strip) = strip {
+            let along = strip.hadjustment();
+            let seen = (along.value() + along.page_size()).ceil() as i32;
+            line.set_size_request(seen, line.height_request());
+        }
         for slot in comes {
             slot.go(true, |_| {});
         }
@@ -1047,8 +1057,7 @@ mod tests {
                 .downcast::<gtk::ScrolledWindow>()
                 .unwrap()
                 .hadjustment();
-            // Not at its end: there the last card has to follow until the next one comes.
-            along.set_value(60.);
+            along.set_value(200.);
             settle_main_loop(3);
             let (before, height) = (cards(), strip.height());
             page.press(0, "Yes");
@@ -1060,7 +1069,7 @@ mod tests {
             settle_main_loop(40);
             let after = cards();
             assert_eq!(after[..2], [before[0].clone(), before[2].clone()]);
-            assert_eq!(along.value(), 60., "the strip stays where it was");
+            assert_eq!(along.value(), 200., "the strip stays where it was");
             assert_eq!(strip.height(), height, "and so does the feed below");
             let widths: Vec<_> = after.iter().map(WidgetExt::width).collect();
             assert!(widths.iter().all(|it| *it == widths[0]), "{widths:?}");
@@ -1080,21 +1089,83 @@ mod tests {
             let first = ["First lesson", "Second lesson", "Third lesson"];
             assert_eq!(page.titles(&first), first);
             let shelf = page.view().shelf_box.clone();
-            let cards = descendants_with_class(shelf.upcast_ref(), "yt-offer");
-            let places = || [0, 1].map(|i| cards[i].parent().unwrap().width());
-            let [whole, _] = places();
+            let card = descendants_with_class(shelf.upcast_ref(), "yt-offer").remove(0);
+            let slot = card.parent().unwrap();
+            let whole = slot.width();
             page.press(0, "No");
-            settle_main_loop(2);
-            std::thread::sleep(Duration::from_millis(400));
-            settle_main_loop(1);
-            let [leaves, stays] = places();
-            assert!(
-                leaves > whole / 2,
-                "the slow frame is not skipped: {leaves} of {whole}"
-            );
-            assert_eq!(stays, whole);
+            let widths = Rc::new(RefCell::new(vec![whole]));
+            let seen = Rc::clone(&widths);
+            slot.add_tick_callback(move |slot, _| {
+                seen.borrow_mut().push(slot.width());
+                if seen.borrow().len() == 5 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                glib::ControlFlow::Continue
+            });
             let next = ["Second lesson", "Third lesson", "Fourth lesson"];
-            assert_eq!(page.titles(&next), next, "and it comes to its end");
+            assert_eq!(page.titles(&next), next, "it comes to its end");
+            let widths = widths.borrow();
+            let leap = widths.windows(2).map(|it| it[0] - it[1]).max().unwrap();
+            assert!(leap < whole / 5, "no frame is skipped: {widths:?}");
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn no_button_of_a_card_moves_the_shelf_or_the_feed() {
+        on_gtk_thread(|| {
+            let there = answers(FOUR);
+            let page = Page::with(service(&there));
+            let first = ["First lesson", "Second lesson", "Third lesson"];
+            assert_eq!(page.titles(&first), first);
+            let view = Rc::clone(page.view());
+            let shelf = view.shelf_box.clone();
+            let strip = descendants_with_class(shelf.upcast_ref(), "yt-shelf-strip").remove(0);
+            let strip = strip.downcast::<gtk::ScrolledWindow>().unwrap();
+            let along = strip.hadjustment();
+            for end in [false, true] {
+                let most = along.upper() - along.page_size();
+                assert!(most > 100., "there is something to scroll: {most}");
+                along.set_value(if end { most } else { 30. });
+                settle_main_loop(5);
+                let bounds = |it: &gtk::Widget| {
+                    let it = it.compute_bounds(&page.window).unwrap();
+                    [it.x(), it.y(), it.width(), it.height()]
+                };
+                let places = || {
+                    let feed = bounds(view.feed.upcast_ref());
+                    let strip = bounds(strip.upcast_ref());
+                    (strip, feed, along.value(), view.scroller.vadjustment().value())
+                };
+                let before = places();
+                let buttons = || {
+                    let cards = descendants_with_class(shelf.upcast_ref(), "yt-offer");
+                    let buttons = descendants_with_class(&cards[1], "yt-button");
+                    buttons.iter().map(bounds).collect::<Vec<_>>()
+                };
+                let still = |name: &str| {
+                    for _ in 0..90 {
+                        settle_main_loop(1);
+                        assert_eq!(places(), before, "{name}, at the end: {end}");
+                    }
+                };
+                let row = buttons();
+                for name in ["Yes", "Yes"] {
+                    page.press(1, name);
+                    still(name);
+                    assert_eq!(buttons(), row, "{name} moves no button");
+                }
+                for name in ["No", "Already know"] {
+                    page.press(1, name);
+                    still(name);
+                    let next = ["First lesson", "Third lesson", "Fourth lesson"];
+                    assert_eq!(page.titles(&next), next);
+                    page.toast.action.emit_clicked();
+                    still("Undo");
+                    assert_eq!(page.titles(&first), first);
+                }
+            }
             page.window.close();
         });
     }
