@@ -1261,8 +1261,12 @@ fn a_library_that_is_closed_takes_its_titles_out_of_searches_and_of_all_films() 
         json!({"action":"movies","browse":true}),
     ] {
         let mut client = fake.client();
-        let found = good(&mut client, read.clone());
-        assert!(found.to_string().contains("Anna"), "{found}");
+        // A search says nothing before it is known which folders hide.
+        until("the film", || {
+            let found = good(&mut client, read.clone());
+            good(&mut client, json!({"action":"folders"}));
+            found.to_string().contains("Anna")
+        });
         good(&mut client, json!({"action":"row","id":hex(1)}));
         closes(&fake, &mut client);
         let row = request(&mut client, json!({"action":"row","id":hex(1)}));
