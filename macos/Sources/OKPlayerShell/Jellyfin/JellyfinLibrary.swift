@@ -82,6 +82,10 @@ struct JellyfinPairing: Equatable {
 
 struct JellyfinHome: Decodable {
     let continuing, recent: [JellyfinTitle]
+    /// The films that were added last, the newest first. Asked for with `films`.
+    var films: [JellyfinTitle]? = nil
+    /// What is shown as added last: films, where the core has told them apart.
+    var added: [JellyfinTitle] { films ?? recent }
 }
 
 /// A folder that a refusal has closed, under the library that listed it.
@@ -119,6 +123,13 @@ struct JellyfinReply: Decodable {
     /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
     var hiddenSet: Int?
     var refill: Bool?
+    /// The number of the news that this answer is right for.
+    var news: UInt64?
+    /// The list behind `discover` is another one. With `moviesFrom` its pages are read again from there.
+    var movies: Bool?
+    var moviesFrom: Int?
+    var folderNews: [JellyfinFolderNews]?
+    var reread: [JellyfinFolderKey]?
     var searchItems: [JellyfinTitle]?
     var images: [String: Data]?
     var details: MovieDetails?
@@ -213,6 +224,8 @@ protocol JellyfinClient: AnyObject {
     func allowScenes(_ allowed: Bool)
     func authorizeQueue(of session: OpaquePointer)
     func share(with server: OpaquePointer)
+    func news() -> UInt64
+    func networkChanged()
 }
 
 /// One serial queue owns the opaque client. A stream is a single-use local
@@ -250,6 +263,13 @@ private final class JellyfinConnection: JellyfinClient {
         if let handle { okp_remote_set_jellyfin(server, handle) }
     }
 
+    /// Grows when something new has been read from the server. It waits for nothing.
+    func news() -> UInt64 { handle.map { okp_jellyfin_news($0) } ?? 0 }
+
+    func networkChanged() {
+        if let handle { okp_jellyfin_network_changed(handle) }
+    }
+
     /// What the last account gave out ends here, not when the queue comes to this request: the server
     /// may say nothing for long.
     private func leavesAccount(_ request: [String: Any]) -> [String: Any] {
@@ -279,6 +299,10 @@ private final class JellyfinConnection: JellyfinClient {
               let raw = String(decoding: bytes, as: UTF8.self).withCString({ okp_jellyfin_request(handle, $0) })
         else { return failure }
         defer { okp_string_free(raw) }
+        if request["action"] as? String == "news" {
+            let news = try? JSONDecoder().decode(JellyfinNewsReply.self, from: Data(String(cString: raw).utf8))
+            return news?.reply ?? failure
+        }
         return (try? JSONDecoder().decode(JellyfinReply.self, from: Data(String(cString: raw).utf8))) ?? failure
     }
 }
@@ -620,6 +644,8 @@ final class JellyfinLibrary {
     }
     private var cachedFilter: GridFilter?
     private var gridFilter: GridFilter { GridFilter(order: order, scope: scope, genre: genre, year: year) }
+    /// Changes when the viewer wants another list of films, not when the server has another one.
+    var gridOrder: String { [order.key, scope.key, genre, year.map { String($0) } ?? ""].joined(separator: "|") }
     private var onMovieShelf: Bool { shelf != .home && searchTerm.isEmpty }
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var browsing = 0
@@ -889,6 +915,7 @@ final class JellyfinLibrary {
     convenience init() {
         self.init(connection: JellyfinConnection(), defaults: .standard)
         asksForFolders = true
+        asksForNews = true
     }
 
     /// The whole wiring to the core and to what this Mac remembers.
@@ -897,6 +924,8 @@ final class JellyfinLibrary {
         cancelPendingObservations = connection.cancelPendingObservations
         authorizeQueue = connection.authorizeQueue
         shareClient = connection.share
+        newsNumber = connection.news
+        connectNews = connection.networkChanged
         sortStore = JellyfinSortStore(defaults: defaults)
         allowScenes = connection.allowScenes
         useSceneStore(JellyfinSceneStore(defaults: defaults))
@@ -999,6 +1028,7 @@ final class JellyfinLibrary {
     /// The network has changed, or this Mac was asleep: what could not be reached may be there again.
     func networkChanged() {
         comebackTries = 0
+        if asksForNews { connectNews() }
         // An address comes a moment before the way to it, and often several come at once.
         waitForServer(0.5)
     }
@@ -1097,7 +1127,7 @@ final class JellyfinLibrary {
         guard user != nil, !privateSession, !previewing, !applyingVisibility else { return }
         if policyOwed { payPolicy(); return }
         if onMovieShelf, !indexed, !fetchingMovies, problem != nil { loadMovies() }
-        send(["action": "recent", "browse": true]) { [weak self, epoch = account] reply in
+        send(["action": "recent", "browse": true, "films": true]) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if let home = reply.home {
@@ -1247,6 +1277,7 @@ final class JellyfinLibrary {
     private func policyRequest(_ enabled: Bool, libraries: [String]) -> [String: Any] {
         var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
         if asksForFolders { request["check_folders"] = true }
+        if asksForNews { request["live"] = true }
         if privateSession {
             request["private_session"] = true
         } else if let directory = viewingDirectory {
@@ -1913,6 +1944,15 @@ final class JellyfinLibrary {
 
     private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory, retry: Int? = nil) {
         guard !page.loading, let offset = retry ?? page.nextOffset else { return }
+        if page.renewing { page.wantsMore = true; return }
+        // A page that is asked for now would be cut elsewhere than the rows that are on their way.
+        if offset > 0, newsPages.contains(where: { $0 === page }) {
+            afterNews.append { [weak self, weak page, weak root, generation = page.generation] in
+                guard let self, let page, let root, page.generation == generation else { return }
+                fetchChildren(page, in: root, retry: retry)
+            }
+            return
+        }
         let album = albumPages[ObjectIdentifier(page.node)] === page
         page.loading = true
         page.error = nil
@@ -1947,6 +1987,7 @@ final class JellyfinLibrary {
             }
             page.showPage(entries, offset: offset, retry: retry != nil, missing: reply.missing)
             if retry != nil { return }
+            page.since = reply.news
             page.nextOffset = reply.nextOffset
             if let sortable = reply.sortable { page.sortable = sortable }
             // Starting a playlist reads its remaining pages without scrolling.
@@ -1962,8 +2003,8 @@ final class JellyfinLibrary {
     /// The server refused a folder. The core has closed it and what only it led to, and names all of
     /// that. The rest stays as it is, also what plays. The library stays on the list and is asked for
     /// again when it is opened.
-    private func withdraw(_ reply: JellyfinReply, asked: JellyfinClosedFolder) {
-        let named = Set(reply.closed ?? []).union([asked])
+    private func withdraw(_ reply: JellyfinReply, asked: JellyfinClosedFolder? = nil) {
+        let named = Set(reply.closed ?? []).union(asked.map { [$0] } ?? [])
         let closed = { (root: JellyfinNode, node: JellyfinNode) in
             named.contains(JellyfinClosedFolder(root: root.id, id: node.id))
         }
@@ -2255,7 +2296,7 @@ final class JellyfinLibrary {
 
     private func applyHome(_ home: JellyfinHome) {
         continuing = home.continuing
-        recent = home.recent
+        recent = home.added
         if !failedHomePosters.isEmpty { failedHomePosters.formIntersection(recent.map(\.id)) }
         if let edit = continueRemoval, continuing.contains(where: {
             $0.dismissalKey == edit.key && ($0.dismissalDate ?? 0) > edit.date
@@ -2357,10 +2398,173 @@ final class JellyfinLibrary {
         }
         guard reply.refill == true, filledSet != set else { return }
         filledSet = set
-        send(["action": "recent", "browse": true]) { [weak self, epoch = account] reply in
+        send(["action": "recent", "browse": true, "films": true]) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if let home = reply.home { applyHome(home) } else if filledSet == set { filledSet = 0 }
+        }
+    }
+
+    // MARK: What is new on the server (#1917)
+
+    /// The player asks its core for what is new. A test does that only when it is about it.
+    @ObservationIgnored var asksForNews = false
+    @ObservationIgnored var newsNumber: () -> UInt64 = { 0 }
+    @ObservationIgnored private var connectNews: () -> Void = {}
+    /// Whether a list of the library is on screen, in the library or on the Home of the player.
+    @ObservationIgnored var listsVisible: () -> Bool = { false }
+    @ObservationIgnored private var newsTimer: Timer?
+    /// The number that the lists are right for.
+    @ObservationIgnored private var newsSeen: UInt64 = 0
+    @ObservationIgnored private var askingNews = false
+    /// A folder was not named, because a page of it was on its way.
+    @ObservationIgnored private var newsOwed = false
+    /// The folders that the request on its way has named.
+    @ObservationIgnored private var newsPages: [JellyfinDirectory] = []
+    /// What waits for that request.
+    @ObservationIgnored private var afterNews: [() -> Void] = []
+    @ObservationIgnored private var moviesWait = false
+    /// Until a folder that could not be read again is tried once more.
+    static let rereadPause: TimeInterval = 10
+
+    /// Look for news twice a second while a list is on screen. The server hears nothing of that.
+    func followNews() {
+        guard newsTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if listsVisible() { lookForNews() }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        newsTimer = timer
+    }
+
+    /// The folders that are open in a library, also in one that is not on screen.
+    private var openFolders: [(root: JellyfinDirectory, page: JellyfinDirectory)] {
+        var open: [(root: JellyfinDirectory, page: JellyfinDirectory)] = []
+        for path in [folders] + Array(savedPaths.values) {
+            guard let root = path.first, !isMusic(root.node) else { continue }
+            for page in path where !open.contains(where: { $0.page === page }) { open.append((root, page)) }
+        }
+        return open
+    }
+
+    /// Take what the core has read since. No list is cleared for that, so the place, the filter and the
+    /// selection stay, and nothing that plays is touched.
+    func lookForNews() {
+        guard asksForNews, !askingNews, user != nil, !privateSession, !applyingVisibility, !previewing,
+              !policyOwed else { return }
+        let number = newsNumber()
+        let read = openFolders.filter { $0.page.since != nil }
+        let free = read.filter { !$0.page.loading && !$0.page.renewing }
+        guard number != newsSeen || (newsOwed && free.count == read.count) else { return }
+        newsOwed = free.count != read.count
+        newsPages = free.map(\.page)
+        askingNews = true
+        let named = free.map { (root: $0.root, page: $0.page, generation: $0.page.generation) }
+        let asked = free.compactMap { folder -> [String: Any]? in
+            guard let since = folder.page.since else { return nil }
+            return ["root": folder.root.node.id, "parent": folder.page.node.id, "since": since]
+        }
+        send(["action": "news", "folders": asked]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            askingNews = false
+            newsPages = []
+            let waiting = afterNews
+            afterNews = []
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            // With an error the lists stay. The number grows again when it is worth asking.
+            newsSeen = reply.news ?? number
+            if reply.error == nil {
+                let pages = named.filter { $0.page.generation == $0.generation }
+                take(reply, pages.map { ($0.root, $0.page) })
+            }
+            waiting.forEach { $0() }
+        }
+    }
+
+    private func take(_ reply: JellyfinReply, _ named: [(root: JellyfinDirectory, page: JellyfinDirectory)]) {
+        if reply.closed != nil { withdraw(reply) }
+        if let home = reply.home { applyHome(home) }
+        let again = Set(reply.reread ?? [])
+        let patches = Dictionary((reply.folderNews ?? []).map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        for (root, page) in named {
+            let key = JellyfinFolderKey(root: root.node.id, parent: page.node.id)
+            guard !again.contains(key) else { readAgain(page, in: root); continue }
+            page.since = reply.news
+            if let patch = patches[key], !page.take(patch) { readAgain(page, in: root) }
+        }
+        if reply.movies == true {
+            cachedFilter = nil
+            if reply.moviesFrom != nil {
+                // The films on screen stay until all pages are here again.
+                projectedThrough = max(projectedThrough, page?.last ?? 0)
+                page = nil
+                indexed = false
+            }
+        }
+        if let set = reply.hiddenSet, set != hiddenSet {
+            applyHidden(set, reply)
+        } else if reply.movies == true, onMovieShelf {
+            // Tonight's picks stay as they are until the viewer asks for others.
+            if !indexed { loadMovies() } else if shelf == .movies { project(quietly: true) }
+        }
+    }
+
+    /// Read a folder from its start, and change the rows on screen only when as many of them are here.
+    private func readAgain(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
+        guard !page.loading, !page.renewing else { page.since = .max; newsOwed = true; return }
+        page.renewing = true
+        readAgain(page, in: root, from: 0, rows: [], missing: [:], hidden: hiddenSet)
+    }
+
+    private func readAgain(_ page: JellyfinDirectory, in root: JellyfinDirectory, from offset: Int,
+                           rows: [JellyfinNode], missing: [Int: String], hidden: Int) {
+        var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id,
+                                      "offset": offset]
+        if let sort = page.sort { request["sort"] = sort.rawValue }
+        let asked = JellyfinClosedFolder(root: root.node.id, id: page.node.id)
+        send(request) { [weak self, weak root, weak page, epoch = account, generation = page.generation] reply in
+            guard let self, account == epoch else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard let root, let page, page.generation == generation else { return }
+            guard reply.accessDenied != true else {
+                page.renewing = false
+                withdraw(reply, asked: asked)
+                return
+            }
+            // Closed meanwhile. When it is opened anew it is read from its start.
+            guard openFolders.contains(where: { $0.page === page }) else { page.renewing = false; return }
+            guard reply.error == nil, let entries = reply.entries, reply.nextOffset.map({ $0 > offset }) ?? true else {
+                // The rows stay, and it is read again soon.
+                page.renewing = false
+                page.since = .max
+                later(Self.rereadPause) { [weak self, weak page, weak root] in
+                    guard let self, let page, let root, account == epoch, page.since == .max,
+                          openFolders.contains(where: { $0.page === page }) else { return }
+                    readAgain(page, in: root)
+                }
+                return
+            }
+            // Other folders are hidden by now, and one of these rows may be in them.
+            guard hidden == hiddenSet else {
+                readAgain(page, in: root, from: 0, rows: [], missing: [:], hidden: hiddenSet)
+                return
+            }
+            let rows = rows + entries
+            var missing = missing
+            missing[offset] = reply.missing
+            if let next = reply.nextOffset, rows.count < page.count {
+                readAgain(page, in: root, from: next, rows: rows, missing: missing, hidden: hidden)
+                return
+            }
+            page.renewing = false
+            page.since = reply.news
+            page.renew(rows, next: reply.nextOffset, missing: missing)
+            if page.wantsMore {
+                page.wantsMore = false
+                loadMore(page)
+            }
         }
     }
 
@@ -2378,7 +2582,7 @@ final class JellyfinLibrary {
     private func loadHome() {
         fetch(["action": "resume"]) { library, reply in
             library.applyHome(reply.home ?? JellyfinHome(continuing: reply.items ?? [], recent: []))
-            library.fetch(["action": "recent"]) { model, reply in
+            library.fetch(["action": "recent", "films": true]) { model, reply in
                 model.homeReady = true
                 if let home = reply.home {
                     model.applyHome(home)
@@ -2394,6 +2598,18 @@ final class JellyfinLibrary {
     private func loadMovies() {
         loading = true
         guard !fetchingMovies else { return }
+        // The list may begin anew with the news that are on their way.
+        if askingNews {
+            if !moviesWait {
+                moviesWait = true
+                afterNews.append { [weak self] in
+                    guard let self else { return }
+                    moviesWait = false
+                    if !indexed { loadMovies() }
+                }
+            }
+            return
+        }
         fetchingMovies = true
         let offset = page?.next ?? 0
         send(["action": "movies", "offset": offset, "browse": true]) { [weak self, epoch = account] reply in
@@ -2471,7 +2687,8 @@ final class JellyfinLibrary {
         project()
     }
 
-    func project(preservingGrid: Bool = false, prioritizePosters: Bool = false) {
+    /// `quietly`: the viewer has asked for nothing, so nothing says that the list is read.
+    func project(preservingGrid: Bool = false, prioritizePosters: Bool = false, quietly: Bool = false) {
         guard !applyingVisibility, shelf != .home, searchTerm.isEmpty else { return }
         if preservingGrid && (shelf != .movies || !indexed || loading) { return }
         if previewing {
@@ -2484,7 +2701,7 @@ final class JellyfinLibrary {
             return
         }
         projection += 1
-        if !preservingGrid { loading = true }
+        if !preservingGrid, !quietly { loading = true }
         let tonight = shelf == .tonight
         var request: [String: Any] = [
             "action": "discover", "minutes": tonight ? minutes : 0,
@@ -2790,6 +3007,12 @@ final class JellyfinLibrary {
         policyProblem = nil
         payingPolicy = false
         askingFolders = false
+        askingNews = false
+        newsSeen = 0
+        newsOwed = false
+        newsPages = []
+        afterNews = []
+        moviesWait = false
         hiddenSet = 0
         folderStatus = nil
         filledSet = 0

@@ -100,6 +100,11 @@ extension PlayerApp {
         }
         jellyfinLibrary.lanRoute = { JellyfinLANRoute.load(from: directory) }
         jellyfinLibrary.useConfiguredServerIfEmpty()
+        jellyfinLibrary.listsVisible = { [weak self] in
+            guard let self else { return false }
+            return navigation.section == .home || jellyfinLibrary.libraryVisible()
+        }
+        jellyfinLibrary.followNews()
         jellyfinLibrary.privateLibraries = { try JellyfinPrivateLibraries.load(from: directory) }
         jellyfinLibrary.hintCache = { [weak self] in
             guard let self, verification == nil, !smoke, PlayerUpdates.restartedFixture == nil,

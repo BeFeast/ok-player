@@ -108,8 +108,9 @@ extension JellyfinView {
                             .contextMenu { options(item) }
                         } else { tile(item).frame(width: min(168, max(124, width * 0.148))) }
                     }
-                }.padding(.vertical, 3)
+                }.scrollTargetLayout().padding(.vertical, 3)
             }
+            .railKeepsPlace(of: items.map(\.id))
         }
     }
 
@@ -118,6 +119,7 @@ extension JellyfinView {
         return LazyVGrid(columns: [cell], alignment: .leading, spacing: 20) {
             ForEach(library.items) { item in tile(item) }
         }
+        .scrollTargetLayout()
     }
 
     /// `own`: the picture of the item itself, on its own page.
