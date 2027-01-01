@@ -284,15 +284,18 @@ private struct TVDestination: View {
             Text("Playback destination")
         } footer: {
             if let tv = selected {
-                if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.openers.opener(for: tv.id) == nil, !launch.memory.usesShortcutByItself(tv.id) {
-                    Text(launch.memory.isBroken(tv.id)
-                         ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
-                         : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
-                }
-                if launch.openers.opener(for: tv.id) == nil {
-                    Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
-                } else {
-                    Text("The TV uses its own library and resume position.")
+                // Side by side only the first of two texts is seen here.
+                VStack(alignment: .leading, spacing: 6) {
+                    if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.openers.opener(for: tv.id) == nil, !launch.memory.usesShortcutByItself(tv.id) {
+                        Text(launch.memory.isBroken(tv.id)
+                             ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
+                             : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
+                    }
+                    if launch.openers.opener(for: tv.id) == nil {
+                        Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+                    } else {
+                        Text("The TV uses its own library and resume position.")
+                    }
                 }
             }
         }
