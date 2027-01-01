@@ -184,7 +184,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private var savedPlaybackResize = false
     private var browserReturnFrame: CGRect?
     private var previousKeyLoopSetting: Bool?
-    private var fullscreenTransition = false
+    private(set) var fullscreenTransition = false
     var onExitMiniPlayer: (() -> Void)?
     var onExitCompactMusic: (() -> Void)?
     var canEnterMiniPlayer: Bool { canChangePresentation && !window.isCompactMusic }
