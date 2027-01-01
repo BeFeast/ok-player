@@ -11,6 +11,7 @@ fn playing(session: &Session, engine: &FakeState) {
     let _ = session.dispatch(&open("/media/song.flac"));
     loaded(engine, 180.0);
     assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    restarted(engine);
     publish_and_settle(engine, |observation| observation.playback.paused = false);
 }
 
@@ -84,6 +85,182 @@ fn a_pause_from_the_engine_itself_releases_the_device() {
     let (session, engine) = fake_session();
     playing(&session, &engine);
     // End of file with keep-open, or a media key, pauses without a request.
+    publish_and_settle(&engine, |observation| observation.playback.paused = true);
+    assert_eq!(holds(&engine).last().map(|(held, _)| *held), Some(false));
+}
+
+/// The engine has its first picture after an open or a seek.
+fn restarted(engine: &FakeState) {
+    engine.publish(
+        |observation| observation.seeking = false,
+        vec![MpvEvent::PlaybackRestart { path: None }],
+    );
+}
+
+/// What the engine got since `from`, the holds and the commands in their order.
+fn order(engine: &FakeState, from: usize) -> Vec<String> {
+    let forwarded = engine.forwarded();
+    let mut all: Vec<String> = Vec::new();
+    for (at, command) in forwarded.iter().enumerate().skip(from) {
+        let before = holds(engine).into_iter().filter(|(_, index)| *index == at);
+        all.extend(before.map(|(held, _)| format!("reopen {held}")));
+        all.push(match command {
+            Command::SetPaused { paused: false } => "play".to_owned(),
+            Command::SetPaused { paused: true } => "pause".to_owned(),
+            Command::Seek { .. } => "seek".to_owned(),
+            other => format!("{other:?}"),
+        });
+    }
+    let after = holds(engine)
+        .into_iter()
+        .filter(|(_, index)| *index == forwarded.len());
+    all.extend(after.map(|(held, _)| format!("reopen {held}")));
+    all
+}
+
+/// A film that the player has brought back paused, as far as the engine has told so far: it is loaded,
+/// and its first picture is not there yet.
+fn brought_back() -> (tempfile::TempDir, Session, Arc<FakeState>) {
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("film.mkv");
+    std::fs::write(&film, b"media").unwrap();
+    let queue = okp_core::queue_resume::ResumeQueue {
+        entries: vec![okp_core::queue_resume::Entry::Local(film)],
+        index: 0,
+        position: 64.0,
+        playback: None,
+    };
+    okp_core::queue_resume::save(dir.path(), &queue).unwrap();
+    let engine = Arc::new(FakeState::default());
+    let session = Session::start(
+        Box::new(FakeEngine(Arc::clone(&engine))),
+        SessionHistory::open(&dir.path().join("data")),
+        Some(SettingsStore::open_at(dir.path().join("settings.json"))),
+    );
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    publish_and_settle(&engine, |observation| {
+        observation.playback.paused = true;
+        observation.playback.time_pos = Some(64.0);
+        observation.seeking = true;
+    });
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    assert_eq!(holds(&engine), []);
+    (dir, session, engine)
+}
+
+fn seek_to(session: &Session, seconds: f64) {
+    let result = session.dispatch(&Command::Seek {
+        seconds,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    });
+    assert!(matches!(result, DispatchResult::Accepted { .. }));
+}
+
+#[test]
+fn an_early_play_reaches_the_engine_at_once_and_the_output_is_left_alone_until_the_picture() {
+    let (_dir, session, engine) = brought_back();
+    let from = engine.forwarded().len();
+    // Opening the output anew here leaves libmpv without one for ever (#1984).
+    let _ = session.dispatch(&Command::SetPaused { paused: false });
+    publish_and_settle(&engine, |observation| observation.playback.paused = false);
+    assert_eq!(order(&engine, from), ["play"]);
+
+    restarted(&engine);
+    assert!(wait_for(|| order(&engine, from) == ["play", "reopen true"]));
+}
+
+#[test]
+fn play_right_after_a_seek_on_pause_leaves_the_output_alone_until_the_picture() {
+    let (_dir, session, engine) = brought_back();
+    let from = engine.forwarded().len();
+    restarted(&engine);
+    publish_and_settle(&engine, |observation| observation.seeking = false);
+    seek_to(&session, 90.0);
+    let _ = session.dispatch(&Command::SetPaused { paused: false });
+    publish_and_settle(&engine, |observation| {
+        observation.playback.paused = false;
+        observation.seeking = true;
+    });
+    assert!(!order(&engine, from + 1).contains(&"reopen true".to_owned()));
+    restarted(&engine);
+    assert!(wait_for(|| order(&engine, from + 1)
+        .last()
+        .map(String::as_str)
+        == Some("reopen true")));
+}
+
+#[test]
+fn a_pause_right_after_a_seek_releases_the_output_only_with_the_picture() {
+    let (session, engine) = fake_session();
+    playing(&session, &engine);
+    let from = engine.forwarded().len();
+    seek_to(&session, 90.0);
+    let _ = session.dispatch(&Command::SetPaused { paused: true });
+    publish_and_settle(&engine, |observation| {
+        observation.playback.paused = true;
+        observation.seeking = true;
+    });
+    assert_eq!(order(&engine, from), ["seek", "pause"]);
+    restarted(&engine);
+    assert!(wait_for(
+        || order(&engine, from) == ["seek", "pause", "reopen false"]
+    ));
+}
+
+#[test]
+fn play_pause_and_play_before_the_picture_leave_the_output_alone() {
+    let (_dir, session, engine) = brought_back();
+    let from = engine.forwarded().len();
+    for paused in [false, true, false] {
+        let _ = session.dispatch(&Command::SetPaused { paused });
+        publish_and_settle(&engine, |observation| observation.playback.paused = paused);
+    }
+    assert_eq!(order(&engine, from), ["play", "pause", "play"]);
+    restarted(&engine);
+    assert!(wait_for(
+        || order(&engine, from) == ["play", "pause", "play", "reopen true"]
+    ));
+}
+
+#[test]
+fn a_file_that_never_opens_leaves_nothing_behind_for_the_next_one() {
+    let (_dir, session, engine) = brought_back();
+    let _ = session.dispatch(&Command::SetPaused { paused: false });
+    // The next one opens paused: nothing of the first may open its output.
+    let from = engine.forwarded().len();
+    let _ = session.dispatch(&open("/media/other.mkv"));
+    let _ = session.dispatch(&Command::SetPaused { paused: true });
+    loaded(&engine, 90.0);
+    publish_and_settle(&engine, |observation| {
+        observation.playback.paused = true;
+        observation.playback.time_pos = Some(0.0);
+        observation.seeking = false;
+    });
+    restarted(&engine);
+    publish_and_settle(&engine, |_| {});
+    let seen = order(&engine, from);
+    assert_ne!(
+        seen.last().map(String::as_str),
+        Some("reopen true"),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_seek_that_the_engine_refuses_does_not_keep_the_device_of_a_paused_player() {
+    let (session, engine) = fake_session();
+    playing(&session, &engine);
+    restarted(&engine);
+    *lock(&engine.refuse_with) = Some("not seekable".to_owned());
+    let _ = session.dispatch(&Command::Seek {
+        seconds: 90.0,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    });
+    let _ = session.dispatch(&Command::SetPaused { paused: true });
     publish_and_settle(&engine, |observation| observation.playback.paused = true);
     assert_eq!(holds(&engine).last().map(|(held, _)| *held), Some(false));
 }
