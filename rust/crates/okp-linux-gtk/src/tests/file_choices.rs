@@ -35,7 +35,7 @@ struct Player {
     root: tempfile::TempDir,
 }
 
-pub(super) fn silence(path: &Path, seconds: u32) {
+pub(crate) fn silence(path: &Path, seconds: u32) {
     let bytes = 16_000 * seconds;
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + bytes).to_le_bytes());
