@@ -25,6 +25,8 @@ struct OKPlayerTV: App {
     private let connection: TVConnection
 
     init() {
+        try? TVTestRun.record(in: .cachesDirectory, run: ProcessInfo.processInfo.environment["OKP_TEST_RUN"],
+                              build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         let connection = TVConnection(keepsPlaces: true)
         self.connection = connection
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")

@@ -417,6 +417,15 @@ impl Server {
     }
 
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
+        let run = if cfg!(target_os = "tvos") {
+            std::env::var("OKP_TEST_RUN").ok()
+        } else {
+            None
+        };
+        Self::header_for_run(device_id, run.as_deref())
+    }
+
+    fn header_for_run(device_id: Uuid, run: Option<&str>) -> Result<HeaderValue, Failure> {
         let device = if cfg!(target_os = "tvos") {
             "Apple TV"
         } else if cfg!(target_os = "ios") {
@@ -426,8 +435,12 @@ impl Server {
         } else {
             "Desktop"
         };
+        let suffix = match run {
+            Some(value) if value.len() == 36 && Uuid::try_parse(value).is_ok() => " (test)",
+            _ => "",
+        };
         let auth = format!(
-            r#"MediaBrowser Client="OK Player", Device="{device}", DeviceId="{device_id}", Version="{}""#,
+            r#"MediaBrowser Client="OK Player{suffix}", Device="{device}{suffix}", DeviceId="{device_id}", Version="{}""#,
             env!("CARGO_PKG_VERSION")
         );
         HeaderValue::from_str(&auth).map_err(|_| Failure::InvalidRequest)
@@ -1251,6 +1264,26 @@ impl Server {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn test_run_labels_are_scoped_to_one_launch() {
+        let device = Uuid::new_v4();
+        let run = Uuid::new_v4().to_string();
+        let normal = Server::header_for_run(device, None).unwrap();
+        for invalid in ["", "test", "1", "00000000000000000000000000000000"] {
+            assert_eq!(
+                Server::header_for_run(device, Some(invalid)).unwrap(),
+                normal
+            );
+        }
+        let test = Server::header_for_run(device, Some(&run)).unwrap();
+        let header = test.to_str().unwrap();
+        assert_eq!(header.matches(" (test)").count(), 2);
+        assert!(header.contains(r#"Client="OK Player (test)""#));
+        assert!(!header.contains(&run));
+        assert_eq!(header.replace(" (test)", ""), normal.to_str().unwrap());
+        assert_eq!(Server::header_for_run(device, None).unwrap(), normal);
+    }
 
     /// The connection breaks in the middle of an answer. That is quick, and the next one may do.
     #[test]
