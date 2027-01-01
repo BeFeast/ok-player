@@ -8,7 +8,7 @@ final class ReturnFocusTests: XCTestCase {
 
     private var focused: String {
         let button = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
-        return button.exists ? button.label : "nothing"
+        return (try? button.snapshot())?.label ?? "nothing"
     }
 
     private func button(_ start: String) -> XCUIElement {
