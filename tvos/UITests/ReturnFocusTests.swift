@@ -140,7 +140,14 @@ final class ReturnFocusTests: XCTestCase {
         open("Show 003")
         XCTAssertTrue(button("Back").waitForExistence(timeout: 2))
         press(.left)
-        let chosen = focused
+        // A focus transition can briefly leave no button selected. Wait only
+        // for that gap, while the server still holds the first season page.
+        let deadline = Date().addingTimeInterval(1)
+        var chosen = focused
+        while chosen == "nothing", Date() < deadline {
+            usleep(50_000)
+            chosen = focused
+        }
         XCTAssertTrue(["Movies", "Shows"].contains { chosen.hasPrefix($0) }, "on \(chosen)")
         XCTAssertFalse(button("Season 001").exists, "the page still loads")
         XCTAssertTrue(button("Season 001").waitForExistence(timeout: 10))
