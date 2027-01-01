@@ -143,6 +143,8 @@ struct Loads {
     first_range_at: Option<Instant>,
     /// Debounced large forward jump waiting for rapid seeks to settle before bumping `late` once.
     pending_seek_reset: Option<Instant>,
+    /// Cooldown for refreshing an on-screen part that was previously answered empty via `MAX_HOLD`.
+    last_skipped_refresh: Option<Instant>,
     late: u32,
     last: Option<usize>,
     cancelled: bool,
@@ -475,6 +477,21 @@ impl Subtitles {
                 loads.late = loads.late.wrapping_add(1);
             }
         }
+        // If the part currently on screen was previously answered empty (e.g. after MAX_HOLD or
+        // during pause), refresh immediately on the next caption poll instead of waiting up to 6 s
+        // for the next part boundary tick.
+        let play_part = self.playback_part.load(Ordering::Acquire);
+        if let Some(track) = loads.last
+            && !matches!(loads.texts[track], Text::Here(_))
+            && loads.skipped_past.contains(&(track, play_part))
+            && loads
+                .last_skipped_refresh
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500))
+        {
+            loads.skipped_past.remove(&(track, play_part));
+            loads.last_skipped_refresh = Some(Instant::now());
+            loads.late = loads.late.wrapping_add(1);
+        }
         let last_idx = loads.last;
         let last = last_idx.map(|track| &loads.texts[track]);
         let range_ready = last_idx.is_some_and(|track| loads.range_ready.contains(&track));
@@ -782,24 +799,13 @@ impl Subtitles {
                         let on_screen = part <= play_part;
                         let in_window = part <= play_part.saturating_add(RANGE_WINDOW_AHEAD);
                         let used_30s = loads.range_bytes_in_window(Instant::now());
-                        // Account for the upcoming part BEFORE reading so Range strictly stays
-                        // within the 5% / 100 MiB budget; on direct-cue files (kilobytes) never
-                        // block the on-screen part, while cluster-only files respect the 5% cap
-                        // even across rapid seeks (releasing empty with `skipped_past` instead of
-                        // saturating the channel or stalling video).
+                        // The cluster for the current on-screen position (`part <= play_part`) is
+                        // always read (seeks have their own allowance); the 30 s 5% / 100 MiB
+                        // budget restricts only ahead reads (`part > play_part`).
                         let within_budget = used_30s.saturating_add(est_part_bytes) <= budget_cap;
-                        let allow_on_screen = on_screen && (direct_cues || within_budget);
-                        if allow_on_screen || (in_window && within_budget) {
+                        if on_screen || (in_window && within_budget) {
                             loads.budget_waiting.remove(&track);
                             break;
-                        }
-                        if on_screen && !within_budget {
-                            // Cluster-only file exhausted its 5% 30 s budget: answer empty
-                            // immediately (0 ms video stall) and let Stream.srt / next window fill it.
-                            loads.skipped_past.insert((track, part));
-                            loads.budget_waiting.insert(track);
-                            drop(loads);
-                            return Some(self.vtt(&[], part));
                         }
                         let held_for = self.elapsed_since(hold_started, hold_started_fake);
                         // Single unconditional hold limit (1.0 s <= PART / 3) for ALL requests:
