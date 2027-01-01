@@ -80,6 +80,16 @@ final class ShelfTests: XCTestCase {
 }
 
 extension ShelfTests {
+    func testHeroPlaybackReturnsToItsButtonEvenAfterVisitingAnotherCard() {
+        let cards = [TVCard(id: "a", title: "A"), TVCard(id: "b", title: "B")]
+        for origin in [nil, "recent:b"] {
+            XCTAssertEqual(TVShelves.playbackFocus(fromHero: true, hasHero: true, origin: origin,
+                                                  continuing: [], recent: cards), "hero")
+            XCTAssertEqual(TVShelves.playbackFocus(fromHero: true, hasHero: false, origin: origin,
+                                                  continuing: [], recent: cards), "recent:a")
+        }
+    }
+
     func testReturnKeepsTheCardEvenWhenItIsNotFirst() {
         let first = TVCard(id: "a", title: "A")
         let origin = TVCard(id: "b", title: "B")

@@ -22,6 +22,7 @@ struct TVHome: View {
     @FocusState private var focus: String?
     @Namespace private var homeScope
     @Environment(\.resetFocus) private var resetHomeFocus
+    @State private var launchedFromHero = false
     @State private var restoreKey: String?
 
     init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>, videoDismissals: Int,
@@ -68,14 +69,19 @@ struct TVHome: View {
         .onChange(of: videoDismissals) { _, _ in
             guard session.presentation == nil else { return }
             if details != nil { focus = "play" }
-            else if !libraries { restoreKey = origin }
+            else if !libraries {
+                restoreKey = TVShelves.playbackFocus(fromHero: launchedFromHero,
+                    hasHero: selected != nil || !continuing.isEmpty || !recent.isEmpty,
+                    origin: origin, continuing: continuing, recent: recent)
+            }
+            launchedFromHero = false
         }
         .task(id: restoreKey) {
             guard let key = restoreKey else { return }
             defer { if !Task.isCancelled && restoreKey == key { restoreKey = nil } }
             // Let the new row enter the focus engine before requesting its button.
             await Task.yield()
-            guard !Task.isCancelled, restoreKey == key, origin == key,
+            guard !Task.isCancelled, restoreKey == key, key == "hero" || selected == nil || origin == key || origin == nil,
                   !libraries, details == nil, session.presentation == nil else { return }
             resetHomeFocus(in: homeScope)
             focus = key
@@ -91,13 +97,14 @@ struct TVHome: View {
                     Text(card.title).font(.system(size: 92, weight: .bold))
                         .lineLimit(1).minimumScaleFactor(0.55)
                     Button {
-                        play(card, resume: card.resume)
+                        play(card, resume: card.resume, fromHero: true)
                     } label: {
                         Label(card.resume ? "Resume" : "Play", systemImage: "play.fill")
                             .font(.headline)
                     }
                     .systemLabel()
                     .focused($focus, equals: "hero")
+                    .prefersDefaultFocus(restoreKey == "hero", in: homeScope)
                     .onMoveCommand { direction in
                         // The library button is diagonally above Play, outside its focus beam.
                         switch direction {
@@ -106,7 +113,7 @@ struct TVHome: View {
                         default: break
                         }
                     }
-                    .onPlayPauseCommand { play(card, resume: card.resume) }
+                    .onPlayPauseCommand { play(card, resume: card.resume, fromHero: true) }
                 }
                 .padding(.top, 24)
                 .frame(maxWidth: .infinity, minHeight: 270, alignment: .leading)
@@ -181,7 +188,7 @@ struct TVHome: View {
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
                         .focused($focus, equals: key)
-                        .prefersDefaultFocus(origin.map { $0 == key } ??
+                        .prefersDefaultFocus(restoreKey.map { $0 == key } ?? origin.map { $0 == key } ??
                             (card.id == cards.first?.id && (wide || continuing.isEmpty)), in: homeScope)
                         .onChange(of: focus == key) { _, active in
                             if active { selected = card; origin = key }
@@ -273,7 +280,7 @@ struct TVHome: View {
         if !libraries { focus = origin }
     }
 
-    private func play(_ card: TVCard, resume: Bool) {
+    private func play(_ card: TVCard, resume: Bool, fromHero: Bool = false) {
         guard !opening, session.presentation == nil else { return }
         opening = true
         let before = session.opens
@@ -291,9 +298,11 @@ struct TVHome: View {
                 return
             }
             guard wanted() else { return }
+            launchedFromHero = fromHero
             await session.playChosen(id, from: resume ? card.position : 0, resumes: resume, wanted: wanted) {
                 problem = $0
             }
+            if session.presentation == nil { launchedFromHero = false }
         }
     }
 
@@ -309,7 +318,7 @@ struct TVHome: View {
             if origin != key {
                 let wasOnCard = focus == origin || focus == nil
                 origin = key
-                if details == nil && wasOnCard { restoreKey = key }
+                if details == nil && wasOnCard && restoreKey != "hero" { restoreKey = key }
             }
         }
     }

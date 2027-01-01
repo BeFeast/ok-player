@@ -89,6 +89,14 @@ struct TVShelves {
         continuing.first { $0.id == id } ?? recent.first { $0.id == id } ?? continuing.first ?? recent.first
     }
 
+    static func playbackFocus(fromHero: Bool, hasHero: Bool, origin: String?,
+                              continuing: [TVCard], recent: [TVCard]) -> String? {
+        if fromHero && hasHero { return "hero" }
+        if !fromHero, let origin { return origin }
+        if let first = continuing.first { return "continue:" + first.id }
+        return recent.first.map { "recent:" + $0.id }
+    }
+
     /// Stay in the original row when a finished film moves back to Recently Added.
     func returnCard(for key: String) -> TVCard? {
         let wide = key.hasPrefix("continue:")
