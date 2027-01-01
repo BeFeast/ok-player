@@ -159,6 +159,102 @@ fn relaunch_restores_runtime_modes_and_the_actual_shuffled_next_row() {
     assert_eq!(playlist(&session).current_index, next);
 }
 
+fn press(seconds_ago: u64) -> Command {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    Command::PlayOn {
+        pressed: (now.as_secs() - seconds_ago).to_string(),
+    }
+}
+
+/// The film comes back at `at`, after `first` and whatever `meanwhile` does, and plays or not.
+fn comes_back(first: &[Command], meanwhile: &[Command], at: f64) -> Status {
+    let dir = tempfile::tempdir().unwrap();
+    queue_resume::save(dir.path(), &fixture(dir.path())).unwrap();
+    let (session, engine) = session_at(dir.path());
+    for command in first {
+        session.dispatch(command);
+    }
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    for command in meanwhile {
+        session.dispatch(command);
+    }
+    engine.publish(
+        |state| {
+            state.playback.paused = true;
+            state.playback.time_pos = Some(at);
+            state.playback.duration = Some(180.0);
+        },
+        vec![file_loaded()],
+    );
+    assert!(wait_for(|| lock(&session.shared.state)
+        .relaunch
+        .restoring
+        .is_none()));
+    let asked = lock(&engine.forwarded)
+        .iter()
+        .filter(|(command, _)| *command == Command::SetPaused { paused: false })
+        .count();
+    assert!(asked <= 1);
+    assert!(lock(&session.shared.state).relaunch.play_on.is_none());
+    if asked == 1 {
+        Status::Playing
+    } else {
+        Status::Paused
+    }
+}
+
+#[test]
+fn a_film_that_played_before_an_update_goes_on_once_at_its_place() {
+    assert_eq!(comes_back(&[press(5)], &[], 77.0), Status::Playing);
+    // What the shell sets up by itself is not the viewer.
+    let links = Command::SetUriSchemeHandling { enabled: true };
+    assert_eq!(comes_back(&[press(5), links], &[], 77.0), Status::Playing);
+}
+
+#[test]
+fn a_film_stays_paused_without_the_press_or_too_late_or_elsewhere() {
+    assert_eq!(comes_back(&[], &[], 77.0), Status::Paused);
+    assert_eq!(comes_back(&[press(62)], &[], 77.0), Status::Paused);
+    assert_eq!(comes_back(&[press(5)], &[], 0.0), Status::Paused);
+    let nonsense = Command::PlayOn {
+        pressed: "soon".into(),
+    };
+    assert_eq!(comes_back(&[nonsense], &[], 77.0), Status::Paused);
+}
+
+#[test]
+fn anything_the_viewer_does_first_ends_playing_on() {
+    for command in [
+        Command::SetVolume { volume: 30.0 },
+        Command::SetMute { muted: true },
+        Command::TogglePause {},
+    ] {
+        assert_ne!(comes_back(&[press(5)], &[command], 77.0), Status::Playing);
+    }
+}
+
+#[test]
+fn nothing_plays_on_after_a_private_session_or_for_a_second_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    queue_resume::save(dir.path(), &fixture(dir.path())).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&private(true));
+    session.dispatch(&press(5));
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::NoOp {}
+    );
+    assert!(lock(&engine.forwarded).is_empty());
+    drop(session);
+
+    let (session, _engine) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert_eq!(session.dispatch(&press(5)), DispatchResult::NoOp {});
+}
+
 #[test]
 fn relaunch_private_never_consumes_or_overwrites_a_public_save() {
     let dir = tempfile::tempdir().unwrap();

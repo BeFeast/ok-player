@@ -82,6 +82,8 @@ enum Command: Codable, Equatable {
     case open(source: MediaSource, resumeFrom: Double? = nil, audioTrack: Int64? = nil, subtitleTrack: Int64? = nil)
     case close
     case restoreQueue
+    /// Before `restoreQueue`, after an update: the film played when the viewer agreed to it, at this time.
+    case playOn(pressed: String)
     case discardQueueResume
     /// `queueIncomplete`: the shell knows that the open queue is not all of it. This one never says so.
     case closeForQuit(queueIncomplete: Bool? = nil)

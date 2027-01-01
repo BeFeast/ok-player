@@ -973,6 +973,7 @@ impl SessionHistory {
             | Command::PrefetchUrl { .. }
             | Command::CancelUrlOpen { .. }
             | Command::RestoreQueue {}
+            | Command::PlayOn { .. }
             | Command::DiscardQueueResume {}
             | Command::CloseForQuit { .. }
             | Command::HandleLink { .. }

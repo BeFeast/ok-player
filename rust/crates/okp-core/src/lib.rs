@@ -71,6 +71,7 @@ pub mod osc_visibility;
 pub mod package_version;
 pub mod page_facts;
 pub mod parent_steps;
+pub mod play_on;
 pub mod playback_failure;
 pub mod player;
 pub mod player_commands;

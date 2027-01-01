@@ -19,6 +19,7 @@
 use super::*;
 use crate::playlist::{AddedRows, KeptQueue, LibraryChange};
 use crate::protocol::PlaylistState;
+use okp_core::play_on::PlayOn;
 use okp_core::queue_resume::{self, ResumeQueue, Slot, Unshown};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -83,6 +84,19 @@ fn authorize(
     })
 }
 
+/// What a shell sets up by itself while it starts. Every other command is the viewer's, who then
+/// decides what plays.
+pub(super) fn leaves_play_on(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::PlayOn { .. }
+            | Command::RestoreQueue {}
+            | Command::ConfigureUrlResolver { .. }
+            | Command::PrefetchUrl { .. }
+            | Command::SetUriSchemeHandling { .. }
+    )
+}
+
 struct PrivateLocal {
     generation: u64,
     return_to_history: bool,
@@ -145,6 +159,8 @@ pub(super) struct Relaunch {
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     pub(super) restoring: Option<(PlaylistItem, f64)>,
+    // The film may go on by itself when it is back, as it played before an update.
+    pub(super) play_on: Option<PlayOn>,
     // The last change of the library that Up Next went through.
     library: u64,
     // There was one since the rows were asked for the last time.
@@ -235,8 +251,20 @@ impl Relaunch {
         send
     }
 
+    /// Only before the queue is asked for, and only from a press that still counts.
+    pub(super) fn may_play_on(&mut self, pressed: &str) -> DispatchResult {
+        self.play_on = PlayOn::read(pressed)
+            .filter(|it| !self.attempted && it.in_time(std::time::SystemTime::now()));
+        if self.play_on.is_some() {
+            DispatchResult::Applied {}
+        } else {
+            DispatchResult::NoOp {}
+        }
+    }
+
     pub(super) fn cancel(&mut self) {
         self.attempted = true;
+        self.play_on = None;
         self.pending = None;
         if let Some(queue) = self.waiting.take() {
             self.waited = Some(queue);
@@ -796,7 +824,7 @@ impl State {
         self.reopen_after_private(engine);
         self.ask_for_rows_again();
         self.poll_page();
-        self.poll_restoring();
+        self.poll_restoring(engine);
         let guest = self.history.is_private() || self.playlist.is_guest();
         if guest && self.relaunch.is_reading_page() {
             return; // the queue shows once the private session is over
@@ -1443,13 +1471,26 @@ impl State {
     }
 
     /// The film that came back has loaded, and the engine says where it is.
-    fn poll_restoring(&mut self) {
+    fn poll_restoring(&mut self, engine: &dyn Engine) {
         let core = self.machine.machine();
         if core.status().is_active()
             && core.status() != PlaybackStatus::Opening
-            && core.snapshot().time_pos.is_some()
+            && let Some(at) = core.snapshot().time_pos
         {
-            self.relaunch.restoring = None;
+            let paused = core.status() == PlaybackStatus::Paused;
+            let restored = self.relaunch.restoring.take();
+            if let (Some(play_on), Some((row, place))) = (self.relaunch.play_on.take(), restored)
+                && paused
+                && !self.history.is_private()
+                && play_on.goes_on(
+                    std::time::SystemTime::now(),
+                    (&row, place),
+                    self.playlist.list().current(),
+                    at,
+                )
+            {
+                self.forward(engine, &Command::SetPaused { paused: false });
+            }
         }
     }
 
