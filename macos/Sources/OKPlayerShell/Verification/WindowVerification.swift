@@ -47,6 +47,11 @@ extension VerifyRun {
             controller.onFullscreenChanged = { [weak self] entered in if entered { self?.fullscreenEntries += 1 } }
             let location = video.convert(NSPoint(x: video.bounds.midX, y: video.bounds.midY), to: nil)
             let before = swaps
+            var started = false, active = false
+            let start = NotificationCenter.default.addObserver(forName: NSWindow.willEnterFullScreenNotification,
+                                                               object: window, queue: nil) { _ in started = true }
+            defer { NotificationCenter.default.removeObserver(start) }
+            active = NSApp.isActive && window.isKeyWindow
             for count in [1, 2] {
                 for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
                     guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
@@ -61,11 +66,15 @@ extension VerifyRun {
             }
             // The negative control continues to the checkpoints even when the transition is absent.
             if options.control != "video_fullscreen_disabled" {
-                try await wait("native fullscreen and a fresh video swap after double-click") {
+                try await wait("native fullscreen and a fresh video swap after double-click", state: {
+                    "began \(started), ended \(self.fullscreenEntries), in fullscreen \(window.isInFullscreen), "
+                        + "frame \(window.frame) of \(window.screen?.frame ?? .zero), swaps \(self.swaps - before), "
+                        + "status \(self.snapshot.status), active at the click \(active), now \(NSApp.isActive)"
+                }, condition: {
                     guard let currentScreen = window.screen else { return false }
                     return self.fullscreenEntries > 0 && controller.window.isInFullscreen
                         && self.sameFrame(window.frame, currentScreen.frame) && self.swaps > before
-                }
+                })
             }
             if controller.isPinned && (fullscreenEntries != 1 || controller.window.level != .normal) {
                 failures.append("window_float:fullscreen_level")
