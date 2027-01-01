@@ -58,11 +58,10 @@ private final class PlayerTransport: TVTransport {
             player.isMuted = false
             if mine == seeks { target = nil }
         }
-        let way = ProcessInfo.processInfo.environment["OKP_PAUSED_WAY"] ?? "replay"
         // Like a viewer who steps back half a second and stops at the same place: the lines are drawn as the film
         // passes them.
         let start = CMTimeMaximum(.zero, CMTimeSubtract(time, CMTime(seconds: 0.5, preferredTimescale: 600)))
-        if way == "replay" { _ = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) }
+        _ = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
         guard mine == seeks, pausedByViewer else { return pausedByViewer ? () : player.play() }
         player.play()
         let end = ContinuousClock.now + .seconds(5)
@@ -70,10 +69,7 @@ private final class PlayerTransport: TVTransport {
               player.timeControlStatus != .playing || player.currentTime() < time {
             try? await Task.sleep(for: .milliseconds(10))
         }
-        guard pausedByViewer else { return }
-        player.pause()
-        guard mine == seeks, way == "seek" else { return }
-        _ = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        if pausedByViewer { player.pause() }
         #endif
     }
 
@@ -243,6 +239,9 @@ private final class CaptionMenu {
 /// the stream back. The screen shows `controller` and what is published here.
 @MainActor @Observable
 final class VideoRunner {
+    /// One for the app: another sound opens the film again, and that is the same time of playing.
+    private static var playLimit = TVPlayLimit(ProcessInfo.processInfo.arguments)
+
     let session: TVSession
     let request: TVPresentation
     /// Made when it is first shown: SwiftUI can make a runner that it then throws away.
@@ -384,6 +383,9 @@ final class VideoRunner {
             if item.status == .readyToPlay {
                 transport.opened()
                 session.reached(.ready, request)
+            }
+            if Self.playLimit?.isOver(paused: transport.paused, playing: player.timeControlStatus == .playing && !transport.settling) == true {
+                transport.setPaused(true)
             }
             let visible = controller.isReadyForDisplay
             let away = isAway()

@@ -1,6 +1,30 @@
 import XCTest
 @testable import TVSession
 
+final class PlayLimitTests: XCTestCase {
+    func testThePlayerIsPausedInTimeAlsoWhenTheSoundChangesMeanwhile() throws {
+        XCTAssertNil(TVPlayLimit(["app"]))
+        XCTAssertNil(TVPlayLimit(["--pause-after=0"]))
+        XCTAssertNil(TVPlayLimit(["--pause-after=x"]))
+        var limit = try XCTUnwrap(TVPlayLimit(["app", "--pause-after=15"]))
+        let start = ContinuousClock.now
+        func over(_ second: Int, paused: Bool = false, playing: Bool = true) -> Bool {
+            limit.isOver(paused: paused, playing: playing, at: start + .seconds(second))
+        }
+        XCTAssertFalse(over(0, playing: false), "nothing is heard yet")
+        XCTAssertFalse(over(10))
+        XCTAssertFalse(over(20, playing: false), "another sound loads")
+        XCTAssertFalse(over(24))
+        XCTAssertTrue(over(25))
+        XCTAssertTrue(over(26), "until it is paused")
+        XCTAssertFalse(over(27, paused: true, playing: false))
+        XCTAssertFalse(over(40), "a new time")
+        XCTAssertFalse(over(50, paused: true, playing: false))
+        XCTAssertFalse(over(56), "a pause ends the time")
+        XCTAssertTrue(over(71))
+    }
+}
+
 final class CaptionTests: XCTestCase {
     func testTheNoteFollowsTheTrackOfTheViewerAndDoesNotStay() {
         var watch = TVCaptionWatch()

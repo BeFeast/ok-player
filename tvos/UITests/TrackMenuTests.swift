@@ -53,6 +53,32 @@ final class TrackMenuTests: XCTestCase {
         XCTAssertEqual(try looks(), before, "it has not played for a moment")
     }
 
+    /// `--pause-after`, for a check in a room where nobody asked for a film.
+    func testTheAppPausesByItselfAfterTheLimit() throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_TRACKS_PORT"] else {
+            throw XCTSkip("Run UITests/verify-tracks.py")
+        }
+        self.port = port
+        try begin("limit")
+        continueAfterFailure = false
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)", "--pause-after=5"]
+        app.launchEnvironment["OKP_INTRO_PORT"] = port
+        app.launch()
+        let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(film.waitForExistence(timeout: 30))
+        for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
+        pressRemote(.playPause)
+        sleep(15)
+        XCTAssertFalse(try plays(), "it paused by itself")
+        // Four looks in a second.
+        let first = try looks()
+        XCTAssertTrue((4...24).contains(first), "\(first) looks")
+        pressRemote(.playPause)
+        sleep(10)
+        XCTAssertFalse(try plays(), "and again")
+        XCTAssertTrue((4...24).contains(try looks() - first))
+    }
+
     func testASoundAndSubtitlesAreChosenWithTheRemote() throws {
         guard let port = ProcessInfo.processInfo.environment["OKP_TRACKS_PORT"] else {
             throw XCTSkip("Run UITests/verify-tracks.py")
