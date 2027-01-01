@@ -380,7 +380,7 @@ struct LibraryScreen: View {
                     session.didFocusEntry(id)
                     guard mayMoveFocus else { return }
                     target = id
-                    proxy.scrollTo(id, anchor: .center)
+                    scrollToEntry(id, using: proxy)
                 }
         }
         .id(session.path.last?.id)
@@ -393,55 +393,98 @@ struct LibraryScreen: View {
         guard !inspecting, session.presentation == nil, let id = lastPlayed,
               session.entries.contains(where: { $0.id == id }) else { return }
         target = id
-        proxy.scrollTo(id, anchor: .center)
+        scrollToEntry(id, using: proxy)
+    }
+
+    private static let episodeColumns = 3
+
+    private func scrollToEntry(_ id: String, using proxy: ScrollViewProxy) {
+        if episodes, let index = session.entries.firstIndex(where: { $0.id == id }) {
+            proxy.scrollTo(index / Self.episodeColumns, anchor: .center)
+        } else {
+            proxy.scrollTo(id, anchor: .center)
+        }
+    }
+
+    // Make each row a single scroll destination and a full-width focus section.
+    // Only visible rows need to create their artwork views.
+    private var episodeRows: some View {
+        let items = session.entries
+        let columns = Self.episodeColumns
+        let count = (items.count + columns - 1) / columns
+        return LazyVStack(spacing: 32) {
+            ForEach(0..<count, id: \.self) { row in
+                let start = row * columns
+                let end = min(start + columns, items.count)
+                HStack(spacing: 32) {
+                    ForEach(items[start..<end]) { item in
+                        entryButton(item, height: 272)
+                            .frame(maxWidth: .infinity)
+                    }
+                    ForEach(0..<(start + columns - end), id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .focusSection()
+            }
+        }
+    }
+
+    private func entryButton(_ item: TVItem, height: CGFloat) -> some View {
+        Button {
+            if item.folder {
+                open(session.path + [item], from: .loading)
+            } else {
+                lastPlayed = item.id
+                inspect(card(item))
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack {
+                    Color(.surfaceRaised)
+                    Image(systemName: symbol(item)).font(.title)
+                    TVPicture(artwork: artwork, id: item.id,
+                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
+                              tag: item.kind == "BoxSet" ? item.artworkTag : nil)
+                }
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                Text(item.title).font(.callout).lineLimit(1)
+                if let subtitle = card(item).subtitle {
+                    Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
+                }
+            }
+            .padding(10).background(Color(.surface))
+        }
+        .buttonStyle(.card)
+        .disabled(!item.folder && item.video == nil)
+        .focused($focus, equals: .row(item.id))
+        .prefersDefaultFocus(lastPlayed == item.id, in: gridScope)
+        .accessibilityLabel(item.title)
+        .onPlayPauseCommand {
+            if item.video != nil {
+                lastPlayed = item.id
+                playNow(card(item))
+            }
+        }
+        .onChange(of: target, initial: true) { _, id in
+            guard id == item.id else { return }
+            focus = .row(item.id)
+            target = nil
+        }
     }
 
     private var rows: some View {
         ScrollView {
             VStack(spacing: 24) {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: episodes ? 3 : 4),
-                          alignment: .leading, spacing: 32) {
-                    ForEach(session.entries) { item in
-                        Button {
-                            if item.folder {
-                                open(session.path + [item], from: .loading)
-                            } else {
-                                lastPlayed = item.id
-                                inspect(card(item))
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ZStack {
-                                    Color(.surfaceRaised)
-                                    Image(systemName: symbol(item)).font(.title)
-                                    TVPicture(artwork: artwork, id: item.id,
-                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
-                                              tag: item.kind == "BoxSet" ? item.artworkTag : nil)
-                                }
-                                .frame(height: episodes ? 272 : 354)
-                                .clipShape(RoundedRectangle(cornerRadius: 14))
-                                Text(item.title).font(.callout).lineLimit(1)
-                                if let subtitle = card(item).subtitle {
-                                    Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
-                                }
-                            }
-                            .padding(10).background(Color(.surface))
-                        }
-                        .buttonStyle(.card)
-                        .disabled(!item.folder && item.video == nil)
-                        .focused($focus, equals: .row(item.id))
-                        .prefersDefaultFocus(lastPlayed == item.id, in: gridScope)
-                        .accessibilityLabel(item.title)
-                        .onPlayPauseCommand {
-                            if item.video != nil {
-                                lastPlayed = item.id
-                                playNow(card(item))
-                            }
-                        }
-                        .onChange(of: target, initial: true) { _, id in
-                            guard id == item.id else { return }
-                            focus = .row(item.id)
-                            target = nil
+                if episodes {
+                    episodeRows
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: 4),
+                              alignment: .leading, spacing: 32) {
+                        ForEach(session.entries) { item in
+                            entryButton(item, height: 354)
                         }
                     }
                 }
