@@ -31,9 +31,12 @@ final class Relisting {
     /// Refused also right after they were listed.
     private var absent: Set<String> = []
     private var time = 0
+    /// Grows with every other player. An answer of an earlier one is not written down.
+    private var player = 0
 
     /// Another player lists other things.
     func forget() {
+        player += 1
         places = [:]
         cursors = [:]
         renewals = [:]
@@ -47,7 +50,9 @@ final class Relisting {
     }
 
     func list(_ list: List, cursor: String?, ask: @escaping Ask) async throws -> BrowsePage {
+        let player = player
         let page = try await asked(list, cursor, ask)
+        guard player == self.player else { throw CancellationError() }
         remember(page, of: list, at: cursor.flatMap { cursors[list]?[$0] } ?? 0)
         return page
     }
@@ -56,12 +61,13 @@ final class Relisting {
     func listed<T>(_ key: String, ask: @escaping Ask, _ call: () async throws -> T) async throws -> T {
         time += 1
         let began = time
+        let player = player
         do { return try await call() } catch let refusal as PlayerFault where refusal.isUnlisted {
             guard !absent.contains(key), let place = places[key] else { throw refusal }
             do { try await renew(place, since: began, ask) } catch { throw refusal }
             try Task.checkCancellation()
             do { return try await call() } catch let again as PlayerFault where again.isUnlisted {
-                absent.insert(key)
+                if player == self.player { absent.insert(key) }
                 throw again
             }
         }
@@ -96,6 +102,7 @@ final class Relisting {
         var renewal = renewals[place.list] ?? Renewal()
         if let finished = renewal.finished[place.page], finished < began { renewal = Renewal() }
         renewals[place.list] = renewal
+        let player = player
         while renewal.pages.count <= place.page {
             let number = renewal.pages.count
             let earlier = renewal.pages.last
@@ -109,6 +116,7 @@ final class Relisting {
                 let cursor = before?.next
                 if before != nil, cursor == nil { throw HTTPError.malformed }
                 let page = try await asked(place.list, cursor, ask)
+                guard player == self.player else { throw CancellationError() }
                 remember(page, of: place.list, at: number)
                 return page
             })
