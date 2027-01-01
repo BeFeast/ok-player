@@ -62,6 +62,7 @@ struct World {
     /// So many lists are on their way, with the folders as they were then.
     told: AtomicUsize,
     stop: AtomicBool,
+    collections_adult: AtomicBool,
 }
 
 struct Fake {
@@ -147,6 +148,7 @@ impl Fake {
             log: Mutex::default(),
             told: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            collections_adult: AtomicBool::new(false),
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -279,7 +281,12 @@ impl World {
                 .iter()
                 .any(|row| row["ParentId"] == hex(COLLECTIONS))
             {
-                roots.push(library(COLLECTIONS, "Collections", "boxsets"));
+                let collections = library(COLLECTIONS, "Collections", "boxsets");
+                roots.push(if self.collections_adult.load(Ordering::SeqCst) {
+                    marked(collections)
+                } else {
+                    collections
+                });
             }
             roots
         } else if path.contains(FOLDERS) {
@@ -1668,6 +1675,44 @@ fn unselected_collections_library_does_not_hide_sets_in_movies_without_a_folder_
 }
 
 #[test]
+fn server_label_hides_unselected_collections_without_a_folder_list() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let (storage, set) = (0x500, 0x501);
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(folder(storage, COLLECTIONS, "Sets"));
+    let mut movie = film(OPEN_FILM, TRIPS);
+    movie["InSet"] = hex(set).into();
+    *fake.world.films.lock().unwrap() = vec![
+        json!({"Id":hex(set),"ParentId":hex(storage),"Type":"BoxSet","Name":"Set","AtRoot":true}),
+        movie,
+    ];
+    let mut client = fake.client(&dir);
+    for server_adult in [false, true] {
+        fake.world
+            .collections_adult
+            .store(server_adult, Ordering::SeqCst);
+        let policy = request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],
+                "allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
+        );
+        assert!(policy["error"].is_null(), "{policy}");
+        assert_eq!(settled(&mut client)["folders"], "later");
+        let page = request(&mut client, first_page());
+        assert_eq!(
+            ids(&page["entries"]).contains(&set),
+            !server_adult,
+            "{page}"
+        );
+        assert_eq!(has_cover(&mut client, set), !server_adult);
+    }
+}
+
+#[test]
 fn flattened_library_never_probes_another_allowed_root_as_a_child() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
@@ -1879,6 +1924,68 @@ fn collection_uses_a_visible_movie_without_granting_the_movie() {
     request(&mut client, list);
     assert!(has_cover(&mut client, set));
     assert_eq!(fake.asked(&format!("{}/Images/", hex(set))), 1);
+}
+
+#[test]
+fn collection_cover_skips_visible_series_without_artwork_and_hidden_movie() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let set = 0x500;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
+    let mut series = folder(SHOW, SHOWS_DISK, "Show");
+    series["Type"] = "Series".into();
+    let mut members = vec![series, film(HIDDEN_FILM, DEEP), film(OPEN_FILM, TRIPS)];
+    for row in &mut members {
+        row["InSet"] = hex(set).into();
+    }
+    *fake.world.films.lock().unwrap() = members;
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let page = request(&mut client, first_page());
+    assert!(ids(&page["entries"]).contains(&set), "{page}");
+    assert!(
+        has_cover(&mut client, set),
+        "missing borrowed cover: {page}"
+    );
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(HIDDEN_FILM))), 0);
+    assert_eq!(fake.asked(&format!("{}/Images/Primary", hex(OPEN_FILM))), 1);
+    assert!(!has_cover(&mut client, OPEN_FILM));
+    assert!(!plays(&mut client, OPEN_FILM));
+}
+
+#[test]
+fn collection_cover_uses_series_artwork_with_adult_content_enabled() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let set = 0x500;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
+    let mut series = folder(HIDDEN_SHOW, BEACH, "Show");
+    series["Type"] = "Series".into();
+    series["InSet"] = hex(set).into();
+    series["ImageTags"] = json!({"Thumb":"thumb"});
+    *fake.world.films.lock().unwrap() = vec![series];
+    let mut client = fake.client(&dir);
+    policy(&mut client, &dir, true, false);
+    let page = request(&mut client, first_page());
+    assert!(ids(&page["entries"]).contains(&set), "{page}");
+    assert!(
+        has_cover(&mut client, set),
+        "missing borrowed cover: {page}"
+    );
+    assert_eq!(fake.asked(&format!("{}/Images/Thumb", hex(HIDDEN_SHOW))), 1);
+    assert!(!has_cover(&mut client, HIDDEN_SHOW));
+
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["ImageTags"] =
+        json!({"Primary":"custom"});
+    request(&mut client, first_page());
+    assert!(has_cover(&mut client, set));
+    assert_eq!(fake.asked(&format!("{}/Images/Primary", hex(set))), 1);
 }
 
 fn unavailable_library(fake: &Fake, count: u128, same_parent: bool) {

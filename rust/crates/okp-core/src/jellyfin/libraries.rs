@@ -466,40 +466,42 @@ fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), 
 
 enum SetCheck {
     Empty,
-    Visible(Option<(Uuid, String, u64)>),
+    Visible(Option<Value>),
 }
 
 impl SetCheck {
-    // Reuse the member already checked for display. This grants neither
-    // playback nor a separate artwork request for the member.
-    fn visible(row: &Value, id: Uuid, policy: &Visibility, generation: u64) -> Self {
-        let cover = field(&row["ImageTags"], "Primary")
-            .ok()
-            .filter(|_| row["Type"] == "Movie" && policy.permits_poster(row))
-            .map(|tag| {
-                (
-                    id,
-                    crate::sha256sums::sha256_hex(format!("{id}:{tag}").as_bytes()),
-                    generation,
-                )
-            });
-        Self::Visible(cover)
+    fn member_cover(row: &Value, id: Uuid, generation: u64) -> Option<Value> {
+        let mut cover = json!({});
+        super::posters::project_artwork(row, &mut cover);
+        let tag = cover["artworkTag"].as_str()?;
+        cover["artworkTag"] =
+            crate::sha256sums::sha256_hex(format!("{id}:{tag}").as_bytes()).into();
+        cover["coverSource"] = id.simple().to_string().into();
+        cover["coverGeneration"] = generation.into();
+        Some(cover)
     }
 
     fn cover(&self, node: &mut Value) {
         if node["artwork"] != true
-            && let Self::Visible(Some((id, tag, generation))) = self
+            && let Self::Visible(Some(cover)) = self
         {
-            node["artwork"] = true.into();
-            node["artworkTag"] = tag.clone().into();
-            node["coverSource"] = id.simple().to_string().into();
-            node["coverGeneration"] = (*generation).into();
+            for key in [
+                "artwork",
+                "artworkTag",
+                "artworkKind",
+                "coverSource",
+                "coverGeneration",
+            ] {
+                if let Some(value) = cover.get(key) {
+                    node[key] = value.clone();
+                }
+            }
         }
     }
 }
 
-/// Check the collection's own ancestry when the folder list is unavailable.
-/// Stop at the first title whose ancestry permits display, without issuing grants.
+/// Verify visibility and, if needed, keep looking for a member with artwork.
+/// Reusing its image issues no separate catalogue or playback grant.
 fn visible_set(
     server: &Server,
     visibility: &Visibility,
@@ -507,6 +509,7 @@ fn visible_set(
     seen: &mut HashSet<Uuid>,
     depth: usize,
     stopped: &AtomicBool,
+    needs_cover: bool,
 ) -> Result<SetCheck, Failure> {
     if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
         return Err(Failure::InvalidReply);
@@ -522,11 +525,10 @@ fn visible_set(
     }
     let parent = set.simple().to_string();
     let mut offset = 0;
-    // A member that could not be checked at all leaves the set itself
-    // unchecked, not empty, unless another member proves it visible.
     let mut unchecked = false;
+    let mut visible = false;
     let mut playlist = false;
-    loop {
+    let result = (|| loop {
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
         }
@@ -538,8 +540,8 @@ fn visible_set(
             ("limit", &PAGE_SIZE.to_string()),
             ("enableTotalRecordCount", "true"),
             ("enableUserData", "false"),
-            ("enableImages", "true"),
-            ("enableImageTypes", "Primary"),
+            ("enableImages", if needs_cover { "true" } else { "false" }),
+            ("enableImageTypes", "Primary,Thumb,Backdrop"),
             ("imageTypeLimit", "1"),
             ("fields", "Genres,Tags,CustomRating,ParentId"),
         ])?;
@@ -558,15 +560,28 @@ fn visible_set(
                 continue;
             }
             if member["Type"] == "Playlist" {
-                // A playlist has no physical ancestry. Keep looking for a movie cover.
+                // A playlist has no physical ancestry to authorize borrowed artwork.
                 playlist = true;
                 continue;
             }
             if member["Type"] == "BoxSet" {
-                if let proof @ SetCheck::Visible(_) =
-                    visible_set(server, visibility, child, seen, depth + 1, stopped)?
-                {
-                    return Ok(proof);
+                match visible_set(
+                    server,
+                    visibility,
+                    child,
+                    seen,
+                    depth + 1,
+                    stopped,
+                    needs_cover,
+                ) {
+                    Ok(proof @ SetCheck::Visible(Some(_))) => return Ok(proof),
+                    Ok(SetCheck::Visible(None)) if !needs_cover => {
+                        return Ok(SetCheck::Visible(None));
+                    }
+                    Ok(SetCheck::Visible(None)) => visible = true,
+                    Ok(SetCheck::Empty) => {}
+                    Err(Failure::FoldersLoading | Failure::AncestryRefused) => unchecked = true,
+                    Err(error) => return Err(error),
                 }
                 continue;
             }
@@ -579,26 +594,38 @@ fn visible_set(
             {
                 continue;
             }
-            if !visibility.restricted()
-                && visibility.folders().set() > 0
-                && !visibility.folders().hides_some()
+            let cover = needs_cover
+                .then(|| SetCheck::member_cover(member, child, generation))
+                .flatten();
+            if visible && cover.is_none() {
+                continue;
+            }
+            if visibility.shows_all()
+                || !visibility.restricted() && generation > 0 && !visibility.folders().hides_some()
             {
                 visibility.folders().place(member);
-                return Ok(SetCheck::visible(member, child, visibility, generation));
+            } else {
+                if stopped.load(Ordering::Acquire) {
+                    return Err(Failure::Unavailable);
+                }
+                visibility.prepare_found(server, std::slice::from_ref(member))?;
+                match visibility.release_found(member) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(Failure::FoldersLoading | Failure::AncestryRefused) => {
+                        unchecked = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            if stopped.load(Ordering::Acquire) {
-                return Err(Failure::Unavailable);
+            if !needs_cover || cover.is_some() {
+                return Ok(SetCheck::Visible(cover));
             }
-            visibility.prepare_found(server, std::slice::from_ref(member))?;
-            match visibility.release_found(member) {
-                Ok(true) => return Ok(SetCheck::visible(member, child, visibility, generation)),
-                Ok(false) => {}
-                Err(Failure::FoldersLoading | Failure::AncestryRefused) => unchecked = true,
-                Err(error) => return Err(error),
-            }
+            visible = true;
         }
         let Some(start) = next else {
-            return if playlist {
+            return if visible || playlist {
                 Ok(SetCheck::Visible(None))
             } else if unchecked {
                 Err(Failure::AncestryRefused)
@@ -607,6 +634,12 @@ fn visible_set(
             };
         };
         offset = start;
+    })();
+    // An optional cover lookup cannot retract an already established visibility proof.
+    match result {
+        Err(Failure::Expired | Failure::AccountClosed) => result,
+        Err(_) if visible => Ok(SetCheck::Visible(None)),
+        _ => result,
     }
 }
 
@@ -615,15 +648,28 @@ fn visible_set(
 fn check_sets(
     server: &Server,
     visibility: &Visibility,
-    ids: &[Uuid],
+    sets: &[(Uuid, bool)],
 ) -> Result<HashMap<Uuid, SetCheck>, Failure> {
+    let ids: Vec<_> = sets.iter().map(|&(id, _)| id).collect();
+    let covers: HashSet<_> = sets
+        .iter()
+        .filter_map(|&(id, wanted)| wanted.then_some(id))
+        .collect();
     let answers = std::sync::Mutex::new(HashMap::new());
     let checked = super::in_turn(server.patience, || {
         Visibility::probe_parallel(
-            ids,
+            &ids,
             || true,
             |set, stopped| {
-                match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
+                match visible_set(
+                    server,
+                    visibility,
+                    set,
+                    &mut HashSet::new(),
+                    0,
+                    stopped,
+                    covers.contains(&set),
+                ) {
                     Ok(show) => {
                         answers
                             .lock()
@@ -1001,13 +1047,13 @@ impl Libraries {
             .get(&key)
             .filter(|page| page.sort == sort)
             .ok_or(Failure::InvalidRequest)?;
-        let ids: Vec<_> = page
+        let candidates: Vec<_> = page
             .nodes
             .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| visibility.not_denied(*id))
+            .filter(|(id, _)| visibility.not_denied(*id))
+            .map(|(id, node)| (*id, node["artwork"] != true))
             .collect();
-        let checked = check_sets(server, visibility, &ids)?;
+        let checked = check_sets(server, visibility, &candidates)?;
         let mut entries = Vec::new();
         let mut grants = Vec::new();
         let mut remaining = Vec::new();
@@ -1252,14 +1298,21 @@ impl Libraries {
         let pending: Vec<_> = rows
             .iter()
             .filter(|row| {
-                check_members
-                    && row["Type"] == "BoxSet"
+                row["Type"] == "BoxSet"
                     && !hidden(row)
                     && in_scope(row)
                     && visibility.permits_child(row)
             })
-            .filter_map(id)
-            .filter(|child| *child != parent && *child != root && requested.insert(*child))
+            .filter_map(|row| {
+                let child = id(row)?;
+                if child == parent || child == root || !requested.insert(child) {
+                    return None;
+                }
+                let mut node = json!({});
+                super::posters::project_artwork(row, &mut node);
+                let needs_cover = node["artwork"] != true;
+                (check_members || needs_cover).then_some((child, needs_cover))
+            })
             .collect();
         let sets = check_sets(server, visibility, &pending)?;
         let mut missing = Vec::new();
