@@ -15,6 +15,7 @@ final class AppModel {
     let link: PlayerLink
     /// The player inside this app.
     let own: OwnLibrary
+    @ObservationIgnored private let updates = TVUpdateController()
     let discovery = PlayerDiscovery()
     let artwork = ArtworkStore()
     let root: PagedList
@@ -62,7 +63,11 @@ final class AppModel {
             link.choose(player)
         }
         // Home says how the library of this phone is doing, whatever is chosen.
-        Task { await own.session.start() }
+        Task {
+            await own.session.start()
+            // A remote selection stays on its host. Only local playback can be restored here.
+            updates.start(own.session)
+        }
     }
 
     /// What is chosen, inside a sentence.

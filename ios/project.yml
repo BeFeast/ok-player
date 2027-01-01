@@ -20,6 +20,8 @@ targets:
       - ../tvos/Session/TVPlaces.swift
       - ../tvos/Session/TVPlayback.swift
       - ../tvos/Session/TVSession.swift
+      - ../tvos/Session/TVUpdate.swift
+      - ../tvos/App/TVUpdateController.swift
       - ../tvos/App/Connection.swift
       - ../tvos/App/VideoRunner.swift
       # The form of a report and its way through the core are those of the Mac.
