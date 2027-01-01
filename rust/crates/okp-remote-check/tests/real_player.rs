@@ -424,6 +424,41 @@ fn visit(
 }
 
 #[test]
+fn only_a_busy_player_is_asked_again() {
+    let (busy, full) = ((503, "busy"), (503, "full"));
+    for (answers, asked) in [
+        (vec![busy, busy, (200, "")], 3),
+        (vec![full, (200, "")], 1),
+        (vec![(404, "busy"), (200, "")], 1),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let player = listener.local_addr().unwrap();
+        let last = answers[asked - 1];
+        let seen = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for ((status, code), stream) in answers.into_iter().zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                *count.lock().unwrap() += 1;
+                read_target(&mut stream);
+                let body = json!({"error":{"code":code}}).to_string();
+                let length = body.len();
+                let reply =
+                    format!("HTTP/1.1 {status} Answer\r\nContent-Length: {length}\r\n\r\n{body}");
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let ask = Ask {
+            channel: Some(Channel::Plain),
+            ..Ask::get("/v1/info")
+        };
+        let answer = Phone::new(with_patience(player)).ask(&ask).unwrap();
+        assert_eq!((answer.status, answer.code()), last);
+        assert_eq!(*seen.lock().unwrap(), asked, "{last:?}");
+    }
+}
+
+#[test]
 fn the_test_player_answers_like_the_real_one() {
     let real = Real::start();
     let real = visit(with_patience(real.address()), |_| real.code());
