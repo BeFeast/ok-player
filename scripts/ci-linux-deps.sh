@@ -25,4 +25,4 @@ sudo "${apt_prefix[@]}" apt-get install -y \
   build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev \
   libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose \
   squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick \
-  fonts-dejavu-core gnupg python3-yaml
+  fonts-dejavu-core gnupg python3-yaml "$@"

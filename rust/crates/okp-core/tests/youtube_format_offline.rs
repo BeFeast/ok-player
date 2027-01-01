@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use okp_core::url_resolver::youtube_vod_format;
+use okp_core::url_resolver::{DEFAULT_YTDL_FORMAT, youtube_vod_format};
 use serde_json::{Value, json};
 
 fn audio(id: &str, language: &str, preference: i64, note: &str) -> Value {
@@ -94,6 +94,60 @@ fn youtube_format_matrix() {
         ));
     }
 
+    let mut portrait = video.clone();
+    portrait["width"] = json!(1080);
+    portrait["height"] = json!(1920);
+    let mut small_portrait = portrait.clone();
+    small_portrait["width"] = json!(480);
+    small_portrait["height"] = json!(854);
+    small_portrait["format_id"] = json!("small");
+    let mut large = video.clone();
+    large["width"] = json!(3840);
+    large["height"] = json!(2160);
+    let mut unknown = large.clone();
+    unknown.as_object_mut().unwrap().remove("height");
+    cases.extend([
+        (
+            "portrait",
+            "ru",
+            vec![portrait, small_portrait, audio("140", "ru", 0, "")],
+            "137+140",
+        ),
+        (
+            "only 2160p",
+            "ru",
+            vec![large.clone(), original.clone(), audio("dub", "ru", -1, "")],
+            "137+dub",
+        ),
+        (
+            "unknown height",
+            "ru",
+            vec![unknown, original.clone(), audio("dub", "ru", -1, "")],
+            "137+dub",
+        ),
+        (
+            "uncapped last resort",
+            "",
+            vec![large, audio("dub", "ru", -1, "dubbed")],
+            "137+dub",
+        ),
+    ]);
+    let mut hdr = video.clone();
+    hdr["format_id"] = json!("hdr");
+    hdr["dynamic_range"] = json!("HDR10");
+    hdr["fps"] = json!(60);
+    let mut sdr = video.clone();
+    sdr["fps"] = json!(60);
+    let mut slow = hdr.clone();
+    slow["format_id"] = json!("slow");
+    slow["fps"] = json!(30);
+    cases.push((
+        "landscape HDR and 60 fps",
+        "",
+        vec![sdr, hdr, slow, original],
+        "",
+    ));
+
     let mut failed = Vec::new();
     for (name, preference, formats, expected) in cases {
         std::fs::write(
@@ -103,21 +157,34 @@ fn youtube_format_matrix() {
             .to_string(),
         )
         .unwrap();
-        let output = Command::new(&executable)
-            .args([
-                "--ignore-config",
-                "--no-cache-dir",
-                "--no-check-formats",
-                "--simulate",
-                "--print",
-                "format_id",
-                "--load-info-json",
-            ])
-            .arg(&info)
-            .arg("--format")
-            .arg(youtube_vod_format(preference))
-            .output()
-            .unwrap();
+        let select = |selector: &str| {
+            Command::new(&executable)
+                .args([
+                    "--ignore-config",
+                    "--no-cache-dir",
+                    "--no-check-formats",
+                    "--simulate",
+                    "--proxy",
+                    "http://127.0.0.1:9",
+                    "--print",
+                    "format_id",
+                    "--load-info-json",
+                ])
+                .arg(&info)
+                .arg("--format")
+                .arg(selector)
+                .output()
+                .unwrap()
+        };
+        let baseline;
+        let expected = if expected.is_empty() {
+            baseline = select(DEFAULT_YTDL_FORMAT);
+            assert!(baseline.status.success(), "{:?}", baseline);
+            std::str::from_utf8(&baseline.stdout).unwrap().trim()
+        } else {
+            expected
+        };
+        let output = select(&youtube_vod_format(preference));
         let selected = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() || selected.trim() != expected {
             failed.push(format!(

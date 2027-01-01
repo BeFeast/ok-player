@@ -386,16 +386,19 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
             || state.remote.is_unnamed(state.source_generation)
             || !chosen && names_nothing(&state)
     };
-    let loads = copy
+    let mut loads = copy
         || crate::playlist_ops::in_queue(state, || {
             load_chosen_item(state, row.clone(), open_intent(chosen), private)
         });
-    // It is saved while it plays, as any page the viewer opens.
-    if loads
-        && !copy
-        && let PlaylistItem::Url(url) = &row
-    {
-        arm_replay_cache_candidate(state, okp_core::url_start::url_identity(url));
+    if !copy && let PlaylistItem::Url(url) = &row {
+        if loads {
+            arm_replay_cache_candidate(state, okp_core::url_start::url_identity(url));
+        }
+        if chosen {
+            let mut split = okp_core::url_start::split_start_time(url);
+            split.start = Some(place);
+            loads |= crate::playlist_ops::arm_legacy_replay_after_failure(state, split, true);
+        }
     }
     let waited = state.borrow().queue_resume.waits_for_play(&row);
     if loads && !waited {

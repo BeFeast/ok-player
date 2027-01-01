@@ -1523,7 +1523,10 @@ type DownloadChildOutput = (
 /// hundredth of the download; named first it is whole on disk within seconds, and a
 /// partial copy needs it whole. Every other selection is returned as it is.
 fn audio_first_format(selector: &str) -> String {
-    if selector.contains(['(', ')']) {
+    if ['(', ')']
+        .into_iter()
+        .any(|group| split_outside_filters(selector, group).len() > 1)
+    {
         return selector.to_owned();
     }
     // Only a pair that is plainly one video-only and one audio-only selection. A name
@@ -2334,6 +2337,10 @@ mod output_tests {
             (
                 "bv[format_note!*=a/b+c]+ba/b",
                 "ba+bv[format_note!*=a/b+c]/b",
+            ),
+            (
+                "bv+ba[format_note~='(?i)original']/b",
+                "ba[format_note~='(?i)original']+bv/b",
             ),
             // Already audio first, not a pair, or not safe to read: unchanged.
             ("bestaudio+bestvideo", "bestaudio+bestvideo"),

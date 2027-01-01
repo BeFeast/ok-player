@@ -45,7 +45,7 @@ pub const DEFAULT_YTDL_FORMAT: &str =
     "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
 macro_rules! youtube_audio_defaults {
-    ($video:literal, $muxed:literal) => {
+    ($video:expr, $muxed:expr) => {
         concat!(
             $video,
             "+bestaudio[language_preference>=10]/",
@@ -70,9 +70,29 @@ macro_rules! youtube_audio_defaults {
     };
 }
 
+// yt-dlp reports WIDTHxHEIGHT, HEIGHTp, or WIDTHx? in the resolution field.
+macro_rules! capped_youtube_video {
+    ($kind:literal) => {
+        concat!(
+            $kind,
+            "[resolution~='^(?:(?:[1-9][0-9]{0,2}|10[0-7][0-9]|1080)x[0-9]+|[0-9]+x(?:[1-9][0-9]{0,2}|10[0-7][0-9]|1080)|(?:[1-9][0-9]{0,2}|10[0-7][0-9]|1080)p)$']"
+        )
+    };
+}
+
+/// Built-in selector used by saved copies before the short-side cap.
+pub const LEGACY_YOUTUBE_VOD_FORMAT: &str = concat!(
+    youtube_audio_defaults!("bestvideo[height<=1080]", "best[height<=1080]"),
+    "/",
+    youtube_audio_defaults!("bestvideo", "best")
+);
+
 /// Built-in YouTube VOD selector and cache identity.
 pub const YOUTUBE_ORIGINAL_VOD_FORMAT: &str = concat!(
-    youtube_audio_defaults!("bestvideo[height<=1080]", "best[height<=1080]"),
+    youtube_audio_defaults!(
+        capped_youtube_video!("bestvideo"),
+        capped_youtube_video!("best")
+    ),
     "/",
     youtube_audio_defaults!("bestvideo", "best")
 );
@@ -87,21 +107,35 @@ pub fn youtube_vod_format(language: &str) -> String {
     let language = crate::subtitle_sidecars::Language::of_code(primary);
     let codes = language.map_or_else(|| primary.to_owned(), |language| language.codes().join("|"));
     let primary_filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$)(?:-|$)']");
-    let mut tiers = String::new();
-    if !region.is_empty() {
-        let regional_filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$)-{region}(?:-|$)']");
-        tiers = format!(
-            "bestvideo[height<=1080]+bestaudio{regional_filter}/best[height<=1080]{regional_filter}/"
-        );
-    }
+    let regional_filter = (!region.is_empty())
+        .then(|| format!("[language~='(?i)^(?:{codes})(?!.*-desc$)-{region}(?:-|$)']"));
+    let tiers = |video: &str, muxed: &str| {
+        regional_filter
+            .iter()
+            .chain(std::iter::once(&primary_filter))
+            .map(|filter| format!("{video}+bestaudio{filter}/{muxed}{filter}/"))
+            .collect::<String>()
+    };
+    let video = capped_youtube_video!("bestvideo");
+    let muxed = capped_youtube_video!("best");
     format!(
-        "{tiers}bestvideo[height<=1080]+bestaudio{primary_filter}/best[height<=1080]{primary_filter}/\
-         {YOUTUBE_ORIGINAL_VOD_FORMAT}"
+        "{}{}/{}{}",
+        tiers(video, muxed),
+        youtube_audio_defaults!(
+            capped_youtube_video!("bestvideo"),
+            capped_youtube_video!("best")
+        ),
+        tiers("bestvideo", "best"),
+        youtube_audio_defaults!("bestvideo", "best"),
     )
 }
 
 pub(crate) fn is_default_vod_format(format: &str) -> bool {
-    format == DEFAULT_YTDL_FORMAT || format.ends_with(YOUTUBE_ORIGINAL_VOD_FORMAT)
+    format == DEFAULT_YTDL_FORMAT
+        || format.contains(youtube_audio_defaults!(
+            capped_youtube_video!("bestvideo"),
+            capped_youtube_video!("best")
+        )) && format.ends_with(youtube_audio_defaults!("bestvideo", "best"))
 }
 
 /// Default bounded timeout for resolving a page URL through `yt-dlp`.

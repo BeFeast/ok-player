@@ -385,6 +385,7 @@ struct PlayerState {
     /// Physical local target used for a cached URL replay. Logical identity stays in
     /// `current_url`; this path exists only for engine-event matching and pin lifetime.
     replay_engine_path: Option<PathBuf>,
+    legacy_replay_after_failure: Option<(u64, okp_core::url_start::UrlStart, bool)>,
     replay_cache_pin: Option<okp_core::replay_cache::ReplayCachePin>,
     replay_cache: replay_cache::ReplayCacheRuntime,
     current_nfo_title: okp_core::nfo_metadata::NfoTitleState,

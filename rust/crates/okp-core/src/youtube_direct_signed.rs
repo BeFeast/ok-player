@@ -966,6 +966,7 @@ fn parse_signed_player_reply(
     let mut video_candidates: Vec<(u64, u64, bool, bool, u8, u64, TrackCandidate)> = Vec::new();
     let mut audio_candidates: Vec<(u8, bool, u64, TrackCandidate)> = Vec::new();
 
+    let requires_original = crate::youtube_access::direct_audio_requires_original(adaptive);
     for format in adaptive {
         let Some(mime) = format.get("mimeType").and_then(Value::as_str) else {
             continue;
@@ -1019,8 +1020,10 @@ fn parse_signed_player_reply(
                 bitrate,
                 candidate,
             ));
-        } else if is_audio {
-            let original = crate::youtube_access::player_audio_rank(format);
+        } else if is_audio
+            && let Some(original) = crate::youtube_access::direct_audio_rank(format)
+            && (original == 1 || !requires_original)
+        {
             let preferred_itag =
                 matches!(format.get("itag").and_then(Value::as_u64), Some(140 | 251));
             let bitrate = format.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
@@ -1649,6 +1652,40 @@ mod tests {
         assert_eq!(extract_signature_timestamp("var a={posts:99999};"), None);
     }
 
+    #[test]
+    fn signed_reply_leaves_marked_dubs_to_the_extractor() {
+        let id = "fixture0001";
+        let mut reply = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": id, "lengthSeconds": "60"},
+            "streamingData": {"adaptiveFormats": [
+                {"itag": 137, "mimeType": "video/mp4", "height": 1080,
+                 "url": "https://v1.googlevideo.com/videoplayback?itag=137"},
+                {"itag": 251, "mimeType": "audio/webm", "audioTrack": {"audioIsDefault": true},
+                 "url": "https://v2.googlevideo.com/videoplayback?itag=251"}
+            ]}
+        });
+        assert!(matches!(
+            parse_signed_player_reply(&reply, id, false),
+            Err("missing_audio_track")
+        ));
+        let formats = reply["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        formats[1].as_object_mut().unwrap().remove("audioTrack");
+        assert!(parse_signed_player_reply(&reply, id, false).is_ok());
+        reply["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "itag": 140, "mimeType": "audio/mp4", "audioTrack": {"audioIsOriginal": true}
+            }));
+        assert!(matches!(
+            parse_signed_player_reply(&reply, id, false),
+            Err("missing_audio_track")
+        ));
+    }
+
     /// #1357: the signed-in fast route carries the same validated hover
     /// storyboard as the guest route and the extractor's formats.
     #[test]
@@ -1932,7 +1969,7 @@ for line in sys.stdin:
                                         "mimeType": "audio/webm; codecs=\"opus\"",
                                         "bitrate": 160000,
                                         "contentLength": audio_payload.len().to_string(),
-                                        "audioTrack": { "audioIsDefault": true },
+                                        "audioTrack": { "audioIsOriginal": true },
                                         "url": a_url
                                     }
                                 ]
@@ -2216,7 +2253,7 @@ for line in sys.stdin:
                                         "mimeType": "audio/webm; codecs=\"opus\"",
                                         "bitrate": 160000,
                                         "contentLength": audio_payload.len().to_string(),
-                                        "audioTrack": { "audioIsDefault": true },
+                                        "audioTrack": { "audioIsOriginal": true },
                                         "url": format!("{origin_srv}/videoplayback?id={vid}&n=NA1&mime=audio")
                                     }
                                 ]
@@ -2431,7 +2468,7 @@ for line in sys.stdin:
                                         "mimeType": "audio/webm; codecs=\"opus\"",
                                         "bitrate": 160000,
                                         "contentLength": audio_payload.len().to_string(),
-                                        "audioTrack": { "audioIsDefault": true },
+                                        "audioTrack": { "audioIsOriginal": true },
                                         "url": format!("{origin_srv}/videoplayback?id={vid}&n=NA1&mime=audio")
                                     }
                                 ]

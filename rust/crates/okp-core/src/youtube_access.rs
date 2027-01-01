@@ -910,25 +910,26 @@ pub(crate) fn player_video_resolution(format: &serde_json::Value) -> Option<u64>
     )
 }
 
-/// Rank the direct player's audio by original, clean default, then availability.
-pub(crate) fn player_audio_rank(format: &serde_json::Value) -> u8 {
+/// Only original or unmarked audio may start without yt-dlp. When an original
+/// was reported, an unmarked track cannot stand in for an unusable original.
+pub(crate) fn direct_audio_rank(format: &serde_json::Value) -> Option<u8> {
     let Some(track) = format.get("audioTrack") else {
-        return 1;
+        return Some(0);
     };
-    let name = track["displayName"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if track["audioIsOriginal"].as_bool() == Some(true) || name.contains("original") {
-        return 2;
-    }
-    if track["audioIsDefault"].as_bool() == Some(true)
-        && !name.contains("dub")
-        && !name.contains("descriptive")
-    {
-        return 1;
-    }
-    0
+    let original = track["audioIsOriginal"].as_bool() == Some(true)
+        || track["displayName"]
+            .as_str()
+            .is_some_and(|name| name.to_ascii_lowercase().contains("original"));
+    original.then_some(1)
+}
+
+pub(crate) fn direct_audio_requires_original(formats: &[serde_json::Value]) -> bool {
+    formats.iter().any(|format| {
+        format["mimeType"]
+            .as_str()
+            .is_some_and(|mime| mime.starts_with("audio/"))
+            && direct_audio_rank(format) == Some(1)
+    })
 }
 
 /// The `yt-dlp` arguments of the alternative-clients step.

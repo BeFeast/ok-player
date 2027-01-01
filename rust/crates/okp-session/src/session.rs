@@ -14657,7 +14657,7 @@ case "$format" in
     *) if [ -f "$(dirname "$0")/default-original" ]; then audio=eng; else audio=es; fi ;;
 esac
 case "$format" in
-    *'height<=1080'*) height=1080 ;;
+    *'bestvideo[resolution~='*1080*|*'height<=1080'*) height=1080 ;;
     *) height=480 ;;
 esac
 printf '{"title":"Fixture","duration":30,"requested_formats":[{"url":"http://127.0.0.1:9/%s.mp4","height":%s,"vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9/%s.m4a","vcodec":"none","acodec":"mp4a"}]}

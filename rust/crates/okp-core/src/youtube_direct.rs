@@ -403,7 +403,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         })
         .max_by_key(|(format, mime, _)| {
             (
-                format["height"].as_u64(),
+                resolution(format),
                 format["fps"].as_u64(),
                 is_hdr_format(format),
                 matches!(format["itag"].as_u64(), Some(137 | 248 | 299 | 303 | 399)),
@@ -420,11 +420,16 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             content_length: parse_content_length(format),
             ext: mime_container_ext(mime),
         });
+    let requires_original = crate::youtube_access::direct_audio_requires_original(formats);
     let (audio_fmt, audio_mime, audio) = candidates
-        .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
+        .filter(|(format, mime, _)| {
+            matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm"))
+                && crate::youtube_access::direct_audio_rank(format)
+                    .is_some_and(|rank| rank == 1 || !requires_original)
+        })
         .max_by_key(|(format, _, _)| {
             (
-                crate::youtube_access::player_audio_rank(format),
+                crate::youtube_access::direct_audio_rank(format),
                 matches!(format["itag"].as_u64(), Some(140 | 251)),
                 format["bitrate"].as_u64(),
             )
@@ -777,12 +782,13 @@ mod tests {
         let stream = parse_player_reply(&response, id, page).unwrap();
         assert_eq!(stream.video_height, Some(1080));
         assert_eq!(stream.audio_url.as_deref(), Some(original));
+        response["streamingData"]["adaptiveFormats"][2]["url"] = Value::Null;
+        assert!(parse_player_reply(&response, id, page).is_none());
         response["streamingData"]["adaptiveFormats"]
             .as_array_mut()
             .unwrap()
             .remove(2);
-        let stream = parse_player_reply(&response, id, page).unwrap();
-        assert_eq!(stream.audio_url.as_deref(), Some(dub));
+        assert!(parse_player_reply(&response, id, page).is_none());
     }
 
     #[test]

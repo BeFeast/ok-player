@@ -287,6 +287,13 @@ fn apply_endfile_diagnostic(
         );
         return false;
     }
+    let loading = state.borrow().media_load_state == network_media::MediaLoadState::Loading;
+    if let network_media::LoadFailureSource::Url(url) = &current_source
+        && loading
+        && try_legacy_replay_after_failure(state, url)
+    {
+        return false;
+    }
     let mut state = state.borrow_mut();
     end_hold(&mut state);
     state.media_load_state = network_media::MediaLoadState::Failed;
@@ -492,23 +499,69 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         let private = state.borrow().private_session;
         open_url_with_intent(
             state,
-            split,
+            split.clone(),
             okp_core::history::HistoryOpenIntent::Explicit,
             true,
             private,
         );
+        arm_legacy_replay_after_failure(state, split, false);
     }
     true
 }
 
 pub(crate) fn replay_format(state: &PlayerState, url: &str) -> Option<String> {
-    if okp_core::youtube_access::is_vod_watch_target(url) {
-        state.url_resolver.replay_format_for(url)
-    } else {
-        configured_url_load_options(&state.settings, url)
+    let configured = configured_url_load_options(&state.settings, url);
+    configured.ytdl_format().map(str::to_owned).or_else(|| {
+        if okp_core::youtube_access::is_vod_watch_target(url) {
+            state.url_resolver.replay_format_for(url)
+        } else {
+            None
+        }
+    })
+}
+
+fn permits_legacy_replay(state: &PlayerState, url: &str) -> bool {
+    okp_core::youtube_access::is_vod_watch_target(url)
+        && configured_url_load_options(&state.settings, url)
             .ytdl_format()
-            .map(str::to_owned)
-    }
+            .is_none()
+}
+
+pub(crate) fn arm_legacy_replay_after_failure(
+    state: &Rc<RefCell<PlayerState>>,
+    split: UrlStart,
+    keeps_queue: bool,
+) -> bool {
+    let url = split.url.clone();
+    let failed = {
+        let mut player = state.borrow_mut();
+        if player.current_url.as_deref() != Some(url.as_str())
+            || !permits_legacy_replay(&player, &url)
+            || player.settings.preferred_audio_language().is_empty()
+        {
+            return false;
+        }
+        player.legacy_replay_after_failure = Some((player.source_generation, split, keeps_queue));
+        player.media_load_state == network_media::MediaLoadState::Failed
+    };
+    failed && try_legacy_replay_after_failure(state, &url)
+}
+
+fn try_legacy_replay_after_failure(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    let pending = {
+        let mut player = state.borrow_mut();
+        player
+            .legacy_replay_after_failure
+            .take()
+            .filter(|(generation, split, _)| {
+                *generation == player.source_generation
+                    && split.url == url
+                    && permits_legacy_replay(&player, url)
+            })
+    };
+    pending.is_some_and(|(_, split, keeps_queue)| {
+        load_saved_copy_with_legacy(state, &split, keeps_queue, true)
+    })
 }
 
 /// Play the saved copy of a page, if there is a valid one. The page stays the source in
@@ -520,6 +573,20 @@ pub(crate) fn load_saved_copy(
     split: &UrlStart,
     keeps_queue: bool,
 ) -> bool {
+    let allow_legacy = {
+        let player = state.borrow();
+        permits_legacy_replay(&player, &split.url)
+            && player.settings.preferred_audio_language().is_empty()
+    };
+    load_saved_copy_with_legacy(state, split, keeps_queue, allow_legacy)
+}
+
+fn load_saved_copy_with_legacy(
+    state: &Rc<RefCell<PlayerState>>,
+    split: &UrlStart,
+    keeps_queue: bool,
+    allow_legacy: bool,
+) -> bool {
     let url = &split.url;
     // The copy is of the track that yt-dlp takes by itself.
     if crate::av1_choice::saved_for_open(&state.borrow(), url) == Some(true) {
@@ -530,9 +597,20 @@ pub(crate) fn load_saved_copy(
         let selector = replay_format(&state, url);
         let enabled = state.settings.replay_cache_enabled();
         let private_session = state.private_session || state.opening_from_private;
-        state
-            .replay_cache
-            .history_replay(url, selector.as_deref(), enabled, private_session)
+        let mut selectors = vec![selector.as_deref()];
+        if allow_legacy {
+            selectors.extend([
+                None,
+                Some(url_resolver::DEFAULT_YTDL_FORMAT),
+                Some(url_resolver::LEGACY_YOUTUBE_VOD_FORMAT),
+                Some(url_resolver::YOUTUBE_ORIGINAL_VOD_FORMAT),
+            ]);
+        }
+        selectors.into_iter().find_map(|selector| {
+            state
+                .replay_cache
+                .history_replay(url, selector, enabled, private_session)
+        })
     };
     let Some(cached) = cached else {
         return false;
@@ -1548,6 +1626,11 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             .prepare_retry(&mut player.url_resolver, &mut completion);
         player.resolved_playback.recovering()
     };
+    if completion.outcome.is_err()
+        && try_legacy_replay_after_failure(state, &completion.original_url)
+    {
+        return None;
+    }
     if !recovering
         && matches!(
             completion.outcome,
@@ -1708,6 +1791,9 @@ fn fail_url_resolution(
     url: String,
     diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
 ) {
+    if try_legacy_replay_after_failure(state, &url) {
+        return;
+    }
     end_hold(&mut state.borrow_mut());
     history_open_refused(state, PlaylistItem::Url(url.clone()));
     let mut state = state.borrow_mut();
