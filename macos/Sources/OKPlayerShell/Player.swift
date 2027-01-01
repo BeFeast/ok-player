@@ -954,7 +954,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The transport controls showed or hid.
     func oscRevealChanged(_ revealed: Bool) {
         windowBehaviour?.oscVisibilityChanged(revealed, animated: true)
-        skipIntro.controlsChanged(shown: revealed)
         syncBrowserChrome()
         MainActor.assumeIsolated { syncFocusButton() }
         smokeRun?.oscRevealChanged(revealed)

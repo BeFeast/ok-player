@@ -1,7 +1,8 @@
 import AppKit
 import COKPCore
 
-/// Where «Skip intro» lies over the picture.
+/// Where «Skip intro» lies over the picture. It does not depend on whether the controls are shown: they
+/// come and go with the pointer, and the button must not move away from it.
 struct SkipIntroPlace: Equatable {
     static let size = NSSize(width: 126, height: 40)
     static let margin: CGFloat = 24
@@ -13,13 +14,11 @@ struct SkipIntroPlace: Equatable {
     let trailing: CGFloat
     let bottom: CGFloat
 
-    /// `controls` is the upper edge of the visible controls, `panel` the width that a side panel takes.
-    /// `nil` where the button would cover something else.
-    init?(window: NSSize, controls: CGFloat?, panel: CGFloat) {
-        let free = window.width - panel
-        var bottom = window.height * Self.subtitles
-        if let controls { bottom = max(bottom, controls + 8 + window.height * Self.raisedSubtitles) }
-        guard free >= Self.size.width + 2 * Self.margin,
+    /// `controls` is the upper edge of the controls, shown or not, `panel` the width that a side panel
+    /// takes. `nil` where the button would cover something else.
+    init?(window: NSSize, controls: CGFloat, panel: CGFloat) {
+        let bottom = max(window.height * Self.subtitles, controls + 8 + window.height * Self.raisedSubtitles)
+        guard window.width - panel >= Self.size.width + 2 * Self.margin,
               bottom + Self.size.height + Self.margin <= window.height else { return nil }
         trailing = panel + Self.margin
         self.bottom = bottom.rounded()
@@ -121,7 +120,6 @@ final class SkipIntroLayer {
     var panelWidth: CGFloat = 0 { didSet { update() } }
     private weak var root: NSView?
     private weak var controls: NSView?
-    private var controlsShown = false
     private var trailing: NSLayoutConstraint!
     private var bottom: NSLayoutConstraint!
     private var resized: NSObjectProtocol?
@@ -182,14 +180,9 @@ final class SkipIntroLayer {
         update()
     }
 
-    func controlsChanged(shown: Bool) {
-        controlsShown = shown
-        update()
-    }
-
     func update() {
         guard let root else { return }
-        let top = controlsShown ? controls.map { $0.convert($0.bounds, to: root).maxY } : nil
+        let top = controls.map { $0.convert($0.bounds, to: root).maxY } ?? 0
         let place = offered && allowed
             ? SkipIntroPlace(window: root.bounds.size, controls: top, panel: panelWidth) : nil
         if let place {

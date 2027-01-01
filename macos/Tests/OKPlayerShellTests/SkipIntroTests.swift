@@ -41,17 +41,22 @@ final class SkipIntroTests: XCTestCase {
         XCTAssertTrue(layer.button.isHidden)
     }
 
-    func testItStaysWithTheControlsHiddenAndClearOfThemWhenTheyCome() {
+    func testItStaysInOnePlaceClearOfSubtitlesAndControlsWhetherTheyAreShownOrNot() {
         let (layer, root, controls) = layer()
         layer.sessionChanged(at(40))
         root.layoutSubtreeIfNeeded()
-        // Three lines of subtitles at their ordinary size reach up to a quarter of the picture.
-        XCTAssertEqual(layer.button.frame.minY, 180)
-        XCTAssertEqual(layer.button.frame.maxX, 1280 - 24)
-        layer.controlsChanged(shown: true)
-        root.layoutSubtreeIfNeeded()
-        XCTAssertFalse(layer.button.isHidden)
-        XCTAssertGreaterThan(layer.button.frame.minY, controls.frame.maxY + 100)
+        let frame = layer.button.frame
+        // Two raised lines end about 100 points above the controls, three others at a quarter of the picture.
+        XCTAssertGreaterThan(frame.minY, controls.frame.maxY + 100)
+        XCTAssertGreaterThan(frame.minY, 180)
+        XCTAssertEqual(frame.maxX, 1280 - 24)
+        for hidden in [true, false, true] {
+            controls.isHidden = hidden
+            layer.sessionChanged(at(41))
+            root.layoutSubtreeIfNeeded()
+            XCTAssertFalse(layer.button.isHidden)
+            XCTAssertEqual(layer.button.frame, frame, "the pointer is on its way to it, or on it")
+        }
     }
 
     func testItIsAskedOnlyForAnOpenJellyfinFilm() {
@@ -99,7 +104,7 @@ final class SkipIntroTests: XCTestCase {
         layer.panelWidth = 366
         root.layoutSubtreeIfNeeded()
         XCTAssertEqual(layer.button.frame.maxX, 1280 - 366 - 24)
-        XCTAssertNil(SkipIntroPlace(window: NSSize(width: 500, height: 400), controls: nil, panel: 366))
+        XCTAssertNil(SkipIntroPlace(window: NSSize(width: 500, height: 400), controls: 118, panel: 366))
         XCTAssertNil(SkipIntroPlace(window: NSSize(width: 480, height: 180), controls: 118, panel: 0))
         root.setFrameSize(NSSize(width: 500, height: 400))
         XCTAssertTrue(layer.button.isHidden)
