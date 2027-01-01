@@ -22,6 +22,8 @@ remote = intro.remote
 class Jellyfin(intro.Jellyfin):
     def do_GET(self):
         uri = urlsplit(self.path)
+        if uri.path in ("/Items", "/UserItems/Resume") or uri.path.endswith("/PlaybackInfo"):
+            print("fixture", getattr(self.server, "case", None), uri.path, parse_qs(uri.query).get("ids"), flush=True)
         if getattr(self.server, "case", None) == "episode":
             if uri.path == "/UserItems/Resume":
                 if remote.fake.SHOWS in self.path.replace("-", ""):
@@ -34,6 +36,8 @@ class Jellyfin(intro.Jellyfin):
                 self.path = self.path.replace(remote.fake.EPISODE, remote.MOVIE)
         if uri.path == "/Items" and parse_qs(uri.query).get("ids", [""])[0].replace("-", "") == remote.MOVIE:
             return self.rows(self.server.fixture[0])
+        if uri.path == "/__trace":
+            return self.reply([p.read_text() for p in sorted(self.server.directory.glob("trace-*"))])
         if uri.path == "/__clear":
             self.server.events = []
             return self.reply({})

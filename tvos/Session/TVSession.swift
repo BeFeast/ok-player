@@ -83,6 +83,11 @@ final class TVSession {
     private let waitForPoll: () async throws -> Void
     private var source = TVGrantSource.none
     private var epoch = 0
+    private var signOuts = 0
+    @ObservationIgnored private var viewerChose = false
+
+    /// A deliberate action takes precedence over the one-shot launch request.
+    func cancelUpdateRestore() { viewerChose = true }
     private var privateLibraries: [String] = []
     private(set) var started = false
     private(set) var user: String?
@@ -268,6 +273,7 @@ final class TVSession {
     }
 
     func signOut() async {
+        signOuts &+= 1
         chosenSubtitles = [:]
         let current = begin("Signing out…")
         if device.own != nil || device.places != nil {
@@ -778,15 +784,40 @@ extension TVSession {
     /// Recheck the current account's library policy before opening an item that may
     /// never be on Home. Start paused until the engine confirms the actual file.
     func restoreUpdate(item: String, position: Double, wanted: () -> Bool,
+                       active: () -> Bool = { true }, sameAccount: () -> Bool = { true },
                        playOn: @escaping (String, Double, Double) -> Bool) async {
-        guard !privateSession, user != nil, presentation == nil, opens == 0, !asleep else { return }
-        let policy = policies
-        let reply = await send(["action": "tvrestore", "id": item])
-        guard wanted(), !privateSession, !asleep, user != nil, opens == 0, policies == policy,
-              reply.error == nil, let row = reply.items?.first, row.id == item else { return }
-        present(row.item, from: position)
-        holds = true
-        afterUpdate = playOn
+        let initialSignOuts = signOuts
+        func eligible() -> Bool {
+            !viewerChose && !Task.isCancelled && wanted() && signOuts == initialSignOuts &&
+                !privateSession && presentation == nil && opens == 0 && (user == nil || sameAccount())
+        }
+        var first = true
+        while eligible() {
+            if !first {
+                do { try await Task.sleep(for: retryPause) } catch { return }
+                guard eligible() else { return }
+            }
+            first = false
+            guard active(), !asleep, status == nil else { continue }
+            if user == nil {
+                // Only reconnect an existing saved grant. Never begin pairing or
+                // replace a sign-in the viewer started while the app was opening.
+                guard saved else { continue }
+                await retry()
+                guard eligible(), active(), !asleep, user != nil, status == nil else { continue }
+            }
+            let policy = policies
+            let reply = await send(["action": "tvrestore", "id": item])
+            guard eligible() else { return }
+            guard policies == policy else { continue }
+            guard reply.expired != true, reply.policyRefusal != true, reply.accessDenied != true else { return }
+            guard active(), !asleep, user != nil, status == nil, reply.error == nil else { continue }
+            guard let row = reply.items?.first, row.id == item else { return }
+            present(row.item, from: position)
+            holds = true
+            afterUpdate = playOn
+            return
+        }
     }
 
     func checkUpdateAtPicture(_ request: TVPresentation) {
