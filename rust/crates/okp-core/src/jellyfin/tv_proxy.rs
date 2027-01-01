@@ -79,6 +79,11 @@ impl Proxy {
             .set_nonblocking(true)
             .map_err(|_| Failure::Unavailable)?;
         let local = socket.local_addr().map_err(|_| Failure::Unavailable)?;
+        subtitles.set_playback_seconds(if start.is_finite() {
+            start.max(0.0)
+        } else {
+            0.0
+        });
         let subtitles = Arc::new(subtitles);
         let mut routes = Routes {
             origin: origin.parse().map_err(|_| Failure::InvalidServer)?,
@@ -785,6 +790,16 @@ fn manifest(response: Response<ureq::Body>) -> io::Result<Option<String>> {
     Ok((body.len() as u64 <= MAX_MANIFEST).then_some(body))
 }
 
+fn runtime_ticks_of(path: &str) -> Option<u64> {
+    let query = path.split_once('?')?.1;
+    query.split('&').find_map(|param| {
+        let (k, v) = param.split_once('=')?;
+        k.eq_ignore_ascii_case("runtimeTicks")
+            .then(|| v.parse().ok())
+            .flatten()
+    })
+}
+
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
     write!(
         stream,
@@ -1480,6 +1495,9 @@ impl Session {
     ) -> Result<Response<ureq::Body>, Failure> {
         let asked = Instant::now();
         let init = path.contains("/hls1/main/-1.");
+        if !init && let Some(ticks) = runtime_ticks_of(path) {
+            self.subtitles.set_playback_seconds(ticks as f64 / 1e7);
+        }
         if init {
             // The header alone makes Jellyfin encode or copy from 0:00 and begin again for
             // the segment that is wanted. Wait for an in-flight resume segment or ask for it

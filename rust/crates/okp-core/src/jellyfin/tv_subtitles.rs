@@ -5,7 +5,9 @@
 //! one without any plays as it did.
 use super::{
     Failure,
-    tv_range_subtitles::{ContainerIndex, ContainerKind, RangeRead},
+    tv_range_subtitles::{
+        ContainerIndex, ContainerKind, ExpectedCodec, ExpectedEmbeddedTrack, RangeRead,
+    },
 };
 use crate::{
     playing_tracks::{PlayingTrack, TrackId},
@@ -19,13 +21,17 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 /// Seconds of one part. Small enough that even a high-bitrate 4K MKV Range read takes < 0.4 s.
 const PART: u32 = 6;
+/// Parts ahead of current playback position allowed to read via Range before full Stream.srt arrives.
+/// 4 parts = 24–30 s ahead: prevents AVPlayer's eager VOD scan from reading the whole film.
+const RANGE_WINDOW_AHEAD: u32 = 4;
+const JUMP_LOOKBACK_SECONDS: f64 = 8.0;
 const MAX_TRACKS: usize = 64;
 /// Hard byte cap on the in-memory per-part Range cue cache (zero bytes written to disk).
 const MAX_PART_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -95,6 +101,8 @@ struct Loads {
     texts: Vec<Text>,
     /// The tracks that have been answered without their text.
     empty: HashSet<usize>,
+    /// Specific out-of-window parts answered empty so advancing playback refreshes them.
+    empty_parts: HashSet<(usize, u32)>,
     /// Tracks that already served at least one real part via container Range extraction.
     range_ready: HashSet<usize>,
     /// Bounded in-memory cache of Range-extracted cues per `(track, part)`.
@@ -104,6 +112,8 @@ struct Loads {
     /// Parts currently being prefetched in the background (at most 1 ahead).
     prefetching: HashSet<(usize, u32)>,
     last_part: Option<(usize, u32)>,
+    /// When the first Range extraction started (for telemetry until full Stream.srt arrives).
+    first_range_at: Option<Instant>,
     late: u32,
     last: Option<usize>,
     cancelled: bool,
@@ -120,6 +130,8 @@ struct RangeSource {
     kind: ContainerKind,
     file_size: u64,
     read: RangeRead,
+    /// Single-flight lock: at most one Range read in flight so video playback is never starved.
+    range_lock: Mutex<()>,
     index: Mutex<IndexState>,
     index_cv: Condvar,
 }
@@ -166,6 +178,7 @@ impl Patience {
 pub(super) struct Subtitles {
     source: String,
     tracks: Vec<Track>,
+    expected_embedded: Vec<ExpectedEmbeddedTrack>,
     pictures: usize,
     picture_tracks: Vec<Pictures>,
     seconds: f64,
@@ -174,6 +187,9 @@ pub(super) struct Subtitles {
     text_cv: Condvar,
     range_source: Option<Arc<RangeSource>>,
     active_gen: AtomicU64,
+    playback_part: AtomicU32,
+    range_bytes_total: AtomicU64,
+    range_reads_total: AtomicU64,
 }
 
 /// What a local name of the player stands for.
@@ -188,7 +204,7 @@ impl Subtitles {
     /// server draws a track into the film, and no other one belongs over it.
     pub(super) fn of(source: &Value, id: &str, clock: Clock, drawn: bool) -> Self {
         let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
-        let (tracks, pictures, picture_tracks) = tracks(&source["MediaStreams"]);
+        let (tracks, expected_embedded, pictures, picture_tracks) = tracks(&source["MediaStreams"]);
         // The parts of a film of unknown length cannot be listed.
         let tracks = if !drawn && seconds > 0.0 && seconds < 360_000.0 {
             tracks
@@ -199,6 +215,7 @@ impl Subtitles {
         Self {
             source: id.to_owned(),
             tracks,
+            expected_embedded,
             pictures,
             picture_tracks,
             seconds,
@@ -210,6 +227,40 @@ impl Subtitles {
             text_cv: Condvar::new(),
             range_source: None,
             active_gen: AtomicU64::new(0),
+            playback_part: AtomicU32::new(0),
+            range_bytes_total: AtomicU64::new(0),
+            range_reads_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Update current video playback position so Range extraction stays within the active window
+    /// around playback and triggers a refresh if playback approaches a previously skipped part.
+    pub(super) fn set_playback_seconds(&self, seconds: f64) {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return;
+        }
+        let part = (seconds / f64::from(PART)).floor() as u32;
+        let prev = self.playback_part.swap(part, Ordering::AcqRel);
+        if prev == part {
+            return;
+        }
+        let mut loads = self.loads.lock().unwrap();
+        let Some(track) = loads.last else {
+            return;
+        };
+        if matches!(loads.texts[track], Text::Here(_)) {
+            return;
+        }
+        let trigger_end = part.saturating_add(2);
+        let needs_refresh = loads
+            .empty_parts
+            .iter()
+            .any(|&(t, p)| t == track && p >= part && p <= trigger_end);
+        if needs_refresh {
+            loads.empty_parts.retain(|&(t, p)| {
+                !(t == track && p >= part && p <= part.saturating_add(RANGE_WINDOW_AHEAD))
+            });
+            loads.late = loads.late.wrapping_add(1);
         }
     }
 
@@ -226,6 +277,7 @@ impl Subtitles {
                 kind,
                 file_size,
                 read,
+                range_lock: Mutex::new(()),
                 index: Mutex::new(IndexState::Unloaded),
                 index_cv: Condvar::new(),
             }));
@@ -275,16 +327,19 @@ impl Subtitles {
                     }
                     *state = IndexState::Loading;
                     drop(state);
-                    let loaded = ContainerIndex::load(rs.kind, rs.file_size, &rs.read, wanted);
+                    let loaded = {
+                        let _guard = rs.range_lock.lock().unwrap();
+                        ContainerIndex::load(rs.kind, rs.file_size, &rs.read, wanted)
+                    };
                     let mut state = rs.index.lock().unwrap();
                     let out = match loaded {
-                        Ok(idx) => {
+                        Ok(idx) if idx.verify_tracks(&self.expected_embedded) => {
                             let idx = Arc::new(idx);
                             *state = IndexState::Ready(Arc::clone(&idx));
                             Some(idx)
                         }
-                        Err(_) => {
-                            // If aborted by close, leave Unloaded; otherwise mark Failed.
+                        _ => {
+                            // If aborted by close, leave Unloaded; otherwise mark Failed and fall back.
                             *state = if wanted() {
                                 IndexState::Failed
                             } else {
@@ -458,8 +513,18 @@ impl Subtitles {
         };
         let mut loads = self.loads.lock().unwrap();
         if matches!(text, Text::Here(_)) {
-            if loads.empty.remove(&track) {
+            let had_empty_parts = loads.empty_parts.iter().any(|&(t, _)| t == track);
+            loads.empty_parts.retain(|&(t, _)| t != track);
+            if loads.empty.remove(&track) || had_empty_parts {
                 loads.late = loads.late.wrapping_add(1);
+            }
+            if let Some(started) = loads.first_range_at.take() {
+                let bytes = self.range_bytes_total.load(Ordering::Relaxed);
+                let reads = self.range_reads_total.load(Ordering::Relaxed);
+                eprintln!(
+                    "okp-subtitles: full text arrived in {:.2}s (range_reads={reads}, range_bytes={bytes})",
+                    started.elapsed().as_secs_f64()
+                );
             }
             // Full text arrived: free any Range-cached parts for this track.
             loads.evict_track(track);
@@ -469,8 +534,8 @@ impl Subtitles {
     }
 
     /// Serves one part, using the full text if ready, otherwise waiting briefly for a cached/external
-    /// server reply, and falling back to fast container Range extraction for uncached embedded tracks.
-    /// Returns `(vtt_text, optional_next_prefetch)`.
+    /// server reply, and falling back to fast container Range extraction for uncached embedded tracks
+    /// within the active playback window. Returns `(vtt_text, optional_next_prefetch)`.
     pub(super) fn part_or_range(
         &self,
         track: usize,
@@ -527,29 +592,71 @@ impl Subtitles {
             }
         }
 
-        // 3. Uncached embedded track: extract just this part via container Range + Cues/moov.
+        // 3. Uncached embedded track: extract only parts within the active playback window.
         if let (Some(ordinal), Some(rs)) = (embedded_ordinal, &self.range_source) {
-            let generation = {
+            let play_part = self.playback_part.load(Ordering::Acquire);
+            let win_lo = play_part.saturating_sub(1);
+            let win_hi = play_part.saturating_add(RANGE_WINDOW_AHEAD);
+            if part < win_lo || part > win_hi {
+                let mut loads = self.loads.lock().unwrap();
+                loads.empty_parts.insert((track, part));
+                drop(loads);
+                return (self.vtt(&[], part), None);
+            }
+            let (generation, is_seq, prev_tail) = {
                 let mut loads = self.loads.lock().unwrap();
                 let is_seq = loads
                     .last_part
                     .is_some_and(|(lt, lp)| lt == track && (lp == part || lp + 1 == part));
+                let prev_tail = if is_seq && part > 0 {
+                    loads.part_cache.get(&(track, part - 1)).cloned()
+                } else {
+                    None
+                };
                 loads.last_part = Some((track, part));
-                if is_seq {
+                let g = if is_seq {
                     self.active_gen.load(Ordering::Acquire)
                 } else {
                     self.active_gen.fetch_add(1, Ordering::AcqRel) + 1
-                }
+                };
+                (g, is_seq, prev_tail)
             };
             let still_wanted = || wanted() && self.active_gen.load(Ordering::Acquire) == generation;
             if let Some(idx) = self.ensure_index(&still_wanted) {
                 let (from, to) = (f64::from(part * PART), f64::from((part + 1) * PART));
-                if let Ok(mut cues) = idx.extract_window(ordinal, from, to, &rs.read, &still_wanted)
-                {
+                let lookback_s = if is_seq && prev_tail.is_some() {
+                    0.0
+                } else {
+                    JUMP_LOOKBACK_SECONDS
+                };
+                let extracted = {
+                    let _guard = rs.range_lock.lock().unwrap();
+                    let cached = {
+                        let loads = self.loads.lock().unwrap();
+                        if let Text::Here(cues) = &loads.texts[track] {
+                            Some(Arc::clone(cues))
+                        } else {
+                            loads.part_cache.get(&(track, part)).cloned()
+                        }
+                    };
+                    if let Some(cues) = cached {
+                        return (self.vtt(&cues, part), None);
+                    }
+                    idx.extract_window(ordinal, from, to, lookback_s, &rs.read, &still_wanted)
+                };
+                if let Ok((mut cues, bytes_read)) = extracted {
+                    self.range_bytes_total
+                        .fetch_add(bytes_read, Ordering::Relaxed);
+                    self.range_reads_total.fetch_add(1, Ordering::Relaxed);
                     direct(&mut cues);
+                    if let Some(prev) = prev_tail {
+                        merge_tail(&mut cues, &prev, from);
+                    }
                     let cues = Arc::new(cues);
                     let mut loads = self.loads.lock().unwrap();
+                    loads.first_range_at.get_or_insert_with(Instant::now);
                     loads.range_ready.insert(track);
+                    loads.empty_parts.remove(&(track, part));
                     loads.insert_part(track, part, Arc::clone(&cues));
                     let next = self.plan_prefetch(&mut loads, track, part, generation);
                     drop(loads);
@@ -562,7 +669,8 @@ impl Subtitles {
         (self.part(track, part), None)
     }
 
-    /// Prefetch at most one part ahead (`part + 1`) while waiting for Jellyfin's full text.
+    /// Prefetch at most one part ahead (`part + 1`) within the playback window while waiting for
+    /// Jellyfin's full text.
     pub(super) fn prefetch_part(
         &self,
         track: usize,
@@ -575,22 +683,44 @@ impl Subtitles {
             if !still_wanted() {
                 return None;
             }
-            {
+            let play_part = self.playback_part.load(Ordering::Acquire);
+            if part > play_part.saturating_add(RANGE_WINDOW_AHEAD) {
+                return None;
+            }
+            let prev_tail = {
                 let loads = self.loads.lock().unwrap();
                 if matches!(loads.texts[track], Text::Here(_))
                     || loads.part_cache.contains_key(&(track, part))
                 {
                     return None;
                 }
-            }
+                part.checked_sub(1)
+                    .and_then(|p| loads.part_cache.get(&(track, p)).cloned())
+            };
             let ordinal = self.tracks[track].embedded_ordinal?;
             let rs = self.range_source.as_ref()?;
             let idx = self.ensure_index(&still_wanted)?;
             let (from, to) = (f64::from(part * PART), f64::from((part + 1) * PART));
-            let mut cues = idx
-                .extract_window(ordinal, from, to, &rs.read, &still_wanted)
-                .ok()?;
+            let lookback_s = if prev_tail.is_some() {
+                0.0
+            } else {
+                JUMP_LOOKBACK_SECONDS
+            };
+            let (mut cues, bytes_read) = {
+                let _guard = rs.range_lock.lock().unwrap();
+                if !still_wanted() {
+                    return None;
+                }
+                idx.extract_window(ordinal, from, to, lookback_s, &rs.read, &still_wanted)
+                    .ok()?
+            };
+            self.range_bytes_total
+                .fetch_add(bytes_read, Ordering::Relaxed);
+            self.range_reads_total.fetch_add(1, Ordering::Relaxed);
             direct(&mut cues);
+            if let Some(prev) = prev_tail {
+                merge_tail(&mut cues, &prev, from);
+            }
             let mut loads = self.loads.lock().unwrap();
             if !matches!(loads.texts[track], Text::Here(_)) {
                 loads.insert_part(track, part, Arc::new(cues));
@@ -613,7 +743,9 @@ impl Subtitles {
         generation: u64,
     ) -> Option<(usize, u32, u64)> {
         let next = part + 1;
+        let play_part = self.playback_part.load(Ordering::Acquire);
         if next >= self.parts()
+            || next > play_part.saturating_add(RANGE_WINDOW_AHEAD)
             || matches!(loads.texts[track], Text::Here(_))
             || loads.part_cache.contains_key(&(track, next))
             || !loads.prefetching.is_empty()
@@ -706,6 +838,27 @@ impl Loads {
     }
 }
 
+fn merge_tail(cues: &mut Vec<srt::SrtCue>, prev: &[srt::SrtCue], from_s: f64) {
+    let mut added = false;
+    for cue in prev.iter().filter(|c| c.end_seconds > from_s) {
+        if !cues.iter().any(|c| {
+            (c.start_seconds - cue.start_seconds).abs() < 0.001
+                && (c.end_seconds - cue.end_seconds).abs() < 0.001
+                && c.lines == cue.lines
+        }) {
+            cues.push(cue.clone());
+            added = true;
+        }
+    }
+    if added {
+        cues.sort_by(|a, b| {
+            a.start_seconds
+                .total_cmp(&b.start_seconds)
+                .then(a.end_seconds.total_cmp(&b.end_seconds))
+        });
+    }
+}
+
 fn time(seconds: f64) -> String {
     let millis = (seconds.max(0.0) * 1000.0).round() as u64;
     format!(
@@ -750,31 +903,38 @@ fn direct(cues: &mut [srt::SrtCue]) {
 /// `wanted`, if it is a track of pictures in this film. The number can come from an earlier look
 /// at the film, and the server would draw whatever has it now.
 pub(super) fn drawable(source: &Value, wanted: Option<u32>) -> Option<u32> {
-    let (_, _, pictures) = tracks(&source["MediaStreams"]);
+    let (_, _, _, pictures) = tracks(&source["MediaStreams"]);
     wanted.filter(|wanted| pictures.iter().any(|track| track.index == *wanted))
 }
 
 /// The text tracks in the order of the film, how many are pictures, and those of them that have a
 /// number of their own.
-fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
+fn tracks(streams: &Value) -> (Vec<Track>, Vec<ExpectedEmbeddedTrack>, usize, Vec<Pictures>) {
     let rows = streams.as_array().map(Vec::as_slice).unwrap_or_default();
     let rows = rows.iter().filter(|row| row["Type"] == "Subtitle");
     let (mut tracks, mut pictures) = (Vec::<Track>::new(), 0);
+    let mut expected_embedded = Vec::new();
     let (mut names, mut indices) = (HashSet::new(), HashSet::new());
     let (mut picture_tracks, mut picture_names) = (Vec::<Pictures>::new(), HashSet::new());
     let mut embedded_sub_ordinal = 0_usize;
     for row in rows {
         let is_external = row["IsExternal"] == true;
+        let codec = row["Codec"].as_str();
+        let is_picture =
+            row["IsTextSubtitleStream"] == false || subtitle_format::is_image_subtitle(codec);
+        let code = row["Language"].as_str().unwrap_or("");
+        let language = Language::of_code(code);
         let this_embedded_ordinal = if is_external {
             None
         } else {
             let ord = embedded_sub_ordinal;
             embedded_sub_ordinal += 1;
+            expected_embedded.push(ExpectedEmbeddedTrack {
+                codec: ExpectedCodec::of_jellyfin(codec, is_picture),
+                language: language.map(|l| l.tag().to_owned()),
+            });
             Some(ord)
         };
-        let codec = row["Codec"].as_str();
-        let is_picture =
-            row["IsTextSubtitleStream"] == false || subtitle_format::is_image_subtitle(codec);
         pictures += usize::from(is_picture);
         let Some(index) = row["Index"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
             continue;
@@ -795,8 +955,6 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
             },
             said,
         );
-        let code = row["Language"].as_str().unwrap_or("");
-        let language = Language::of_code(code);
         let mut name = match (language, title) {
             (Some(language), Some(title)) if title.contains(language.name()) => title,
             (Some(language), Some(title)) => format!("{} · {title}", language.name()),
@@ -836,7 +994,7 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
             });
         }
     }
-    (tracks, pictures, picture_tracks)
+    (tracks, expected_embedded, pictures, picture_tracks)
 }
 
 /// A title that fits into a quoted attribute and into a menu.
@@ -1249,7 +1407,8 @@ mod tests {
             "{vtt1}"
         );
 
-        // Seek to middle (part 10 = 60..66s) works immediately via Range.
+        // Seek to middle (part 10 = 60..66s) works immediately via Range once playback moves there.
+        film.set_playback_seconds(60.0);
         let (vtt10, _) = film.part_or_range(0, 10, &|| true);
         assert!(
             vtt10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
@@ -1275,6 +1434,83 @@ mod tests {
             "no Range prefetch once full text is here"
         );
         assert_eq!(range_calls.load(Ordering::Relaxed), calls_before);
+    }
+
+    #[test]
+    fn eager_all_parts_request_stays_bounded_and_two_minute_playback_keeps_all_lines() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let total_reads = Arc::new(AtomicUsize::new(0));
+        let mkv_ref = Arc::clone(&mkv);
+        let in_ref = Arc::clone(&in_flight);
+        let max_ref = Arc::clone(&max_in_flight);
+        let tot_ref = Arc::clone(&total_reads);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            let cur = in_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            max_ref.fetch_max(cur, Ordering::SeqCst);
+            tot_ref.fetch_add(1, Ordering::Relaxed);
+            let res = mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply);
+            in_ref.fetch_sub(1, Ordering::SeqCst);
+            res
+        });
+
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 1_200_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+
+        // Simulate AVPlayer eagerly requesting ALL 20 parts (2 minutes) at t=0 without Stream.srt.
+        let reads_before = total_reads.load(Ordering::Relaxed);
+        let mut got_p0 = String::new();
+        for p in 0..20 {
+            let (vtt, _) = film.part_or_range(0, p, &|| true);
+            if p == 0 {
+                got_p0 = vtt;
+            }
+        }
+        assert!(got_p0.contains("Line one\nLine two"));
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "single-flight Range reads"
+        );
+        let reads_after_eager = total_reads.load(Ordering::Relaxed) - reads_before;
+        assert!(
+            reads_after_eager <= (RANGE_WINDOW_AHEAD as usize) + 1,
+            "out-of-window parts must not trigger Range reads: got {reads_after_eager}"
+        );
+
+        // Now advance playback across 2 minutes without Stream.srt ever arriving.
+        // When playback reaches part 10 (60s), `late` increments so AVPlayer re-requests it
+        // and receives the cue at 61.250s.
+        let late_before = film.report().late;
+        film.set_playback_seconds(54.0);
+        assert!(
+            film.report().late > late_before,
+            "moving into skipped window triggers refresh"
+        );
+        film.set_playback_seconds(60.0);
+        let (vtt10, _) = film.part_or_range(0, 10, &|| true);
+        assert!(
+            vtt10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "middle line delivered at 1:01 without full Stream.srt: {vtt10}"
+        );
     }
 
     #[test]

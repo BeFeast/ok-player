@@ -942,18 +942,37 @@ impl Server {
                     if to <= from {
                         return Ok(Vec::new());
                     }
+                    let end = to - 1;
                     let reply = range_owner.media_range(
                         item,
                         &range_source_id,
                         MediaRoute::Video,
                         from,
-                        to - 1,
+                        end,
                         None,
                     )?;
-                    let mut bytes = Vec::with_capacity((to - from).min(1024 * 1024) as usize);
-                    let mut body = reply.into_body().into_reader().take(to - from + 1);
+                    // Strict HTTP 206 + Content-Range check so a 200 full-file reply never
+                    // corrupts offset-based container parsing.
+                    if reply.status() != 206 {
+                        return Err(Failure::InvalidReply);
+                    }
+                    let expected_prefix = format!("bytes {from}-{end}/");
+                    let content_range = reply
+                        .headers()
+                        .get("Content-Range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !content_range.starts_with(&expected_prefix) {
+                        return Err(Failure::InvalidReply);
+                    }
+                    let want = to - from;
+                    let mut bytes = Vec::with_capacity(want.min(1024 * 1024) as usize);
+                    let mut body = reply.into_body().into_reader().take(want + 1);
                     body.read_to_end(&mut bytes)
                         .map_err(|_| Failure::Unavailable)?;
+                    if bytes.len() as u64 != want {
+                        return Err(Failure::InvalidReply);
+                    }
                     Ok(bytes)
                 });
             Subtitles::of(source, id, format.clock(), drawn.is_some())

@@ -8,10 +8,10 @@
 //! cues in well under a second while Jellyfin's full extraction runs in the background.
 
 use super::Failure;
-use crate::{srt, subtitle_text};
+use crate::{srt, subtitle_format, subtitle_sidecars::Language, subtitle_text};
 use flate2::read::ZlibDecoder;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -22,13 +22,43 @@ const READ_AHEAD: u64 = 128 * 1024;
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
 const MAX_CUES_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 250_000;
-const MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_WINDOW_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_DECOMPRESSED_BLOCK: u64 = 256 * 1024;
 const MAX_MOOV: u64 = 32 * 1024 * 1024;
 const MAX_MP4_SAMPLES: usize = 250_000;
 const MAX_MP4_COALESCE_GAP: u64 = 64 * 1024;
 const MAX_MP4_SAMPLE_BYTES: u32 = 64 * 1024;
-const LOOKBACK_SECONDS: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedCodec {
+    Utf8,
+    Ass,
+    WebVtt,
+    Tx3g,
+    Other,
+}
+
+impl ExpectedCodec {
+    pub(super) fn of_jellyfin(codec: Option<&str>, is_picture: bool) -> Self {
+        if is_picture || subtitle_format::is_image_subtitle(codec) {
+            return Self::Other;
+        }
+        match codec.unwrap_or("").to_ascii_lowercase().as_str() {
+            "subrip" | "srt" => Self::Utf8,
+            "ass" | "ssa" => Self::Ass,
+            "webvtt" | "vtt" => Self::WebVtt,
+            "mov_text" | "tx3g" | "text" => Self::Tx3g,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExpectedEmbeddedTrack {
+    pub(super) codec: ExpectedCodec,
+    pub(super) language: Option<String>,
+}
 
 // Matroska EBML element IDs
 const EBML: u64 = 0x1a45dfa3;
@@ -89,21 +119,67 @@ impl ContainerIndex {
         }
     }
 
+    pub(super) fn verify_tracks(&self, expected: &[ExpectedEmbeddedTrack]) -> bool {
+        let lang_ok = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(la), Some(lb)) => la == lb,
+            _ => true,
+        };
+        match self {
+            Self::Mkv(idx) => {
+                if idx.sub_tracks.len() != expected.len() {
+                    return false;
+                }
+                idx.sub_tracks.iter().zip(expected).all(|(t, e)| {
+                    let codec_ok = match (&t.codec, e.codec) {
+                        (MkvSubCodec::Utf8, ExpectedCodec::Utf8) => true,
+                        (MkvSubCodec::Ass, ExpectedCodec::Ass) => true,
+                        (MkvSubCodec::WebVtt, ExpectedCodec::WebVtt) => true,
+                        (MkvSubCodec::Other, ExpectedCodec::Other) => true,
+                        _ => false,
+                    };
+                    codec_ok && lang_ok(&t.language, &e.language)
+                })
+            }
+            Self::Mp4(idx) => {
+                if idx.sub_tracks.len() != expected.len() {
+                    return false;
+                }
+                idx.sub_tracks.iter().zip(expected).all(|(t, e)| {
+                    let codec_ok = match (t.codec, e.codec) {
+                        (Mp4SubCodec::Tx3g, ExpectedCodec::Tx3g) => true,
+                        (Mp4SubCodec::Wvtt, ExpectedCodec::WebVtt) => true,
+                        (Mp4SubCodec::Other, ExpectedCodec::Other) => true,
+                        _ => false,
+                    };
+                    codec_ok && lang_ok(&t.language, &e.language)
+                })
+            }
+        }
+    }
+
+    /// Returns `(cues, bytes_read)`.
     pub(super) fn extract_window(
         &self,
         embedded_sub_ordinal: usize,
         from_s: f64,
         to_s: f64,
+        lookback_s: f64,
         read: &RangeRead,
         wanted: &dyn Fn() -> bool,
-    ) -> Result<Vec<srt::SrtCue>, Failure> {
+    ) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
         if !wanted() {
             return Err(Failure::Unavailable);
         }
         match self {
-            Self::Mkv(idx) => {
-                extract_mkv_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)
-            }
+            Self::Mkv(idx) => extract_mkv_window(
+                idx,
+                embedded_sub_ordinal,
+                from_s,
+                to_s,
+                lookback_s,
+                read,
+                wanted,
+            ),
             Self::Mp4(idx) => {
                 extract_mp4_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)
             }
@@ -184,6 +260,7 @@ enum MkvCompression {
 struct MkvSubTrack {
     number: u64,
     codec: MkvSubCodec,
+    language: Option<String>,
     default_duration_ns: Option<u64>,
     compression: MkvCompression,
 }
@@ -308,6 +385,13 @@ fn parse_mkv_tracks(bytes: &[u8]) -> Result<Vec<MkvSubTrack>, Failure> {
             "S_TEXT/WEBVTT" => MkvSubCodec::WebVtt,
             _ => MkvSubCodec::Other,
         };
+        let lang_code = ebml_field(body, 0x22b59d)?
+            .or(ebml_field(body, 0x22b59c)?)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(|s| s.split('-').next().unwrap_or(s));
+        let language = lang_code
+            .and_then(Language::of_code)
+            .map(|l| l.tag().to_owned());
         let default_duration_ns = ebml_field(body, 0x23e383)?.map(ebml_uint).transpose()?;
         let mut compression = MkvCompression::None;
         if let Some(encs) = ebml_field(body, 0x6d80)? {
@@ -344,6 +428,7 @@ fn parse_mkv_tracks(bytes: &[u8]) -> Result<Vec<MkvSubTrack>, Failure> {
         subs.push(MkvSubTrack {
             number,
             codec,
+            language,
             default_duration_ns,
             compression,
         });
@@ -561,9 +646,10 @@ fn extract_mkv_window(
     embedded_sub_ordinal: usize,
     from_s: f64,
     to_s: f64,
+    lookback_s: f64,
     read: &RangeRead,
     wanted: &dyn Fn() -> bool,
-) -> Result<Vec<srt::SrtCue>, Failure> {
+) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
     let track = idx
         .sub_tracks
         .get(embedded_sub_ordinal)
@@ -571,7 +657,7 @@ fn extract_mkv_window(
     if track.codec == MkvSubCodec::Other || track.compression == MkvCompression::Unsupported {
         return Err(Failure::InvalidReply);
     }
-    let search_from = (from_s - LOOKBACK_SECONDS).max(0.0);
+    let search_from = (from_s - lookback_s.max(0.0)).max(0.0);
     let lo_idx = idx
         .points
         .partition_point(|&(t, _)| t <= search_from)
@@ -580,13 +666,27 @@ fn extract_mkv_window(
     let from_off = idx.points[lo_idx].1;
     let to_off = idx.points.get(hi_idx).map_or(idx.seg_end, |&(_, off)| off);
     if to_off <= from_off {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
-    let read_end = to_off.min(from_off.saturating_add(MAX_WINDOW_BYTES));
-    if !wanted() {
-        return Err(Failure::Unavailable);
+    let total_len = to_off - from_off;
+    if total_len > MAX_TOTAL_WINDOW_BYTES {
+        // Never silently truncate clusters; fall back to server Stream.srt instead.
+        return Err(Failure::InvalidReply);
     }
-    let buf = (read)(from_off, read_end)?;
+    let mut buf = Vec::with_capacity(total_len as usize);
+    let mut cursor = from_off;
+    while cursor < to_off {
+        if !wanted() {
+            return Err(Failure::Unavailable);
+        }
+        let chunk_end = (cursor + CHUNK_BYTES).min(to_off);
+        let chunk = (read)(cursor, chunk_end)?;
+        if chunk.len() as u64 != chunk_end - cursor {
+            return Err(Failure::InvalidReply);
+        }
+        buf.extend_from_slice(&chunk);
+        cursor = chunk_end;
+    }
     if !wanted() {
         return Err(Failure::Unavailable);
     }
@@ -668,7 +768,7 @@ fn extract_mkv_window(
     }
 
     finalize_cues(&mut cues, from_s, to_s);
-    Ok(cues)
+    Ok((cues, total_len))
 }
 
 fn parse_mkv_block(
@@ -771,6 +871,7 @@ struct Mp4Sample {
 #[derive(Debug)]
 struct Mp4SubTrack {
     codec: Mp4SubCodec,
+    language: Option<String>,
     samples: Vec<Mp4Sample>,
 }
 
@@ -884,6 +985,54 @@ fn mp4_edit_offset(trak: &[u8], movie_scale: f64, track_scale: f64) -> f64 {
     offset
 }
 
+fn mp4_track_id(trak: &[u8]) -> Option<u32> {
+    let tkhd = find_mp4_box(trak, b"tkhd").ok()??;
+    match tkhd.first() {
+        Some(0) => be_u32(tkhd, 12).ok(),
+        Some(1) => be_u32(tkhd, 20).ok(),
+        _ => None,
+    }
+}
+
+fn mp4_chapter_track_ids(moov: &[u8]) -> HashSet<u32> {
+    let mut chapters = HashSet::new();
+    for entry in iter_mp4_boxes(moov) {
+        let Ok((kind, trak)) = entry else { break };
+        if &kind != b"trak" {
+            continue;
+        }
+        let Ok(Some(tref)) = find_mp4_box(trak, b"tref") else {
+            continue;
+        };
+        let Ok(Some(chap)) = find_mp4_box(tref, b"chap") else {
+            continue;
+        };
+        for chunk in chap.chunks_exact(4) {
+            chapters.insert(u32::from_be_bytes(chunk.try_into().unwrap()));
+        }
+    }
+    chapters
+}
+
+fn mp4_mdhd_language(mdhd: &[u8]) -> Option<String> {
+    let off = match mdhd.first() {
+        Some(0) => 20,
+        Some(1) => 32,
+        _ => return None,
+    };
+    let raw = mdhd.get(off..off + 2)?;
+    let packed = u16::from_be_bytes([raw[0], raw[1]]);
+    let c1 = ((packed >> 10) & 0x1f) as u8;
+    let c2 = ((packed >> 5) & 0x1f) as u8;
+    let c3 = (packed & 0x1f) as u8;
+    if c1 == 0 || c2 == 0 || c3 == 0 {
+        return None;
+    }
+    let code = [c1 + 0x60, c2 + 0x60, c3 + 0x60];
+    let code = std::str::from_utf8(&code).ok()?;
+    Language::of_code(code).map(|l| l.tag().to_owned())
+}
+
 fn parse_mp4_index(reader: &mut BufferedRange<'_>) -> Result<Mp4Index, Failure> {
     let mut pos: u64 = 0;
     let mut moov: Option<Vec<u8>> = None;
@@ -918,10 +1067,15 @@ fn parse_mp4_index(reader: &mut BufferedRange<'_>) -> Result<Mp4Index, Failure> 
     let mvhd = find_mp4_box(&moov, b"mvhd")?.ok_or(Failure::InvalidReply)?;
     let movie_scale = mp4_timescale(mvhd)?;
 
+    let chapter_ids = mp4_chapter_track_ids(&moov);
     let mut sub_tracks = Vec::new();
     for entry in iter_mp4_boxes(&moov) {
         let (kind, trak) = entry?;
         if &kind != b"trak" {
+            continue;
+        }
+        if mp4_track_id(trak).is_some_and(|tid| chapter_ids.contains(&tid)) {
+            // MP4 chapter tracks use handler `text` and are not subtitles.
             continue;
         }
         let Some(mdia) = find_mp4_box(trak, b"mdia")? else {
@@ -931,11 +1085,12 @@ fn parse_mp4_index(reader: &mut BufferedRange<'_>) -> Result<Mp4Index, Failure> 
             continue;
         };
         let handler = hdlr.get(8..12).ok_or(Failure::InvalidReply)?;
-        if !matches!(handler, b"sbtl" | b"text") {
+        if !matches!(handler, b"sbtl" | b"text" | b"subp" | b"clcp") {
             continue;
         }
         let mdhd = find_mp4_box(mdia, b"mdhd")?.ok_or(Failure::InvalidReply)?;
         let scale = mp4_timescale(mdhd)?;
+        let language = mp4_mdhd_language(mdhd);
         let edit_off = mp4_edit_offset(trak, movie_scale, scale);
         let minf = find_mp4_box(mdia, b"minf")?.ok_or(Failure::InvalidReply)?;
         let stbl = find_mp4_box(minf, b"stbl")?.ok_or(Failure::InvalidReply)?;
@@ -1051,7 +1206,11 @@ fn parse_mp4_index(reader: &mut BufferedRange<'_>) -> Result<Mp4Index, Failure> 
                 si += 1;
             }
         }
-        sub_tracks.push(Mp4SubTrack { codec, samples });
+        sub_tracks.push(Mp4SubTrack {
+            codec,
+            language,
+            samples,
+        });
     }
     Ok(Mp4Index { sub_tracks })
 }
@@ -1063,7 +1222,7 @@ fn extract_mp4_window(
     to_s: f64,
     read: &RangeRead,
     wanted: &dyn Fn() -> bool,
-) -> Result<Vec<srt::SrtCue>, Failure> {
+) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
     let track = idx
         .sub_tracks
         .get(embedded_sub_ordinal)
@@ -1078,7 +1237,7 @@ fn extract_mp4_window(
         .filter(|s| s.start_s < to_s && s.end_s > from_s && s.size > 2)
         .collect();
     if matching.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     // Coalesce nearby samples into a minimal number of HTTP Range requests.
@@ -1098,11 +1257,13 @@ fn extract_mp4_window(
     }
 
     let mut cues = Vec::new();
+    let mut bytes_read: u64 = 0;
     for (g_start, g_end, samples) in groups {
         if !wanted() {
             return Err(Failure::Unavailable);
         }
         let buf = (read)(g_start, g_end)?;
+        bytes_read = bytes_read.saturating_add(buf.len() as u64);
         for s in samples {
             let rel = (s.offset - g_start) as usize;
             let end = rel + s.size as usize;
@@ -1123,7 +1284,7 @@ fn extract_mp4_window(
     }
 
     finalize_cues(&mut cues, from_s, to_s);
-    Ok(cues)
+    Ok((cues, bytes_read))
 }
 
 fn decode_tx3g(payload: &[u8]) -> Option<String> {
@@ -1309,19 +1470,23 @@ pub(super) mod tests {
                 .expect("valid mkv");
 
             // Window [0, 6) contains the boundary cue (4.5..7.5)
-            let p0 = idx.extract_window(0, 0.0, 6.0, &rr, &|| true).unwrap();
+            let (p0, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
             assert_eq!(p0.len(), 1, "{codec} zlib={zlib}");
             assert!((p0[0].start_seconds - 4.5).abs() < 0.001);
             assert!((p0[0].end_seconds - 7.5).abs() < 0.001);
             assert_eq!(p0[0].lines, "Line one\nLine two");
 
             // Window [6, 12) ALSO contains the boundary cue via lookback, with exact same timestamps
-            let p1 = idx.extract_window(0, 6.0, 12.0, &rr, &|| true).unwrap();
+            let (p1, _) = idx
+                .extract_window(0, 6.0, 12.0, 8.0, &rr, &|| true)
+                .unwrap();
             assert_eq!(p1.len(), 1, "boundary cue must appear in next part too");
             assert_eq!(p1[0].lines, "Line one\nLine two");
 
             // Middle window [60, 66) contains the middle cue (61.250..63.500)
-            let mid = idx.extract_window(0, 60.0, 66.0, &rr, &|| true).unwrap();
+            let (mid, _) = idx
+                .extract_window(0, 60.0, 66.0, 8.0, &rr, &|| true)
+                .unwrap();
             assert_eq!(mid.len(), 1);
             assert!((mid[0].start_seconds - 61.25).abs() < 0.001);
             assert!((mid[0].end_seconds - 63.5).abs() < 0.001);
@@ -1408,17 +1573,216 @@ pub(super) mod tests {
         let rr = reader_for(mp4.clone());
         let idx = ContainerIndex::load(ContainerKind::Mp4, mp4.len() as u64, &rr, &|| true)
             .expect("valid mp4");
-        let p0 = idx.extract_window(0, 0.0, 6.0, &rr, &|| true).unwrap();
+        let (p0, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
         assert_eq!(p0.len(), 1);
         assert_eq!(p0[0].lines, "Hello MP4!!");
         assert!((p0[0].start_seconds - 0.0).abs() < 0.001);
         assert!((p0[0].end_seconds - 2.0).abs() < 0.001);
 
-        let mid = idx.extract_window(0, 60.0, 66.0, &rr, &|| true).unwrap();
+        let (mid, _) = idx
+            .extract_window(0, 60.0, 66.0, 8.0, &rr, &|| true)
+            .unwrap();
         assert_eq!(mid.len(), 1);
         assert_eq!(mid[0].lines, "Second cue");
         assert!((mid[0].start_seconds - 60.0).abs() < 0.001);
         assert!((mid[0].end_seconds - 63.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn mp4_ignores_chapter_text_track_and_verifies_track_identity() {
+        let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0");
+        let chap_sample = b"\x00\x09Chapter 1";
+        let sub_sample = b"\x00\x0bReal sub!!!";
+        let mdat_payload = [chap_sample.as_slice(), sub_sample.as_slice()].concat();
+        let mdat = mp4_box(b"mdat", &mdat_payload);
+        let chap_off = (ftyp.len() + 8) as u32;
+        let sub_off = chap_off + chap_sample.len() as u32;
+
+        let mut mvhd = vec![0_u8; 16];
+        mvhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        let make_tkhd = |id: u32| {
+            let mut tkhd = vec![0_u8; 20];
+            tkhd[12..16].copy_from_slice(&id.to_be_bytes());
+            mp4_box(b"tkhd", &tkhd)
+        };
+        // Video track 1 references chapter track 2 via tref/chap.
+        let video_trak = mp4_box(
+            b"trak",
+            &[
+                make_tkhd(1),
+                mp4_box(b"tref", &mp4_box(b"chap", &2_u32.to_be_bytes())),
+            ]
+            .concat(),
+        );
+        let make_text_trak = |id: u32, handler: &[u8; 4], off: u32, sz: u32| {
+            let mut mdhd = vec![0_u8; 24];
+            mdhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+            // Pack "eng" = (5 << 10) | (14 << 5) | 7
+            let eng: u16 =
+                ((b'e' - 0x60) as u16) << 10 | ((b'n' - 0x60) as u16) << 5 | ((b'g' - 0x60) as u16);
+            mdhd[20..22].copy_from_slice(&eng.to_be_bytes());
+            let mut hdlr = vec![0_u8; 12];
+            hdlr[8..12].copy_from_slice(handler);
+            let mut stsd = vec![0_u8; 16];
+            stsd[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            stsd[8..12].copy_from_slice(&8_u32.to_be_bytes());
+            stsd[12..16].copy_from_slice(b"tx3g");
+            let mut stts = vec![0_u8; 16];
+            stts[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            stts[8..12].copy_from_slice(&1_u32.to_be_bytes());
+            stts[12..16].copy_from_slice(&3000_u32.to_be_bytes());
+            let mut stsz = vec![0_u8; 16];
+            stsz[8..12].copy_from_slice(&1_u32.to_be_bytes());
+            stsz[12..16].copy_from_slice(&sz.to_be_bytes());
+            let mut stsc = vec![0_u8; 20];
+            stsc[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            stsc[8..12].copy_from_slice(&1_u32.to_be_bytes());
+            stsc[12..16].copy_from_slice(&1_u32.to_be_bytes());
+            stsc[16..20].copy_from_slice(&1_u32.to_be_bytes());
+            let mut stco = vec![0_u8; 12];
+            stco[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            stco[8..12].copy_from_slice(&off.to_be_bytes());
+            let stbl = mp4_box(
+                b"stbl",
+                &[
+                    mp4_box(b"stsd", &stsd),
+                    mp4_box(b"stts", &stts),
+                    mp4_box(b"stsz", &stsz),
+                    mp4_box(b"stsc", &stsc),
+                    mp4_box(b"stco", &stco),
+                ]
+                .concat(),
+            );
+            let mdia = mp4_box(
+                b"mdia",
+                &[
+                    mp4_box(b"mdhd", &mdhd),
+                    mp4_box(b"hdlr", &hdlr),
+                    mp4_box(b"minf", &stbl),
+                ]
+                .concat(),
+            );
+            mp4_box(b"trak", &[make_tkhd(id), mdia].concat())
+        };
+        let chap_trak = make_text_trak(2, b"text", chap_off, chap_sample.len() as u32);
+        let sub_trak = make_text_trak(3, b"sbtl", sub_off, sub_sample.len() as u32);
+        let moov = mp4_box(
+            b"moov",
+            &[mp4_box(b"mvhd", &mvhd), video_trak, chap_trak, sub_trak].concat(),
+        );
+        let mp4 = [ftyp, mdat, moov].concat();
+        let rr = reader_for(mp4.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mp4, mp4.len() as u64, &rr, &|| true)
+            .expect("valid mp4 with chapters");
+        assert!(idx.verify_tracks(&[ExpectedEmbeddedTrack {
+            codec: ExpectedCodec::Tx3g,
+            language: Some("en".to_owned()),
+        }]));
+        assert!(!idx.verify_tracks(&[ExpectedEmbeddedTrack {
+            codec: ExpectedCodec::Tx3g,
+            language: Some("ru".to_owned()),
+        }]));
+        let (cues, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].lines, "Real sub!!!");
+    }
+
+    #[test]
+    fn mkv_with_pgs_between_two_text_tracks_verifies_ordinals_and_rejects_mismatch() {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let make_track = |num: u8, codec: &str, lang: &str| {
+            mkv_elem(
+                0xae,
+                &[
+                    mkv_elem(0xd7, &[num]),
+                    mkv_elem(0x83, &[0x11]),
+                    mkv_elem(0x86, codec.as_bytes()),
+                    mkv_elem(0x22b59c, lang.as_bytes()),
+                ]
+                .concat(),
+            )
+        };
+        let tracks = mkv_elem(
+            TRACKS,
+            &[
+                make_track(2, "S_TEXT/UTF8", "eng"),
+                make_track(3, "S_HDMV/PGS", "eng"),
+                make_track(4, "S_TEXT/ASS", "rus"),
+            ]
+            .concat(),
+        );
+        let bg_en = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 1000, b"Hello")),
+                mkv_elem(0x9b, &2000_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let bg_ru = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(4, 1500, b"1,0,Default,,0,0,0,,Privet")),
+                mkv_elem(0x9b, &2000_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let c0 = mkv_elem(
+            CLUSTER,
+            &[mkv_elem(0xe7, &0_u16.to_be_bytes()), bg_en, bg_ru].concat(),
+        );
+        let dummy_cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &0_u32.to_be_bytes()),
+                    mkv_elem(0xb7, &mkv_elem(0xf1, &0_u64.to_be_bytes())),
+                ]
+                .concat(),
+            ),
+        );
+        let c0_pos = (info.len() + tracks.len() + dummy_cues.len()) as u64;
+        let cues = mkv_elem(
+            CUES,
+            &mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &0_u32.to_be_bytes()),
+                    mkv_elem(0xb7, &mkv_elem(0xf1, &c0_pos.to_be_bytes())),
+                ]
+                .concat(),
+            ),
+        );
+        let mkv = [ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat();
+        let rr = reader_for(mkv.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv with pgs");
+        let good = vec![
+            ExpectedEmbeddedTrack {
+                codec: ExpectedCodec::Utf8,
+                language: Some("en".to_owned()),
+            },
+            ExpectedEmbeddedTrack {
+                codec: ExpectedCodec::Other,
+                language: Some("en".to_owned()),
+            },
+            ExpectedEmbeddedTrack {
+                codec: ExpectedCodec::Ass,
+                language: Some("ru".to_owned()),
+            },
+        ];
+        assert!(idx.verify_tracks(&good));
+        // Wrong language on track 2 must be rejected.
+        let mut wrong_lang = good.clone();
+        wrong_lang[2].language = Some("he".to_owned());
+        assert!(!idx.verify_tracks(&wrong_lang));
+        // Track 0 (eng SRT) and track 2 (rus ASS) extract independently across PGS track 1.
+        let (en, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        let (ru, _) = idx.extract_window(2, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        assert_eq!(en[0].lines, "Hello");
+        assert_eq!(ru[0].lines, "Privet");
     }
 
     #[test]
