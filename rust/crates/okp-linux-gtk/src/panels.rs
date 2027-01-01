@@ -1605,6 +1605,7 @@ mod tests {
                     .unwrap();
             pixels.fill(0x4488aaff);
             pixels.savev(&path, "png", &[]).unwrap();
+            let picture = fs::read(&path).unwrap();
             let long = "An unusually long chapter title for checking text wrapping in the \
                         player with ContinuousUnbrokenWordsAcrossTheView and a little more";
             let row = |index: usize, title: &str| {
@@ -1617,7 +1618,7 @@ mod tests {
                         is_current: index == 0,
                         thumbnail: Some(path.to_string_lossy().into_owned()),
                     },
-                    None,
+                    Some(&picture),
                     false,
                 )
             };
