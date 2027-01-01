@@ -2,6 +2,7 @@
 //! session. Only an explicit credential request can return a secure-store
 //! grant. Secrets stay out of normal replies, history and persistent settings.
 
+pub(crate) mod approval;
 mod copies;
 mod credential;
 mod direct;
@@ -137,6 +138,10 @@ enum Action {
     },
     Poll,
     Credential,
+    /// Sign the device that shows this code of Quick Connect in as this account.
+    Approve {
+        code: String,
+    },
     Restore {
         server: String,
         credential: String,
@@ -1257,6 +1262,10 @@ impl Jellyfin {
                             .find(|row| row["id"] == key)
                             .ok_or(Failure::InvalidRequest)?;
                         return self.music.prepare(server, parent, id, row, None);
+                    }
+                    Action::Approve { code } => {
+                        approval::approve_on(server, &code)?;
+                        return Ok(json!({}));
                     }
                     Action::Credential => {
                         if self.viewing.private || !matches!(self.scope, Scope::Configured) {

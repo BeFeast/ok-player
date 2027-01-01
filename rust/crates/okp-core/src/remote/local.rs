@@ -50,6 +50,7 @@ impl RemoteHost for ThisDevice {
             volume: false,
             fullscreen: false,
             tracks: false,
+            users: false,
         }
     }
     fn is_this_device(&self) -> bool {

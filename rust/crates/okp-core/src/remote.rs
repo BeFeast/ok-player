@@ -20,6 +20,7 @@ mod signed;
 #[cfg(test)]
 mod tests;
 mod tls;
+mod users;
 
 pub use local::LocalLibrary;
 pub use net::{AddressKind, address_kind};
@@ -73,6 +74,14 @@ pub trait RemoteHost: Send + Sync + 'static {
     fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>>;
     /// The sign-in for account feeds. Search never asks for it.
     fn youtube_account(&self) -> YoutubeAccount;
+    /// Whether the one who asks may see the library of `account`, the one that the client has open now.
+    fn may_see(&self, _account: Option<&str>) -> bool {
+        true
+    }
+    /// A phone has brought the account of its owner. The shell keeps the sign-in in its secure store.
+    fn join_user(&self, _: JoinedUser) {}
+    /// A phone wants this account to be open now.
+    fn use_user(&self, _: UseUser) {}
     /// What this player can do beyond its library and transport.
     fn features(&self) -> HostFeatures {
         HostFeatures::default()
@@ -93,6 +102,8 @@ pub struct HostFeatures {
     pub fullscreen: bool,
     /// It names its tracks in [`HostState::tracks`] and changes them.
     pub tracks: bool,
+    /// It names its accounts in [`HostState::users`] and changes between them.
+    pub users: bool,
 }
 
 impl Default for HostFeatures {
@@ -102,6 +113,7 @@ impl Default for HostFeatures {
             volume: true,
             fullscreen: true,
             tracks: false,
+            users: false,
         }
     }
 }
@@ -122,6 +134,7 @@ impl HostFeatures {
         list.extend(self.volume.then_some("volume"));
         list.extend(self.fullscreen.then_some("fullscreen"));
         list.extend(self.tracks.then_some("tracks"));
+        list.extend(self.users.then_some("users"));
         list
     }
 }
@@ -177,6 +190,37 @@ pub struct HostState {
     pub message: Option<String>,
     /// The last [`PlayRequest`] that failed before anything was opened.
     pub failed_play: Option<FailedPlay>,
+    /// The accounts of a player that several people share. A phone is told only of its own ones.
+    pub users: Vec<HostUser>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostUser {
+    /// The server and the user, as [`JoinedUser::id`] has them.
+    pub id: String,
+    pub name: String,
+    /// Open to every paired phone.
+    pub household: bool,
+    pub current: bool,
+    /// Those that have brought it.
+    pub phones: Vec<String>,
+}
+
+/// Holds a sign-in: never log it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedUser {
+    pub phone: String,
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub credential: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseUser {
+    pub phone: String,
+    pub user: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

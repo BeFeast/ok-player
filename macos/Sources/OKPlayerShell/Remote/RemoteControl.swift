@@ -323,6 +323,12 @@ final class RemoteControl {
                 self?.failed(request.id, message)
             })
             publish()
+        case .join(let user):
+            player.join(user)
+            publish()
+        case .use(let wanted):
+            player.use(wanted)
+            publish()
         case .showPairing(let prompt):
             closePairing()
             pairing = (prompt.pairingId, nil)

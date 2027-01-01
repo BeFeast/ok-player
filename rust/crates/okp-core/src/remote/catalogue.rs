@@ -440,6 +440,11 @@ impl RemoteCatalogue {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let result = match client.lock() {
                 Ok(mut client) => {
+                    // Under the same lock as the work. The account can change until then.
+                    let account = client.account().map(|account| account.id);
+                    if !host.may_see(account.as_deref()) {
+                        return Err(super::users::busy());
+                    }
                     client.lists_own_places(host.is_this_device());
                     work(&mut client)
                 }
