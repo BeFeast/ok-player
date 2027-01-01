@@ -8,12 +8,122 @@ use std::process::{Command, Stdio};
 
 pub const PLATFORM: Platform = Platform::Linux;
 const MANAGED_IMAGE: &str = "OK-Player.AppImage";
-/// What the viewer reads. It says what to do.
-const FOREIGN: &str = "OK Player on this computer was replaced by a file that is not its own, so it \
-     cannot update itself. Download OK Player again and install it once.";
+const LOCK: &str = ".appimage.lock";
+/// What the viewer reads. It says what to do, and a notice in the player shows 72 characters of it.
+const FOREIGN: &str = "This copy cannot update itself. Download OK Player and install it again.";
 const NOTHING_OPENS: &str = "OK Player could not open again after the update. Download OK Player again and install it once.";
-const MEANWHILE: &str =
-    "Another update was installed just now. Close OK Player and open it again to use it.";
+const MEANWHILE: &str = "A newer build is installed. Close OK Player and open it again.";
+
+const STILL_OPEN: &str = "Close the other OK Player or restart the computer, then update again.";
+
+/// The right to change the installation, for as long as it lives.
+struct InstallLock {
+    _file: File,
+    _alone: Option<File>,
+}
+
+/// Hold the installation alone. An open player holds its lock shared, so no one else can have it
+/// exclusively.
+fn install_lock(directory: &Path) -> Result<InstallLock> {
+    let path = directory.join(LOCK);
+    let file = open_lock(&path)?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        if try_lock(&file, libc::LOCK_EX)? {
+            return Ok(InstallLock {
+                _file: file,
+                _alone: None,
+            });
+        }
+        // What a player leaves for a moment while it closes ends by itself.
+        if start.elapsed() > Duration::from_secs(3)
+            && let Some(alone) = lock_beside_leftovers(directory, &path, &file)?
+        {
+            note("The update lock is held by what an earlier player left behind.");
+            return Ok(InstallLock {
+                _file: file,
+                _alone: Some(alone),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(STILL_OPEN.into())
+}
+
+/// When only leftovers hold the lock: share it with them, which keeps out everyone who asks for it
+/// alone, and lock the folder, which keeps out another updater that comes this way. A player that
+/// opens from now on opens a whole build, the old one or the new one: each has a folder of its own.
+fn lock_beside_leftovers(directory: &Path, path: &Path, file: &File) -> Result<Option<File>> {
+    let alone = File::open(directory)?;
+    if !try_lock(&alone, libc::LOCK_EX)? || !try_lock(file, libc::LOCK_SH)? {
+        return Ok(None);
+    }
+    if held_by_no_player(file, path) {
+        return Ok(Some(alone));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(None)
+}
+
+/// Launchers of earlier builds let everything a player started inherit the lock (#1951). The
+/// runtime that served the files of the image, or a program the player opened, can outlive it.
+/// Whenever that is not sure, the answer is no.
+fn held_by_no_player(lock: &File, path: &Path) -> bool {
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut leftover = false;
+    for process in processes.flatten() {
+        if process.file_name() == *std::process::id().to_string() {
+            continue;
+        }
+        let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
+            continue; // not a process, or not one of this user
+        };
+        for descriptor in descriptors.flatten() {
+            let link = descriptor.path();
+            // The name is compared first: asking a file of a dead mount for more could block.
+            if !fs::read_link(&link).is_ok_and(|name| name == path) || !is_same(lock, &link) {
+                continue;
+            }
+            let info = process.path().join("fdinfo").join(descriptor.file_name());
+            let Ok(info) = fs::read_to_string(info) else {
+                return false;
+            };
+            let Some(held) = info.lines().find(|line| line.starts_with("lock:")) else {
+                continue; // it only waits for the lock
+            };
+            let program = fs::read_link(process.path().join("exe"));
+            if !held.contains(" READ ") || program.map_or(true, |program| is_player(&program)) {
+                return false;
+            }
+            leftover = true;
+        }
+    }
+    leftover
+}
+
+fn is_same(file: &File, link: &Path) -> bool {
+    match (file.metadata(), fs::metadata(link)) {
+        (Ok(one), Ok(other)) => (one.dev(), one.ino()) == (other.dev(), other.ino()),
+        _ => false,
+    }
+}
+
+/// `flock` waits for the player it started. The player itself runs from the files of its image,
+/// mounted or unpacked; the runtime that mounts them is the image, which is not among them.
+fn is_player(program: &Path) -> bool {
+    // The name of a program that a system update replaced meanwhile ends in " (deleted)".
+    program
+        .file_name()
+        .is_some_and(|name| name == "flock" || name == "flock (deleted)")
+        || program.components().any(|part| {
+            let part = part.as_os_str().as_encoded_bytes();
+            part.starts_with(b".mount_") || part.starts_with(b"appimage_extracted")
+        })
+}
 
 pub fn watch_process(pid: libc::pid_t) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) } as libc::c_int;
@@ -201,7 +311,7 @@ impl Installation {
 
     /// Point the launcher at `link`, unless it was moved from `installed` meanwhile.
     fn point_to(&self, link: &Path, installed: Option<&Path>) -> Result<bool> {
-        let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
+        let _lock = install_lock(&self.directory)?;
         if fs::read_link(&self.target).ok().as_deref() != installed {
             return Ok(false);
         }
@@ -241,7 +351,7 @@ impl Installation {
         staging: tempfile::TempDir,
     ) -> Result<()> {
         let stage = staging.path();
-        let lock = install_lock(&self.directory.join(".appimage.lock"))?;
+        let lock = install_lock(&self.directory)?;
         let builds = self.directory.join("builds");
         require_owned_directory(&builds)?;
         let archived = builds.join(release.build.to_string());
@@ -282,7 +392,7 @@ impl Installation {
             .and_then(|child| await_startup(child, &receipt, release));
         if let Err(error) = entered {
             let _ = self.failed.set(relative.to_owned());
-            let _lock = install_lock(&self.directory.join(".appimage.lock"))?;
+            let _lock = install_lock(&self.directory)?;
             if fs::read_link(&self.target)? == relative
                 && image_identity(&image)? == next_inode
                 && image_identity(&previous_image)? == self.inode
@@ -350,7 +460,7 @@ impl Installation {
     }
 
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
-        let lock = self.directory.join(".appimage.lock");
+        let lock = self.directory.join(LOCK);
         let mut command = Command::new("/usr/bin/flock");
         command
             .process_group(0)
@@ -466,4 +576,76 @@ fn image_identity(path: &Path) -> Result<(u64, u64)> {
         return Err("The installed AppImage is not a private executable file.".into());
     }
     Ok((info.dev(), info.ino()))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// A notice in the player cuts the middle out of a longer one, and with it what to do.
+    #[test]
+    fn what_the_viewer_reads_fits_in_a_notice() {
+        for message in [FOREIGN, MEANWHILE, STILL_OPEN] {
+            assert!(message.chars().count() <= 72, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_player_is_told_from_what_it_leaves_behind() {
+        for program in [
+            "/usr/bin/flock",
+            "/usr/bin/flock (deleted)",
+            "/tmp/.mount_OK-PlaAbCdEf/usr/bin/ok-player",
+            "/tmp/appimage_extracted_0123/usr/bin/ok-player",
+        ] {
+            assert!(is_player(Path::new(program)), "{program}");
+        }
+        for program in [
+            "/home/me/.local/share/ok-player/builds/100/OK-Player-0.11.0-beta.0.100-x86_64.AppImage",
+            "/home/me/.local/share/ok-player/builds/100/OK-Player.AppImage (deleted)",
+            "/usr/lib/firefox/firefox",
+        ] {
+            assert!(!is_player(Path::new(program)), "{program}");
+        }
+    }
+
+    #[test]
+    fn beside_a_leftover_the_installation_is_still_held_by_one_alone() {
+        use std::os::fd::AsRawFd;
+        let folder = tempfile::tempdir().unwrap();
+        let directory = folder.path().canonicalize().unwrap();
+        let path = directory.join(LOCK);
+        let held = open_lock(&path).unwrap();
+        assert!(try_lock(&held, libc::LOCK_SH).unwrap());
+        let fd = held.as_raw_fd();
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        // SAFETY: only an async-signal-safe call between fork and exec.
+        unsafe {
+            command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            });
+        }
+        let mut leftover = command.spawn().unwrap();
+        drop(held);
+
+        let lock = install_lock(&directory).unwrap();
+        assert!(lock._alone.is_some());
+        // Neither an installer, which asks for the file alone, nor an updater that comes the same
+        // way gets in, also when the leftover ends meanwhile.
+        for _ in 0..2 {
+            let other = open_lock(&path).unwrap();
+            assert!(!try_lock(&other, libc::LOCK_EX).unwrap());
+            assert!(
+                lock_beside_leftovers(&directory, &path, &other)
+                    .unwrap()
+                    .is_none()
+            );
+            let _ = leftover.kill();
+            leftover.wait().unwrap();
+        }
+        drop(lock);
+        assert!(try_lock(&open_lock(&path).unwrap(), libc::LOCK_EX).unwrap());
+    }
 }

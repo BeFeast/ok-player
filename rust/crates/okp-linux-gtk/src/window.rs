@@ -1063,7 +1063,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     window.present();
     // A download run offers to install itself; an installed or updated run replaces the stock
     // legacy launcher icon (#1332).
-    crate::appimage_install::migrate_launcher_icons_on_startup();
+    crate::appimage_install::migrate_launcher_on_startup();
     crate::appimage_install::offer_install_on_startup(&window);
     if let Some(more_button) = more_popover_preview {
         // Test-only mapped-anchor poll, symmetric with the volume preview below.
