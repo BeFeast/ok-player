@@ -2167,6 +2167,7 @@ pub(crate) fn connect_state_poll(
         empty_surface,
         lyrics_surface,
         media_state_overlay,
+        skip_intro,
         window_bounds,
         mpris_snapshot,
         mpris_signals,
@@ -2535,6 +2536,12 @@ pub(crate) fn connect_state_poll(
             chrome.is_revealed() && !surface_owns_window && !compact_mode.is_active(),
         );
         controls.timeline_rail.set_jump_dot(jump_dot);
+        skip_intro.update(
+            showing_video && !surface_owns_window && !compact_mode.is_active(),
+            window.height(),
+            subtitle_position_snapshot.get().unwrap_or(100) as f64,
+            chrome.is_revealed(),
+        );
 
         if let Some(playback) = playback {
             try_pending_subtitles(&state);

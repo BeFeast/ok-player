@@ -226,6 +226,27 @@ pub(crate) fn youtube_control_owns_key(window: &impl IsA<gtk::Window>, key: gdk:
     false
 }
 
+fn is_plain_return(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+        && shortcut_modifiers_from_event(modifiers) == ShortcutModifiers::default()
+}
+
+/// Return belongs to the field, the menu, the list or the link that has the focus. A button has it
+/// only when the viewer sees it there: after a click the focus stays on it unseen.
+fn focus_owns_return(window: &impl IsA<gtk::Window>, controls_shown: bool) -> bool {
+    if focus_owns_space(window) {
+        return true;
+    }
+    let focus = gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped());
+    let seen = controls_shown && window.as_ref().gets_focus_visible();
+    std::iter::successors(focus, gtk::Widget::parent).any(|widget| {
+        widget.is::<gtk::Popover>()
+            || widget.is::<gtk::DropDown>()
+            || widget.is::<gtk::ListBoxRow>()
+            || seen && (widget.is::<gtk::Button>() || widget.is::<gtk::MenuButton>())
+    })
+}
+
 pub(crate) fn handle_player_space(
     window: &impl IsA<gtk::Window>,
     latch: &RefCell<KeyPressLatch>,
@@ -283,6 +304,7 @@ pub(crate) fn connect_keyboard(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
     chrome: Rc<ChromeVisibility>,
+    skip_intro: Rc<crate::skip_intro::SkipIntro>,
 ) {
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -326,10 +348,20 @@ pub(crate) fn connect_keyboard(
         {
             return propagation;
         }
+        let bindings = active_shortcut_bindings(&state.borrow().settings);
+        let shortcut = press.shortcut(&bindings, repeats);
+        // Return, unless the viewer has given it something else to do. The controls stay hidden.
+        if shortcut.is_none()
+            && !repeats
+            && is_plain_return(key, modifiers)
+            && !focus_owns_return(&shortcut_window, chrome.is_revealed())
+            && skip_intro.press()
+        {
+            return glib::Propagation::Stop;
+        }
         chrome.show_for_activity();
 
-        let bindings = active_shortcut_bindings(&state.borrow().settings);
-        let action = match press.shortcut(&bindings, repeats) {
+        let action = match shortcut {
             Some(ShortcutMatch::Run(action)) => Some(action),
             Some(ShortcutMatch::HeldRepeat) => return glib::Propagation::Stop,
             None => None,
@@ -772,6 +804,38 @@ fn drop_parked_music_lane(state: &Rc<RefCell<PlayerState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn return_is_left_to_a_field_a_list_and_a_button_that_the_viewer_sees_focused() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::Window::new();
+            let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let (entry, button) = (gtk::Entry::new(), gtk::Button::with_label("Play"));
+            let (list, row) = (gtk::ListBox::new(), gtk::ListBoxRow::new());
+            list.append(&row);
+            page.append(&entry);
+            page.append(&button);
+            page.append(&list);
+            window.set_child(Some(&page));
+            window.present();
+            crate::tests::settle_main_loop(20);
+            let owns = |widget: &gtk::Widget, seen: bool, controls: bool| {
+                gtk::prelude::GtkWindowExt::set_focus(&window, Some(widget));
+                window.set_focus_visible(seen);
+                focus_owns_return(&window, controls)
+            };
+            let (entry, row, button) = (entry.upcast(), row.upcast(), button.upcast());
+            assert!(owns(&entry, false, false));
+            assert!(owns(&row, false, false));
+            assert!(owns(&button, true, true));
+            assert!(!owns(&button, false, true), "a click left the focus there");
+            assert!(!owns(&button, true, false), "the controls are hidden");
+            gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+            assert!(!focus_owns_return(&window, true));
+            window.destroy();
+        });
+    }
 
     #[test]
     fn close_media_from_now_playing_leaves_now_playing_and_clears_music_lane() {
