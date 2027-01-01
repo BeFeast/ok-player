@@ -46,7 +46,7 @@ impl Run {
             ..PlayerState::default()
         }));
         let args = args.iter().map(|arg| arg.as_os_str().to_owned()).collect();
-        let CommandLineLaunch::Args(launch) = command_line_launch(args, None, None) else {
+        let CommandLineLaunch::Args(launch) = command_line_launch(args, Some(root), None) else {
             panic!("not a link");
         };
         begin_queue_resume(&state, launch.explicit);
@@ -182,6 +182,45 @@ impl Folder {
     fn document(&self) -> PathBuf {
         self.root.path().join("config/queue-resume.json")
     }
+}
+
+#[test]
+fn launch_switches_without_media_restore_the_saved_queue() {
+    for flag in ["--something=1", "--play-on=1800000000"] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        let items = run.items();
+        run.stop();
+        assert!(folder.document().exists());
+
+        let next = Run::start(folder.root.path(), &[Path::new(flag)]);
+        assert!(
+            next.state.borrow().queue_resume.is_reading(),
+            "{flag} removed the saved queue at startup"
+        );
+        next.until_loaded();
+        assert_eq!(next.items(), items, "{flag}");
+        assert_eq!(next.index(), Some(1), "{flag}");
+        assert!(next.playback().paused, "{flag}");
+        next.stop();
+    }
+}
+
+#[test]
+fn a_dash_prefixed_file_opens_after_end_of_options() {
+    let folder = Folder::new();
+    let film = folder.root.path().join("-film.wav");
+    tone(&film, 120);
+    let run = Run::start(
+        folder.root.path(),
+        &[Path::new("--"), Path::new("-film.wav")],
+    );
+    assert_eq!(
+        run.state.borrow().current_file.as_deref(),
+        Some(film.as_path())
+    );
+    run.until_loaded();
+    run.stop();
 }
 
 #[test]

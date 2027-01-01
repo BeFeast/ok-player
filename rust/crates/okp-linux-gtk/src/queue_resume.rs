@@ -16,7 +16,7 @@ use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 use std::time::SystemTime;
 
-/// The process started; `explicit` when its command line named anything at all.
+/// The process started; `explicit` when its command line named a launch target.
 pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: bool) {
     let mut state = state.borrow_mut();
     let state = &mut *state;
