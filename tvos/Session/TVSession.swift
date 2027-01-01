@@ -846,12 +846,13 @@ extension TVSession {
     }
 
     /// Tell the core where the video is. Only a device that keeps places has a name for one.
-    func keepPlace(playing: Bool, stopped: Bool = false, finished: Bool = false) {
+    func keepPlace(playing: Bool, stopped: Bool = false, finished: Bool = false, away: Bool = false) {
         guard let keeper, let length, length > 0, opening.picture != nil else { return }
-        let sample: [String: Any] = [
+        var sample: [String: Any] = [
             "action": "observe", "stream": keeper, "position": finished ? length : min(place, length),
             "duration": length, "playing": playing, "stopped": stopped, "finished": finished,
         ]
+        if away { sample["away"] = true }
         let earlier = samples
         let copies = !playing || copied.duration(to: clock()) >= .seconds(60)
         if copies { copied = clock() }
@@ -1079,10 +1080,11 @@ extension TVSession {
                               streamCode: streamCode, opening: opening)
     }
 
-    func releaseStream(_ request: TVPresentation, finished: Bool = false) {
+    /// `closed`: the viewer is done with the film. Otherwise it opens again, as after a sleep or with another sound.
+    func releaseStream(_ request: TVPresentation, finished: Bool = false, closed: Bool = false) {
         guard presentation?.id == request.id, streamOwner == request.id else { return }
         streamOwner = nil
-        keepPlace(playing: false, stopped: true, finished: finished)
+        keepPlace(playing: false, stopped: true, finished: finished, away: !closed)
         keeper = nil
         length = nil
         let previous = stopping
@@ -1108,7 +1110,7 @@ extension TVSession {
 
     func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {
         guard presentation?.id == request.id else { return }
-        releaseStream(request, finished: phase == .ended)
+        releaseStream(request, finished: phase == .ended, closed: true)
         if playback.phase != .failed { playback.phase = phase }
         presentation = nil
     }

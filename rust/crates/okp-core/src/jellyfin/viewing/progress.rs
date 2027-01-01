@@ -423,7 +423,7 @@ impl Viewing {
         reply: &mut Value,
     ) -> Result<(), Failure> {
         if playback.at_pauses {
-            return self.share(server, playback, sample.finished, reply);
+            return self.share(server, playback, sample, reply);
         }
         let reports = &self.places.reports;
         if playback.report_generation == reports.generation()

@@ -5,7 +5,12 @@
 //! newer one, so only the last place of a film waits, in memory, beside what the server had when
 //! it last agreed with this device. Each attempt asks the server first. When it has something else
 //! by then, another device went on with the film, and this one says nothing more about it.
-use super::{Failure, Server, Viewing, kept::Playback, progress::stamp, timestamp};
+use super::{
+    Failure, Server, Viewing,
+    kept::{Playback, Sample},
+    progress::stamp,
+    timestamp,
+};
 use crate::jellyfin::direct::options::revision;
 use crate::jellyfin::server::in_turn;
 use serde_json::{Value, json};
@@ -19,6 +24,8 @@ const TURN: Duration = Duration::from_secs(5);
 struct Point {
     ticks: u64,
     finished: bool,
+    /// The viewer closed the film in its last tenth. A pause there, for a while, is a place.
+    closed: bool,
 }
 
 #[derive(Clone)]
@@ -37,15 +44,15 @@ pub(super) struct Share {
 }
 
 impl Point {
-    /// In the last tenth the server may take it for the end, by a setting of its own.
-    fn is_near_the_end(self, length: u64) -> bool {
-        self.finished || self.ticks >= length / 10 * 9
+    /// Only then may the server take it for the end, by a setting of its own.
+    fn is_last(self) -> bool {
+        self.finished || self.closed
     }
 
     /// Whether `data` is what the server has after it was `before` and wrote this.
-    fn is_written(self, data: &Value, before: &Value, length: u64) -> bool {
+    fn is_written(self, data: &Value, before: &Value) -> bool {
         let (ticks, played) = (data["position"].as_u64(), data["played"] == true);
-        let is_over = played && ticks == Some(0) && self.is_near_the_end(length);
+        let is_over = played && ticks == Some(0) && self.is_last();
         // A place says nothing about whether the film was seen before.
         let is_there = ticks == Some(self.ticks) && data["played"] == before["played"];
         is_over || !self.finished && is_there
@@ -105,7 +112,7 @@ impl Share {
     }
 
     fn has(&self, point: Point, data: &Value) -> bool {
-        point.is_written(data, &self.baseline, self.length)
+        point.is_written(data, &self.baseline)
     }
 
     fn knows(&self, data: &Value) -> bool {
@@ -117,7 +124,7 @@ impl Share {
     fn write(&self, server: &Server, item: Uuid, point: Point, when: u64) -> Result<(), Failure> {
         // As other devices do it, with the rules of the server for the end of a film. Near the start those
         // would clear the place that is there, so any other place is written as it is.
-        if point.is_near_the_end(self.length) {
+        if point.is_last() {
             let payload = json!({
                 "ItemId":item.simple().to_string(), "MediaSourceId":self.source,
                 "PositionTicks":point.ticks, "Failed":false,
@@ -200,17 +207,19 @@ impl Viewing {
         &self,
         server: &Server,
         playback: &Playback,
-        finished: bool,
+        sample: &Sample,
         reply: &mut Value,
     ) -> Result<(), Failure> {
         let (item, length) = (playback.item, playback.ticks.unwrap_or(0));
+        let ticks = if sample.finished {
+            length
+        } else {
+            ((playback.main * 10_000_000.0) as u64).min(length)
+        };
         let point = Point {
-            ticks: if finished {
-                length
-            } else {
-                ((playback.main * 10_000_000.0) as u64).min(length)
-            },
-            finished,
+            ticks,
+            finished: sample.finished,
+            closed: sample.stopped && !sample.away && ticks >= length / 10 * 9,
         };
         self.places.with(|kept| {
             if let Some(share) = kept.shares.get_mut(&item) {
@@ -293,23 +302,31 @@ mod tests {
     }
 
     #[test]
-    fn only_near_its_end_may_the_server_take_a_place_for_another_one() {
-        let (length, at) = (1000, |ticks, finished| Point { ticks, finished });
+    fn only_for_a_closed_film_may_the_server_take_a_place_for_the_end() {
+        let at = |ticks, finished, closed| Point {
+            ticks,
+            finished,
+            closed,
+        };
         let data = |ticks: u64, played: bool| json!({"position":ticks,"played":played});
         let is = |point: Point, ticks: u64, played: bool| {
-            point.is_written(&data(ticks, played), &data(300, false), length)
+            point.is_written(&data(ticks, played), &data(300, false))
         };
-        assert!(is(at(500, false), 500, false));
-        assert!(is(at(950, false), 0, true) && is(at(950, false), 950, false));
-        assert!(is(at(1000, true), 0, true));
-        assert!(!is(at(40, false), 0, false), "somebody has cleared it");
-        assert!(!is(at(500, false), 0, true) && !is(at(500, false), 600, false));
+        assert!(is(at(500, false, false), 500, false));
+        let closed = at(950, false, true);
+        assert!(is(closed, 0, true) && is(closed, 950, false));
+        assert!(is(at(1000, true, true), 0, true) && !is(at(1000, true, true), 0, false));
+        let paused = at(950, false, false);
+        assert!(is(paused, 950, false) && !is(paused, 0, true));
         assert!(
-            !is(at(500, false), 500, true),
+            !is(at(40, false, false), 0, false),
+            "somebody has cleared it"
+        );
+        assert!(!is(at(500, false, false), 600, false));
+        assert!(
+            !is(at(500, false, false), 500, true),
             "marked as watched meanwhile"
         );
-        assert!(!is(at(1000, true), 0, false));
-        let seen = data(0, true);
-        assert!(at(500, false).is_written(&data(500, true), &seen, length));
+        assert!(at(500, false, false).is_written(&data(500, true), &data(0, true)));
     }
 }

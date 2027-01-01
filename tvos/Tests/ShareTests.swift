@@ -15,6 +15,15 @@ private final class Copy: TVPlaceCopy, @unchecked Sendable {
     func save(_ documents: [String: Data]?) { lock.withLock { self.documents = documents } }
 }
 
+@MainActor
+private final class FakePlayer: TVTransport {
+    var position = 0.0
+    var duration: Double? = 5400
+    var paused = false
+    func setPaused(_ paused: Bool) { self.paused = paused }
+    func seek(to seconds: Double) { position = seconds }
+}
+
 /// Whether Jellyfin hears of the places in films (#2046). The core keeps the answer and the rules.
 @MainActor
 final class ShareTests: XCTestCase {
@@ -125,5 +134,41 @@ final class ShareTests: XCTestCase {
         await session.setSharesPlaces(true)
         await wake()
         XCTAssertEqual(actions("shareplaces").count, 1)
+    }
+
+    func testOnlyAViewerClosesAFilm() async throws {
+        let session = TVSession(store: OneGrant(), address: "https://example.org",
+                                device: TVDevice(places: TVPlaces(directory: folder, copy: copy)), waitForPoll: {}) { [self] request in
+            asked.append(request)
+            switch request["action"] as? String {
+            case "connect": return TVReply(user: "First")
+            case "visibility": return TVReply(libraries: [], sync: true, writable: true)
+            case "row": return TVReply(items: [TVRow(id: "film", title: "Last Local", kind: "Movie")])
+            case "tvplay": return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: true, place: "key", start: 0)
+            default: return TVReply()
+            }
+        }
+        await session.pair()
+        await session.playChosen("film", from: 0, resumes: true, wanted: { true }) { XCTFail($0) }
+        func opens() async throws -> TVPresentation {
+            let request = try XCTUnwrap(session.presentation)
+            _ = await session.stream(request)
+            let player = FakePlayer()
+            player.position = 5000
+            session.attach(player, for: request)
+            session.reached(.picture, request)
+            session.rememberPlace(request)
+            return request
+        }
+        _ = try await opens()
+        session.setAsleep(true)
+        await session.placeIsKept()
+        XCTAssertEqual(actions("observe").last?["stopped"] as? Bool, true)
+        XCTAssertEqual(actions("observe").last?["away"] as? Bool, true)
+        session.setAsleep(false)
+        session.closeVideo(try await opens())
+        await session.placeIsKept()
+        XCTAssertEqual(actions("observe").last?["stopped"] as? Bool, true)
+        XCTAssertNil(actions("observe").last?["away"])
     }
 }

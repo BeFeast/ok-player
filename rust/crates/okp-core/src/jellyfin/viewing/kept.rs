@@ -130,6 +130,10 @@ pub(in crate::jellyfin) struct Sample {
     pub(super) playing: bool,
     pub(super) finished: bool,
     pub(super) stopped: bool,
+    /// Only the stream ends, as when the app leaves the screen or another sound is chosen. The viewer
+    /// has not closed the film.
+    #[serde(default)]
+    pub(super) away: bool,
 }
 
 impl Sample {

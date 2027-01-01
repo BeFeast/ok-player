@@ -153,13 +153,25 @@ fn what_the_viewer_said_about_a_film_stays() {
 }
 
 #[test]
-fn a_film_that_is_left_in_its_credits_is_up_to_the_server() {
+fn only_a_film_that_is_closed_in_its_credits_is_up_to_the_server() {
     let tv = Tv::new(true);
     let film = tv.opens();
-    // Left in the credits: what that means is up to the server.
-    tv.sample(&film, 5700.0, true, false);
-    tv.sample(&film, 5700.0, false, true);
-    assert_eq!((tv.there(), tv.user_data("Played")), (0, json!(true)));
+    assert_eq!(tv.pauses(&film, 5520.0)["reported"], true);
+    let state = || (tv.there(), tv.user_data("Played") == true);
+    assert_eq!(state(), (5520, false), "a pause is a pause");
+    // The app leaves the screen, and the film opens again.
+    tv.sample(&film, 5530.0, true, false);
+    tv.app.ask(
+        json!({"action":"observe","stream":film,"position":5540.0,"duration":6000.0,
+        "playing":false,"stopped":true,"finished":false,"away":true}),
+    );
+    assert_eq!(state(), (5540, false));
+    let film = tv.opens();
+    tv.pauses(&film, 5600.0);
+    assert_eq!(state(), (5600, false));
+    // Closed at the very place of the pause.
+    assert_eq!(tv.sample(&film, 5600.0, false, true)["reported"], true);
+    assert_eq!(state(), (0, true));
 }
 
 #[test]
