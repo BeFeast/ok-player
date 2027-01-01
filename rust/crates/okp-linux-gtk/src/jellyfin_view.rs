@@ -377,6 +377,10 @@ struct ChosenVideo {
 const UNKNOWN: u64 = u64::MAX;
 /// A list that failed is asked for again after so long.
 const ASK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+fn shelf_retry_delay(retries: u32) -> Option<Duration> {
+    (retries < 4).then(|| ASK_AGAIN * (1 << retries))
+}
+
 static NEXT_OPENING: AtomicU64 = AtomicU64::new(0);
 
 /// One step of the folder path. The first step is the library root.
@@ -1025,7 +1029,6 @@ pub(crate) struct LibrarySurface {
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
     /// The newest titles did not come. They are asked for again.
-    recent_owed: Cell<bool>,
     /// The server closed these libraries. It names their newest titles again when they are open.
     closed_libraries: RefCell<HashSet<String>>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
@@ -1316,7 +1319,6 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
-            recent_owed: Cell::new(false),
             closed_libraries: RefCell::default(),
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
@@ -2129,8 +2131,6 @@ impl LibrarySurface {
             self.read_rest_of_albums();
             if !self.closed_libraries.borrow().is_empty() {
                 self.load_shelves(); // one of them can be open by now
-            } else {
-                self.ask_owed_recent();
             }
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
@@ -2686,7 +2686,6 @@ impl LibrarySurface {
         self.plays_asked.set(0);
         self.album_reads.borrow_mut().clear();
         self.incoming.take();
-        self.recent_owed.set(false);
         self.closed_libraries.take();
         self.chosen_title.take();
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
@@ -2944,11 +2943,11 @@ impl LibrarySurface {
         // before the second shelf is there. The answer comes at once and says nothing yet.
         self.follow_folders(turn, false);
         for &shelf in shelves {
-            self.load_shelf(turn, shelf);
+            self.load_shelf(turn, shelf, 0);
         }
     }
 
-    fn load_shelf(&self, turn: u64, shelf: ShelfReply) {
+    fn load_shelf(&self, turn: u64, shelf: ShelfReply, retries: u32) {
         self.send(shelf.request(), move |me, reply| {
             if me.shelf_turn.get() != turn {
                 return;
@@ -2960,50 +2959,19 @@ impl LibrarySurface {
             } else {
                 me.take_shelf(turn, &reply);
             }
-            if shelf == ShelfReply::Recent {
-                me.recent_again(turn, &reply);
-            } else if reply["error"].is_string() && reply["expired"] != true {
+            let failed = reply["error"].is_string()
+                || shelf == ShelfReply::Recent && reply["filmsMissing"] == true;
+            if failed
+                && reply["expired"] != true
+                && let Some(wait) = shelf_retry_delay(retries)
+            {
                 let me = Rc::downgrade(me);
-                glib::timeout_add_local_once(ASK_AGAIN, move || {
+                glib::timeout_add_local_once(wait, move || {
                     if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
-                        me.load_shelf(turn, shelf);
+                        me.load_shelf(turn, shelf, retries + 1);
                     }
                 });
             }
-        });
-    }
-
-    /// The server did not list its newest titles, or a part of them. Those that are shown stay, and it
-    /// is asked again.
-    fn recent_again(&self, turn: u64, reply: &Value) {
-        let failed = reply["error"].is_string() && reply["expired"] != true;
-        let owed = failed || reply["filmsMissing"] == true;
-        self.recent_owed.set(owed);
-        if !owed {
-            return;
-        }
-        let me = self.me.borrow().clone();
-        glib::timeout_add_local_once(ASK_AGAIN, move || {
-            if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
-                me.ask_owed_recent();
-            }
-        });
-    }
-
-    /// Ask for the newest titles when they did not come, or were taken away with a library.
-    fn ask_owed_recent(&self) {
-        if !self.recent_owed.take() {
-            return;
-        }
-        let turn = self.shelf_turn.get();
-        self.send(ShelfReply::Recent.request(), move |me, reply| {
-            if me.shelf_turn.get() != turn {
-                return;
-            }
-            if reply["error"].is_null() {
-                me.take_shelf(turn, &reply);
-            }
-            me.recent_again(turn, &reply);
         });
     }
 
@@ -3296,12 +3264,11 @@ impl LibrarySurface {
                 return;
             }
             me.read_stale(&id);
-            if offset == 0 && reply["error"].is_null() {
-                if me.closed_libraries.borrow_mut().remove(&id) {
-                    me.load_shelves();
-                } else {
-                    me.ask_owed_recent();
-                }
+            if offset == 0
+                && reply["error"].is_null()
+                && me.closed_libraries.borrow_mut().remove(&id)
+            {
+                me.load_shelves();
             }
             if !on_screen {
                 return;
@@ -6141,6 +6108,22 @@ mod up_next;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_shelves_wait_longer_and_eventually_stop() {
+        let waits: Vec<_> = (0..6).map(shelf_retry_delay).collect();
+        assert_eq!(
+            waits,
+            [
+                Some(ASK_AGAIN),
+                Some(ASK_AGAIN * 2),
+                Some(ASK_AGAIN * 4),
+                Some(ASK_AGAIN * 8),
+                None,
+                None
+            ]
+        );
+    }
 
     #[test]
     fn a_video_is_credited_to_its_series_or_its_year() {
