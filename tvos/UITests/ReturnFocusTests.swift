@@ -135,6 +135,18 @@ final class ReturnFocusTests: XCTestCase {
         assertFocus("Show 002", "Back returns")
     }
 
+    func testRightKeepsTheLoadingPageAndUpReachesBack() {
+        enterShows()
+        open("Show 003")
+        XCTAssertTrue(button("Back").waitForExistence(timeout: 2))
+        press(.right)
+        press(.up)
+        assertFocus("Back", "Right stays in the empty grid and Up reaches Back")
+        XCTAssertFalse(button("Season 001").exists)
+        XCTAssertTrue(button("Season 001").waitForExistence(timeout: 10))
+        assertFocus("Back", "the page respects the viewer's move")
+    }
+
     func testAViewerWhoGoesElsewhereWhileAPageLoadsKeepsTheFocus() {
         enterShows()
         open("Show 003")
@@ -148,7 +160,7 @@ final class ReturnFocusTests: XCTestCase {
             usleep(50_000)
             chosen = focused
         }
-        XCTAssertTrue(["Movies", "Shows"].contains { chosen.hasPrefix($0) }, "on \(chosen)")
+        XCTAssertTrue(chosen.hasPrefix("Shows"), "on \(chosen)")
         XCTAssertFalse(button("Season 001").exists, "the page still loads")
         XCTAssertTrue(button("Season 001").waitForExistence(timeout: 10))
         assertFocus(chosen, "it opened after the viewer had left")
