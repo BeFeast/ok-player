@@ -35,7 +35,7 @@ const RANGE_WINDOW_AHEAD: u32 = 1;
 /// instead of letting AVPlayer drain hundreds of passed empty parts at ~20 ms/part.
 const FORWARD_SEEK_RESET_PARTS: u32 = 15;
 /// Debounce window to coalesce rapid seeks / scrubbing into a single re-selection on the final spot.
-const SEEK_COALESCE: Duration = Duration::from_millis(120);
+const SEEK_COALESCE: Duration = Duration::from_millis(100);
 const RANGE_BUDGET_WINDOW: Duration = Duration::from_secs(30);
 const MAX_RANGE_BYTES_30S: u64 = 100 * 1024 * 1024;
 const JUMP_LOOKBACK_SECONDS: f64 = 8.0;
@@ -271,7 +271,15 @@ impl Subtitles {
                         loads.skipped_past.retain(|&(t, _)| t != track);
                         loads.pending_seek_reset = None;
                         loads.late = loads.late.wrapping_add(1);
-                    } else if loads.pending_seek_reset.is_some() {
+                    } else if (prev - part >= 2
+                        && loads.range_ready.contains(&track)
+                        && !loads.part_cache.contains_key(&(track, part)))
+                        || loads.pending_seek_reset.is_some()
+                    {
+                        // Backward jump of >= 2 parts: AVPlayer's single .vtt request may be held
+                        // on `old_part + 2` (which stays > `new_part + 1` until AVPlayer's ~6s
+                        // timeout). Coalesce one `late` re-selection so AVPlayer cancels the held
+                        // request and jumps straight to `part` in ~0.2s.
                         loads.pending_seek_reset = Some(Instant::now());
                     }
                 } else if (part > prev.saturating_add(FORWARD_SEEK_RESET_PARTS)
@@ -1860,5 +1868,46 @@ mod tests {
         );
         film.cancel();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn backward_seek_into_unvisited_part_while_future_part_held_triggers_one_late() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 12_000_000_000_u64, // 20 min
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        // Start playback at 900s (part 150) — parts 0..149 were never visited (not in skipped_past).
+        film.set_playback_seconds(900.0);
+        let _ = film.part_or_range(0, 150, &|| true).unwrap();
+        assert_eq!(film.report().late, 0);
+
+        // Seek backward to 200s (part 33): must coalesce into ONE late (~100ms) instead of
+        // letting a held part 152 block AVPlayer for 6 seconds.
+        film.set_playback_seconds(200.0);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            film.report().late,
+            1,
+            "backward seek >= 2 parts into unvisited part must trigger one late"
+        );
+        assert_eq!(film.report().late, 1);
     }
 }

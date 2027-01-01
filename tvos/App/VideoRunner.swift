@@ -451,7 +451,7 @@ final class VideoRunner {
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
         session.showSubtitles = { [weak menu] in menu?.choose($0) }
         var lastJumpPos: Double?
-        var jumpDebounce: Task<Void, Never>?
+        var justJumpedUntil: ContinuousClock.Instant?
         let jumped = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main
         ) { [session, request, weak player] _ in
@@ -460,20 +460,13 @@ final class VideoRunner {
                 // Ignore spurious timeJumpedNotification at startup or after network stalls.
                 if let prev = lastJumpPos, abs(pos - prev) <= 1.0 { return }
                 lastJumpPos = pos
-                jumpDebounce?.cancel()
-                jumpDebounce = Task {
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled else { return }
-                    let settled = player?.currentTime().seconds ?? pos
-                    let target = (settled.isFinite && settled >= 0) ? settled : pos
-                    _ = await session.captions(request, at: target)
-                }
+                // Notify the core immediately (the core coalesces rapid seeks over 100 ms)
+                // and keep the caption poll at 80 ms briefly so `late` is picked up right away.
+                justJumpedUntil = .now + .milliseconds(350)
+                Task { _ = await session.captions(request, at: pos) }
             }
         }
-        defer {
-            jumpDebounce?.cancel()
-            NotificationCenter.default.removeObserver(jumped)
-        }
+        defer { NotificationCenter.default.removeObserver(jumped) }
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
         var settled: [Int] = []
@@ -563,7 +556,8 @@ final class VideoRunner {
                 }
                 #endif
             }
-            do { try await Task.sleep(for: .milliseconds(waitingForFirstLine ? 80 : 250)) } catch { break }
+            let fastPoll = waitingForFirstLine || justJumpedUntil.map { .now < $0 } == true
+            do { try await Task.sleep(for: .milliseconds(fastPoll ? 80 : 250)) } catch { break }
         }
     }
 
