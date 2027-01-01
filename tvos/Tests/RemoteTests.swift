@@ -44,7 +44,7 @@ final class RemoteTests: XCTestCase {
             case "connect": return TVReply(user: "Ada")
             case "visibility": return TVReply(libraries: [])
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
-            case "row":
+            case "row", "tvrestore":
                 guard let row = rows[request["id"] as? String ?? ""] else { return TVReply(error: "Unknown") }
                 return TVReply(items: [row])
             case "tvplay":
@@ -69,6 +69,41 @@ final class RemoteTests: XCTestCase {
         var failure: String?
         await session.playChosen(id, from: start, wanted: wanted) { failure = $0 }
         return failure
+    }
+
+    func testUpdateStartsPausedAndChecksTheFirstPictureOnlyOnce() async throws {
+        for play in [false, true] {
+            let session = await makeSession()
+            var decisions = 0
+            policyReply = TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", fileRevision: "copy")
+            await session.restoreUpdate(item: "episode", position: 400, wanted: { true }) { file, at, duration in
+                decisions += 1
+                XCTAssertEqual(file, "copy")
+                XCTAssertEqual(at, 400)
+                XCTAssertEqual(duration, 5400)
+                return play
+            }
+            let video = try XCTUnwrap(session.presentation)
+            XCTAssertEqual(video.start, 400)
+            _ = await session.stream(video)
+            let transport = FakeTransport()
+            transport.position = 400
+            session.attach(transport, for: video)
+            XCTAssertTrue(transport.paused)
+            session.checkUpdateAtPicture(video)
+            XCTAssertEqual(transport.paused, !play)
+            session.checkUpdateAtPicture(video)
+            XCTAssertEqual(decisions, 1)
+        }
+    }
+
+    func testCancelledUpdateCannotReplaceAViewersChoice() async throws {
+        let session = await makeSession()
+        await session.restoreUpdate(item: "episode", position: 90, wanted: { false }) { _, _, _ in true }
+        XCTAssertNil(session.presentation)
+        _ = await choose(session, "film")
+        await session.restoreUpdate(item: "episode", position: 90, wanted: { true }) { _, _, _ in true }
+        XCTAssertEqual(session.presentation?.item.id, "film")
     }
 
     func testAPhonesChoiceOpensTheRowItWasGivenAtItsResumePoint() async throws {

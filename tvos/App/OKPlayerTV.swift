@@ -18,6 +18,7 @@ struct OKPlayerTV: App {
     @FocusState private var libraryButtonFocused: Bool
     @State private var waitingForFirstCard = false
     @State private var videoDismissals = 0
+    @State private var updates = TVUpdateController()
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -92,6 +93,7 @@ struct OKPlayerTV: App {
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
+                defer { updates.start(session) }
                 #if targetEnvironment(simulator)
                 if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {
                     session.address = server

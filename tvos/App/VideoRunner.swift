@@ -314,6 +314,7 @@ final class VideoRunner {
                 intro = IntroAction(controller, player, url)
                 #endif
                 session.reached(.picture, request)
+                session.checkUpdateAtPicture(request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
             }

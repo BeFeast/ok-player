@@ -1,0 +1,181 @@
+import CryptoKit
+import Observation
+import SwiftUI
+import UIKit
+
+/// A separate key window lets the countdown own Menu and Select without replacing
+/// the video controller, its contextual actions, or the library's focus scope.
+@MainActor
+final class TVUpdateController {
+    private let box = TVUpdateMailbox(
+        directory: URL.cachesDirectory.appendingPathComponent("Update", isDirectory: true),
+        defaults: .standard,
+        installed: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0)
+    private var window: UIWindow?
+    private weak var previous: UIWindow?
+    private var worker: Task<Void, Never>?
+    private let display = TVUpdateDisplay()
+    private var now: Int { Int(Date().timeIntervalSince1970) }
+    private var active: Bool { UIApplication.shared.applicationState == .active }
+
+    func start(_ session: TVSession) {
+        guard worker == nil, box.installed > 0 else { return }
+        let place = box.take()
+        try? box.create()
+        worker = Task {
+            if let place {
+                while !active && !session.asleep && place.at > 0 && okp_update_fresh(UInt64(place.at)) {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                await restore(place, session: session)
+            }
+            while !Task.isCancelled {
+                if active, let request = try? box.next(at: now) {
+                    do { try await offer(request, session: session) }
+                    catch {
+                        try? box.answer(request, .failed, at: now)
+                    }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func show() throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              let key = scene.windows.first(where: \.isKeyWindow) else { throw TVFailure.storage }
+        previous = key
+        let panel = UIWindow(windowScene: scene)
+        panel.windowLevel = .alert + 1
+        let controller = UIHostingController(rootView: TVUpdatePanel(display: display))
+        controller.view.backgroundColor = .clear
+        panel.rootViewController = controller
+        window = panel
+        panel.makeKeyAndVisible()
+    }
+
+    private func hide() {
+        window?.isHidden = true
+        window = nil
+        previous?.makeKey()
+        previous = nil
+    }
+
+    private func offer(_ request: TVUpdateRequest, session: TVSession) async throws {
+        let opened = session.opens
+        let policy = session.policies
+        display.cancelled = false
+        display.seconds = 15
+        try show()
+        defer { hide() }
+        try box.answer(request, .shown, at: now)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while true {
+            if display.cancelled {
+                try box.answer(request, .cancelled, at: now)
+                return
+            }
+            guard active, !session.asleep, session.opens == opened, session.policies == policy,
+                  request.valid(at: now, installed: box.installed), box.request() == request else {
+                try box.answer(request, .expired, at: now)
+                return
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            if remaining <= .zero { break }
+            display.seconds = min(15, Int(remaining.components.seconds) + 1)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        display.seconds = 0
+        let state = session.standing
+        let playing = state.status == .playing
+        guard session.presentation == nil || playing || state.status == .paused else { throw TVFailure.storage }
+        var resumeOnFailure = false
+        defer {
+            if resumeOnFailure, session.opens == opened, active, !session.asleep { _ = session.pause(false) }
+        }
+        if let video = session.presentation {
+            guard session.pause(true) else { throw TVFailure.storage }
+            resumeOnFailure = playing
+            session.rememberPlace(video)
+            session.keepPlace(playing: false)
+            await session.placeIsKept()
+        }
+        guard active, session.opens == opened, session.policies == policy,
+              box.request() == request, request.valid(at: now, installed: box.installed) else {
+            throw TVFailure.storage
+        }
+        let stamp = now
+        var place: TVUpdatePlace?
+        if let item = state.item, !session.privateSession {
+            guard let account = accountKey(session), let revision = session.fileRevision,
+                  session.place.isFinite, session.place >= 0 else { throw TVFailure.storage }
+            place = TVUpdatePlace(id: request.id, build: request.build, at: stamp,
+                                  account: account, item: item, revision: revision, position: session.place)
+        }
+        try box.save(place)
+        defer { try? box.save(nil) }
+        try box.answer(request, .go, at: stamp, playing: playing && place != nil)
+        // The installer terminates this process. If it never does, invalidate
+        // permission and release the original player rather than strand the viewer.
+        while now < stamp + 30, active, session.opens == opened, box.request() == request {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try box.answer(request, .expired, at: now)
+    }
+
+    private func accountKey(_ session: TVSession) -> String? {
+        guard let user = session.user else { return nil }
+        let identity = Data((session.address + "\u{0}" + user).utf8)
+        return Data(SHA256.hash(data: identity)).base64EncodedString()
+    }
+
+    private func restore(_ place: TVUpdatePlace, session: TVSession) async {
+        let process = ProcessInfo.processInfo
+        let launch = process.environment["OKP_UPDATE_ID"].flatMap { UUID(uuidString: $0) }
+        guard active, let account = accountKey(session), place.at > 0,
+              place.matches(launch: launch, installed: box.installed, account: account),
+              okp_update_fresh(UInt64(place.at)), !session.privateSession, !session.asleep else { return }
+        let mayPlay = process.arguments.contains("--play-on=\(place.at)")
+        await session.restoreUpdate(item: place.item, position: place.position, wanted: {
+            self.active && self.accountKey(session) == account && okp_update_fresh(UInt64(place.at))
+        }) { revision, at, duration in
+            mayPlay && okp_update_play_on(UInt64(place.at), place.revision, revision,
+                                          place.position, at, duration)
+        }
+    }
+}
+
+@MainActor @Observable
+private final class TVUpdateDisplay {
+    var seconds = 15
+    var cancelled = false
+    func cancel() { if seconds > 0 { cancelled = true } }
+}
+
+private struct TVUpdatePanel: View {
+    let display: TVUpdateDisplay
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+            VStack(spacing: 32) {
+                if display.seconds > 0 {
+                    Text("Обновление через \(display.seconds) с").monospacedDigit().font(.headline)
+                    Button("Отменить") { display.cancel() }
+                        .focused($focused)
+                        .onAppear { focused = true }
+                } else {
+                    ProgressView("Обновление…")
+                }
+            }
+            .padding(48)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26))
+        }
+        .preferredColorScheme(.dark)
+        #if os(tvOS)
+        .onExitCommand { display.cancel() }
+        #endif
+    }
+}

@@ -59,6 +59,7 @@ struct TVReply: Decodable {
     var copied: Bool?
     var times: TVServerTimes?
     var choices: [TVLibraryChoice]?
+    var fileRevision: String?
     var place: String?
     var start: Double?
     var captions: TVCaptions?
@@ -134,6 +135,8 @@ final class TVSession {
             guard presentation?.id != oldValue?.id else { return }
             opens &+= 1
             transport = nil
+            fileRevision = nil
+            afterUpdate = nil
             resumed = false
             lacks = TVLacks()
             onPlaybackChange?()
@@ -143,6 +146,8 @@ final class TVSession {
     private(set) var opens: UInt64 = 0
     /// The player on screen, once it has a stream.
     @ObservationIgnored private(set) var transport: TVTransport?
+    @ObservationIgnored private(set) var fileRevision: String?
+    @ObservationIgnored private var afterUpdate: ((String, Double, Double) -> Bool)?
     /// Whether this Apple TV and its screen show HDR.
     @ObservationIgnored var showsHDR: () -> Bool = { false }
     /// How the current video opened. Every report of its playback carries it.
@@ -754,6 +759,7 @@ extension TVSession {
     func setAsleep(_ value: Bool) {
         guard value != asleep else { return }
         asleep = value
+        if value { afterUpdate = nil }
         guard value, let presentation else { return }
         rememberPlace(presentation)
         holds = true
@@ -764,7 +770,33 @@ extension TVSession {
     }
 
     /// The viewer wants it to play.
-    func release() { holds = false }
+    func release() {
+        afterUpdate = nil
+        holds = false
+    }
+
+    /// Recheck the current account's library policy before opening an item that may
+    /// never be on Home. Start paused until the engine confirms the actual file.
+    func restoreUpdate(item: String, position: Double, wanted: () -> Bool,
+                       playOn: @escaping (String, Double, Double) -> Bool) async {
+        guard !privateSession, user != nil, presentation == nil, opens == 0, !asleep else { return }
+        let policy = policies
+        let reply = await send(["action": "tvrestore", "id": item])
+        guard wanted(), !privateSession, !asleep, user != nil, opens == 0, policies == policy,
+              reply.error == nil, let row = reply.items?.first, row.id == item else { return }
+        present(row.item, from: position)
+        holds = true
+        afterUpdate = playOn
+    }
+
+    func checkUpdateAtPicture(_ request: TVPresentation) {
+        guard let decision = afterUpdate, presentation?.id == request.id else { return }
+        afterUpdate = nil
+        guard holds, !asleep, !privateSession, let transport, let duration = transport.duration,
+              let fileRevision, decision(fileRevision, transport.position, duration) else { return }
+        release()
+        transport.setPaused(false)
+    }
 
     /// The Siri Remote's button while a video opens paused. Once there is a picture, the
     /// player answers it.
@@ -844,6 +876,7 @@ extension TVSession {
             reportFailure(request, at: .openStream)
             return nil
         }
+        fileRevision = reply.fileRevision
         opening.copied = reply.copied == true
         if let start = reply.start { place = start }
         resumed = true
