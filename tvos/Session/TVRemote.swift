@@ -63,7 +63,29 @@ final class TVRemotePlayer: RemotePlayer {
     var remoteArtwork: RemoteArtworkImage? { nil }
     var remoteAccountConnected: Bool { false }
     func remoteState() -> RemoteHostState { MainActor.assumeIsolated { session.remoteState() } }
-    func run(_ command: PhoneCommand) -> Bool { MainActor.assumeIsolated { session.run(command) } }
+    // Only the paired remote enters here. Never log command payloads or media identifiers.
+    var logCommand: (String) -> Void = { NSLog("%@", $0) }
+
+    func run(_ command: PhoneCommand) -> Bool {
+        MainActor.assumeIsolated {
+            let action: String
+            switch command {
+            case .play: action = "play"
+            case .pause: action = "pause"
+            case .toggle: action = "toggle"
+            case .stop: action = "stop"
+            case .seek: action = "seek"
+            case .skip: action = "skip"
+            case .track: action = "track"
+            case .next, .previous, .volume, .mute, .fullscreen: action = "unsupported"
+            }
+            let before = session.standing.status
+            let accepted = session.run(command)
+            let after = session.standing.status
+            logCommand("source=phone-remote action=\(action) accepted=\(accepted) before=\(before) after=\(after)")
+            return accepted
+        }
+    }
     func shareLibrary(with server: OpaquePointer) { share(server) }
     func remoteCookies(_ completion: @escaping (String?) -> Void) { completion(nil) }
 
