@@ -18,7 +18,8 @@ protocol TVSecretItems {
 /// their own. The names and the grants are in the secure store only.
 @Observable
 final class TVUsers: TVStore {
-    /// Where a version that knew one sign-in kept it.
+    /// Where a version that knows one sign-in keeps it. That of `all` counts. This one stays beside it, so that
+    /// going back to such a version costs no sign-in.
     static let single = "current"
     static let all = "users"
 
@@ -28,15 +29,23 @@ final class TVUsers: TVStore {
         var grant: TVGrant
         /// The file with their places, once the core has said it.
         var document: String?
+        /// The phones of this one, by their ids. Nil: somebody signed in on the device itself.
+        var phones: [String]?
+        /// A phone has brought the sign-in, and it goes with the last of them.
+        var isBrought: Bool?
     }
     private struct Book: Codable {
         var version = 1
         var users: [Entry] = []
         var current: String?
+        /// Whom a shared device starts with. Nil: the first one.
+        var primary: String?
     }
 
     private(set) var list: [TVUser] = []
     private(set) var currentID: String?
+    /// A shared device comes back to this one with every start.
+    private(set) var primaryID: String?
     /// Somebody else is about to sign in. The one in use before stays chosen until that has worked.
     private(set) var isAdding = false
     @ObservationIgnored private(set) var source = TVGrantSource.none
@@ -48,9 +57,14 @@ final class TVUsers: TVStore {
     /// An operator can hand a grant over at launch. It is saved before its source goes.
     @ObservationIgnored private let handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)?
 
-    init(items: TVSecretItems, handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) {
-        (self.items, self.handedOver) = (items, handedOver)
+    /// An Apple TV belongs to a household. A phone goes on with whoever used it last.
+    @ObservationIgnored private let isShared: Bool
+
+    init(items: TVSecretItems, isShared: Bool = false, handedOver: ((_ save: (TVGrant) throws -> Void) throws -> TVGrantSource?)? = nil) {
+        (self.items, self.isShared, self.handedOver) = (items, isShared, handedOver)
     }
+
+    var primary: TVUser? { list.first { $0.id == primaryID } }
 
     var current: TVUser? { isAdding ? nil : list.first { $0.id == currentID } }
 
@@ -61,6 +75,7 @@ final class TVUsers: TVStore {
         let book = try open()
         if !isAdding, let handedOver, let from = try handedOver({ try self.save($0) }) {
             source = from
+            if let id = currentID { try startWith(id) }
             return try current(of: open())
         }
         guard !isAdding, let grant = current(of: book) else { return nil }
@@ -125,6 +140,49 @@ final class TVUsers: TVStore {
         try write(book)
     }
 
+    /// A phone has brought the sign-in of its owner. Nothing changes for whoever watches now.
+    func join(_ grant: TVGrant, name: String, phone: String) throws {
+        var book = try open()
+        let id = Self.id(of: grant) ?? UUID().uuidString
+        let index = book.users.firstIndex { $0.id == id } ?? book.users.endIndex
+        if index == book.users.endIndex { book.users.append(Entry(id: id, name: name, grant: grant, isBrought: true)) }
+        book.users[index].name = name
+        book.users[index].grant = grant
+        book.users[index].phones = (book.users[index].phones ?? []).filter { $0 != phone } + [phone]
+        try write(book)
+    }
+
+    func phones(of id: String) -> [String] { book?.users.first { $0.id == id }?.phones ?? [] }
+
+    /// This phone is not paired any more. Returns those who came with it and have no other one.
+    func forget(phone: String) throws -> [String] {
+        var book = try open()
+        for index in book.users.indices { book.users[index].phones?.removeAll { $0 == phone } }
+        let gone = book.users.filter { $0.isBrought == true && $0.phones?.isEmpty != false }.map(\.id)
+        // The one in use leaves when they have watched.
+        book.users.removeAll { gone.contains($0.id) && $0.id != book.current }
+        try write(book)
+        return gone
+    }
+
+    func isLeftBehind(_ id: String) -> Bool {
+        book?.users.contains { $0.id == id && $0.isBrought == true && $0.phones?.isEmpty != false } == true
+    }
+
+    func remove(_ id: String) throws {
+        var book = try open()
+        guard id != book.current else { return }
+        book.users.removeAll { $0.id == id }
+        try write(book)
+    }
+
+    func startWith(_ id: String) throws {
+        var book = try open()
+        guard book.users.contains(where: { $0.id == id }) else { return }
+        book.primary = id
+        try write(book)
+    }
+
     func beginAdding() { (isAdding, name, document) = (true, nil, nil) }
     func cancelAdding() { (isAdding, name, document) = (false, nil, nil) }
 
@@ -134,10 +192,11 @@ final class TVUsers: TVStore {
         if let book { return book }
         if let data = try items.read(Self.all) {
             // One that cannot be read is never replaced.
-            let book = try JSONDecoder().decode(Book.self, from: data)
+            var book = try JSONDecoder().decode(Book.self, from: data)
             guard book.version == 1 else { throw TVFailure.storage }
-            // An update that was cut off after its copy leaves the first one behind.
-            try? items.delete(Self.single)
+            if isShared { book.current = Self.primary(of: book) }
+            // An update that was cut off, or an older version in between, leaves another one there.
+            try? keepForOlderVersions(book)
             publish(book)
             return book
         }
@@ -159,15 +218,35 @@ final class TVUsers: TVStore {
         publish(book)
         let data = try JSONEncoder().encode(book)
         try items.write(data, Self.all)
-        // The only sign-in goes when its copy is really there.
+        // The sign-in from before is touched only when its copy is really there.
         guard try items.read(Self.all) == data else { throw TVFailure.storage }
-        try? items.delete(Self.single)
+        try keepForOlderVersions(book)
+    }
+
+    /// The one in use, and on a shared device that of the household: a guest must not stay there. Nobody
+    /// after a sign-out.
+    private func keepForOlderVersions(_ book: Book) throws {
+        let id = isShared ? Self.primary(of: book) : book.current
+        let wanted = book.users.first { $0.id == id }?.grant
+        let there = try items.read(Self.single)
+        guard let wanted else {
+            if there != nil { try items.delete(Self.single) }
+            return
+        }
+        if let there, (try? JSONDecoder().decode(TVGrant.self, from: there)) == wanted { return }
+        try items.write(JSONEncoder().encode(wanted), Self.single)
     }
 
     private func publish(_ book: Book) {
         self.book = book
         list = book.users.map { TVUser(id: $0.id, name: $0.name ?? "Jellyfin user") }
         currentID = book.current
+        primaryID = Self.primary(of: book)
+    }
+
+    private static func primary(of book: Book) -> String? {
+        let own = book.users.first { $0.id == book.primary } ?? book.users.first { $0.isBrought != true }
+        return own?.id
     }
 
     /// The same account of the same server has the same id, whatever its token.
