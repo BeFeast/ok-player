@@ -10,6 +10,7 @@ struct SettingsView: View {
         List {
             runningSection
             if !model.missing.isEmpty { missingSection }
+            if model.offeredUser != nil { Section { OfferedUser() }.listRowBackground(Color(.surface)) }
             ownSection
             if !model.own.users.list.isEmpty { usersSection }
             if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {

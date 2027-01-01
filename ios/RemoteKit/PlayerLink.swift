@@ -260,6 +260,16 @@ public final class PlayerLink {
 
     public func artwork(path: String) async throws -> Data { try await ask { try await $0.artwork(path: path) } }
 
+    /// Whether the player has several accounts to choose from.
+    public var sharesAccounts: Bool { !isOwn && protection == .protected && info?.capabilities?.contains("users") == true }
+
+    public func accounts<T>(_ call: (UserCalls) async throws -> T) async throws -> T {
+        try await ask { calls in
+            guard let calls = calls as? UserCalls else { throw RemoteProblem.other("This player has one account.") }
+            return try await call(calls)
+        }
+    }
+
     private func ask<T>(_ call: (PlayerCalls) async throws -> T) async throws -> T {
         guard let client else { throw RemoteProblem.unreachable(player?.name ?? "the player") }
         do { return try await call(client.calls) } catch {

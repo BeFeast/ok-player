@@ -23,7 +23,7 @@ struct HomeView: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    if let name = model.ownUser {
+                    if let name = model.listUser {
                         ToolbarItem(placement: .topBarLeading) { UserMenu(name: name) }
                     }
                     FeedbackButton()
@@ -91,6 +91,10 @@ struct HomeView: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if model.offeredUser != nil {
+                        OfferedUser().buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 4)
+                            .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous)).padding(.horizontal, 16)
+                    }
                     rows
                     OtherLibraries()
                 }
@@ -132,31 +136,71 @@ struct HomeView: View {
     }
 }
 
-/// Who watches on this phone, always in sight on Home, and one tap from everybody else.
+/// Whose library this is, always in sight on Home, and one tap from everybody else.
 private struct UserMenu: View {
     @Environment(AppModel.self) private var model
     var name: String
 
+    /// On this phone its own users. On an Apple TV those it may open there, and those it can bring along.
+    private var choices: [(id: String, name: String, isOn: Bool)] {
+        let own = model.own.users.list
+        guard !model.link.isOwn else { return own.map { ($0.id, $0.name, $0.id == model.own.users.current?.id) } }
+        let there = model.playerUsers?.users ?? []
+        return there.map { ($0.id, $0.name, $0.id == model.link.state?.user) }
+            + own.filter { user in !there.contains { $0.id == user.id } }.map { ($0.id, $0.name, false) }
+    }
+
     var body: some View {
         Menu {
-            Section("Jellyfin user") {
-                ForEach(model.own.users.list) { other in
-                    Button { model.use(other) } label: {
-                        if other.id == model.own.users.current?.id { Label(other.name, systemImage: "checkmark") } else { Text(other.name) }
+            Section(model.link.isOwn ? "Jellyfin user" : "Jellyfin user on \(model.chosenName)") {
+                ForEach(choices, id: \.id) { user in
+                    Button {
+                        guard !user.isOn else { return }
+                        if !model.link.isOwn { model.usePlayerUser(user.id) }
+                        else if let own = model.own.users.list.first(where: { $0.id == user.id }) { model.use(own) }
+                    } label: {
+                        if user.isOn { Label(user.name, systemImage: "checkmark") } else { Text(user.name) }
                     }
                 }
             }
-            Button("Add User", systemImage: "person.badge.plus") { model.addUser() }
+            if model.link.isOwn { Button("Add User", systemImage: "person.badge.plus") { model.addUser() } }
         } label: {
             HStack(spacing: 6) {
                 UserMark(name: name)
                 Text(name).font(.subheadline.weight(.semibold)).lineLimit(1).frame(maxWidth: 130)
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                if model.userJob == nil {
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
             }
             .fixedSize()
         }
+        .disabled(model.userJob != nil)
         .accessibilityLabel("Jellyfin user: \(name)")
         .accessibilityIdentifier("user-menu")
+    }
+}
+
+/// The household of the Apple TV has an account that this phone can have too.
+struct OfferedUser: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let user = model.offeredUser {
+            Button { model.takeOffer(user) } label: {
+                HStack(spacing: 12) {
+                    UserMark(name: user.name)
+                    Text("Watch as \(user.name) on this iPhone too").fontWeight(.medium).foregroundStyle(Color(.text)).multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    if model.userJob != nil { ProgressView() } else { Image(systemName: "plus").foregroundStyle(Color(.link)).accessibilityHidden(true) }
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .disabled(model.userJob != nil)
+            .accessibilityIdentifier("offered-user")
+        }
     }
 }
 
