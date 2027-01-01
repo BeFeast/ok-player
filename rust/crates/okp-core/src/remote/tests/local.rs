@@ -1696,48 +1696,88 @@ fn an_apple_tv_takes_a_place_only_for_the_file_it_belongs_to() {
 }
 
 fn tv_resume_without_server_row(server_data: Value, finished: bool) {
+    for (root, id, name, kind) in [
+        (1, FILM, "Low Tide", "Movie"),
+        (3, EPISODE, "Arrival", "Episode"),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let title = row(root, id, name, kind);
+        let earlier = begun(title.clone(), 300, "2019-01-01T00:00:00Z");
+        let server = Server::start(films(), vec![earlier]);
+        let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        assert_eq!(titles(&tv.browse("jellyfin.continue")), [name]);
+        let opened = tv.goes_on(id, 300.0);
+        tv.watches(&opened["place"], 1500.0, true, false);
+        assert_eq!(titles(&tv.browse("jellyfin.continue")), [name]);
+        let mut changed = title.clone();
+        if !server_data.is_null() {
+            changed["UserData"] = server_data.clone();
+        }
+        *server.titles.lock().unwrap() = vec![changed];
+        let shelf = tv.browse("jellyfin.continue");
+        let start = tv.goes_on(id, 1500.0)["start"].clone();
+        if finished {
+            assert!(titles(&shelf).is_empty(), "{kind}: {shelf}");
+            assert_eq!(start, 0.0);
+        } else {
+            assert_eq!(titles(&shelf), [name]);
+            assert_eq!(shelf["items"][0]["progress"], 0.25);
+            assert_eq!(start, 1500.0);
+        }
+    }
+}
+
+fn completed_elsewhere(date: &str) -> Value {
+    json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":date})
+}
+
+#[test]
+fn tv_resume_after_completion_elsewhere() {
+    tv_resume_without_server_row(completed_elsewhere(LATER), true);
+}
+
+#[test]
+fn tv_resume_after_old_completion_elsewhere() {
+    tv_resume_without_server_row(completed_elsewhere("2020-01-01T00:00:00Z"), false);
+}
+
+#[test]
+fn tv_resume_after_missing_user_data() {
+    tv_resume_without_server_row(Value::Null, false);
+}
+
+#[test]
+fn tv_resume_after_restarting_a_completed_title_here() {
+    for (root, id, name, kind) in [
+        (1, FILM, "Low Tide", "Movie"),
+        (3, EPISODE, "Arrival", "Episode"),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let title = begun(row(root, id, name, kind), 300, "2019-01-01T00:00:00Z");
+        let server = Server::start(films(), vec![title]);
+        let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        assert_eq!(titles(&tv.browse("jellyfin.continue")), [name]);
+        server.titles.lock().unwrap()[0]["UserData"] = completed_elsewhere("2020-01-01T00:00:00Z");
+        let opened = tv.goes_on(id, 300.0);
+        assert_eq!(opened["start"], 0.0);
+        tv.watches(&opened["place"], 600.0, true, false);
+        let shelf = tv.browse("jellyfin.continue");
+        assert_eq!(titles(&shelf), [name]);
+        assert_eq!(shelf["items"][0]["progress"], 0.1);
+        assert_eq!(tv.goes_on(id, 0.0)["start"], 600.0);
+    }
+}
+
+#[test]
+fn desktop_home_after_completion_elsewhere() {
     let folder = tempfile::tempdir().unwrap();
     let server = Server::start(films(), untouched());
     let (tv, _) = Phone::new(&server, folder.path(), &[1, 3], false);
     tv.browse("jellyfin.movies");
     let opened = tv.goes_on(FILM, 0.0);
     tv.watches(&opened["place"], 1500.0, true, false);
-    assert_eq!(titles(&tv.browse("jellyfin.continue")), ["Low Tide"]);
-    let mut title = row(1, FILM, "Low Tide", "Movie");
-    title.as_object_mut().unwrap().remove("UserData");
-    if !server_data.is_null() {
-        title["UserData"] = server_data;
-    }
-    *server.titles.lock().unwrap() = vec![title];
-    let shelf = tv.browse("jellyfin.continue");
-    let start = tv.goes_on(FILM, 1500.0)["start"].clone();
-    if finished {
-        assert!(titles(&shelf).is_empty());
-        assert_eq!(start, 0.0);
-    } else {
-        assert_eq!(titles(&shelf), ["Low Tide"]);
-        assert_eq!(shelf["items"][0]["progress"], 0.25);
-        assert_eq!(start, 1500.0);
-    }
-}
-
-#[test]
-fn tv_resume_after_completion_elsewhere() {
-    tv_resume_without_server_row(
-        json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":LATER}),
-        true,
-    );
-}
-
-#[test]
-fn tv_resume_after_old_completion_elsewhere() {
-    tv_resume_without_server_row(
-        json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":"2020-01-01T00:00:00Z"}),
-        false,
-    );
-}
-
-#[test]
-fn tv_resume_after_missing_user_data() {
-    tv_resume_without_server_row(Value::Null, false);
+    let home = || tv.ask(json!({"action":"history"}))["home"]["continuing"].clone();
+    assert_eq!(home()[0]["position"], 1500.0);
+    server.titles.lock().unwrap()[0]["UserData"] = completed_elsewhere(LATER);
+    assert_eq!(home(), json!([]));
 }
