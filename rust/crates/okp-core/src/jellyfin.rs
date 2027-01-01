@@ -830,6 +830,7 @@ impl Jellyfin {
                 Ok(json!({}))
             }
             Action::Logout => {
+                self.viewing.forget_queue_viewers();
                 self.logout();
                 Ok(json!({}))
             }

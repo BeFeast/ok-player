@@ -543,23 +543,26 @@ impl ShellQueueResume {
         true
     }
 
-    /// Removing a local History entry edits only the public snapshot and its checkpoint.
-    pub fn forget_public_local_file(&mut self, gone: &Path) {
-        let local_changed = self.remove_public_local_file(gone);
-        let jellyfin_changed = self.public_jellyfin.as_ref().is_some_and(|queue| {
+    fn remove_public_jellyfin_file(&mut self, gone: &Path) -> bool {
+        let changed = self.public_jellyfin.as_ref().is_some_and(|queue| {
             queue.entries.iter().any(|entry| {
                 entry
                     .local_path()
                     .is_some_and(|path| queue_resume::same_name(path, gone))
             })
         });
-        if jellyfin_changed {
+        if changed {
             self.public_jellyfin = self
                 .public_jellyfin
                 .take()
                 .and_then(|queue| queue.without_file(gone));
         }
-        if local_changed || jellyfin_changed {
+        changed
+    }
+
+    /// Removing a local History entry edits only the public snapshot and its checkpoint.
+    pub fn forget_public_local_file(&mut self, gone: &Path) {
+        if self.remove_public_local_file(gone) | self.remove_public_jellyfin_file(gone) {
             self.edit_checkpoint(&[gone.to_owned()], 0);
         }
     }
@@ -585,6 +588,11 @@ impl ShellQueueResume {
 
     /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
     pub fn forget_jellyfin_checkpoint(&mut self) {
+        if let Some(profile) = &self.profile
+            && let Err(error) = jellyfin::forget_viewers(profile)
+        {
+            eprintln!("Could not remove saved queue viewers: {}", error.kind());
+        }
         let is_jellyfin = |row: &PlaylistItem| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url));
         let jellyfin = self
             .public_jellyfin
@@ -1225,8 +1233,8 @@ impl ShellQueueResume {
     /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
     /// Returns what writes the queue anew, which takes as long as the disk does.
     pub fn saved_without(&mut self, gone: &Path) -> Option<Box<dyn FnOnce() + Send>> {
-        if self.has_quit && self.private_session && self.public_local.is_some() {
-            if !self.remove_public_local_file(gone) {
+        if self.has_quit && self.private_session && self.has_public_local() {
+            if !(self.remove_public_local_file(gone) | self.remove_public_jellyfin_file(gone)) {
                 return None;
             }
             let checkpoint = self.checkpoint.as_ref()?;
@@ -2094,6 +2102,67 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn private_jellyfin_checkpoint_loses_trashed_local_row_after_quit() {
+        let shelf = shelf();
+        let profile = shelf.profile.path();
+        queue_resume::clear(profile).unwrap();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile), true, false, true);
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: uuid::Uuid::from_u128(1),
+            edition: "edition-1".to_owned(),
+        };
+        let waiting = url(&reference.unavailable_row());
+        let rows = shelf.films.clone().map(PlaylistItem::Local);
+        let list = Playlist::from_items(
+            vec![waiting.clone(), rows[0].clone(), rows[1].clone()],
+            Some(&waiting),
+            false,
+        );
+        let queue = ResumeQueue::capture_waiting(&list, 42.0).unwrap();
+        side.checkpoint =
+            Some(ShellQueueResume::checkpoint(profile, &queue, std::fs::File::sync_all).unwrap());
+        side.public_jellyfin = Some(queue);
+        side.set_private(true);
+        let front = FrontQueue {
+            private_session: true,
+            ..front_at(&list, 42.0)
+        };
+        side.quit(&front, WAIT).unwrap().join().unwrap();
+
+        side.saved_without(&shelf.films[0])
+            .expect("checkpoint must be edited")();
+        let queue = queue_resume::waiting(profile, queue_resume::latest(profile).unwrap())
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.jellyfin_refs(), vec![reference]);
+        assert_eq!(queue.position, 42.0);
+        assert_eq!(
+            queue
+                .entries
+                .iter()
+                .filter_map(|entry| entry.local_path())
+                .collect::<Vec<_>>(),
+            [shelf.films[1].as_path()]
+        );
+    }
+
+    #[test]
+    fn jellyfin_sign_out_removes_saved_viewers() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile.path()), true, false, true);
+        let viewers = profile.path().join("queue-resume-viewers.json");
+        std::fs::write(&viewers, "{}").unwrap();
+        side.forget_jellyfin_checkpoint();
+        assert!(!viewers.exists());
     }
 
     #[test]

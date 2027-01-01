@@ -2576,6 +2576,107 @@ fn late_first_folder_list_refreshes_unchecked_saved_queue_titles() {
 }
 
 #[test]
+fn folder_check_recovers_saved_songs_and_keeps_pending_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let song = Uuid::from_u128(0x7503);
+    server.add_song(song, SavedFolderServer::MUSIC_LIBRARY, "Locomotion");
+    server.set_folder_list_mode(FolderListMode::Hang);
+    server.set_fault(song, Some(AncestryFault::Status(500)));
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["libraries"] = true.into();
+    settings["check_folders"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = Instant::now() + SERVER_WAIT;
+    while server.world.folder_list_requests.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "folder list was never requested");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let refs =
+        ["audio:original", "audio:file:cut"].map(|edition| crate::queue_resume::JellyfinRef {
+            profile: profile.clone(),
+            item: song,
+            edition: edition.to_owned(),
+        });
+    let rows = client.authorize_resume_pins(&refs).unwrap();
+    for row in &rows {
+        assert_eq!(direct_play_title(row), None);
+        assert_eq!(unavailable_reason(row), "Jellyfin check unavailable");
+    }
+
+    server.set_fault(song, None);
+    server.set_folder_list_mode(FolderListMode::Normal);
+    assert_eq!(wait_for_saved_folders(&mut client)["hiddenSet"], 1);
+    let deadline = Instant::now() + SERVER_WAIT;
+    for row in &rows {
+        while direct_play_title(row).is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(direct_play_title(row).as_deref(), Some("Locomotion"));
+        assert_eq!(resume_pin(row).unwrap().2, "audio:file:cut");
+    }
+}
+
+#[test]
+fn jellyfin_logout_removes_saved_viewers_from_the_viewing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let configured = request(&mut client, policy(&dir, false));
+    assert_eq!(configured["viewing"], true);
+    let viewers = dir.path().join("queue-resume-viewers.json");
+    std::fs::write(&viewers, "{}").unwrap();
+    request(&mut client, policy(&dir, true));
+    request(&mut client, json!({"action":"logout"}));
+    assert!(!viewers.exists());
+}
+
+#[test]
+fn capture_keeps_exact_unavailable_songs_and_omits_unpinned_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sources = ["audio:file:exact-cut", "audio:original", "film-cut"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, edition)| crate::queue_resume::JellyfinRef {
+            profile: profile.clone(),
+            item: Uuid::from_u128(0x7600 + index as u128),
+            edition: edition.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    let streams = client.authorize_resume_pins(&sources).unwrap();
+    let reply = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":streams}),
+    );
+    assert_eq!(reply["playlistOmitted"], json!([1]), "{reply}");
+    assert_eq!(
+        reply["playlistEntries"],
+        json!([
+            {"label":"Jellyfin title","source":{"kind":"jellyfin","profile":profile,
+                "item":sources[0].item,"edition":"exact-cut"}},
+            {"label":"Jellyfin title","source":{"kind":"jellyfin","profile":profile,
+                "item":sources[2].item,"edition":"film-cut"}}
+        ]),
+        "{reply}"
+    );
+}
+
+#[test]
 fn recapture_and_unavailable_title_never_leak_titles_hidden_after_prepare() {
     let dir = tempfile::tempdir().unwrap();
     let server = SavedFolderServer::start();

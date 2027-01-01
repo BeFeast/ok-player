@@ -33,9 +33,11 @@ public sealed partial class JellyfinService
     /// <summary>What to save for streams the player was given, in the same order.</summary>
     public async Task<IReadOnlyList<PlaylistEntry>> CapturePlaylistAsync(IReadOnlyCollection<string> streams)
     {
-        var entries = (await AskAsync(JellyfinRequests.CapturePlaylist(streams),
-            PlaylistJson.Default.JellyfinCapturedReply)).PlaylistEntries;
-        return entries.Count == streams.Count && entries.All(entry => entry.Source is PlaylistSource.Jellyfin)
+        var reply = await AskAsync(JellyfinRequests.CapturePlaylist(streams),
+            PlaylistJson.Default.JellyfinCapturedReply);
+        var entries = reply.PlaylistEntries;
+        return reply.PlaylistOmitted is not { Count: > 0 } && entries.Count == streams.Count
+            && entries.All(entry => entry.Source is PlaylistSource.Jellyfin)
             ? entries : throw Unreadable();
     }
 

@@ -189,7 +189,7 @@ final class MusicView: NSView {
         }
     }
 
-    func showTransport(_ transport: TransportView, playing: Bool, canStep: Bool) {
+    func showTransport(_ transport: TransportView, playing: Bool, canNext: Bool, canPrevious: Bool) {
         elapsed.stringValue = transport.elapsed
         remaining.stringValue = transport.remaining
         seek.isEnabled = transport.seekable
@@ -199,8 +199,8 @@ final class MusicView: NSView {
         seek.showAccessibilityPosition(transport)
         volume.volume = transport.volume
         volume.setAccessibilityValue(transport.volume.readout)
-        previous.isEnabled = canStep
-        next.isEnabled = canStep
+        previous.isEnabled = canPrevious
+        next.isEnabled = canNext
         setSymbol(play, playing ? "pause.circle.fill" : "play.circle.fill", playing ? "Pause" : "Play")
         setSymbol(mute, transport.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                   transport.volume.muted ? "Unmute" : "Mute")

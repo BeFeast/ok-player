@@ -184,6 +184,15 @@ impl Viewing {
         Some(digest(&format!("display-preferences\0{identity}")))
     }
 
+    pub(super) fn forget_queue_viewers(&self) {
+        let folder = self.places.with(|kept| kept.folder.clone());
+        if let Some(folder) = folder
+            && let Err(error) = super::forget_viewers(&folder)
+        {
+            eprintln!("Could not remove saved queue viewers: {}", error.kind());
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         // Keep the handle of the shells, with the cancellation of reports, and failed opt-outs
         // across a sign-out. Every playback grant and all viewing data are discarded.

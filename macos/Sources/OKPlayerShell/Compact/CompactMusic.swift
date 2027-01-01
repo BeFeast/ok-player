@@ -277,7 +277,9 @@ final class CompactMusic: NSObject {
         let playing = snapshot.status == .playing
         view.play.isEnabled = playing || snapshot.status == .paused
         view.lyrics.isEnabled = audioMetadata != nil
-        view.showTransport(transport, playing: playing, canStep: (session?.store.playlist.items.count ?? 0) > 1)
+        let playlist = session?.store.playlist
+        view.showTransport(transport, playing: playing,
+                           canNext: playlist?.nextIndex != nil, canPrevious: playlist?.previousIndex != nil)
         view.artwork.updateMotion(playing: playing && !snapshot.buffering, reduceMotion: accessibility.reduceMotion)
         autoHide.update(allowed: transport.osc.autoHide && !view.panelExpanded && !scrub.isDragging &&
                         !view.volume.isPressed, hideAfter: transport.osc.hideAfter)

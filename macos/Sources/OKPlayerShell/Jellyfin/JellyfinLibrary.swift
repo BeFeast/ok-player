@@ -139,6 +139,7 @@ struct JellyfinReply: Decodable {
     var queueStream: String?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
+    var playlistOmitted: [Int]?
     var playlistVersionChoices: [JellyfinPlaylistVersionChoice]?
     var playlistStreams: [String]?
     var playlistBatch: UUID?

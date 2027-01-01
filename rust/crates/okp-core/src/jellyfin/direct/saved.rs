@@ -43,7 +43,11 @@ impl Pin {
         let source = PlaylistSource::Jellyfin {
             profile: profile.to_owned(),
             item: self.item,
-            edition: self.edition.clone(),
+            edition: self
+                .edition
+                .strip_prefix(ALBUM_FILE)
+                .unwrap_or(&self.edition)
+                .to_owned(),
         };
         if !source.valid() {
             return Err(Failure::InvalidRequest);
@@ -535,6 +539,7 @@ pub(in crate::jellyfin) fn capture(
         .playlist_profile(&policy)
         .ok_or(Failure::InvalidRequest)?;
     let mut entries = Vec::new();
+    let mut omitted = Vec::new();
     if let Some(album) = album {
         if !streams.is_empty() || !(1..=MAX_ENTRIES).contains(&album.tracks.len()) {
             return Err(Failure::InvalidRequest);
@@ -567,7 +572,7 @@ pub(in crate::jellyfin) fn capture(
         let hidden_id = |id: &str| {
             !policy.shows_all() && !policy.folders().waiting() && policy.folders().hides(id)
         };
-        for location in streams {
+        for (index, location) in streams.into_iter().enumerate() {
             let pin = client
                 .handoff
                 .as_ref()
@@ -590,7 +595,13 @@ pub(in crate::jellyfin) fn capture(
                 Some(pin) => pin,
                 None => unauthorized(&location, profile)?,
             };
-            entries.push(pin.entry(profile)?);
+            // Saved playlists require an exact file. A waiting album row may
+            // still have only an item ID, so leave that row in the live queue.
+            if pin.edition == ALBUM_ORIGINAL {
+                omitted.push(index);
+            } else {
+                entries.push(pin.entry(profile)?);
+            }
         }
         for entry in client.queue.entries() {
             let item = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
@@ -602,7 +613,11 @@ pub(in crate::jellyfin) fn capture(
             entries.push(Pin::new(item, &entry.version, title).entry(profile)?);
         }
     }
-    Ok(json!({"playlistEntries":entries}))
+    let mut reply = json!({"playlistEntries":entries});
+    if !omitted.is_empty() {
+        reply["playlistOmitted"] = json!(omitted);
+    }
+    Ok(reply)
 }
 
 /// References to videos picked in a list, whatever plays now. A title without
@@ -1728,8 +1743,13 @@ fn refresh_folder_titles_now(server: &Arc<Server>, folders: &Arc<HiddenFolders>)
             continue;
         }
         let row = checked.rows.get(&item).filter(|_| !hidden_since(entry));
-        if let Ok(Some(found)) = resolve(row, &entry.pin.edition) {
-            entry.pin = Pin::new(item, &entry.pin.edition, found.title);
+        let Ok(listed) = listed_edition(row, &entry.pin.edition)
+            .and_then(|edition| resolve(row, edition).map(|found| (edition, found)))
+        else {
+            continue;
+        };
+        if let (edition, Some(found)) = listed {
+            entry.pin = Pin::new(item, edition, found.title);
             // Publish the label. The decoder still verifies everything on open.
             entry.state = State::Restored;
             entry.music = found.music;

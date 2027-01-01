@@ -41,6 +41,20 @@ final class SavedPlaylistQueueTests: XCTestCase {
         XCTAssertThrowsError(try SavedPlaylistQueue.command(original, at: 1, streams: []))
     }
 
+    func testOmittedJellyfinStreamKeepsLaterPinInOrder() throws {
+        let omitted = PlaylistEntry(source: MediaSource(kind: .url, location: "okpjellyfin://pending/Unavailable"),
+                                    title: "Pending")
+        let file = PlaylistEntry(source: MediaSource(kind: .local, location: "/Music/Song.flac"), title: "Song")
+        let kept = PlaylistEntry(source: MediaSource(kind: .url, location: "okpjellyfin://kept/Music.flac"),
+                                 title: "Concert")
+        let queue = PlaylistState(items: [omitted, file, kept])
+        let concert = pin("Concert")
+        let captured = try SavedPlaylistQueue(playlist: queue, jellyfin: [concert], omitted: [0])
+        XCTAssertEqual(captured.entries.map(\.label), ["Song", "Concert"])
+        XCTAssertEqual(captured.entries.last, concert)
+        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: queue, jellyfin: [concert], omitted: [2]))
+    }
+
     func testAlbumCopyPreservesEditedMusicQueueAndRejectsBrokenOrIncompleteMappings() throws {
         let end = pin("End"), first = pin("First")
         let album = try SavedPlaylistQueue(album: "Encore", tracks: [end, first, end])
