@@ -62,6 +62,7 @@ struct NowPlayingView: View {
             Group {
                 Scrubber(state: state)
                 transport(state)
+                if let tracks = link.tracks { TrackPicker(tracks: tracks) }
                 if link.controlsVolume { volume(state) }
                 footer(state)
             }
@@ -79,6 +80,7 @@ struct NowPlayingView: View {
         }
         if state.status == .error { return (state.message ?? "This video did not play.", .danger) }
         if let notice = link.notice { return (notice, .danger) }
+        if let problem = link.tracks?.problem { return (problem, .warning) }
         if state.status == .opening { return ("Opening…", .textMuted) }
         if link.isOwn, let missing = model.own.video.missing { return (missing, .textMuted) }
         return nil
