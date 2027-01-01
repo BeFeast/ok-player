@@ -41,6 +41,7 @@ final class TVRemoteModel {
             MainActor.assumeIsolated { self?.show(prompt, cancel: cancel) }
         }
         session.onPlaybackChange = { [weak control] in control?.playerChanged(replaced: false) }
+        IntroAction.onChange = { [weak session] in session?.skipIntro = $0 }
         var options = RemoteControl.Options()
         #if targetEnvironment(simulator)
         // A simulator shares this computer's network. Its checks stay on loopback.
@@ -48,7 +49,8 @@ final class TVRemoteModel {
         options.port = UInt16(clamping: UserDefaults.standard.integer(forKey: "OKPTestPort"))
         #endif
         options.platform = "tvos"
-        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false, tracks: true, users: true)
+        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false, tracks: true, users: true,
+                                          skipIntro: true, episodes: true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         control.connect(configDirectory: vault.directory, cacheDirectory: caches, version: version ?? "0.0.0",
                         options: options)

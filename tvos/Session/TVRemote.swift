@@ -1,5 +1,13 @@
 import Foundation
 
+/// The button over the opening titles. Another id each time it comes, so that a press from a phone that is
+/// late finds nothing.
+struct TVSkipIntro {
+    let id = String(format: "%016llx", UInt64.random(in: 0...UInt64.max))
+    /// Whether it was still there.
+    let press: @MainActor () -> Bool
+}
+
 extension TVSession {
     /// What a phone sees. The core finds the picture by the item.
     func remoteState() -> RemoteHostState {
@@ -19,6 +27,7 @@ extension TVSession {
         state.duration = now.duration
         state.canSeek = now.canSeek
         state.tracks = tracks.map(remoteTracks)
+        state.skipIntro = skipIntro?.id
         state.users = (users?.list ?? []).map { user in
             .init(id: user.id, name: user.name, household: user.id == users?.primaryID, current: user.id == users?.current?.id,
                   phones: users?.phones(of: user.id) ?? [])
@@ -46,7 +55,11 @@ extension TVSession {
         case .seek(let seconds): return move(to: seconds)
         case .skip(let seconds): return skip(by: seconds)
         case .track(let id): return choose(track: id)
-        // The Siri Remote and the TV own the volume, and there is no window.
+        case .skipIntro(let id):
+            guard let skipIntro, skipIntro.id == id else { return false }
+            return skipIntro.press()
+        // The Siri Remote and the TV own the volume, and there is no window. A step to another episode
+        // comes as a film that was chosen.
         case .next, .previous, .volume, .mute, .fullscreen: return false
         }
     }
@@ -88,6 +101,7 @@ final class TVRemotePlayer: RemotePlayer {
             case .seek: action = "seek"
             case .skip: action = "skip"
             case .track: action = "track"
+            case .skipIntro: action = "skip-intro"
             case .next, .previous, .volume, .mute, .fullscreen: action = "unsupported"
             }
             let before = session.standing.status

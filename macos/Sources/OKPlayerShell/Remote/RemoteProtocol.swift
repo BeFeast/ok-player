@@ -34,6 +34,10 @@ struct RemoteFeatures: Encodable, Equatable {
     var tracks = false
     /// It names its accounts in the state and changes between them.
     var users = false
+    /// It says in the state when it shows "Skip intro", and takes a press of it.
+    var skipIntro = false
+    /// The core finds the other episodes of a show. A step to one comes as a `PhonePlay`.
+    var episodes = false
 }
 
 /// What a phone asked the player to do.
@@ -49,6 +53,8 @@ enum PhoneCommand: Equatable {
     case fullscreen(Bool)
     /// The id of a sound or of subtitles, from `RemoteHostState.tracks`.
     case track(String)
+    /// The id of the button, from `RemoteHostState.skipIntro`.
+    case skipIntro(String)
 }
 
 extension PhoneCommand: Decodable {
@@ -72,6 +78,7 @@ extension PhoneCommand: Decodable {
         case "mute": self = .mute(try flag())
         case "fullscreen": self = .fullscreen(try flag())
         case "track": self = .track(try fields.decode(String.self, forKey: .value))
+        case "skip_intro": self = .skipIntro(try fields.decode(String.self, forKey: .value))
         default:
             throw DecodingError.dataCorruptedError(forKey: .action, in: fields, debugDescription: "Unknown action")
         }
@@ -232,6 +239,8 @@ struct RemoteHostState: Encodable, Equatable {
     var canNext = false
     var canPrevious = false
     var tracks: Tracks?
+    /// 16 hex digits while "Skip intro" is on the screen, others each time it comes.
+    var skipIntro: String?
     /// One plain sentence for `error`.
     var message: String?
     /// The last `PhonePlay` that failed before anything was opened.

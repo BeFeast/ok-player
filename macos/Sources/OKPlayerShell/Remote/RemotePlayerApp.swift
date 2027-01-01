@@ -152,8 +152,8 @@ extension PlayerApp: RemotePlayer {
         case .fullscreen(let fullscreen):
             guard let windowBehaviour, windowBehaviour.window.isInFullscreen != fullscreen else { return false }
             return windowBehaviour.perform(.toggleFullscreen)
-        // This player does not name its tracks to a phone yet.
-        case .track: return false
+        // This player names neither its tracks nor that button to a phone yet.
+        case .track, .skipIntro: return false
         }
     }
 

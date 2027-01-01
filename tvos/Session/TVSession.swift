@@ -216,6 +216,10 @@ final class TVSession {
     private(set) var subtitlesOn = TVSubtitlesOn() {
         didSet { if subtitlesOn != oldValue { onPlaybackChange?() } }
     }
+    /// "Skip intro", while it is on the screen.
+    @ObservationIgnored var skipIntro: TVSkipIntro? {
+        didSet { if skipIntro?.id != oldValue?.id { onPlaybackChange?() } }
+    }
     /// One sentence for a while after a sound that did not open.
     private(set) var trackProblem: String?
     /// Another sound is another stream. This is there from the choice until the picture is back.
