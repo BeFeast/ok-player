@@ -188,11 +188,11 @@ public sealed partial class PlayerView
 
     private void PlayJellyfin(JellyfinPlayback playback) => PlayJellyfin(playback, keepPage: false);
 
-    private void PlayJellyfin(JellyfinPlayback playback, bool keepPage)
+    private void PlayJellyfin(JellyfinPlayback playback, bool keepPage, (Playlist List, int Index, int Direction)? row = null)
     {
         _jellyfinQueue.Remember(playback); // before the queue shows it
         if (keepPage)
-            OpenFromPlaylist(playback.Stream);
+            OpenFromPlaylist(playback.Stream, row: row);
         else
             OpenMedia(playback.Stream);
         if (_currentPath != playback.Stream)
@@ -207,7 +207,7 @@ public sealed partial class PlayerView
 
     /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it
     /// says no, the queue stays and the viewer is told why.</summary>
-    private async Task ReopenJellyfinAsync(string location, bool keepPage)
+    private async Task ReopenJellyfinAsync(string location, bool keepPage, (Playlist List, int Index, int Direction)? row = null)
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way
@@ -226,7 +226,7 @@ public sealed partial class PlayerView
         if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
             return; // something else was opened meanwhile
         if (playback is not null)
-            PlayJellyfin(playback, keepPage);
+            PlayJellyfin(playback, keepPage, row);
         else if (problem is not null)
             await ShowProblemAsync($"Couldn't open \u201C{title}\u201D", problem);
     }

@@ -18,6 +18,8 @@
           }
         ],
         "current_index": 1,
+        "next_index": 2,
+        "previous_index": 0,
         "repeat": "all",
         "shuffle": true,
         "scanning": false

@@ -477,6 +477,32 @@ impl Playlist {
         Some(self.order[(position + direction).rem_euclid(len) as usize])
     }
 
+    /// The next or previous playable item's index, without moving the cursor.
+    /// When wrapping, visit each other occurrence at most once.
+    pub fn playable_step_index(&self, direction: isize, wrap: bool) -> Option<usize> {
+        if !matches!(direction, -1 | 1) {
+            return None;
+        }
+        let current = self.current_index.unwrap_or(0);
+        let position = self.order.iter().position(|&index| index == current)? as isize;
+        let len = self.order.len() as isize;
+        for distance in 1..len {
+            let candidate = position + direction * distance;
+            if !wrap && !(0..len).contains(&candidate) {
+                break;
+            }
+            let index = self.order[candidate.rem_euclid(len) as usize];
+            let blocked = match self.items.get(index)? {
+                PlaylistItem::Url(url) => crate::jellyfin::is_unavailable_playlist_stream(url),
+                PlaylistItem::Local(_) => false,
+            };
+            if index != current && !blocked {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     /// Re-point the cursor at `item` if present. A sequential step keeps the order; jumping
     /// elsewhere while shuffled re-shuffles the remaining order (new current first) so a click
     /// never skips the items between, and a wrap reshuffles the next cycle.

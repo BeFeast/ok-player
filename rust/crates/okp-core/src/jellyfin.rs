@@ -87,6 +87,7 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
+pub(crate) use viewers::same_viewer;
 pub use viewers::{
     add_viewers, forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers,
 };
@@ -905,6 +906,11 @@ impl Jellyfin {
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
                             if let Some(viewer) = self.viewing.preference_profile() {
                                 viewers::note(&profile, &viewer);
+                                if let Some(previous) =
+                                    self.viewing.playlist_profile_before_adult_labels(&policy)
+                                {
+                                    viewers::note(&previous, &viewer);
+                                }
                             }
                             reply["playlistProfile"] = profile.into();
                         }

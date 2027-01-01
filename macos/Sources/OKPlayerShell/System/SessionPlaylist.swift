@@ -11,8 +11,7 @@ extension PlaylistState {
 }
 
 /// Next and previous item over the session playlist (docs/session-abi.md, Playlist).
-/// The session steps in play order and wraps at both ends whatever the repeat mode,
-/// so both steps go somewhere exactly when the playlist has two items or more.
+/// The session supplies the playable transport targets in the current play order.
 final class SessionPlaylist: PlaylistNavigation {
     /// The playlist as of the last drained batch (`SessionStore.playlist`).
     var state = PlaylistState()
@@ -32,7 +31,7 @@ final class SessionPlaylist: PlaylistNavigation {
     var modes: PlaylistModes { PlaylistModes(repeat: state.repeat, shuffle: state.shuffle) }
 
     func canStep(_ step: PlaylistStep) -> Bool {
-        state.items.count >= 2
+        (step == .next ? state.nextIndex : state.previousIndex) != nil
     }
 
     func step(_ step: PlaylistStep) -> DispatchResult {

@@ -194,7 +194,10 @@ fn a_quit_beside_a_later_video_that_was_forgotten_or_is_private_saves_nothing() 
 fn up_next_on_a_film_that_waits_too_comes_back_once_in_a_private_session() {
     let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
     let (_dir, session, engine) = with_a_film(&saved, 2);
-    next(&session);
+    assert_eq!(playlist(&session).next_index, Some(3));
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 2 },
+    });
     assert_eq!(playlist(&session).current_index, Some(2));
     begin_private(&session);
     let changes = || {

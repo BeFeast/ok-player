@@ -156,6 +156,9 @@ enum Request {
         grace_ms: u32,
     },
     Finish,
+    PlayableSteps {
+        queue: Queue,
+    },
 }
 
 #[derive(Default, Serialize)]
@@ -181,6 +184,10 @@ struct Reply {
     rows: Option<Vec<Row>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<usize>,
 }
 
 /// `row` of the queue is called `stream` now.
@@ -353,6 +360,14 @@ impl State {
                 };
                 *quit_deadline = Some(deadline);
                 writers.extend(shell.quit(&front, grace));
+            }
+            Request::PlayableSteps { queue } => {
+                if queue.index < queue.items.len() {
+                    let list = queue.into_list();
+                    let wrap = list.repeat() == RepeatMode::All;
+                    reply.next = list.playable_step_index(1, wrap);
+                    reply.previous = list.playable_step_index(-1, wrap);
+                }
             }
             Request::Finish => {
                 if let Some(deadline) = quit_deadline.take() {
@@ -692,6 +707,37 @@ mod tests {
         shell.ask(json!({"op":"discardHeld"}));
         assert!(!saved(profile.path()));
         assert!(shell.ask(json!({"op":"setPrivate", "private":false}))["queue"].is_null());
+    }
+
+    #[test]
+    fn playable_steps_skip_unavailable_occurrences_in_shuffled_order() {
+        let shell = Shell(okp_queue_resume_new());
+        let hidden = okp_core::queue_resume::JellyfinRef {
+            profile: "a".repeat(64),
+            item: "00000000000000000000000000000001".parse().unwrap(),
+            edition: "edit1".into(),
+        }
+        .unavailable_row();
+        let mut request = json!({
+            "op": "playableSteps",
+            "queue": {
+                "items": ["first.mkv", hidden, "current.mkv", "first.mkv"],
+                "index": 2,
+                "repeat": "all",
+                "autoAdvance": false,
+                "order": [0, 2, 1, 3]
+            }
+        });
+        let answer = shell.ask(request.clone());
+        assert_eq!(answer["next"], 3);
+        assert_eq!(answer["previous"], 0);
+
+        request["queue"]["items"] = json!(["current.mkv", hidden]);
+        request["queue"]["index"] = json!(0);
+        request["queue"]["order"] = json!([]);
+        let answer = shell.ask(request);
+        assert_eq!(answer["next"], Value::Null);
+        assert_eq!(answer["previous"], Value::Null);
     }
 
     #[test]

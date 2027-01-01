@@ -668,7 +668,8 @@ pub(crate) fn transport_step(
         });
         (current, times.len())
     });
-    chapter_math::transport_step(current, chapters, direction, state.playlist.list().len())
+    let can_step = state.playlist.step_index(direction as isize).is_some();
+    chapter_math::transport_step(current, chapters, direction, if can_step { 2 } else { 0 })
 }
 
 /// Run a press of the transport's Previous (`-1`) or Next (`1`) button.

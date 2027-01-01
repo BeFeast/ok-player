@@ -110,7 +110,7 @@ final class TransportOverlayTests: XCTestCase {
         let state = snapshot(.playing, duration: 4000)
         let playlist = SessionPlaylist { _ in .noOp }
         let movie = PlaylistEntry(source: try XCTUnwrap(state.source), title: "Film")
-        playlist.state = PlaylistState(items: [movie, movie], currentIndex: 0)
+        playlist.state = PlaylistState(items: [movie, movie], currentIndex: 0, nextIndex: 1, previousIndex: 1)
         overlay.playlist = playlist
         overlay.mediaTitle = { String(repeating: "A long title ", count: 18) }
         overlay.sessionChanged(state)
@@ -159,7 +159,9 @@ final class TransportOverlayTests: XCTestCase {
         overlay.playlist = playlist
         let state = snapshot(.paused, duration: 4000)
         let movie = PlaylistEntry(source: try XCTUnwrap(state.source), title: "Film")
-        playlist.state = PlaylistState(items: [movie], currentIndex: 0)
+        let blocked = PlaylistEntry(source: MediaSource(kind: .url, location: "okpjellyfin://hidden/Unavailable"),
+                                    title: "Jellyfin item unavailable")
+        playlist.state = PlaylistState(items: [movie, blocked], currentIndex: 0)
         overlay.sessionChanged(state)
         window.contentView?.layoutSubtreeIfNeeded()
         let center = overlay.playButton.frame.midX
@@ -179,6 +181,8 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.chaptersButton.state, .off)
         XCTAssertEqual(overlay.queueButton.state, .on)
         playlist.state.items.append(movie)
+        playlist.state.nextIndex = 2
+        playlist.state.previousIndex = 2
         reply.chapterTicks = []
         overlay.sessionChanged(state)
         window.contentView?.layoutSubtreeIfNeeded()

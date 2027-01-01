@@ -931,6 +931,8 @@ struct PlaylistState: Codable, Equatable {
     var originalUrl: String? = nil
     var items: [PlaylistEntry] = []
     var currentIndex: Int?
+    var nextIndex: Int?
+    var previousIndex: Int?
     var `repeat` = RepeatMode.off
     var shuffle = false
     /// A folder or playlist file is being read.
