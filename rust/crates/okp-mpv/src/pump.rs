@@ -3115,6 +3115,44 @@ mod tests {
         assert_eq!(snapshot.place, Some(120.0));
     }
 
+    /// The viewer seeks once more before the picture of the seek before is out. That picture says nothing
+    /// about the place that libmpv has not begun to look for.
+    #[test]
+    fn the_landing_of_an_earlier_seek_does_not_confirm_the_next_one() {
+        let mut snapshot = Snapshot {
+            location: Some("http://127.0.0.1/film".to_owned()),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let sample = |snapshot: &mut Snapshot, seconds, read, restarted, millis| {
+            snapshot.follow_clock(
+                PlaybackState {
+                    time_pos: Some(seconds),
+                    duration: Some(900.0),
+                    ..PlaybackState::default()
+                },
+                Some([Some(read), Some(100_000_000)]),
+                Some("no"),
+                true,
+                restarted,
+                start + Duration::from_millis(millis),
+            );
+        };
+        sample(&mut snapshot, 30.0, 3_000_000, false, 0);
+        snapshot.loses_connection();
+        snapshot.seeks(&["seek", "120", "absolute+exact"], true, start);
+        assert!(snapshot.web.landing.seeks(snapshot.place));
+        snapshot.seeks(&["seek", "120", "absolute+exact"], true, start);
+        sample(&mut snapshot, 120.0, 12_000_000, true, 50);
+        assert_eq!(snapshot.place, Some(30.0));
+
+        // And then that one arrives.
+        assert!(snapshot.web.landing.seeks(snapshot.place));
+        sample(&mut snapshot, 120.0, 12_000_000, true, 100);
+        assert_eq!(snapshot.place, Some(120.0));
+    }
+
     #[test]
     fn a_failed_web_seek_keeps_the_previous_confirmed_landing_for_history() {
         let mut snapshot = Snapshot {
