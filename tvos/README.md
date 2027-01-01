@@ -39,8 +39,12 @@ the app in memory; after a new launch the library is shown.
 
 The place in a film is kept on this Apple TV, by the same rules of the core as on an
 iPhone: per account and file, not for a film that was seen to its end, and not in a private
-session. Jellyfin is not told. **Resume** asks the server for its place as well, and the later
-of the two counts. tvOS may empty the caches, the only place where an app can write files, so a
+session. Jellyfin is not told. **Resume** compares the time of the last viewing on this Apple TV
+with Jellyfin's LastPlayedDate. The more recent viewing wins even if it is nearer the
+beginning. After a rewind of more than two minutes, watch for three minutes before the
+earlier position replaces the saved one.
+
+tvOS may empty the caches, the only place where an app can write files, so a
 copy of the document is kept in the settings of the app and put back at the next launch. A
 sign-out removes both.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
