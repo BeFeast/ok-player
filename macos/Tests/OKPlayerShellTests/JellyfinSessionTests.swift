@@ -273,6 +273,32 @@ final class JellyfinSessionTests: XCTestCase {
         XCTAssertEqual(away.tries, after)
     }
 
+    /// Home shows a film that waits for the server, and its queue says nothing of a refusal.
+    func testHomeHearsThatTheServerIsNotAskedAnyMore() {
+        let away = Away(MemorySignIn(saved))
+        var heard: [Bool] = []
+        away.library.mayAnswerChanged = { [unowned away] in heard.append(away.library.mayAnswer) }
+        away.pass()
+        XCTAssertEqual(heard, [], "It is still asked")
+
+        // A sign-in elsewhere fails, and the saved one is waited for again.
+        away.login = JellyfinReply(error: "Wrong password")
+        away.library.connect(password: "fixture")
+        XCTAssertNotEqual(heard.last, false)
+        XCTAssertTrue(away.library.mayAnswer)
+
+        away.answer = JellyfinReply(error: "Expired", expired: true)
+        away.pass()
+        XCTAssertEqual(heard.last, false)
+
+        let moved = Away(MemorySignIn(saved))
+        moved.library.mayAnswerChanged = { [unowned moved] in heard.append(moved.library.mayAnswer) }
+        heard = []
+        moved.answer = JellyfinReply(error: "Another server", serverChanged: true)
+        moved.pass()
+        XCTAssertEqual(heard.last, false, "Another server is at the address")
+    }
+
     func testASilentServerIsAskedOnceAndHoldsNobodyUp() {
         let away = Away(MemorySignIn(saved))
         away.answer = nil

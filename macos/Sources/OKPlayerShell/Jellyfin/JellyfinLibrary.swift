@@ -972,6 +972,8 @@ final class JellyfinLibrary {
 
     /// Whether a title that waits for the account can still get its address without a new sign-in.
     var mayAnswer: Bool { user != nil || restoring || unreached != nil }
+    /// The server has refused the saved sign-in, or it is waited for again. The queue does not change with that.
+    @ObservationIgnored var mayAnswerChanged: (() -> Void)?
 
     /// The viewer pressed Play on a title that waits for the server: it is asked now, not at the next try.
     func askNow() {
@@ -1002,6 +1004,7 @@ final class JellyfinLibrary {
         unreached = saved
         canRetryRestore = true
         sessionNotice = unreachedNotice
+        mayAnswerChanged?()
         waitForServer(Self.comebackPause(comebackTries))
     }
 
@@ -1083,6 +1086,7 @@ final class JellyfinLibrary {
         sessionNotice = message
         unreached = retry ? saved : nil
         unreachedNotice = message
+        mayAnswerChanged?()
         if unreached != nil { waitForServer(Self.comebackPause(comebackTries)) }
     }
 
@@ -2707,6 +2711,7 @@ final class JellyfinLibrary {
         shelf = .home
         previewing = false
         viewingChanged?()
+        mayAnswerChanged?()
         if stop { stopDirectPlay() }
         visibilityChanged?()
     }

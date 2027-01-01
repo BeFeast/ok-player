@@ -810,7 +810,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// The button of Home's waiting row: Play, and once that was asked for, not to play after all.
     func pressWaiting() {
-        if client?.store.playlist.playAsked == true { client?.dispatch(.setPaused(paused: true)) } else { playWaiting() }
+        if history.welcome.waiting?.asked == true { client?.dispatch(.setPaused(paused: true)) } else { playWaiting() }
+    }
+    /// What waits, on Home. Nobody is asked before a new sign-in, so nothing turns meanwhile.
+    func showWaiting() {
+        guard let client else { return }
+        var waiting = client.store.privateSession ? nil : client.store.playlist.waiting
+        if !jellyfinLibrary.mayAnswer { waiting?.asked = false }
+        history.showWaiting(waiting)
     }
     /// History's Open in Karaoke: the session opens `source` and starts karaoke for it once
     /// it has loaded, from the cache when the file's result is there.
@@ -1082,10 +1089,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         playlist.state = client.store.playlist
         if playlist.state.playAsked == true, before.playAsked != true { jellyfinLibrary.askNow() }
         if let title = playlist.state.opensAsAsked(before: before, playing: client.store.snapshot.source) { showOpening(title) }
-        var waiting = client.store.privateSession ? nil : client.store.playlist.waiting
-        // Nobody is asked before a new sign-in, so nothing turns meanwhile.
-        if !jellyfinLibrary.mayAnswer { waiting?.asked = false }
-        history.showWaiting(waiting)
+        showWaiting()
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
         jellyfinLibrary.queueChanged(playing: client.store.snapshot.source, next: client.store.playlist.next)
         system.privateSession = client.store.privateSession

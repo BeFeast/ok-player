@@ -84,6 +84,10 @@ extension PlayerApp {
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
         }
+        jellyfinLibrary.mayAnswerChanged = { [weak self] in
+            guard let self, !shuttingDown else { return }
+            showWaiting()
+        }
         jellyfinLibrary.namesScenesChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             prepareScenes()
