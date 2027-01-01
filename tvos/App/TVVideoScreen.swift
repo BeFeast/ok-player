@@ -13,6 +13,7 @@ private struct NativePlayer: UIViewControllerRepresentable {
 struct TVVideoScreen: View {
     private let session: TVSession
     private let request: TVPresentation
+    @Environment(\.scenePhase) private var phase
     @State private var runner: VideoRunner
 
     init(session: TVSession, request: TVPresentation) {
@@ -80,9 +81,14 @@ struct TVVideoScreen: View {
         }
         .preferredColorScheme(.dark)
         .task(id: Run(attempt: runner.attempt, asleep: session.asleep)) { await runner.run() }
-        .onChange(of: runner.failure == nil && runner.returnFrame != nil) { _, allowed in
+        .onChange(of: phase) { _, phase in
+            if phase == .inactive { runner.sampleFrame(leaving: true) }
+        }
+        .onChange(of: runner.failure == nil && session.presentation?.id == request.id &&
+                  !session.privateSession && session.user != nil && session.streamRefusal == nil) { _, allowed in
             if !allowed { runner.forgetFrame() }
         }
+        .onChange(of: session.policies) { _, _ in runner.forgetFrame() }
         .onChange(of: session.asleep) { _, asleep in
             if asleep { runner.fellAsleep() }
         }

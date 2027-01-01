@@ -234,30 +234,66 @@ final class VideoRunner {
     }
 
     #if os(tvOS)
-    @ObservationIgnored private var frames: AVPlayerItemVideoOutput?
+    @ObservationIgnored private var sample: Task<Void, Never>?
+    @ObservationIgnored private var sampledAt: Double?
     private var still: (image: CGImage, policy: Int, position: Double)?
+    private var restoring = false
 
     var returnFrame: (image: CGImage, position: Double)? {
-        guard let still, session.allowsReturnFrame(request, policy: still.policy) else { return nil }
+        guard restoring, let still, session.allowsReturnFrame(request, policy: still.policy) else { return nil }
         return (still.image, still.position)
     }
 
-    func forgetFrame() { still = nil }
+    func forgetFrame() {
+        sample?.cancel()
+        sample = nil
+        sampledAt = nil
+        still = nil
+        restoring = false
+    }
 
-    private func rememberFrame() {
-        guard controller.isReadyForDisplay, let player = controller.player,
-              session.allowsReturnFrame(request, policy: session.policies),
-              let pixel = frames?.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil)
-        else { return }
-        // Sample the decoded picture, never the AVKit controls or the subtitle overlay.
-        // Keep only a screen-sized SDR still in memory, without changing the display mode.
-        let source = CIImage(cvPixelBuffer: pixel)
-        let scale = min(1, 1920 / source.extent.width, 1080 / source.extent.height)
-        let image = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let rgb = CGColorSpace(name: CGColorSpace.sRGB),
-              let frame = CIContext().createCGImage(image, from: image.extent.integral,
-                                                    format: .RGBA8, colorSpace: rgb) else { return }
-        still = (frame, session.policies, session.place)
+    /// Take one sample on pause or while leaving. Never leave a video output attached during play.
+    func sampleFrame(leaving: Bool) {
+        guard !restoring, controller.isReadyForDisplay, let player = controller.player,
+              let item = player.currentItem, item.status == .readyToPlay,
+              session.allowsReturnFrame(request, policy: session.policies) else { return }
+        let position = player.currentTime().seconds
+        guard position.isFinite, position >= 0,
+              sampledAt.map({ abs($0 - position) > 0.1 }) ?? true else { return }
+        forgetFrame()
+        sampledAt = position
+        let policy = session.policies
+        sample = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+            item.add(output)
+            var source: CIImage?
+            // Bound the wait for a paused decoder. Backgrounding never waits on this task.
+            for _ in 0..<10 {
+                let time = player.currentTime()
+                guard !Task.isCancelled, player.currentItem === item,
+                      leaving || player.timeControlStatus == .paused else { break }
+                if output.hasNewPixelBuffer(forItemTime: time),
+                   let pixel = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+                    source = CIImage(cvPixelBuffer: pixel)
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(12))
+            }
+            item.remove(output)
+            guard let source, !Task.isCancelled else { return }
+            let frame = await Task.detached(priority: .userInitiated) {
+                // The core never direct-plays Dolby Vision profile 5. Render the decoded
+                // SDR picture or HDR base layer without changing the display mode.
+                let scale = min(1, 1920 / source.extent.width, 1080 / source.extent.height)
+                let image = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                return CIContext().createCGImage(image, from: image.extent.integral,
+                                                format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            }.value
+            guard let self, !Task.isCancelled, let frame,
+                  session.allowsReturnFrame(request, policy: policy) else { return }
+            still = (frame, policy, position)
+        }
     }
     #endif
 
@@ -265,7 +301,7 @@ final class VideoRunner {
     func fellAsleep() {
         guard failure == nil else { return }
         #if os(tvOS)
-        rememberFrame()
+        restoring = true
         #endif
         releasePlayer()
         // Now, while nobody looks. Made after the sleep, it would hold the picture back a little.
@@ -303,15 +339,6 @@ final class VideoRunner {
             return
         }
         let player = AVPlayer(url: url)
-        #if os(tvOS)
-        if !session.privateSession, let item = player.currentItem {
-            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-            ])
-            item.add(output)
-            frames = output
-        }
-        #endif
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
@@ -358,6 +385,10 @@ final class VideoRunner {
             let playing = player.timeControlStatus == .playing
             session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)
+            #if os(tvOS)
+            if paused && visible { sampleFrame(leaving: false) }
+            else if playing && sampledAt != nil { forgetFrame() }
+            #endif
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = TVWatch.waits(visible: visible, playing: playing, paused: paused, away: away, moves: moves)
             waited.observe(waiting)
@@ -537,9 +568,6 @@ final class VideoRunner {
     }
 
     private func releasePlayer() {
-        #if os(tvOS)
-        frames = nil
-        #endif
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
