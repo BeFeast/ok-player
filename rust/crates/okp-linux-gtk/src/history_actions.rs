@@ -1358,6 +1358,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_history_open_wakes_the_main_loop_when_the_disk_answers() {
+        let root = tempfile::tempdir().unwrap();
+        let film = PlaylistItem::Local(root.path().join("film.mkv"));
+        let state = player_with(root.path(), &film);
+        let (disk, answers) = mpsc::channel();
+
+        // A private context with no 200 ms state poll. Allow scheduling slack without
+        // letting that poll hide a missing worker wakeup.
+        let context = glib::MainContext::new();
+        let (opened, result) = async_channel::bounded(1);
+        let wake = crate::playlist_ops::wake_for_playlist_disk(&context, &state, move |outcome| {
+            if outcome.played {
+                opened.try_send(Instant::now()).unwrap();
+            }
+        });
+        // The active playlist can change as playback switches lanes.
+        state.borrow_mut().playlist = SessionPlaylist::with_reader(
+            Arc::new(|| {}),
+            Arc::new(SilentDisk(Mutex::new(answers))),
+        );
+        let started = Instant::now();
+        assert!(!open_history_source(&state, film.clone()).played);
+        let reply = context.spawn_local(async move {
+            glib::timeout_future(Duration::from_millis(5)).await;
+            disk.send(Some(true)).unwrap();
+        });
+        let elapsed = context.block_on(futures_lite::future::race(
+            async { result.recv().await.ok().map(|at| at - started) },
+            async {
+                glib::timeout_future(Duration::from_secs(2)).await;
+                None
+            },
+        ));
+        reply.abort();
+        wake.abort();
+        assert!(
+            elapsed.is_some(),
+            "disk answered without waking the main loop"
+        );
+        assert_eq!(current_history_source(&state.borrow()), Some(film));
+    }
+
+    #[test]
     fn a_click_on_a_film_of_a_silent_disk_leaves_the_window_alone_and_opens_it_later() {
         let (_root, state, disk, mut told) = clicked_and_told(|_| {});
         let deadline = Instant::now() + Duration::from_secs(20);

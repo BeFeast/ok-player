@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-channel = "2.5.0"
 async-io.workspace = true
 futures-lite.workspace = true
 gtk.workspace = true
