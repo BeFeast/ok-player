@@ -151,7 +151,7 @@ fn lock_while(file: &Path, current: &impl Fn() -> bool) -> io::Result<Option<Fil
     Ok(None)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {

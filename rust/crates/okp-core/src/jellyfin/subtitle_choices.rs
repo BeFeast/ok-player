@@ -580,7 +580,10 @@ impl SubtitleChoices {
     pub(super) fn defer_clear(&mut self) -> std::io::Result<()> {
         if let Some(file) = self.file.as_deref() {
             let folder = history_clears(file);
-            std::fs::create_dir_all(&folder)?;
+            if let Some(parent) = folder.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            super::stored_subtitles::private_dir(&folder)?;
             super::stored_subtitles::stage(
                 &folder.join(format!("{}.json", uuid::Uuid::new_v4())),
                 now().to_string().as_bytes(),
@@ -672,9 +675,22 @@ fn finish_history_clears(file: &Path, legacy: Option<&Path>, lock: &File) -> std
     let markers = history_clear_markers(file)?;
     let mut latest = None::<f64>;
     for path in &markers {
-        let at = std::fs::read_to_string(path)?
-            .parse::<f64>()
-            .map_err(|_| unfamiliar("invalid pending subtitle history clear"))?;
+        let at = match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<f64>().ok())
+            .filter(|at| at.is_finite())
+        {
+            Some(at) => at,
+            // A published marker records consent even if its timestamp was lost.
+            None => {
+                let modified = std::fs::metadata(path)?.modified()?;
+                let seconds = modified.duration_since(UNIX_EPOCH).map_or_else(
+                    |before_epoch| -before_epoch.duration().as_secs_f64(),
+                    |since_epoch| since_epoch.as_secs_f64(),
+                );
+                seconds - EPOCH_OF_SWIFT
+            }
+        };
         latest = Some(latest.map_or(at, |previous| previous.max(at)));
     }
     if let Some(at) = latest {
@@ -1166,6 +1182,56 @@ mod tests {
             .and_then(|lock| choices.clear(lock))
             .unwrap();
         assert!(!file.exists());
+    }
+
+    fn recover_clear_marker(contents: &[u8]) {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("jellyfin-subtitles.json");
+        SubtitleChoices::at(file.clone()).keep_pick(Place::First, "old", Pick::Off, 0);
+
+        let markers = history_clears(&file);
+        std::fs::create_dir(&markers).unwrap();
+        let path = markers.join("interrupted.json");
+        let modified = SystemTime::now() - Duration::from_secs(60);
+        let mut marker = File::create(&path).unwrap();
+        marker.write_all(contents).unwrap();
+        marker.set_modified(modified).unwrap();
+        let modified = marker.metadata().unwrap().modified().unwrap();
+        drop(marker);
+
+        let mut reopened = SubtitleChoices::at(file.clone());
+        let pick = sidecar(3, "eng");
+        reopened.keep_pick(Place::First, "new", pick.clone(), 0);
+
+        let saved = SubtitleChoices::at(file.clone());
+        assert_eq!(
+            saved.choice("new").and_then(|choice| choice.pick),
+            Some(pick)
+        );
+        assert!(saved.choice("old").is_none());
+        assert!(!path.exists());
+        let at = modified.duration_since(UNIX_EPOCH).unwrap().as_secs_f64() - EPOCH_OF_SWIFT;
+        assert_eq!(cleared(&file), Some(at));
+    }
+
+    #[test]
+    fn an_empty_history_clear_marker_is_recovered() {
+        recover_clear_marker(b"");
+    }
+
+    #[test]
+    fn a_corrupt_history_clear_marker_is_recovered() {
+        recover_clear_marker(b"not a timestamp \xff");
+    }
+
+    #[test]
+    fn a_nan_history_clear_marker_is_recovered() {
+        recover_clear_marker(b"NaN");
+    }
+
+    #[test]
+    fn an_infinite_history_clear_marker_is_recovered() {
+        recover_clear_marker(b"inf");
     }
 
     #[test]
