@@ -138,7 +138,8 @@ struct OKPlayerTV: App {
                 }
             }
             .alert("Share playback progress with Jellyfin?", isPresented: $confirmingSharing) {
-                Button("Cancel", role: .cancel) {}
+                // The focus begins on the default button. Who presses twice by habit has agreed to nothing.
+                Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
                 Button("Allow") { Task { await session.setSharesPlaces(true) } }
             } message: {
                 Text("When \(session.user ?? "this user") pauses or stops a film, OK Player sends the position and watched status to this Jellyfin profile, so that it goes on there on other devices. Films with several versions and short replays are excluded.")

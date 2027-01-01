@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run ReturnFocusTests in a tvOS Simulator against a synthetic Jellyfin on loopback.
+"""Run ReturnFocusTests and SharingQuestionTests in a tvOS Simulator against a synthetic Jellyfin on loopback.
 
 Usage: verify-focus.py DEVICE [XCODEBUILD ARGUMENT ...]
 
@@ -182,6 +182,7 @@ def main():
                 targets = [f"-only-testing:{case}" for case in cases]
             else:
                 targets.extend(f"-skip-testing:{case}" for case in cases)
+                targets.append("-only-testing:OKPlayerTVUITests/SharingQuestionTests")
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
              "-destination", f"id={sys.argv[1]}", *targets,
