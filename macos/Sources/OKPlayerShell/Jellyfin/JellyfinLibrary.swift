@@ -653,7 +653,9 @@ final class JellyfinLibrary {
     private var cachedFilter: GridFilter?
     private var gridFilter: GridFilter { GridFilter(order: order, scope: scope, genre: genre, year: year) }
     /// Changes when the viewer wants another list of films, not when the server has another one.
-    var gridOrder: String { [order.key, scope.key, genre, year.map { String($0) } ?? ""].joined(separator: "|") }
+    var gridOrder: String {
+        [order.key, scope.key, genre, year.map { String($0) } ?? "", String(minutes)].joined(separator: "|")
+    }
     private var onMovieShelf: Bool { shelf != .home && searchTerm.isEmpty }
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var browsing = 0
@@ -1957,7 +1959,7 @@ final class JellyfinLibrary {
         if offset > 0, newsPages.contains(where: { $0 === page }) {
             afterNews.append { [weak self, weak page, weak root, generation = page.generation] in
                 guard let self, let page, let root, page.generation == generation else { return }
-                fetchChildren(page, in: root, retry: retry)
+                goOn(with: page, in: root, retry: retry)
             }
             return
         }
@@ -1995,7 +1997,8 @@ final class JellyfinLibrary {
             }
             page.showPage(entries, offset: offset, retry: retry != nil, missing: reply.missing)
             if retry != nil { return }
-            page.since = reply.news
+            // The rows before this page are still to be read again.
+            if offset == 0 || page.since != .max { page.since = reply.news }
             page.nextOffset = reply.nextOffset
             if let sortable = reply.sortable { page.sortable = sortable }
             // Starting a playlist reads its remaining pages without scrolling.
@@ -2005,6 +2008,15 @@ final class JellyfinLibrary {
             } else if chained {
                 finishAlbumPage(page)
             }
+        }
+    }
+
+    /// A page that had to wait, or the end of the list for a start that waits for it.
+    private func goOn(with page: JellyfinDirectory, in root: JellyfinDirectory, retry: Int? = nil) {
+        if retry == nil, page.nextOffset == nil, !page.renewing {
+            if musicSession.awaits(page) { finishAlbumPage(page) }
+        } else {
+            fetchChildren(page, in: root, retry: retry)
         }
     }
 
@@ -2246,6 +2258,7 @@ final class JellyfinLibrary {
         selection = nil
         browsing += 1
         projection += 1
+        arranging = false
         problem = nil
         searchTerm = query.trimmingCharacters(in: .whitespacesAndNewlines)
         loading = false
@@ -2401,8 +2414,10 @@ final class JellyfinLibrary {
             refreshViewingHistory()
             cachedFilter = nil // the movies as they were
             if onMovieShelf && !indexed && !fetchingMovies {
+                // The core has the films from before, and leaves out what is hidden now.
+                if moviesBehind { project(quietly: true) }
                 loadMovies()
-            } else if searchTerm.isEmpty { project() } else { searchAgain() }
+            } else if searchTerm.isEmpty { project() } else { searchAgain(without: true) }
             findAgain()
         }
         guard reply.refill == true, filledSet != set else { return }
@@ -2426,13 +2441,19 @@ final class JellyfinLibrary {
     /// The number that the lists are right for.
     @ObservationIgnored private var newsSeen: UInt64 = 0
     @ObservationIgnored private var askingNews = false
-    /// A folder was not named, because a page of it was on its way.
-    @ObservationIgnored private var newsOwed = false
+    /// The folders that were not named: a page was on its way, or music plays from them.
+    @ObservationIgnored private var newsOwed: [JellyfinDirectory] = []
     /// The folders that the request on its way has named.
     @ObservationIgnored private var newsPages: [JellyfinDirectory] = []
     /// What waits for that request.
     @ObservationIgnored private var afterNews: [() -> Void] = []
     @ObservationIgnored private var moviesWait = false
+    /// All films are read again behind those on screen.
+    @ObservationIgnored private var moviesBehind = false
+    /// The viewer asked Tonight for others meanwhile.
+    @ObservationIgnored private var tonightOwed = false
+    /// A whole list of films is on its way from the core.
+    @ObservationIgnored private var arranging = false
     /// Until a folder that could not be read again is tried once more.
     static let rereadPause: TimeInterval = 10
 
@@ -2458,6 +2479,10 @@ final class JellyfinLibrary {
         return open
     }
 
+    private func isBusy(_ page: JellyfinDirectory) -> Bool {
+        page.loading || page.renewing || musicSession.uses(page.node)
+    }
+
     /// Take what the core has read since. No list is cleared for that, so the place, the filter and the
     /// selection stay, and nothing that plays is touched.
     func lookForNews() {
@@ -2465,9 +2490,10 @@ final class JellyfinLibrary {
               !policyOwed else { return }
         let number = newsNumber()
         let read = openFolders.filter { $0.page.since != nil }
-        let free = read.filter { !$0.page.loading && !$0.page.renewing }
-        guard number != newsSeen || (newsOwed && free.count == read.count) else { return }
-        newsOwed = free.count != read.count
+        let free = read.filter { !isBusy($0.page) }
+        guard number != newsSeen || free.contains(where: { folder in newsOwed.contains { $0 === folder.page } })
+        else { return }
+        newsOwed = read.map(\.page).filter(isBusy)
         newsPages = free.map(\.page)
         askingNews = true
         let named = free.map { (root: $0.root, page: $0.page, generation: $0.page.generation) }
@@ -2501,7 +2527,8 @@ final class JellyfinLibrary {
             let key = JellyfinFolderKey(root: root.node.id, parent: page.node.id)
             guard !again.contains(key) else { readAgain(page, in: root); continue }
             page.since = reply.news
-            if let patch = patches[key], !page.take(patch) { readAgain(page, in: root) }
+            guard let patch = patches[key] else { continue }
+            if isBusy(page) || !page.take(patch) { readAgain(page, in: root) }
         }
         if reply.movies == true {
             cachedFilter = nil
@@ -2510,19 +2537,23 @@ final class JellyfinLibrary {
                 projectedThrough = max(projectedThrough, page?.last ?? 0)
                 page = nil
                 indexed = false
+                moviesBehind = hasMovieRows
             }
         }
         if let set = reply.hiddenSet, set != hiddenSet {
             applyHidden(set, reply)
         } else if reply.movies == true, onMovieShelf {
-            // Tonight's picks stay as they are until the viewer asks for others.
             if !indexed { loadMovies() } else if shelf == .movies { project(quietly: true) }
         }
     }
 
     /// Read a folder from its start, and change the rows on screen only when as many of them are here.
     private func readAgain(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
-        guard !page.loading, !page.renewing else { page.since = .max; newsOwed = true; return }
+        guard !isBusy(page) else {
+            page.since = .max
+            if !newsOwed.contains(where: { $0 === page }) { newsOwed.append(page) }
+            return
+        }
         page.renewing = true
         readAgain(page, in: root, from: 0, rows: [], missing: [:], hidden: hiddenSet)
     }
@@ -2543,11 +2574,19 @@ final class JellyfinLibrary {
                 return
             }
             // Closed meanwhile. When it is opened anew it is read from its start.
-            guard openFolders.contains(where: { $0.page === page }) else { page.renewing = false; return }
+            guard openFolders.contains(where: { $0.page === page }) || musicSession.awaits(page) else {
+                page.renewing = false
+                return
+            }
             guard reply.error == nil, let entries = reply.entries, reply.nextOffset.map({ $0 > offset }) ?? true else {
                 // The rows stay, and it is read again soon.
                 page.renewing = false
                 page.since = .max
+                if musicSession.awaits(page) {
+                    page.error = reply.error ?? "Could not read this folder."
+                    finishAlbumPage(page)
+                    page.error = nil
+                }
                 later(Self.rereadPause) { [weak self, weak page, weak root] in
                     guard let self, let page, let root, account == epoch, page.since == .max,
                           openFolders.contains(where: { $0.page === page }) else { return }
@@ -2570,21 +2609,28 @@ final class JellyfinLibrary {
             page.renewing = false
             page.since = reply.news
             page.renew(rows, next: reply.nextOffset, missing: missing)
-            if page.wantsMore {
+            if page.wantsMore || musicSession.awaits(page) {
                 page.wantsMore = false
-                loadMore(page)
+                goOn(with: page, in: root)
             }
         }
     }
 
     /// The same search once more. What is listed stays until the answer is there, or when it fails.
-    private func searchAgain() {
+    /// `without`: one of these titles can be hidden now, so none is shown before the core says so.
+    private func searchAgain(without: Bool = false) {
+        if without {
+            guard !loading else { return } // it is on its way, and was sent after that
+            results = []
+            loading = true
+        }
         send(["action": "search", "query": searchTerm, "browse": true]) {
             [weak self, current = browsing, epoch = account] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            guard current == browsing, !loading, let items = reply.items else { return }
-            results = items
+            guard current == browsing, loading == without else { return }
+            if without { loading = false }
+            if let items = reply.items { results = items } else if without { problem = reply.error }
         }
     }
 
@@ -2605,7 +2651,8 @@ final class JellyfinLibrary {
     }
 
     private func loadMovies() {
-        loading = true
+        // The films on screen stay while they are read again, and the viewer has asked for nothing.
+        if !moviesBehind || results.isEmpty { loading = true }
         guard !fetchingMovies else { return }
         // The list may begin anew with the news that are on their way.
         if askingNews {
@@ -2628,6 +2675,7 @@ final class JellyfinLibrary {
             if reply.missing != nil {
                 folderStatus = "later"
                 if onMovieShelf { loading = false }
+                if moviesBehind { loadMoviesLater() }
                 return
             }
             guard reply.error == nil, let rows = reply.items, let received = reply.page,
@@ -2635,24 +2683,43 @@ final class JellyfinLibrary {
                   received.next.map({ $0 > offset && received.last > offset }) ?? true else {
                 if onMovieShelf {
                     loading = false
-                    problem = reply.error ?? "Unexpected movie page. Refresh the library."
+                    if !moviesBehind || results.isEmpty {
+                        problem = reply.error ?? "Unexpected movie page. Refresh the library."
+                    }
                 }
+                if moviesBehind { loadMoviesLater() }
                 return
             }
             page = received
             hasMovieRows = hasMovieRows || !rows.isEmpty
             indexed = received.next == nil
+            let behind = moviesBehind, tonight = tonightOwed
+            if indexed { (moviesBehind, tonightOwed) = (false, false) }
             guard onMovieShelf else { return }
+            // Tonight's picks stay as they are until the viewer asks for others.
+            if behind, shelf == .tonight, !tonight, !results.isEmpty {
+                if !indexed { loadMovies() }
+                return
+            }
             // Rust groups copies and applies the active filters even to a
             // partial catalogue. Double the interval between projections so
             // large libraries don't sort every preceding page on every fetch.
             if indexed || (shelf == .movies && hasMovieRows && received.last >= projectedThrough * 2) {
                 let firstGrid = !indexed && projectedThrough == 0
                 projectedThrough = received.last
-                project(prioritizePosters: firstGrid)
+                project(prioritizePosters: firstGrid, quietly: behind && !loading)
                 if firstGrid { return }
             }
             if !indexed { loadMovies() }
+        }
+    }
+
+    /// The core follows the films again only after it has given their first page. So it is asked until it does.
+    private func loadMoviesLater() {
+        page = nil
+        later(Self.rereadPause) { [weak self, epoch = account] in
+            guard let self, epoch == account, moviesBehind, onMovieShelf else { return }
+            loadMovies()
         }
     }
 
@@ -2699,17 +2766,20 @@ final class JellyfinLibrary {
     /// `quietly`: the viewer has asked for nothing, so nothing says that the list is read.
     func project(preservingGrid: Bool = false, prioritizePosters: Bool = false, quietly: Bool = false) {
         guard !applyingVisibility, shelf != .home, searchTerm.isEmpty else { return }
-        if preservingGrid && (shelf != .movies || !indexed || loading) { return }
+        // A whole new list is on its way. It has the badges too.
+        if preservingGrid && (shelf != .movies || !indexed || loading || arranging) { return }
         if previewing {
             results = shelf == .tonight ? continuing + recent.filter { $0.remaining <= 5400 && $0.played != true } : movieList
             scopeCounts = CatalogueSamples.previewCounts(results)
             return
         }
-        guard indexed || (shelf == .movies && hasMovieRows) else {
+        guard indexed || (hasMovieRows && (shelf == .movies || moviesBehind)) else {
             results = []
             return
         }
+        if !indexed, shelf == .tonight { tonightOwed = true }
         projection += 1
+        if !preservingGrid { arranging = true }
         if !preservingGrid, !quietly { loading = true }
         let tonight = shelf == .tonight
         var request: [String: Any] = [
@@ -2736,6 +2806,7 @@ final class JellyfinLibrary {
                    self.page?.next == resumeOffset, !self.fetchingMovies { self.loadMovies() }
             }
             guard current == projection else { return }
+            arranging = false
             if preservingGrid {
                 // A just-finished title may have left the In Progress scope.
                 // Update its badge in place until the next explicit filter
@@ -2757,7 +2828,7 @@ final class JellyfinLibrary {
                 if scope == .all { genreCounts = reply.genreCounts ?? genreCounts }
                 return
             }
-            loading = fetchingMovies
+            loading = fetchingMovies && !moviesBehind
             if failed(reply) { return }
             genres = reply.genres ?? []
             years = reply.years ?? []
@@ -3018,7 +3089,10 @@ final class JellyfinLibrary {
         askingFolders = false
         askingNews = false
         newsSeen = 0
-        newsOwed = false
+        newsOwed = []
+        moviesBehind = false
+        tonightOwed = false
+        arranging = false
         newsPages = []
         afterNews = []
         moviesWait = false

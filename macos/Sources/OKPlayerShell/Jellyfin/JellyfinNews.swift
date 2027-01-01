@@ -55,9 +55,17 @@ private struct RailKeepsPlace: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollPosition(id: $place, anchor: .leading)
-            .onChange(of: ids) { old, new in
-                if place == nil || place == old.first || !new.contains(place ?? "") { place = new.first }
-            }
+            .onChange(of: ids) { old, new in place = JellyfinRail.place(place, from: old, to: new) }
+    }
+}
+
+enum JellyfinRail {
+    /// The card at the left edge after the cards have changed from `old` to `new`.
+    static func place(_ place: String?, from old: [String], to new: [String]) -> String? {
+        guard let place, place != old.first else { return new.first }
+        guard !new.contains(place), let index = old.firstIndex(of: place) else { return place }
+        // It is gone. The next card that stays takes its place, or else the one before it.
+        return old[index...].first(where: new.contains) ?? old[..<index].last(where: new.contains) ?? new.first
     }
 }
 
