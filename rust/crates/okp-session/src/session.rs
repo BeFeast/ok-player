@@ -3952,7 +3952,8 @@ impl State {
             private_session: self.history.is_private(),
             ab_loop_active: self.ab_loop.is_active(),
             geometry: self.video_transform,
-            page_waits: self.page_to_play(&Command::TogglePause {}).is_some(),
+            page_waits: self.page_to_play(&Command::TogglePause {}).is_some()
+                || self.pauses_before_it_plays(),
         }
     }
 

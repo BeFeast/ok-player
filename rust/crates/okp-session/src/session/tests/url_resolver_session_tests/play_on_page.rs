@@ -191,7 +191,8 @@ fn what_the_viewer_does_first_or_meanwhile_ends_it() {
     // While the address is looked up.
     for (said, command) in [
         ("pause", Command::SetPaused { paused: true }),
-        ("the key for pause", Command::TogglePause {}),
+        ("the media key for pause", Command::TogglePause {}),
+        ("Space for pause", play_pause()),
         ("close", Command::Close {}),
         ("another film", open("/media/other.mkv")),
     ] {
@@ -218,5 +219,60 @@ fn what_the_viewer_does_first_or_meanwhile_ends_it() {
             );
             assert_eq!(lock(&engine.resolved_opens)[0].1, Some(575.0), "{said}");
         }
+    }
+}
+
+/// Space, the menu and the button of the player run this, and only while the registry has it on.
+fn play_pause() -> Command {
+    invoke("play-pause")
+}
+
+fn play_pause_is_on(session: &Session) -> bool {
+    registry_row(session, "play-pause").enabled
+}
+
+/// What the viewer opened is not theirs to pause before it plays, and the registry says so as before.
+#[test]
+fn play_pause_is_on_during_the_lookup_only_for_a_video_that_went_on_by_itself() {
+    for by_itself in [true, false] {
+        let dir = left_at(575.0, &[]);
+        fs::write(dir.path().join("fake-yt-dlp.holds"), "").unwrap();
+        let (session, _engine) = restored(&dir, by_itself.then(|| press(5)));
+        if !by_itself {
+            assert!(comes(&session, || waiting_at(&session) == Some(575)));
+            session.dispatch(&play_pause());
+        }
+        assert!(comes(&session, || asked(&dir) == 1));
+        assert_eq!(session.snapshot().status, Status::Opening);
+        assert_eq!(play_pause_is_on(&session), by_itself);
+        fs::remove_file(dir.path().join("fake-yt-dlp.holds")).unwrap();
+    }
+}
+
+/// The lookup starts again without the old place. The video still went on by itself.
+#[test]
+fn pause_takes_the_video_back_also_after_its_history_was_cleared() {
+    for forget in [
+        HistoryAction::Clear {},
+        HistoryAction::Remove {
+            source: MediaSource::from_item(&PlaylistItem::Url(VIDEO.to_owned())),
+        },
+    ] {
+        let dir = left_at(575.0, &[]);
+        let holds = dir.path().join("fake-yt-dlp.holds");
+        fs::write(&holds, "").unwrap();
+        let (session, engine) = restored(&dir, Some(press(5)));
+        assert!(comes(&session, || asked(&dir) == 1));
+        session.dispatch(&Command::History { action: forget });
+        assert!(
+            comes(&session, || asked(&dir) == 2),
+            "the lookup starts again"
+        );
+        assert!(play_pause_is_on(&session));
+        session.dispatch(&play_pause());
+        fs::remove_file(&holds).unwrap();
+        goes_by(&session, 400);
+        assert!(lock(&engine.resolved_opens).is_empty());
+        assert_eq!(waiting_at(&session), Some(0));
     }
 }
