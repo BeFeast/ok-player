@@ -374,6 +374,8 @@ struct State {
     /// from before the set looks like the clear. Cleared on source change /
     /// unload.
     pending_ab_loop: Option<u64>,
+    /// Viewer delay awaiting an engine report, including during cached handoff.
+    pending_audio_delay: Option<f64>,
     /// Grace window preserving a restored A–B loop while the engine's async
     /// `reset-on-next-file` clear settles ahead of the restore command.
     pending_ab_loop_restore: Option<(AbLoopPoints, Instant)>,
@@ -513,6 +515,8 @@ struct PendingCommitHandoff {
     preserved: PreservedPlaybackState,
     pending_seeks: Vec<PendingSwitchSeek>,
     pending_actions: Vec<PendingSwitchAction>,
+    stream_tracks: Vec<okp_mpv::Track>,
+    viewer_changed_ab_loop: bool,
 }
 
 struct PendingOpenReplayVerify {
@@ -1097,6 +1101,7 @@ impl Session {
                 chapter_detector: ChapterDetector::default(),
                 observed_ab_loop: AbLoopPoints::default(),
                 pending_ab_loop: None,
+                pending_audio_delay: None,
                 pending_ab_loop_restore: None,
                 pending_nav: None,
                 preview_worker: SessionPreviewWorker::new(Arc::new(move || {
@@ -2370,8 +2375,23 @@ impl Session {
                 let command = Command::AudioSettings {
                     action: AudioSettingsAction::SetDelay { seconds },
                 };
-                match engine.forward(&command, 0) {
+                if state.is_handoff_staging() {
+                    state.abort_staging_cleanly(engine);
+                }
+                let sent = if state.is_handoff_switching() {
+                    state.queue_switch_action(PendingSwitchAction::SetAudioDelay {
+                        seconds,
+                        request_id: 0,
+                    });
+                    Ok(None)
+                } else {
+                    engine.forward(&command, 0)
+                };
+                match sent {
                     Ok(_) => {
+                        if !state.is_handoff_switching() {
+                            state.remember_audio_delay(seconds);
+                        }
                         state.history.dispatched(
                             &command,
                             true,
@@ -3542,6 +3562,11 @@ impl State {
                 }
             }
         }
+        if self.pending_audio_delay.is_some_and(|delay| {
+            !engine_media_unloading(&observation) && (delay - observation.audio_delay).abs() < 1e-4
+        }) {
+            self.pending_audio_delay = None;
+        }
         if self.audio.observe(
             std::mem::take(&mut observation.audio_output),
             observation.audio_delay,
@@ -4343,6 +4368,7 @@ impl State {
                                 self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
                                 self.pending_ab_loop = Some(engine.ab_loop_writes());
                                 self.pending_ab_loop_restore = None;
+                                self.remember_handoff_ab_loop();
                                 if let Some(cached) = &mut self.cached_playback_state {
                                     cached.ab_loop = self.ab_loop;
                                 }
@@ -4387,6 +4413,7 @@ impl State {
                     self.ab_loop = AbLoopPoints::default();
                     self.pending_ab_loop = Some(engine.ab_loop_writes());
                     self.pending_ab_loop_restore = None;
+                    self.remember_handoff_ab_loop();
                 }
                 if let Some(cached) = &mut self.cached_playback_state {
                     cached.ab_loop = AbLoopPoints::default();
@@ -4792,13 +4819,82 @@ impl State {
         )
     }
 
+    fn remember_handoff_pause(&mut self, paused: bool) {
+        if let Some(commit) = self.supersede_switch_actions(|action| {
+            matches!(action, PendingSwitchAction::SetPaused { .. })
+        }) {
+            commit.preserved.paused = paused;
+        }
+    }
+
+    fn remember_audio_delay(&mut self, seconds: f64) {
+        self.pending_audio_delay = Some(seconds);
+        if let Some(cached) = &mut self.cached_playback_state {
+            cached.audio_delay = seconds;
+        }
+        if let Some(commit) = self.supersede_switch_actions(|action| {
+            matches!(action, PendingSwitchAction::SetAudioDelay { .. })
+        }) {
+            commit.preserved.audio_delay = seconds;
+        }
+    }
+
+    fn remember_handoff_ab_loop(&mut self) {
+        let points = self.ab_loop;
+        if let Some(commit) = self.supersede_switch_actions(|action| {
+            matches!(
+                action,
+                PendingSwitchAction::ToggleAbLoop { .. } | PendingSwitchAction::ClearAbLoop { .. }
+            )
+        }) {
+            commit.preserved.ab_loop = points;
+            commit.viewer_changed_ab_loop = true;
+        }
+    }
+
+    /// A newer command has already been sent to the copy. Resolve the older
+    /// requests here so they cannot overwrite the new choice at commit or rollback.
+    fn supersede_switch_actions(
+        &mut self,
+        superseded: impl Fn(&PendingSwitchAction) -> bool,
+    ) -> Option<&mut PendingCommitHandoff> {
+        let commit = self.pending_commit_handoff.as_mut()?;
+        commit.pending_actions.retain(|action| {
+            if !superseded(action) {
+                return true;
+            }
+            let request_id = match action {
+                PendingSwitchAction::SetPaused { request_id, .. }
+                | PendingSwitchAction::SetSpeed { request_id, .. }
+                | PendingSwitchAction::SelectTrack { request_id, .. }
+                | PendingSwitchAction::SelectSecondarySubtitle { request_id, .. }
+                | PendingSwitchAction::AddSubtitle { request_id, .. }
+                | PendingSwitchAction::SetSubtitleDelay { request_id, .. }
+                | PendingSwitchAction::SetSubtitleScale { request_id, .. }
+                | PendingSwitchAction::SetAudioDelay { request_id, .. }
+                | PendingSwitchAction::ToggleAbLoop { request_id }
+                | PendingSwitchAction::ClearAbLoop { request_id } => *request_id,
+            };
+            if request_id != 0 {
+                self.machine.apply_event(PlayerEvent::Reply(CommandReply {
+                    request_id,
+                    result: CommandResult::Ok,
+                }));
+            }
+            false
+        });
+        Some(commit)
+    }
+
     /// What a handoff brings over was noted when it began, and it gives that back once the copy has loaded and
     /// its files are there. The viewer has moved the subtitle since.
     fn handoff_remembers_delay(&mut self, seconds: f64) {
         if let Some(handoff) = &mut self.pending_local_handoff {
             handoff.preserved.subtitle_delay = seconds;
         }
-        if let Some(commit) = &mut self.pending_commit_handoff {
+        if let Some(commit) = self.supersede_switch_actions(|action| {
+            matches!(action, PendingSwitchAction::SetSubtitleDelay { .. })
+        }) {
             commit.preserved.subtitle_delay = seconds;
         }
         if let Some(files) = &mut self.pending_handoff_subtitles {
@@ -4824,6 +4920,21 @@ impl State {
                 SubtitlePlace::Second => files.secondary_subtitle_intent = intent.clone(),
             }
         }
+        self.supersede_switch_actions(|action| {
+            matches!(
+                (place, action),
+                (
+                    SubtitlePlace::First,
+                    PendingSwitchAction::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        ..
+                    }
+                ) | (
+                    SubtitlePlace::Second,
+                    PendingSwitchAction::SelectSecondarySubtitle { .. }
+                )
+            )
+        });
         if let Some(commit) = &mut self.pending_commit_handoff {
             let kept = &mut commit.preserved;
             match place {
@@ -4962,7 +5073,7 @@ impl State {
             let scale = self.tracks.scale();
             ((scale - okp_core::subtitle_style::DEFAULT_SCALE).abs() > 1e-4).then_some(scale)
         });
-        let audio_delay = observation.audio_delay;
+        let audio_delay = self.pending_audio_delay.unwrap_or(observation.audio_delay);
         let secondary_sub_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -7601,6 +7712,8 @@ impl State {
                             request_id,
                             err,
                         );
+                    } else {
+                        self.remember_audio_delay(seconds);
                     }
                 }
                 PendingSwitchAction::ToggleAbLoop { request_id } => {
@@ -7649,11 +7762,57 @@ impl State {
         }
     }
 
+    fn remap_held_track(
+        &mut self,
+        action: &mut PendingSwitchAction,
+        stream_tracks: &[okp_mpv::Track],
+        copy_tracks: &[okp_mpv::Track],
+    ) -> bool {
+        let (kind, id, request_id) = match action {
+            PendingSwitchAction::SelectTrack {
+                kind,
+                id,
+                request_id,
+            } => {
+                let kind = match kind {
+                    TrackKind::Audio => okp_mpv::TrackKind::Audio,
+                    TrackKind::Subtitle => okp_mpv::TrackKind::Subtitle,
+                };
+                (kind, id, *request_id)
+            }
+            PendingSwitchAction::SelectSecondarySubtitle { id, request_id } => {
+                (okp_mpv::TrackKind::Subtitle, id, *request_id)
+            }
+            _ => return true,
+        };
+        let Some(stream_id) = *id else { return true };
+        let target = stream_tracks
+            .iter()
+            .find(|track| track.kind == kind && track.id == stream_id)
+            .and_then(|track| {
+                let intent = SelectedTrackIntent::Match(local_handoff::to_descriptor(track));
+                let candidates = local_handoff::track_descriptors(copy_tracks, kind);
+                okp_core::replay_handoff::match_preserved_track_excluding(&intent, &candidates, &[])
+            });
+        if let Some(mapped) = target {
+            *id = mapped;
+            true
+        } else {
+            Self::emit_switch_action_err(
+                &mut self.queue,
+                &mut self.machine,
+                request_id,
+                "Selected track is unavailable in the cached copy".to_owned(),
+            );
+            false
+        }
+    }
+
     fn finish_local_handoff_commit(
         &mut self,
         engine: &dyn Engine,
         observation: &Observation,
-        commit: PendingCommitHandoff,
+        mut commit: PendingCommitHandoff,
     ) {
         if commit.source_generation != self.source_generation {
             drop(commit.candidate);
@@ -7695,6 +7854,15 @@ impl State {
             return;
         }
 
+        commit.pending_actions.retain_mut(|action| {
+            self.remap_held_track(action, &commit.stream_tracks, &observation.tracks)
+        });
+        let replayed_ab_loop = commit.pending_actions.iter().any(|action| {
+            matches!(
+                action,
+                PendingSwitchAction::ToggleAbLoop { .. } | PendingSwitchAction::ClearAbLoop { .. }
+            )
+        });
         self.replay_switch_actions_and_seeks(
             engine,
             commit.preserved.position,
@@ -7733,13 +7901,19 @@ impl State {
             format_selector: effective_selector,
             version: commit.candidate_version,
         });
-        self.ab_loop = commit.preserved.ab_loop;
-        self.pending_ab_loop_restore = commit.preserved.ab_loop.is_active().then(|| {
-            (
-                commit.preserved.ab_loop,
-                Instant::now() + Duration::from_secs(5),
-            )
-        });
+        if replayed_ab_loop {
+            commit.preserved.ab_loop = self.ab_loop;
+        }
+        if !commit.viewer_changed_ab_loop {
+            self.ab_loop = commit.preserved.ab_loop;
+            self.pending_ab_loop_restore = self
+                .ab_loop
+                .is_active()
+                .then(|| (self.ab_loop, Instant::now() + Duration::from_secs(5)));
+        }
+        if let Some(delay) = self.pending_audio_delay {
+            commit.preserved.audio_delay = delay;
+        }
         self.cached_playback_state = Some(commit.preserved.clone());
         self.resolved_engine_url = None;
         self.youtube_handoff = None;
@@ -9081,6 +9255,36 @@ impl State {
                     }
                 }
                 match &*command {
+                    Command::SetPaused { paused } => self.remember_handoff_pause(*paused),
+                    Command::TogglePause {} => {
+                        if let Some(paused) = toggled_paused {
+                            self.remember_handoff_pause(paused);
+                        }
+                    }
+                    Command::SetSpeed { speed } => {
+                        if let Some(commit) = self.supersede_switch_actions(|action| {
+                            matches!(action, PendingSwitchAction::SetSpeed { .. })
+                        }) {
+                            commit.preserved.speed = speed.clamp(0.25, 4.0);
+                        }
+                    }
+                    Command::SelectTrack {
+                        kind: TrackKind::Audio,
+                        id,
+                    } => {
+                        let intent = self.tracks.selection_intent(okp_mpv::TrackKind::Audio, *id);
+                        if let Some(commit) = self.supersede_switch_actions(|action| {
+                            matches!(
+                                action,
+                                PendingSwitchAction::SelectTrack {
+                                    kind: TrackKind::Audio,
+                                    ..
+                                }
+                            )
+                        }) {
+                            commit.preserved.audio_intent = Some(intent);
+                        }
+                    }
                     Command::SetSubtitleDelay { seconds } => self.handoff_remembers_delay(*seconds),
                     Command::SelectTrack {
                         kind: TrackKind::Subtitle,
@@ -9097,7 +9301,9 @@ impl State {
                         }
                     }
                     Command::SetSubtitleScale { scale } => {
-                        if let Some(commit) = &mut self.pending_commit_handoff {
+                        if let Some(commit) = self.supersede_switch_actions(|action| {
+                            matches!(action, PendingSwitchAction::SetSubtitleScale { .. })
+                        }) {
                             commit.preserved.subtitle_scale = Some(*scale);
                         }
                     }
@@ -9822,6 +10028,7 @@ impl State {
         }
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.replaced_load = self.replaced_load.max(self.seen_load).max(self.load);
+            self.pending_audio_delay = None;
         }
         match command {
             Command::Open {
@@ -10689,6 +10896,8 @@ impl State {
                         }
                     };
 
+                    let stream_tracks = self.tracks.details().to_vec();
+                    self.tracks.observe(observation, true);
                     let commit = PendingCommitHandoff {
                         url: handoff.url,
                         format_selector: handoff.format_selector,
@@ -10700,6 +10909,8 @@ impl State {
                         preserved: handoff.preserved,
                         pending_seeks,
                         pending_actions,
+                        stream_tracks,
+                        viewer_changed_ab_loop: false,
                     };
                     if let Some(subs) = pending_subs {
                         self.handoff_waits_for(Some(subs));
@@ -11206,8 +11417,10 @@ impl State {
     }
 
     fn reconcile_observation(&mut self, engine: &dyn Engine, observation: &Observation) {
-        self.tracks
-            .observe(observation, is_loaded(self.machine.machine().status()));
+        if !self.is_handoff_switching() {
+            self.tracks
+                .observe(observation, is_loaded(self.machine.machine().status()));
+        }
         let playback = observation.playback;
         self.volume.observe(playback.volume);
         if self.pending_speed == playback.speed {

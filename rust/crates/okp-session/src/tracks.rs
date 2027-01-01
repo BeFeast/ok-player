@@ -212,12 +212,25 @@ impl TrackState {
 
     /// How a handoff knows this subtitle again.
     pub(crate) fn subtitle_intent(&self, id: Option<i64>) -> SelectedTrackIntent {
+        self.selection_intent(okp_mpv::TrackKind::Subtitle, id)
+    }
+
+    pub(crate) fn details(&self) -> &[okp_mpv::Track] {
+        &self.details
+    }
+
+    pub(crate) fn selection_intent(
+        &self,
+        kind: okp_mpv::TrackKind,
+        id: Option<i64>,
+    ) -> SelectedTrackIntent {
         let Some(id) = id else {
             return SelectedTrackIntent::Off;
         };
-        let mut tracks = self.details.iter();
-        let track =
-            tracks.find(|track| track.kind == okp_mpv::TrackKind::Subtitle && track.id == id);
+        let track = self
+            .details
+            .iter()
+            .find(|track| track.kind == kind && track.id == id);
         track.map_or(SelectedTrackIntent::Auto, |track| {
             SelectedTrackIntent::Match(crate::local_handoff::to_descriptor(track))
         })
