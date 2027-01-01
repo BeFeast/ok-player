@@ -127,9 +127,11 @@ public final class OpeningMemory {
     public init(defaults: UserDefaults = .standard, build: String) {
         self.defaults = defaults
         manual = Set(defaults.stringArray(forKey: "tvOpenedByHand") ?? [])
-        broken = defaults.string(forKey: "tvShortcutFailedIn") == build ? defaults.dictionary(forKey: "tvShortcutFailed") as? [String: Date] ?? [:] : [:]
+        let isSameBuild = defaults.string(forKey: "tvShortcutFailedIn") == build
+        let failed = isSameBuild ? defaults.dictionary(forKey: "tvShortcutFailed") as? [String: Date] ?? [:] : [:]
+        broken = failed
         defaults.set(build, forKey: "tvShortcutFailedIn")
-        defaults.set(broken, forKey: "tvShortcutFailed")
+        defaults.set(failed, forKey: "tvShortcutFailed")
         tried = defaults.dictionary(forKey: "tvOpeningTried") as? [String: Date] ?? [:]
     }
 
