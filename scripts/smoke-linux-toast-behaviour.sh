@@ -16,7 +16,8 @@ if [[ -f "$MESA_EGL_VENDOR" ]]; then
 fi
 
 cd "$ROOT/rust"
-xvfb-run --auto-servernum -- \
+# The accessibility assertions use GTK’s local test context, independent of the session bus.
+GTK_A11Y=test xvfb-run --auto-servernum -- \
   cargo test -p okp-linux-gtk -- --ignored --test-threads=1 --nocapture
 
 echo "Toast behaviour smokes passed."

@@ -113,8 +113,14 @@ press() {
   xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
   xdotool key --clearmodifiers "$@"
 }
+shown_paused() {
+  local last
+  last="$(grep -F 'interaction: play-button paused=' "$LOG" | tail -n 1)"
+  [[ "$last" == *"paused=$1 "* ]]
+}
+smoke_wait "the controls show playing" "$app_pid" shown_paused false
 press space
-sleep 1
+within 20 smoke_wait "the controls show paused" "$app_pid" shown_paused true
 press c
 within 20 wait_for 'Screenshot saved to ' 1 || true
 press c
