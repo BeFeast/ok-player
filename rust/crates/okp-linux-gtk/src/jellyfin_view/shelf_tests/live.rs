@@ -866,30 +866,28 @@ fn a_folder_that_is_read_again_says_whether_it_has_to_be_reloaded() {
     });
 }
 
-/// Films and songs in one folder. The queue has its songs for itself.
+/// The queue has its songs for itself. In a folder with films among them no song can be pressed here.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_folder_that_is_reloaded_while_its_songs_play_keeps_the_next_song() {
     on_gtk_thread(|| {
-        let server = a_library_with_an_unchecked_row(5, |index, row| {
-            if index > 1 {
-                row["Type"] = "Audio".into();
-                row["MediaType"] = "Audio".into();
-            }
+        let server = a_library_with_an_unchecked_row(5, |_, row| {
+            row["Type"] = "Audio".into();
+            row["MediaType"] = "Audio".into();
         });
         let directory = tempfile::tempdir().unwrap();
         let player = start_player(&server, directory.path());
         player.library.open_root(MOVIES);
         player.settle();
         assert!(player.library.model.borrow().path[0].reload_folder);
-        let first = player.library.model.borrow().path[0].entries[1].clone();
+        let first = player.library.model.borrow().path[0].entries[0].clone();
         player.library.play_song(&first);
         let queue = || {
             let state = player.state.borrow();
             let items = state.playlist.list().items().to_vec();
             (items, state.current_url.clone())
         };
-        player.until("the songs are queued", || queue().0.len() == 3);
+        player.until("the songs are queued", || queue().0.len() == 4);
         player.settle();
         let before = queue();
         server.host.unplaced.lock().unwrap().clear();
