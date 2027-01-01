@@ -136,7 +136,7 @@ struct Actor {
     id: Option<Uuid>,
     /// Where each one is, and what is told of it. The hidden folders can be known later.
     #[serde(skip)]
-    movies: OnceLock<Vec<(Value, Value)>>,
+    movies: OnceLock<Vec<Value>>,
     #[serde(skip)]
     portrait: OnceLock<String>,
 }
@@ -239,12 +239,24 @@ pub fn focus(location: &str, actor: Option<usize>) -> Option<Value> {
             let entry = details.cast.get(index).ok_or(Failure::InvalidRequest)?;
             if let Some(person) = entry.id {
                 if entry.movies.get().is_none() {
-                    let matches = source.movies(server, policy, person)?;
+                    let matches = source.movies(server, person)?;
                     let _ = entry.movies.set(matches);
                 }
-                let found = entry.movies.get().ok_or(Failure::InvalidReply)?.iter();
-                let open = found.filter(|(place, _)| !policy.folders().hides_row(place));
-                movies = open.map(|(_, movie)| movie).collect();
+                let found = entry.movies.get().ok_or(Failure::InvalidReply)?;
+                let open = match policy.release_shelf(server, found) {
+                    Ok(open) => open,
+                    Err(Failure::FoldersLoading) => {
+                        return Ok(json!({"foldersLoading":true}));
+                    }
+                    Err(error) => return Err(error),
+                };
+                movies = open
+                    .into_iter()
+                    .filter_map(|row| {
+                        let title = label(row, "Name")?;
+                        Some(json!({"title":title,"year":row["ProductionYear"].as_i64()}))
+                    })
+                    .collect();
             }
         }
         let mut result = json!({
@@ -378,12 +390,7 @@ impl Source {
         })
     }
 
-    fn movies(
-        &self,
-        server: &Server,
-        policy: &Visibility,
-        person: Uuid,
-    ) -> Result<Vec<(Value, Value)>, Failure> {
+    fn movies(&self, server: &Server, person: Uuid) -> Result<Vec<Value>, Failure> {
         let reply = server.get(
             "/Items",
             &[
@@ -400,22 +407,12 @@ impl Source {
         )?;
         let mut seen = HashSet::from([self.item]);
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-        policy.prepare_rows(
-            server,
-            rows.iter().take(MAX_MOVIES).filter(|row| {
-                row["Type"] == "Movie" && row["IsFolder"] != true && id(row) != Some(self.item)
-            }),
-        )?;
         Ok(rows
             .iter()
             .take(MAX_MOVIES)
-            .filter(|row| row["Type"] == "Movie" && row["IsFolder"] != true && policy.permits(row))
-            .filter_map(|row| {
-                let title = label(row, "Name")?;
-                let place = json!({"Id":row["Id"], "ParentId":row["ParentId"]});
-                let movie = json!({"title":title, "year":row["ProductionYear"].as_i64()});
-                seen.insert(id(row)?).then_some((place, movie))
-            })
+            .filter(|row| row["Type"] == "Movie" && row["IsFolder"] != true)
+            .filter(|row| id(row).is_some_and(|item| seen.insert(item)))
+            .cloned()
             .collect())
     }
 }

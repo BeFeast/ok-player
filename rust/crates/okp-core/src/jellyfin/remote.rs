@@ -462,7 +462,10 @@ impl Jellyfin {
             if row["Type"] == "BoxSet" {
                 return Ok(());
             }
-            policy.prove_short(server, &[row])?;
+            policy.prepare_found(server, std::slice::from_ref(&row))?;
+            if !policy.release_found(&row)? {
+                return Err(Failure::Hidden);
+            }
         }
         Ok(())
     }

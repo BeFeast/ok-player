@@ -2101,12 +2101,14 @@ fn title(
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
         [row] => {
-            let title = allowed(server, visibility, item, row)?;
+            if focus::id(row) != Some(item) {
+                return Err(Failure::InvalidReply);
+            }
             let folders = visibility.folders();
             if !viewing.is_playing(item) {
                 if folders.waiting() || folders.hides_some() {
                     visibility.prepare_found(server, rows)?;
-                    if !visibility.permits_found(row) {
+                    if !visibility.release_found(row)? {
                         return Err(Failure::Hidden);
                     }
                 }
@@ -2117,7 +2119,7 @@ fn title(
                     return Err(Failure::Hidden);
                 }
             }
-            Ok(title)
+            allowed(server, visibility, item, row)
         }
         _ => Err(Failure::InvalidReply),
     }
@@ -2234,18 +2236,25 @@ fn catalogue_of(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if visibility.folders().needs_proof() {
-            visibility.prove_short(server, listed)?;
-        } else if query.is_some() {
+        let verify_found = query.is_some() && visibility.folders().waiting();
+        if query.is_some() {
             visibility.prepare_found(server, listed)?;
+        } else if visibility.folders().needs_proof() {
+            visibility.prove_short(server, listed)?;
         } else {
             visibility.prepare(server, listed)?;
         }
-        let permitted = |row: &&Value| match query {
-            Some(_) => visibility.permits_found(row),
-            None => visibility.permits(row),
-        };
-        for row in listed.iter().filter(permitted) {
+        for row in listed {
+            let permitted = if verify_found {
+                visibility.release_found(row)?
+            } else if query.is_some() {
+                visibility.permits_found(row)
+            } else {
+                visibility.permits(row)
+            };
+            if !permitted {
+                continue;
+            }
             if shown == PAGE_SIZE {
                 break;
             }
@@ -2535,11 +2544,15 @@ fn similar(
         ],
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-    let rows = &rows[..rows.len().min(16)];
-    visibility.prepare_shelf(server, rows)?;
-    Ok(rows
+    let rows: Vec<_> = rows
         .iter()
-        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
+        .take(16)
+        .filter(|row| row["Type"] == "Movie" && focus::id(row) != Some(item))
+        .cloned()
+        .collect();
+    Ok(visibility
+        .release_shelf(server, &rows)?
+        .into_iter()
         .filter_map(|row| discover::project_with_identity(row, true, visibility))
         .collect())
 }

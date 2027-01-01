@@ -672,8 +672,10 @@ impl Viewing {
         {
             return Ok(json!({"items":[]}));
         }
-        visibility.prepare_shelf(server, [next])?;
-        if !visibility.permits(next) {
+        if visibility
+            .release_shelf(server, std::slice::from_ref(next))?
+            .is_empty()
+        {
             return Ok(json!({"items":[]}));
         }
         let mut projected =

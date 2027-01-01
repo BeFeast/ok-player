@@ -1081,7 +1081,7 @@ fn the_other_films_of_an_actor_are_not_from_a_hidden_folder() {
             .map(|movie| movie["title"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert!(others().is_empty());
+    assert_eq!(others(), ["Film 102"]);
     fake.lists(List::Answers);
     settled(&mut client);
     assert_eq!(others(), ["Film 102"]);
@@ -1990,3 +1990,273 @@ fn review_playlist_inside_a_set_does_not_acquire_a_denial() {
         assert!(ids(&page["entries"]).contains(&0x501), "{page}");
     }
 }
+
+fn incomplete_folders(fake: &Fake, client: &mut Jellyfin, list: List) {
+    fake.lists(list);
+    if list == List::Waits {
+        assert_eq!(folders(client)["folders"], "loading");
+    } else {
+        settled(client);
+    }
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out")
+    };
+    assert!(server.visibility().unwrap().folders().waiting());
+}
+
+fn remote_loading(list: List, artwork: bool) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    // Keep a previously listed copy on each device. A copy is not new ancestry proof.
+    let rows = fake.world.films.lock().unwrap().clone();
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out")
+    };
+    let policy = server.visibility().unwrap();
+    let copies = rows
+        .iter()
+        .map(|row| {
+            (
+                super::super::discover::project(row, true, &policy).unwrap(),
+                super::super::discover::Source::listed(None),
+            )
+        })
+        .collect();
+    client
+        .remote
+        .catalogue
+        .keep_copies(Shelf::Offered, copies, 10, &client.viewing)
+        .unwrap();
+    incomplete_folders(&fake, &mut client, list);
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = 500.into();
+    let mut asked = |id| {
+        let item = Uuid::from_u128(id);
+        if artwork {
+            client.plan_picture(item, false).map(drop)
+        } else {
+            client.remote_adopt(item).map(drop)
+        }
+    };
+    assert!(asked(HIDDEN_FILM).is_err());
+    assert_eq!(
+        asked(OPEN_FILM),
+        Err(remote::RemoteFailure::Unavailable(
+            Failure::FoldersLoading.message()
+        ))
+    );
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
+    assert!(asked(OPEN_FILM).is_ok());
+    assert!(asked(HIDDEN_FILM).is_err());
+}
+
+fn check_remote_adopt(list: List) {
+    remote_loading(list, false);
+}
+
+fn check_plan_picture(list: List) {
+    remote_loading(list, true);
+}
+
+fn title_reports_unchecked_ancestry(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    incomplete_folders(&fake, &mut client, list);
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out")
+    };
+    let policy = server.visibility().unwrap();
+    let ask = |id| title(server, &policy, Uuid::from_u128(id), &client.viewing);
+    assert!(ask(HIDDEN_FILM).is_err());
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = 500.into();
+    assert!(matches!(ask(OPEN_FILM), Err(Failure::FoldersLoading)));
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
+    assert!(ask(OPEN_FILM).is_ok());
+    assert!(ask(HIDDEN_FILM).is_err());
+}
+
+fn similar_releases_verified_movies(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    shelves(&mut client);
+    request(&mut client, json!({"action":"opened","id":hex(OPEN_FILM)}));
+    incomplete_folders(&fake, &mut client, list);
+    let fresh = 0x110;
+    let mut row = film(fresh, 0x40);
+    row["AncestorFailure"] = 500.into();
+    fake.world.films.lock().unwrap().push(row);
+    let action = json!({"action":"similar","id":hex(OPEN_FILM)});
+    let pending = request(&mut client, action.clone());
+    assert!(
+        !pending.to_string().contains(&hex(HIDDEN_FILM)),
+        "{pending}"
+    );
+    assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    fake.world.films.lock().unwrap().last_mut().unwrap()["AncestorFailure"] = Value::Null;
+    let ready = request(&mut client, action);
+    assert!(ids(&ready["items"]).contains(&fresh), "{ready}");
+    assert!(!ids(&ready["items"]).contains(&HIDDEN_FILM), "{ready}");
+}
+
+fn borrowed_cover_requires_a_proven_member(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let set = 0x500;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
+    let mut movies = vec![film(HIDDEN_FILM, DEEP), film(OPEN_FILM, TRIPS)];
+    for row in &mut movies {
+        row["InSet"] = hex(set).into();
+    }
+    movies[1]["AncestorFailure"] = 500.into();
+    *fake.world.films.lock().unwrap() = movies;
+    let mut client = fake.client(&dir);
+    incomplete_folders(&fake, &mut client, list);
+    let page = request(&mut client, first_page());
+    assert!(!page.to_string().contains(&hex(HIDDEN_FILM)), "{page}");
+    assert!(!has_cover(&mut client, set));
+    fake.world.films.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
+    let page = request(&mut client, first_page());
+    assert!(ids(&page["entries"]).contains(&set), "{page}");
+    assert!(has_cover(&mut client, set), "{page}");
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out")
+    };
+    let policy = server.visibility().unwrap();
+    assert!(!policy.folders().hides(&hex(OPEN_FILM)));
+    assert!(policy.folders().hides(&hex(HIDDEN_FILM)));
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(HIDDEN_FILM))), 0);
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(OPEN_FILM))), 1);
+}
+
+fn actor_credits_release_verified_movies(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.mark(LETTER, true);
+    fake.world.films.lock().unwrap()[0]["People"] =
+        json!([{"Type":"Actor","Name":"Ada","Id":hex(0x40)}]);
+    let mut client = fake.client(&dir);
+    shelves(&mut client);
+    let play = request(&mut client, json!({"action":"play","id":hex(OPEN_FILM)}));
+    let stream = play["stream"].as_str().unwrap();
+    let _reader = DirectStream::open(stream).unwrap();
+    incomplete_folders(&fake, &mut client, list);
+    fake.world.films.lock().unwrap().push(film(0x110, 0x40));
+    let credits = focus(stream, Some(0)).unwrap();
+    assert_eq!(
+        credits["otherMovies"],
+        json!([{"title":"Film 110","year":null}])
+    );
+}
+
+fn following_checks_the_next_episode_before_returning(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .push(episode(WATCHED, SEASON, SHOW, true));
+    let mut client = fake.client(&dir);
+    shelves(&mut client);
+    let play = request(&mut client, json!({"action":"play","id":hex(WATCHED)}));
+    for (at, stopped) in [(7190.0, false), (7200.0, true)] {
+        request(
+            &mut client,
+            json!({"action":"observe","stream":play["stream"],"position":at,
+                "duration":7200.0,"playing":!stopped,"stopped":stopped,"finished":stopped}),
+        );
+    }
+    incomplete_folders(&fake, &mut client, list);
+    let action = json!({"action":"following","id":hex(WATCHED)});
+    let hidden = request(&mut client, action.clone());
+    assert_eq!(hidden["items"], json!([]), "{hidden}");
+    let next = 0x202;
+    fake.world.episodes.lock().unwrap()[1] = episode(next, 0x24, SHOW, false);
+    fake.world.episodes.lock().unwrap()[1]["AncestorFailure"] = 500.into();
+    let pending = request(&mut client, action.clone());
+    assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    fake.world.episodes.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
+    let ready = request(&mut client, action);
+    assert_eq!(ids(&ready["items"]), [next], "{ready}");
+    assert!(client.remote_adopt(Uuid::from_u128(HIDDEN_FILM)).is_err());
+}
+
+fn lookup_releases_verified_movies(list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    incomplete_folders(&fake, &mut client, list);
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = 500.into();
+    let action = json!({"action":"lookup","query":"Film"});
+    let pending = request(&mut client, action.clone());
+    assert!(
+        !pending.to_string().contains(&hex(HIDDEN_FILM)),
+        "{pending}"
+    );
+    assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
+    let ready = request(&mut client, action);
+    assert!(ids(&ready["items"]).contains(&OPEN_FILM), "{ready}");
+    assert!(!ids(&ready["items"]).contains(&HIDDEN_FILM), "{ready}");
+}
+
+macro_rules! incomplete_folder_cases {
+    ($check:ident, $waiting:ident, $failed:ident) => {
+        #[test]
+        fn $waiting() {
+            $check(List::Waits);
+        }
+
+        #[test]
+        fn $failed() {
+            $check(List::Fails);
+        }
+    };
+}
+
+incomplete_folder_cases!(
+    check_remote_adopt,
+    issue_2025_check_remote_adopt_waiting,
+    issue_2025_check_remote_adopt_failed
+);
+
+incomplete_folder_cases!(
+    check_plan_picture,
+    issue_2025_check_plan_picture_waiting,
+    issue_2025_check_plan_picture_failed
+);
+
+incomplete_folder_cases!(
+    title_reports_unchecked_ancestry,
+    issue_2025_title_reports_unchecked_ancestry_waiting,
+    issue_2025_title_reports_unchecked_ancestry_failed
+);
+
+incomplete_folder_cases!(
+    similar_releases_verified_movies,
+    issue_2025_similar_releases_verified_movies_waiting,
+    issue_2025_similar_releases_verified_movies_failed
+);
+
+incomplete_folder_cases!(
+    borrowed_cover_requires_a_proven_member,
+    issue_2025_borrowed_cover_requires_a_proven_member_waiting,
+    issue_2025_borrowed_cover_requires_a_proven_member_failed
+);
+
+incomplete_folder_cases!(
+    actor_credits_release_verified_movies,
+    issue_2025_actor_credits_release_verified_movies_waiting,
+    issue_2025_actor_credits_release_verified_movies_failed
+);
+
+incomplete_folder_cases!(
+    following_checks_the_next_episode_before_returning,
+    issue_2025_following_checks_the_next_episode_before_returning_waiting,
+    issue_2025_following_checks_the_next_episode_before_returning_failed
+);
+
+incomplete_folder_cases!(
+    lookup_releases_verified_movies,
+    issue_2025_lookup_releases_verified_movies_waiting,
+    issue_2025_lookup_releases_verified_movies_failed
+);

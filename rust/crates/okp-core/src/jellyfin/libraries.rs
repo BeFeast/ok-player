@@ -574,18 +574,18 @@ fn visible_set(
                 && visibility.folders().set() > 0
                 && !visibility.folders().hides_some()
             {
+                visibility.folders().place(member);
                 return Ok(SetCheck::visible(member, child, visibility, generation));
             }
             if stopped.load(Ordering::Acquire) {
                 return Err(Failure::Unavailable);
             }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
-            if visibility.permits_found(member) {
-                return Ok(SetCheck::visible(member, child, visibility, generation));
-            }
-            if visibility.ancestry_unchecked(child) {
-                unchecked = true;
-                continue;
+            match visibility.release_found(member) {
+                Ok(true) => return Ok(SetCheck::visible(member, child, visibility, generation)),
+                Ok(false) => {}
+                Err(Failure::FoldersLoading | Failure::AncestryRefused) => unchecked = true,
+                Err(error) => return Err(error),
             }
         }
         let Some(start) = next else {
