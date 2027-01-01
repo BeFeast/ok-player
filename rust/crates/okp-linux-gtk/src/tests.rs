@@ -4823,13 +4823,19 @@ fn two_transcripts_of_one_video_are_told_apart_in_the_menu() {
     let code = |digit: &str| format!("{}.srt", digit.repeat(64));
     let mut tracks = vec![track(1, "mine.srt".to_owned()), track(2, code("a"))];
     let own = "mine.srt · SRT · External";
-    assert_eq!(track_labels(&tracks), [own, "Scribe · SRT · External"]);
+    assert_eq!(
+        track_labels(&tracks, &Default::default()),
+        [own, "Scribe · SRT · External"]
+    );
     tracks.push(track(3, code("b")));
     let two = [
         "Scribe · SRT · External · #2",
         "Scribe · SRT · External · #3",
     ];
-    assert_eq!(track_labels(&tracks), [own, two[0], two[1]]);
+    assert_eq!(
+        track_labels(&tracks, &Default::default()),
+        [own, two[0], two[1]]
+    );
 }
 
 #[test]
@@ -5436,6 +5442,7 @@ fn load_launch_args_uses_explicit_playlist_for_multiple_items() {
         subtitles: Vec::new(),
         directives: LaunchDirectives::default(),
         explicit: true,
+        ..LaunchArgs::default()
     };
 
     assert!(load_launch_args(&state, &launch));
@@ -10937,8 +10944,6 @@ fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
             duration: 7200.,
             paused: false,
             audio: false,
-            poster: None,
-            poster_modified: None,
             texture: None,
             sleeve: None,
             tooltip: "Playing",
@@ -12074,8 +12079,23 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
         // Listed while present, then deleted before the click (another app, a rename).
         fs::remove_file(&path).expect("remove the fixture file");
 
+        // The window's own wakeup: the disk answers after the click has returned.
+        let shown = Rc::clone(&toast);
+        let wake = playlist_ops::wake_for_playlist_disk(
+            &glib::MainContext::default(),
+            &state,
+            move |outcome| {
+                if let Some(message) = outcome.toast {
+                    shown.show(message);
+                }
+            },
+        );
         card.emit_clicked();
-        settle_main_loop(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while toast.label.text().is_empty() && Instant::now() < deadline {
+            settle_main_loop(1);
+        }
+        wake.abort();
         println!("RECENTS missing: toast {:?}", toast.label.text());
         assert_eq!(toast.label.text(), "History file is no longer available");
         assert!(toast.widget().reveals_child(), "the notice is shown");

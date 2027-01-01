@@ -696,11 +696,13 @@ impl EmptySurface {
         };
         let (movies, textures) = self.home_movies.borrow().clone();
         let resumable = |movie: &&crate::jellyfin_view::HomeMovieItem| matches!((movie.position, movie.duration), (Some(p), Some(d)) if d > 0.0 && p > 1.0 && p / d < 0.96);
-        let pick = movies
+        let mut lead_candidates = movies
             .iter()
-            .filter(|movie| movie.backdrop)
+            .filter(|movie| movie.backdrop && movie.recent_kind.is_none());
+        let pick = lead_candidates
+            .clone()
             .find(resumable)
-            .or_else(|| movies.iter().find(|movie| movie.backdrop));
+            .or_else(|| lead_candidates.next());
         let Some(movie) = pick else {
             while let Some(child) = host.first_child() {
                 host.remove(&child);
@@ -835,8 +837,6 @@ impl EmptySurface {
                 duration: album.duration,
                 paused: album.paused,
                 audio: true,
-                poster: None,
-                poster_modified: None,
                 texture: album
                     .texture
                     .as_ref()
@@ -862,8 +862,6 @@ impl EmptySurface {
                 duration: 0.0,
                 paused: true,
                 audio: false,
-                poster: None,
-                poster_modified: None,
                 texture: None,
                 sleeve: None,
                 tooltip: "Return to the video where it stopped",
@@ -1198,10 +1196,6 @@ pub(crate) fn recent_card(
 /// What a Recents card and a History row say when their local file has gone away.
 pub(crate) const MISSING_HISTORY_FILE_NOTICE: &str = "History file is no longer available";
 
-/// A disk that is awake answers within this, and the file opens with the click. The window waits
-/// no longer than that.
-const DISK_PATIENCE: Duration = Duration::from_millis(100);
-
 /// Reopen a persisted History identity. The disk is asked whether a local file is still there, and
 /// may answer late or never: [`crate::playlist_ops::poll_playlist`] opens the file then, or says
 /// that it is gone, unless the viewer has opened something else.
@@ -1223,7 +1217,10 @@ pub(crate) fn open_history_source(
         let mut state = state.borrow_mut();
         crate::playlist_ops::chooses_a_read(&mut state);
         state.open_nothing_message = MISSING_HISTORY_FILE_NOTICE;
-        state.playlist.open_remembered(path, DISK_PATIENCE);
+        if let Some(wake) = &state.playlist_disk_waker {
+            state.playlist.set_disk_waker(Arc::clone(wake));
+        }
+        state.playlist.open_remembered(path, Duration::ZERO);
     }
     crate::playlist_ops::poll_playlist(state)
 }

@@ -202,6 +202,10 @@ pub struct PlaylistState {
     /// starts it at this second. The session fills it in: the playlist does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_at: Option<u64>,
+    /// Play was pressed for that item, which has no address yet: its server does not answer, or its
+    /// account is not signed in. It plays by itself as soon as it can, for a minute from the press.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub play_asked: bool,
 }
 
 /// One item of the playlist.
@@ -1059,6 +1063,7 @@ impl SessionPlaylist {
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),
             waiting_at: None,
+            play_asked: false,
         }
     }
 
@@ -1656,6 +1661,11 @@ impl SessionPlaylist {
         self.touch();
         self.checks.retain(|_| false); // what was asked before is not wanted any more
         self.ask_disk(job, file, patience);
+    }
+
+    /// Wake the shell when a single-file disk check has an answer for [`Self::poll`].
+    pub fn set_disk_waker(&self, wake: Notify) {
+        self.checks.set_waker(wake);
     }
 
     fn ask_disk(&self, job: u64, file: PathBuf, patience: Duration) {
@@ -2573,8 +2583,10 @@ impl SessionPlaylist {
         ended: Option<&PlaylistItem>,
         visible: Option<&Playlist>,
     ) -> Vec<Background> {
+        // Rearm the disk wakeup before taking its results out of the inbox. A worker that
+        // finished while the previous wakeup was pending has already put its result there.
+        self.checks.take();
         let finished = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
-        self.checks.take(); // they are in the inbox
         let mut steps = Vec::new();
         for Finished { job, outcome } in finished {
             // A job superseded by a newer open is no longer the active one.

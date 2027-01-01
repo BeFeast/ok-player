@@ -1,6 +1,6 @@
 use super::*;
 use okp_core::signed_update_state::AppImageUpdateLifecycle;
-use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release};
+use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release, SAME_NUMBER};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -248,10 +248,11 @@ impl AppImageUpdates {
             move || {
                 let output = command.output().map_err(|error| error.to_string())?;
                 if !output.status.success() {
-                    return Err(plain(
-                        &String::from_utf8_lossy(&output.stderr),
-                        CHECK_FAILED,
-                    ));
+                    let reason = String::from_utf8_lossy(&output.stderr);
+                    if reason.lines().last() == Some(SAME_NUMBER) {
+                        return Err(SAME_NUMBER.to_owned());
+                    }
+                    return Err(plain(&reason, CHECK_FAILED));
                 }
                 serde_json::from_slice::<Option<Release>>(&output.stdout)
                     .map_err(|error| error.to_string())
@@ -619,6 +620,22 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                     .text()
                     .contains("Available version 0.11.0-beta.0.185")
             );
+
+            // The channel at the number of this build is told calmly; any other refusal is a failed check.
+            for (refusal, said) in [
+                (SAME_NUMBER, "did not come from the Beta channel"),
+                ("Update signature could not be verified.", CHECK_FAILED),
+            ] {
+                let script = format!("#!/bin/sh\necho '{refusal}' >&2; exit 1\n");
+                okp_test_fixtures::write_executable(&updates.helper, &script);
+                check.emit_clicked();
+                wait_for_update(&check);
+                assert!(result.text().contains(said), "{}", result.text());
+                assert!(!install.is_visible());
+            }
+            okp_test_fixtures::write_executable(&updates.helper, &offered);
+            check.emit_clicked();
+            wait_for_update(&check);
 
             skip.emit_clicked();
             assert!(!skip.is_sensitive());

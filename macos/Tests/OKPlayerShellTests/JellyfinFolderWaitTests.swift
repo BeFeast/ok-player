@@ -134,6 +134,38 @@ final class JellyfinFolderWaitTests: XCTestCase {
         XCTAssertNil(library.searchNote)
     }
 
+    /// The list of the folders came while the search waited for it (#1917).
+    func testAnAnswerFromBeforeAFolderWasHiddenIsNotShown() throws {
+        var late: [(JellyfinReply) -> Void] = []
+        var set = 0, folders: [() -> Void] = []
+        let library = JellyfinLibrary { [unowned self] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply())
+            case "search": late.append(reply)
+            case "folders": folders.append { reply(JellyfinReply(folders: "ready", hiddenSet: set)) }
+            default: reply(JellyfinReply(items: [film("sea")]))
+            }
+        }
+        library.later = { [unowned self] in later.append($1) }
+        library.asksForFolders = true
+        library.connect(password: "fixture")
+        library.query = "a"
+        library.search()
+        try XCTUnwrap(late.last)(loading([film("ant")]))
+        try goOn()
+        XCTAssertEqual(late.count, 2)
+        set = 1
+        try XCTUnwrap(folders.last)()
+        XCTAssertEqual(late.count, 3)
+        XCTAssertTrue(library.items.isEmpty)
+        late[1](JellyfinReply(items: [film("ant"), film("hidden")]))
+        XCTAssertTrue(library.items.isEmpty)
+        late[2](JellyfinReply(items: [film("ant")]))
+        XCTAssertEqual(library.items.map(\.id), ["ant"])
+        XCTAssertNil(library.searchNote)
+    }
+
     func testTheSearchOfThePopoverGivesEveryPart() throws {
         _ = library
         answers["lookup"] = [loading(nil), loading([film("ant")]), JellyfinReply(items: [film("ant"), film("asp")])]

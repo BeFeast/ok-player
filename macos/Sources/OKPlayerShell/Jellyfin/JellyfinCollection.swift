@@ -52,7 +52,7 @@ extension JellyfinView {
     var shelfPicks: [PlaylistVideoPick] {
         let titles: [JellyfinTitle]
         if library.searchTerm.isEmpty, library.shelf == .home, let hero = library.items.first {
-            titles = [hero] + Array(library.continuing.dropFirst()) + library.recent.filter { $0.id != hero.id }
+            titles = [hero] + Array(library.continuing.dropFirst()) + (library.recent + library.newEpisodes).filter { $0.id != hero.id }
         } else {
             titles = library.items
         }
@@ -78,6 +78,10 @@ extension JellyfinView {
             let arrivals = library.recent.filter { $0.id != hero.id }
             if !arrivals.isEmpty {
                 rail("Recently added", items: arrivals, width: width, horizontal: false)
+            }
+            let episodes = library.newEpisodes.filter { $0.id != hero.id }
+            if !episodes.isEmpty {
+                rail(library.newEpisodesTitle, items: episodes, width: width, horizontal: false)
             }
         }
     }
@@ -108,8 +112,9 @@ extension JellyfinView {
                             .contextMenu { options(item) }
                         } else { tile(item).frame(width: min(168, max(124, width * 0.148))) }
                     }
-                }.padding(.vertical, 3)
+                }.scrollTargetLayout().padding(.vertical, 3)
             }
+            .railKeepsPlace(of: items.map(\.id))
         }
     }
 
@@ -118,6 +123,7 @@ extension JellyfinView {
         return LazyVGrid(columns: [cell], alignment: .leading, spacing: 20) {
             ForEach(library.items) { item in tile(item) }
         }
+        .scrollTargetLayout()
     }
 
     /// `own`: the picture of the item itself, on its own page.

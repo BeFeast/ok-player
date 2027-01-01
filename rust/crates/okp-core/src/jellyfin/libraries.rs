@@ -1,6 +1,6 @@
 //! User views are ordered, account-scoped navigation grants. A shell can ask
 //! for one page under an issued folder, never for an arbitrary server item.
-use super::news::{FolderNews, Lists, News};
+use super::news::{self, FolderNews, Lists, News, Row};
 use super::{Catalogue, Failure, PAGE_SIZE, Server, Shelf, Visibility, discover, field, viewing};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -35,14 +35,14 @@ fn by_ids(
     server.get("/Items", &query)
 }
 
-/// The rows of a folder in their order, and how many there are, without anything about them.
+/// The rows of a folder in their order, with how each of them looks, and how many there are.
 pub(super) fn order(
     server: &Server,
     parent: Uuid,
     sort: Option<Sort>,
     start: usize,
     count: usize,
-) -> Result<(Vec<Uuid>, usize), Failure> {
+) -> Result<(Vec<Row>, usize), Failure> {
     let parent = parent.simple().to_string();
     let mut query = vec![
         ("parentId", parent.as_str()),
@@ -1516,7 +1516,7 @@ impl Libraries {
             if music {
                 self.lists.forget_folder(key);
             } else {
-                let rows = rows.iter().filter_map(id);
+                let rows = rows.iter().filter_map(news::row);
                 let number = self.news.number();
                 self.lists
                     .read_folder(key, (offset, sort), rows, &mut reply, number);
@@ -1547,7 +1547,7 @@ impl Libraries {
                 sort,
                 rows,
                 shown,
-            } => (patch, sort, rows, shown),
+            } => (*patch, sort, rows, shown),
         };
         let here: HashSet<_> = patch.order.iter().copied().collect();
         let fresh: HashSet<_> = patch.fresh.iter().copied().collect();
@@ -1606,8 +1606,11 @@ impl Libraries {
         if let Some(folder) = self.folders.get_mut(&key) {
             folder.next[Reader::Viewer as usize] = next.map(|next| (next, false, sort));
         }
-        self.lists
-            .gave_folder(key, number, Some((patch.order, patch.whole, shown)));
+        self.lists.gave_folder(
+            key,
+            number,
+            Some((patch.order, patch.looks, patch.whole, shown)),
+        );
         let nothing = removed.is_empty() && added.is_empty() && next == before;
         Some(match nothing {
             true => Value::Null,

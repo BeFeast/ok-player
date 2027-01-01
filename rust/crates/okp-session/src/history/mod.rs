@@ -843,6 +843,10 @@ impl SessionHistory {
         self.store.resume_position_for_source(source)
     }
 
+    pub(crate) fn duration_of(&self, source: &PlaylistItem) -> Option<f64> {
+        self.store.duration_of(source)
+    }
+
     /// Whether the row of `source` is hidden from History.
     #[cfg(test)]
     pub(crate) fn hidden_from_history(&self, source: &PlaylistItem) -> Option<bool> {

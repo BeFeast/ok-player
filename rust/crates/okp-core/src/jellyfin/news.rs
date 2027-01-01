@@ -43,7 +43,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) use lists::{FolderNews, Lists, News as ListNews};
+pub(super) use lists::{FolderNews, Lists, News as ListNews, Row, row};
 
 type Watcher = Arc<dyn Fn() + Send + Sync>;
 

@@ -7,10 +7,20 @@
 //! later. One that is asked for after that is a new one. What the account still has to save is saved until
 //! `logout` has its turn.
 //!
+//! The next request still waits for the one that hangs, up to 12 s. A `restore` that a shell sends with
+//! `"gives_way": true` ends with the sign-out as well, as if the server were away: neither expired nor
+//! another server. What the server says after that goes nowhere.
+//!
 //! [`Places::ahead`]: super::Places::ahead
 use super::news::Line;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread;
+use std::time::Duration;
+
+/// How soon a sign-in that gives way sees that it was left.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// Stays valid for as long as the client, whoever is signed in.
 #[derive(Clone, Default)]
@@ -59,6 +69,32 @@ pub(super) struct Term(SignOut, u64);
 impl Term {
     pub(super) fn is_over(&self) -> bool {
         self.0.number() > self.1
+    }
+
+    /// What `work` brings, unless the viewer leaves before that. It waits for a server on a thread of
+    /// its own, which cannot be stopped: it ends with its request, and nobody hears it.
+    pub(super) fn unless_left<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.is_over() {
+            return None;
+        }
+        let (tell, told) = mpsc::channel();
+        thread::Builder::new()
+            .name("okp-jellyfin-restore".to_owned())
+            .spawn(move || {
+                let _ = tell.send(work());
+            })
+            .ok()?;
+        let brought = loop {
+            match told.recv_timeout(LOOK) {
+                Ok(brought) => break brought,
+                Err(RecvTimeoutError::Timeout) if !self.is_over() => {}
+                Err(_) => return None,
+            }
+        };
+        (!self.is_over()).then_some(brought)
     }
 
     /// End `line` when the viewer leaves this sign-in, without waiting for anything.

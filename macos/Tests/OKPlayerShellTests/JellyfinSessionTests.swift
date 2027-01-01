@@ -183,6 +183,275 @@ final class JellyfinSessionTests: XCTestCase {
         XCTAssertEqual(launch(locked, restore: user), 0)
     }
 
+    /// A server that comes and goes, with the clock of the test.
+    private final class Away {
+        let store: MemorySignIn
+        var library: JellyfinLibrary!
+        /// What it says to a restore. None: it is silent, and the reply waits.
+        var answer: JellyfinReply?
+        var silent: [(JellyfinReply) -> Void] = []
+        var actions: [String] = []
+        private(set) var waits: [(delay: TimeInterval, work: () -> Void)] = []
+        var home = JellyfinHome(continuing: [], recent: [])
+        var login = JellyfinReply(user: "Guest")
+        var policy = JellyfinReply()
+
+        init(_ store: MemorySignIn, answer: JellyfinReply = JellyfinReply(error: "Unavailable")) {
+            self.store = store
+            self.answer = answer
+            library = JellyfinLibrary { [unowned self] request, reply in
+                let action = request["action"] as? String ?? ""
+                actions.append(action)
+                switch action {
+                case "restore": if let answer = self.answer { reply(answer) } else { silent.append(reply) }
+                case "login": reply(login)
+                case "connect": reply(JellyfinReply(code: "012345"))
+                case "visibility": reply(policy)
+                case "recent": reply(JellyfinReply(home: home))
+                default: reply(JellyfinReply(items: []))
+                }
+            }
+            library.later = { [unowned self] in waits.append(($0, $1)) }
+            library.configureSignInStore(store)
+        }
+
+        var tries: Int { actions.filter { $0 == "restore" }.count }
+
+        /// All the waits that are on end. Returns the last one that was asked for: it has replaced those before it.
+        @discardableResult func pass() -> TimeInterval {
+            let ended = waits
+            waits = []
+            ended.forEach { $0.work() }
+            return ended.last?.delay ?? 0
+        }
+    }
+
+    func testHomeComesBackByItselfWhenTheServerDoes() {
+        let away = Away(MemorySignIn(saved))
+        XCTAssertNil(away.library.user)
+        XCTAssertLessThanOrEqual(away.pass(), 2, "Home is to be there within 3 s")
+        XCTAssertEqual(away.tries, 2)
+        away.library.username = "typed meanwhile"
+        away.pass()
+        XCTAssertEqual(away.library.username, "typed meanwhile")
+        XCTAssertNotNil(away.library.sessionNotice)
+        XCTAssertTrue(away.library.canRetryRestore, "The button stays")
+        away.answer = JellyfinReply(user: "Viewer")
+        away.pass()
+        XCTAssertEqual(away.library.user, "Viewer")
+        XCTAssertEqual(away.library.server, saved.server)
+        XCTAssertNil(away.library.sessionNotice)
+        XCTAssertEqual(away.store.reads, 1, "Keychain is asked once")
+        XCTAssertEqual(away.actions.suffix(3), ["visibility", "resume", "recent"])
+        let tries = away.tries
+        away.pass()
+        XCTAssertEqual(away.tries, tries, "That was all")
+    }
+
+    func testTheTriesGrowRareAndTheNetworkBringsThemBack() {
+        let away = Away(MemorySignIn(saved))
+        var pauses: [TimeInterval] = []
+        for _ in 0..<200 { pauses.append(away.pass()) }
+        XCTAssertEqual(pauses.first, 2)
+        XCTAssertEqual(pauses.last, 30)
+        XCTAssertEqual(pauses, pauses.sorted())
+        let tries = away.tries
+        // Several addresses at once are one change.
+        for _ in 0..<5 { away.library.networkChanged() }
+        XCTAssertLessThan(away.pass(), 1)
+        XCTAssertEqual(away.tries, tries + 1)
+        XCTAssertEqual(away.pass(), 2)
+    }
+
+    /// Play was pressed on a film that waits for this server.
+    func testAPressOfPlayAsksAtOnceAndOnlyAServerThatCanBeAsked() {
+        let away = Away(MemorySignIn(saved))
+        for _ in 0..<200 { away.pass() }
+        let tries = away.tries
+        XCTAssertTrue(away.library.mayAnswer)
+        away.answer = JellyfinReply(user: "Viewer")
+        away.library.askNow()
+        XCTAssertEqual(away.waits.last?.delay, 0)
+        away.pass()
+        XCTAssertEqual(away.tries, tries + 1)
+        XCTAssertEqual(away.library.user, "Viewer")
+        XCTAssertTrue(away.library.mayAnswer)
+
+        away.library.signOut()
+        let after = away.tries
+        XCTAssertFalse(away.library.mayAnswer)
+        away.library.askNow()
+        for _ in 0..<5 { away.pass() }
+        XCTAssertEqual(away.tries, after)
+    }
+
+    /// Home shows a film that waits for the server, and its queue says nothing of a refusal.
+    func testHomeHearsThatTheServerIsNotAskedAnyMore() {
+        let away = Away(MemorySignIn(saved))
+        var heard: [Bool] = []
+        away.library.mayAnswerChanged = { [unowned away] in heard.append(away.library.mayAnswer) }
+        away.pass()
+        XCTAssertEqual(heard, [], "It is still asked")
+
+        // A sign-in elsewhere fails, and the saved one is waited for again.
+        away.login = JellyfinReply(error: "Wrong password")
+        away.library.connect(password: "fixture")
+        XCTAssertNotEqual(heard.last, false)
+        XCTAssertTrue(away.library.mayAnswer)
+
+        away.answer = JellyfinReply(error: "Expired", expired: true)
+        away.pass()
+        XCTAssertEqual(heard.last, false)
+        away.login = JellyfinReply(user: "Viewer")
+        away.library.connect(password: "fixture")
+        XCTAssertEqual(away.library.user, "Viewer")
+        XCTAssertEqual(heard.last, true, "A press of Play from before counts again")
+
+        let moved = Away(MemorySignIn(saved))
+        moved.library.mayAnswerChanged = { [unowned moved] in heard.append(moved.library.mayAnswer) }
+        heard = []
+        moved.answer = JellyfinReply(error: "Another server", serverChanged: true)
+        moved.pass()
+        XCTAssertEqual(heard.last, false, "Another server is at the address")
+    }
+
+    func testASilentServerIsAskedOnceAndHoldsNobodyUp() {
+        let away = Away(MemorySignIn(saved))
+        away.answer = nil
+        away.pass()
+        XCTAssertEqual(away.silent.count, 1)
+        XCTAssertFalse(away.library.busy, "The form can be used")
+        for _ in 0..<5 {
+            away.library.networkChanged()
+            away.pass()
+        }
+        XCTAssertEqual(away.silent.count, 1, "One at a time")
+        // The viewer signs in somewhere else. The late answer changes nothing.
+        away.library.server = "https://other.example.org"
+        away.library.connect(password: "fixture")
+        XCTAssertEqual(away.library.user, "Guest")
+        away.silent[0](JellyfinReply(user: "Viewer"))
+        away.pass()
+        XCTAssertEqual(away.library.user, "Guest")
+        XCTAssertEqual(away.library.server, "https://other.example.org")
+    }
+
+    /// The try that hangs gives way in the core, and nobody signs the saved account out on its server.
+    func testWhatTheViewerDoesEndsATryThatHangs() {
+        let signsIn = { (library: JellyfinLibrary) in library.connect(password: "fixture") }
+        for (act, then) in [(signsIn, "login"), ({ $0.connect() }, "connect"), ({ $0.retryRestore() }, "restore")] {
+            let away = Away(MemorySignIn(saved))
+            away.answer = nil
+            away.pass()
+            XCTAssertEqual(away.silent.count, 1)
+            let before = away.actions.count
+            act(away.library)
+            XCTAssertEqual(Array(away.actions[before...].prefix(2)), ["disconnect", then])
+            // It comes through all the same.
+            away.silent[0](JellyfinReply(user: "Viewer"))
+            XCTAssertNotEqual(away.library.user, "Viewer", then)
+            XCTAssertFalse(away.actions.contains("logout"))
+        }
+        // Nothing hangs: nothing is ended.
+        let away = Away(MemorySignIn(saved))
+        away.pass()
+        signsIn(away.library)
+        XCTAssertFalse(away.actions.contains("disconnect"))
+    }
+
+    func testASignInElsewhereThatFailsLeavesTheSavedOneWaiting() {
+        let wrong = JellyfinReply(error: "Wrong password")
+        let ways: [(String, (Away) -> Void)] = [
+            ("password", { $0.login = wrong; $0.library.connect(password: "fixture") }),
+            ("expired", { $0.login = JellyfinReply(error: "Over", expired: true); $0.library.connect(password: "fixture") }),
+            ("policy", { $0.policy = wrong; $0.library.connect(password: "fixture") }),
+            ("code", { $0.library.connect(); $0.library.signOut() }),
+        ]
+        for (name, act) in ways {
+            let store = MemorySignIn(saved)
+            let away = Away(store)
+            away.answer = nil
+            away.pass()
+            act(away)
+            XCTAssertNil(away.library.user, name)
+            XCTAssertNotNil(store.session, "\(name): Keychain is left alone")
+            XCTAssertTrue(away.library.canRetryRestore, name)
+            away.silent[0](JellyfinReply(error: "Unavailable"))
+            (away.answer, away.policy) = (JellyfinReply(user: "Viewer"), JellyfinReply())
+            away.library.server = "https://typo.example.org"
+            for _ in 0..<3 { away.pass() }
+            XCTAssertEqual(away.library.user, "Viewer", name)
+            XCTAssertEqual(away.library.server, saved.server, name)
+        }
+    }
+
+    func testTheSavedSignInIsNotTriedOnceTheViewerIsInElsewhere() {
+        let away = Away(MemorySignIn(saved))
+        away.library.connect(password: "fixture")
+        XCTAssertEqual(away.library.user, "Guest")
+        let tries = away.tries
+        away.answer = JellyfinReply(user: "Viewer")
+        away.library.networkChanged()
+        for _ in 0..<5 { away.pass() }
+        XCTAssertEqual(away.tries, tries)
+        XCTAssertEqual(away.library.user, "Guest")
+    }
+
+    func testNothingIsTriedWhereTheViewerHasToDecide() {
+        let refused: [(String, JellyfinReply)] = [
+            ("401", JellyfinReply(error: "Expired", expired: true)),
+            ("another server", JellyfinReply(error: "Changed", serverChanged: true)),
+        ]
+        for (name, answer) in refused {
+            for later in [false, true] {
+                let away = later ? Away(MemorySignIn(saved)) : Away(MemorySignIn(saved), answer: answer)
+                away.answer = answer
+                if later { away.pass() }
+                XCTAssertEqual(away.tries, later ? 2 : 1)
+                let tries = away.tries
+                away.library.networkChanged()
+                for _ in 0..<5 { away.pass() }
+                XCTAssertEqual(away.tries, tries, "\(name) \(later)")
+                XCTAssertNil(away.library.user)
+            }
+        }
+        for leave in [{ (library: JellyfinLibrary) in library.signOut() },
+                      { $0.observePlayback(SessionSnapshot(), privateSession: true) }] {
+            let away = Away(MemorySignIn(saved))
+            away.answer = JellyfinReply(user: "Viewer")
+            leave(away.library)
+            let tries = away.tries
+            away.library.networkChanged()
+            for _ in 0..<5 { away.pass() }
+            XCTAssertEqual(away.tries, tries)
+            XCTAssertNil(away.library.user)
+        }
+        let denied = MemorySignIn(saved)
+        denied.denied = true
+        let away = Away(denied)
+        away.library.networkChanged()
+        for _ in 0..<5 { away.pass() }
+        XCTAssertEqual(away.tries, 0)
+        XCTAssertEqual(denied.reads, 1)
+    }
+
+    func testAnOpenHomeIsReadAgainInItsPlaceWhenTheNetworkIsBack() throws {
+        let away = Away(MemorySignIn(saved))
+        away.answer = JellyfinReply(user: "Viewer")
+        away.pass()
+        let film = try JSONDecoder().decode(JellyfinTitle.self, from: Data(
+            #"{"id":"1","title":"New","kind":"Movie","duration":60,"position":0,"progress":0,"artwork":false}"#.utf8))
+        away.home = JellyfinHome(continuing: [], recent: [film])
+        let before = away.actions.count
+        let account = away.library.libraries.map(\.id)
+        away.library.networkChanged()
+        away.pass()
+        XCTAssertEqual(Array(away.actions[before...]), ["recent"], "No new sign-in and no new policy")
+        XCTAssertEqual(away.library.recent.map(\.id), ["1"])
+        XCTAssertEqual(away.library.libraries.map(\.id), account)
+        XCTAssertEqual(away.library.user, "Viewer")
+    }
+
     /// #1879: the files that are kept for an account go when the viewer signs out, also from an account that
     /// could not be reached in this launch. A sign-in that has only expired costs nothing.
     func testOnlyTheViewerSignsAnAccountOut() throws {
