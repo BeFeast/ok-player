@@ -17,6 +17,10 @@ SPEC = importlib.util.spec_from_file_location("intro", HERE / "verify-intro.py")
 intro = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(intro)
 remote = intro.remote
+SPEC = importlib.util.spec_from_file_location("lines", HERE / "verify-lines.py")
+lines = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(lines)
+lines.remote.SECONDS = remote.SECONDS
 
 
 class Jellyfin(intro.Jellyfin):
@@ -63,7 +67,7 @@ def main():
         sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.device = sys.argv[1]
-        server.film, server.text_delay = remote.Server("ffmpeg", Path(folder), "h264", 0), 0
+        server.film, server.text_delay = lines.Film("ffmpeg", Path(folder), "h264", 0), 0
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
         Thread(target=server.serve_forever, daemon=True).start()
         try:

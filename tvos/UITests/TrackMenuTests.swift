@@ -13,10 +13,44 @@ final class TrackMenuTests: XCTestCase {
         return try JSONDecoder().decode([Int].self, from: Data(contentsOf: url))[0]
     }
 
+    /// What the server hears from now on belongs to this test.
+    private func begin(_ name: String) throws {
+        _ = try Data(contentsOf: XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__case/\(name)")))
+    }
+
     private func plays() throws -> Bool {
         let before = try looks()
         usleep(1_500_000)
         return try looks() > before
+    }
+
+    /// Another sound for a paused film: the same picture with its line, no loading mark, and not a moment of playing.
+    func testAnotherSoundWhilePausedLeavesThePictureWithItsLine() throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_TRACKS_PORT"] else {
+            throw XCTSkip("Run UITests/verify-tracks.py")
+        }
+        self.port = port
+        try begin("paused")
+        continueAfterFailure = false
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
+        app.launchEnvironment["OKP_INTRO_PORT"] = port
+        app.launch()
+        let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(film.waitForExistence(timeout: 30))
+        for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
+        pressRemote(.playPause)
+        sleep(7)
+        openList("Subtitles", with: "Off", in: app)
+        chooseRow("English", of: ["Off", "English", "English · SDH"], in: app)
+        if try plays() { pressRemote(.playPause) }
+        XCTAssertFalse(try plays())
+        openList("Audio Language", with: "Hebrew · Commentary", paused: true, in: app)
+        XCTAssertFalse(try plays())
+        let before = try looks()
+        chooseRow("Hebrew · Commentary", of: ["English", "Hebrew · Commentary"], in: app)
+        sleep(6)
+        XCTAssertGreaterThan(try lineAlone("paused with the other sound"), 0.6)
+        XCTAssertEqual(try looks(), before, "it has not played for a moment")
     }
 
     func testASoundAndSubtitlesAreChosenWithTheRemote() throws {
@@ -24,6 +58,7 @@ final class TrackMenuTests: XCTestCase {
             throw XCTSkip("Run UITests/verify-tracks.py")
         }
         self.port = port
+        try begin("remote")
         continueAfterFailure = false
         app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
         app.launchEnvironment["OKP_INTRO_PORT"] = port
@@ -52,6 +87,7 @@ final class TrackMenuTests: XCTestCase {
         sleep(12)
         keepPicture("after the choice")
         XCTAssertEqual(try plays(), played, "the film goes on as it was")
+        if !played { _ = try lineAlone("paused with the other sound") }
         if !played { pressRemote(.playPause) }
         sleep(8)
         XCTAssertTrue(try plays())

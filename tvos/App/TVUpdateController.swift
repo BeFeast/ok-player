@@ -151,7 +151,8 @@ final class TVUpdateController {
                   session.place.isFinite, session.place >= 0 else { throw TVFailure.storage }
             place = TVUpdatePlace(id: request.id, build: request.build, at: stamp,
                                   account: account, item: item, revision: revision, position: session.place,
-                                  user: session.users?.currentID == session.users?.primaryID ? nil : session.users?.currentID)
+                                  user: session.users?.currentID == session.users?.primaryID ? nil : session.users?.currentID,
+                                  tracks: session.presentation.flatMap(session.keptTracks))
         }
         try box.save(place)
         defer { try? box.save(nil) }
@@ -179,7 +180,7 @@ final class TVUpdateController {
         guard place.at > 0, launch == place.id, box.installed == place.build else { return }
         if let user = place.user { await household.comesBack(user) }
         let mayPlay = process.arguments.contains("--play-on=\(place.at)")
-        await session.restoreUpdate(item: place.item, position: place.position, wanted: {
+        await session.restoreUpdate(item: place.item, position: place.position, tracks: place.tracks, wanted: {
             okp_update_fresh(UInt64(place.at))
         }, active: { self.active }, sameAccount: {
             guard let account = self.accountKey(session) else { return false }
