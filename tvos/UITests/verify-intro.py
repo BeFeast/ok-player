@@ -31,7 +31,7 @@ class Jellyfin(remote.Jellyfin):
             server.sent_video = False
             film = remote.fake.movie(remote.SECONDS)
             film["ParentId"] = remote.fake.hover.STORAGE
-            film["UserData"].update(PlaybackPositionTicks=600_000_000 if server.case == "resume" else 0,
+            film["UserData"].update(PlaybackPositionTicks=600_000_000 if server.case in ("resume", "episode") else 0,
                                     LastPlayedDate=datetime.now(timezone.utc).isoformat())
             server.fixture = (film, {}, b"", b"")
             return self.reply({})

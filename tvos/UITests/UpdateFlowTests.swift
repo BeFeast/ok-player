@@ -54,7 +54,7 @@ final class UpdateFlowTests: XCTestCase {
         return 0
     }
 
-    private enum Source { case idle, card, details, resume }
+    private enum Source { case idle, card, details, resume, episode }
 
     private func open(_ source: Source) async throws {
         guard let port = ProcessInfo.processInfo.environment["OKP_UPDATE_PORT"] else {
@@ -63,25 +63,27 @@ final class UpdateFlowTests: XCTestCase {
         self.port = port
         continueAfterFailure = false
         addTeardownBlock { @MainActor [app] in app.terminate() }
-        _ = try await read(source == .resume ? "__case/resume" : "__case/zero")
+        let scenario = source == .episode ? "episode" : (source == .resume ? "resume" : "zero")
+        _ = try await read("__case/" + scenario)
         app.launchEnvironment = ["OKP_INTRO_PORT": port, "OKP_UPDATE_SUITE": UUID().uuidString,
                                  "OKP_UPDATE_BUILD": "101"]
         app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
         app.launch()
-        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        let title = source == .episode ? "The Signal" : "Last Local"
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 25))
         let end = Date().addingTimeInterval(5)
         while !card.hasFocus && Date() < end { try await Task.sleep(for: .milliseconds(150)) }
         XCTAssertTrue(card.hasFocus)
         if source == .idle { return }
-        if source == .details {
+        if source == .details || source == .episode {
             remote.press(.select)
-            XCTAssertTrue(app.buttons["Play"].firstMatch.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons[source == .episode ? "Resume" : "Play"].firstMatch.waitForExistence(timeout: 5))
             remote.press(.select)
         } else {
             remote.press(.playPause)
         }
-        _ = try await clock("playing", after: source == .resume ? 61 : 7)
+        _ = try await clock("playing", after: source == .resume || source == .episode ? 61 : 7)
     }
 
     private func decline(_ key: XCUIRemote.Button, source: Source) async throws {
@@ -150,5 +152,6 @@ final class UpdateFlowTests: XCTestCase {
     func testPlaying() async throws { try await install(.card, paused: false) }
     func testFromDetails() async throws { try await install(.details, paused: false) }
     func testFromResume() async throws { try await install(.resume, paused: false) }
+    func testEpisodeDetails() async throws { try await install(.episode, paused: false) }
     func testPaused() async throws { try await install(.card, paused: true) }
 }

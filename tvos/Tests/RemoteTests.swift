@@ -97,6 +97,43 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    func testUpdateRestoresTheEpisodeChosenByAPhone() async throws {
+        let old = await makeSession()
+        let player = TVRemotePlayer(session: old) { _ in }
+        let json = """
+        {"id":"1","title":"Arrival","resume":false,"media":{"source":"jellyfin","item":"episode"}}
+        """
+        let request = try JSONDecoder().decode(PhonePlay.self, from: Data(json.utf8))
+        player.play(request, wanted: { true }) { XCTFail($0) }
+        for _ in 0..<200 where old.presentation == nil { await Task.yield() }
+        let first = try XCTUnwrap(old.presentation)
+        policyReply = TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", fileRevision: "same")
+        _ = await old.stream(first)
+        let clock = FakeTransport()
+        clock.position = 87
+        old.attach(clock, for: first)
+        old.reached(.picture, first)
+        XCTAssertTrue(old.pause(true))
+        old.rememberPlace(first)
+        let item = try XCTUnwrap(old.standing.item)
+        XCTAssertEqual(item, "episode")
+        let fresh = await makeSession()
+        await fresh.restoreUpdate(item: item, position: old.place, wanted: { true }) { file, at, _ in
+            file == old.fileRevision && at == 87
+        }
+        let restored = try XCTUnwrap(fresh.presentation)
+        XCTAssertEqual(restored.start, 87)
+        _ = await fresh.stream(restored)
+        let resumed = FakeTransport()
+        resumed.position = restored.start
+        fresh.attach(resumed, for: restored)
+        XCTAssertTrue(resumed.paused)
+        fresh.reached(.picture, restored)
+        fresh.checkUpdateAtPicture(restored)
+        XCTAssertFalse(resumed.paused)
+        XCTAssertEqual(fresh.standing.item, item)
+    }
+
     func testCancelledUpdateCannotReplaceAViewersChoice() async throws {
         let session = await makeSession()
         await session.restoreUpdate(item: "episode", position: 90, wanted: { false }) { _, _, _ in true }
