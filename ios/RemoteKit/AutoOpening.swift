@@ -145,9 +145,20 @@ public final class OpeningMemory {
     public func isBroken(_ id: String, at now: Date = Date()) -> Bool {
         broken[id].map { abs(now.timeIntervalSince($0)) < Self.brokenFor } ?? false
     }
-    public func shortcut(worked: Bool, for id: String, at now: Date = Date()) {
+    func shortcut(worked: Bool, for id: String, at now: Date = Date()) {
         broken[id] = worked ? nil : now
         defaults.set(broken, forKey: "tvShortcutFailed")
+    }
+
+    /// What came of an attempt. Shortcuts says "success" although nothing opened on the TV, so only the player's own
+    /// answer shows that the shortcut works.
+    public enum Outcome: Sendable { case playerAnswered, playerSilent, shortcutFailed }
+    public func note(_ outcome: Outcome, for id: String, at now: Date = Date()) {
+        switch outcome {
+        case .playerAnswered: shortcut(worked: true, for: id, at: now)
+        case .shortcutFailed: shortcut(worked: false, for: id, at: now)
+        case .playerSilent: break
+        }
     }
 
     public func attempted(_ id: String, at now: Date = Date()) {
