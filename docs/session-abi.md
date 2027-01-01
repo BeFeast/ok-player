@@ -888,6 +888,13 @@ handoff. They use the existing command envelope and playlist events.
   rejects the file before sending an open command. New opens, handoffs,
   Close Media and privacy changes also cancel a pending read.
 
+Linux update launchers may pass `--play-on=<unix-seconds>` to a replacement
+build that supports it, using the time the viewer agreed to install while the
+film was playing. A launcher supporting rollback or downgrade should omit the
+flag unless it knows the replacement supports it. Older Linux builds can
+interpret a switch-only launch as an explicit open and skip restoring the queue
+(#1960). A restart without the flag restores the saved queue paused.
+
 Jellyfin rows are saved as references without a grant, so they need a client
 that is signed in to the same profile. Call `okp_session_set_jellyfin(session,
 client)` when that client is ready, and also when it is known to be signed out.
