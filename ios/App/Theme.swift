@@ -73,7 +73,7 @@ extension RemoteProblem {
     var icon: String {
         switch self {
         case .localNetworkDenied: return "network.slash"
-        case .noPlayers: return "magnifyingglass"
+        case .noPlayers, .searchFailed: return "magnifyingglass"
         case .unreachable: return "wifi.exclamationmark"
         case .notListening: return "powersleep"
         case .privateSession: return "eye.slash"
@@ -99,11 +99,10 @@ struct ProblemView: View {
                 Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
                 goHome
             case .noPlayers:
-                Button("Add by address") { model.goHome(.addAddress) }.buttonStyle(FilledButton())
-                goHome
+                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
             case .pairAgain, .anotherDevice:
                 Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton())
-            case .wrongPlayer:
+            case .wrongPlayer, .searchFailed:
                 Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
             case .updateNeeded, .updatePlayer:
                 goHome

@@ -24,6 +24,7 @@ fn fixtures_dir() -> PathBuf {
 
 const CHECKED: &[&str] = &[
     "command-restore-queue.json",
+    "command-play-on.json",
     "command-discard-queue-resume.json",
     "command-close-for-quit.json",
     "command-close-for-quit-incomplete.json",
@@ -95,6 +96,12 @@ fn sample_probe() -> IntegrationProbe {
 fn integration_commands_and_queries_match_their_fixtures() {
     for (name, command) in [
         ("command-restore-queue.json", Command::RestoreQueue {}),
+        (
+            "command-play-on.json",
+            Command::PlayOn {
+                pressed: "1800000000".to_owned(),
+            },
+        ),
         (
             "command-discard-queue-resume.json",
             Command::DiscardQueueResume {},

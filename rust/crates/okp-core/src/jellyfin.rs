@@ -13,12 +13,14 @@ mod films;
 mod focus;
 mod hidden_folders;
 mod identity;
+mod intro;
 pub(crate) mod lan;
 mod libraries;
 mod matroska;
 mod mp4;
 pub mod mpv_stream;
 mod news;
+mod picture;
 mod posters;
 mod queue;
 pub(crate) mod remote;
@@ -87,6 +89,7 @@ pub use films::{
 };
 pub use focus::{ScenePermission, focus, focus_portrait};
 use hidden_folders::Progress;
+pub use intro::skip_intro;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
@@ -530,6 +533,7 @@ enum Scope {
 /// What an Apple TV or an Android TV plays, and where it comes from.
 struct TvStream {
     proxy: tv_proxy::Proxy,
+    _intro: Option<intro::IntroLease>,
     id: String,
     source: discover::Source,
 }
@@ -698,7 +702,14 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let (action, ask, after) = match Action::read(request) {
+        self.answer_request(Action::read(request))
+    }
+
+    fn answer_request(
+        &mut self,
+        parsed: Result<(Action, Option<u64>, Option<u64>), Failure>,
+    ) -> Value {
+        let (action, ask, after) = match parsed {
             Ok((action, ask, after)) => (Ok(action), ask, after),
             Err(error) => (Err(error), None, None),
         };
@@ -1197,8 +1208,17 @@ impl Jellyfin {
                             reply["sounds"] = sounds.count().into();
                             reply["captions"] = json!(stream.subtitles());
                         }
+                        // Another edition is a title of its own, with marks on its own clock.
+                        let edition = source["Id"].as_str();
+                        let edition = edition.and_then(|id| Uuid::parse_str(id).ok());
+                        let of_file = if multiple { edition } else { Some(item) };
+                        let intro = of_file.map(|item| {
+                            let server = Arc::downgrade(server);
+                            intro::IntroLease::register(stream.url(), server, item)
+                        });
                         self.tv_stream = Some(TvStream {
                             proxy: stream,
+                            _intro: intro,
                             source: self.catalogue.source(&id),
                             id,
                         });

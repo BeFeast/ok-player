@@ -554,6 +554,9 @@ impl Visibility {
                 .filter(|row| self.eligible(row))
                 .filter_map(|row| id(row).ok())
                 .filter(|item| !known.contains_key(item) && unique.insert(*item))
+                // What is told from kept answers leaves it out, and does not fail for it: the server was
+                // asked already, and the news ask it again.
+                .filter(|item| !(super::server::is_replay() && self.ancestry_unchecked(*item)))
                 .take(MAX_PROBES.min(MAX_ENTRIES.saturating_sub(known.len())))
                 .collect::<Vec<_>>()
         };
@@ -586,6 +589,98 @@ impl Visibility {
             }
         }
         Ok(())
+    }
+
+    /// While the folder scan is unavailable, try a sibling if the first title
+    /// cannot vouch for its directory. Never let that proof admit the refused title.
+    pub(super) fn verify_children<'a>(
+        &self,
+        server: &Server,
+        rows: impl Iterator<Item = &'a Value>,
+    ) -> Result<HashSet<Uuid>, Failure> {
+        if self.restricted() && self.physical.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut groups = HashMap::<(bool, Place), Vec<(Uuid, &Value)>>::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let item = id(row)?;
+            if !seen.insert(item) {
+                continue;
+            }
+            let place = if self.restricted() {
+                Place::Title(item)
+            } else {
+                Place::of(row).ok_or(Failure::InvalidReply)?
+            };
+            groups
+                .entry((self.ancestry_unchecked(item), place))
+                .or_default()
+                .push((item, row));
+        }
+        // A page can time out. Give untried titles a turn before spending
+        // another deadline on the same refusals, even within one folder.
+        let missing = std::sync::Mutex::new(HashSet::new());
+        for retry in [false, true] {
+            let batch: HashMap<_, _> = groups
+                .iter()
+                .filter(|((failed, _), _)| *failed == retry)
+                .map(|(_, items)| (items[0].0, items))
+                .collect();
+            let first: Vec<_> = batch.keys().copied().collect();
+            Self::probe_parallel(
+                &first,
+                || self.folders.waiting(),
+                |head, stopped| {
+                    for &(item, row) in batch[&head] {
+                        if stopped.load(Ordering::Acquire) || !self.folders.waiting() {
+                            break;
+                        }
+                        let cached = self
+                            .cached_ancestry(item, row, 0)
+                            .filter(|_| !self.ancestry_unchecked(item));
+                        let open = if let Some(open) = cached {
+                            open
+                        } else {
+                            if turn_is_over() {
+                                return Err(Failure::Unavailable);
+                            }
+                            if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref())
+                            {
+                                return Err(Failure::InvalidRequest);
+                            }
+                            match server
+                                .ancestors(item)
+                                .and_then(|reply| self.record_ancestry(item, row, 0, &reply, false))
+                            {
+                                Ok(open) => open,
+                                Err(
+                                    Failure::AncestryRefused
+                                    | Failure::NotListed
+                                    | Failure::InvalidReply,
+                                ) => {
+                                    self.mark_unchecked(item);
+                                    missing
+                                        .lock()
+                                        .map_err(|_| Failure::Unavailable)?
+                                        .insert(item);
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        if open && self.permits_found(row) {
+                            self.folders.prove(item);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if turn_is_over() {
+                return Err(Failure::Unavailable);
+            }
+        }
+        missing.into_inner().map_err(|_| Failure::Unavailable)
     }
 
     /// A search looks into every folder, also into one that browsing hides, and its rows do not say
@@ -887,9 +982,9 @@ impl Visibility {
                     absent.insert(item);
                 }
             }
-            Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
+            Err(Failure::Denied) => self.remember(item, None),
             // Not shown now, but never cached as hidden: the next request asks again.
-            Err(Failure::AncestryRefused) => self.mark_unchecked(item),
+            Err(Failure::AncestryRefused | Failure::InvalidReply) => self.mark_unchecked(item),
             Err(error) => return Err(error),
         }
         Ok(())

@@ -218,7 +218,7 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
-            Self::CollectionsUnavailable => "Some collections could not be checked. Try again.",
+            Self::CollectionsUnavailable => "Some items could not be checked. Try again.",
             Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
             Self::FoldersUnavailable => {
                 "Jellyfin could not list the folders. Try again to load all movies."
@@ -266,6 +266,9 @@ pub(super) struct Server {
     /// The sign-in that this is of.
     pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
+    // Record calls before network scheduling can reorder them across a deadline.
+    #[cfg(test)]
+    pub(super) ancestry_requests: std::sync::Mutex<Vec<Uuid>>,
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
@@ -373,6 +376,8 @@ impl Server {
             stopped: AtomicBool::new(false),
             term: Default::default(),
             visibility: RwLock::default(),
+            #[cfg(test)]
+            ancestry_requests: Default::default(),
         })
     }
 
@@ -584,6 +589,8 @@ impl Server {
     /// itself and with a set's members: the others can still be checked. A
     /// 503, a timeout and no connection are a server that is away.
     pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        #[cfg(test)]
+        self.ancestry_requests.lock().unwrap().push(item);
         let path = format!("/Items/{}/Ancestors", item.simple());
         let request = self
             .agent()

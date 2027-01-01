@@ -14,6 +14,9 @@ struct OKPlayerRemoteApp: App {
             RootView()
                 .environment(model)
                 .tint(Color(.link))
+                #if OKP_REMOTE_SETUP
+                .task { await model.runSetup() }
+                #endif
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     switch phase {
                     case .active: model.enterForeground()

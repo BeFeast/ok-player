@@ -1166,6 +1166,9 @@ impl Session {
     /// playlist, and an item it plays is opened the same way. A history action
     /// is carried out by the session itself.
     pub fn dispatch(&self, command: &Command) -> DispatchResult {
+        if !relaunch::leaves_play_on(command) {
+            lock(&self.shared.state).relaunch.play_on = None;
+        }
         if let Command::CloseForQuit { queue_incomplete } = command {
             return self.close_for_quit(*queue_incomplete);
         }
@@ -1694,6 +1697,7 @@ impl Session {
             },
             Route::Integration => match command {
                 Command::RestoreQueue {} => state.begin_relaunch(Arc::clone(&self.shared.signal)),
+                Command::PlayOn { pressed } => state.relaunch.may_play_on(pressed),
                 Command::DiscardQueueResume {} => {
                     if state.history.is_private() {
                         state.relaunch.cancel();

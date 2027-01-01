@@ -675,3 +675,57 @@ final class PairingTests: XCTestCase {
 extension MemoryItems {
     func setToken(_ token: String, for player: String) { try! write(Data(token.utf8), .token, player) }
 }
+
+/// Pairing from the environment of a launch.
+extension PairingTests {
+    /// `code` is asked again and again, as the computer would write the file.
+    private func launch(_ player: TestPlayer, life: TimeInterval = 60, early: String? = nil, code: @escaping () -> String?) async throws -> (RememberedPlayer?, [String], SetupFiles) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = SetupFiles(directory: folder, run: "run")
+        if let early { try Data(early.utf8).write(to: files.code) }
+        let address = PlayerAddress(host: "192.0.2.10", port: 1, kind: "manual")
+        let pairing = Pairing(expected: nil, candidates: [PlayerEndpoint(address)], typed: address, memory: memory, secrets: secrets,
+                              transport: network([first: player]), life: life)
+        let known = await RemoteSetup.pair(pairing, clientName: "Phone", files: files, pause: {
+            if let text = code() { try Data(text.utf8).write(to: files.code) }
+            await Task.yield()
+        })
+        let lines = try String(contentsOf: files.result, encoding: .utf8).split(separator: "\n").map { String($0.drop { $0 != " " }.dropFirst()) }
+        return (known, lines, files)
+    }
+
+    func testTheCodeThatComesLaterPairsAndTheNextLaunchStillKnowsThePlayer() async throws {
+        let player = TestPlayer()
+        let (known, lines, files) = try await launch(player) { player.code }
+        XCTAssertEqual(known?.id, "p1")
+        XCTAssertEqual(lines, ["run connecting", "run waiting for the code", "run paired"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.code.path))
+        XCTAssertNotNil(PlayerSecrets(items).key(for: "p1"))
+        XCTAssertEqual(memory.players.map(\.id), ["p1"])
+    }
+
+    func testAWrongCodeStoresNothingAndIsNotTriedAgain() async throws {
+        for (code, logins) in [("BBBBBB", 1), ("KTWZBX\n", 0), ("KTWZB", 0)] {
+            let player = TestPlayer()
+            let (known, lines, files) = try await launch(player) { code }
+            XCTAssertNil(known)
+            XCTAssertEqual(lines.last, "run wrong code")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: files.code.path))
+            XCTAssertTrue(items.values.isEmpty)
+            XCTAssertTrue(memory.players.isEmpty)
+            XCTAssertEqual(player.paths.filter { $0 == "/v2/pair/login" }.count, logins)
+        }
+    }
+
+    func testACodeFromBeforeTheQuestionIsNotTakenAndAfterTheTimeTheQuestionEnds() async throws {
+        let player = TestPlayer()
+        let (known, lines, files) = try await launch(player, life: 0.2, early: player.code) { nil }
+        XCTAssertNil(known)
+        XCTAssertEqual(lines.last, "run no code in time")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.code.path))
+        XCTAssertTrue(items.values.isEmpty)
+        XCTAssertEqual(player.paths.filter { $0 == "/v2/pair" }.count, 1, "no new code is asked for")
+        XCTAssertFalse(player.paths.contains("/v2/pair/login"))
+    }
+}

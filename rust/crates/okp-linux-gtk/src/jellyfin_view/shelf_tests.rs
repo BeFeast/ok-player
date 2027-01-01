@@ -7,6 +7,7 @@ mod folder_queue;
 mod live;
 mod resumed_queue;
 mod server_subtitles;
+mod skip_intro;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -29,6 +30,8 @@ const HIDDEN: &str = "00000000000000000000000000000905";
 /// The answer of a server, with 401, for a folder that it closes to the account.
 const NOT_PERMITTED: &[u8] = br#""Viewer is not permitted to access Library Music.""#;
 const LENGTH: f64 = 120.0;
+/// Where the titles of every film end.
+const INTRO_END: f64 = 40.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -85,6 +88,10 @@ struct Host {
     no_newest: AtomicBool,
     /// It does not tell what was played last.
     no_played: AtomicBool,
+    /// It does not say in which folders these titles are.
+    unplaced: Mutex<HashSet<String>>,
+    /// It does not search.
+    no_search: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -154,6 +161,8 @@ impl Server {
             away: AtomicBool::new(false),
             no_newest: AtomicBool::new(false),
             no_played: AtomicBool::new(false),
+            no_search: AtomicBool::new(false),
+            unplaced: Mutex::default(),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -284,6 +293,15 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (playback_status as u16, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && bad == 302 {
         (302, String::new(), Vec::new())
+    } else if route.ends_with("/Ancestors")
+        && host
+            .unplaced
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| route.contains(id))
+    {
+        (500, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
@@ -292,6 +310,7 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         || host.away.load(Ordering::SeqCst)
         || host.no_newest.load(Ordering::SeqCst) && query.contains("DateCreated")
         || host.no_played.load(Ordering::SeqCst) && query.contains("DatePlayed")
+        || host.no_search.load(Ordering::SeqCst) && query.contains("searchTerm=")
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())
@@ -356,6 +375,10 @@ fn first_row(query: &str) -> usize {
 }
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
+    if route.contains("/MediaSegments/") {
+        let end = INTRO_END * TICKS;
+        return json!({"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":end as i64}]});
+    }
     if route.ends_with("/Ancestors") {
         // Its folder has no mark before the list of all folders tells of that.
         let folders = host.all_folders.lock().unwrap();

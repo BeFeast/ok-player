@@ -63,6 +63,7 @@ final class HandoffRouter {
             "--check-document-types",
             "--snapshot-dir=",
             "--verify-",
+            PlayerLauncher.playOnArgument,
         ]
         var index = 0
         while index < arguments.count {

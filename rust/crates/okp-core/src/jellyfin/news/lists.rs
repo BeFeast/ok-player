@@ -23,6 +23,9 @@ const MOST: usize = 4 * PAGE_SIZE;
 /// How many times something new is taken for the film that one that was begun became.
 const LOST: u8 = 20;
 const FOLDERS_WAIT: Duration = Duration::from_secs(10);
+/// How many times in a row the news wait for a title whose place the server could not tell. After
+/// that the list is read again, and it leaves the title out as it does with any other.
+const UNPLACED: u8 = 5;
 
 pub(in crate::jellyfin) type Key = (Uuid, Uuid);
 
@@ -143,6 +146,8 @@ struct State {
     begun_anew: Option<Tape>,
     /// One of these went, and what comes for it was not there yet. So many more times is it looked for.
     begun_lost: u8,
+    /// So many times the place of a new title was not told.
+    unplaced: u8,
     /// Which reading may write here. A later one, and a library that was closed, end the one before.
     turn: u64,
     /// Something is here that no shell was told of.
@@ -408,6 +413,7 @@ impl Lists {
         };
         let desk = Desk { state, turn };
         let visibility = server.visibility()?;
+        let waits_for_places = lock(state).unplaced < UNPLACED;
         if change.compare || !change.added.is_empty() || !change.updated.is_empty() {
             // A new film mostly comes in a new folder. In a marked one that is hidden as well, and
             // only a new list of the folders says so.
@@ -491,7 +497,11 @@ impl Lists {
             told |= state.recent.is_some();
         }
 
-        told |= Self::refresh_movies(&desk, server, &visibility, change)?;
+        let mut failed = None;
+        match Self::refresh_movies(&desk, server, &visibility, change, waits_for_places) {
+            Err(error @ Failure::AncestryRefused) => failed = Some(error),
+            movies => told |= movies?,
+        }
 
         let affected: Vec<_> = {
             let state = lock(state);
@@ -512,15 +522,16 @@ impl Lists {
                 })
                 .collect()
         };
-        let mut failed = None;
         for ((root, parent), sort, rows, whole, reading, unsure, waits) in affected {
             let news = if unsure || matches!(waits, Waits::Again) {
                 Some(News::Again)
             } else {
                 let order =
                     |start: usize, count| libraries::order(server, parent, sort, start, count);
-                let fresh =
-                    |ids: &[Uuid]| libraries::warm(server, &visibility, (root, parent), sort, ids);
+                let fresh = |ids: &[Uuid]| {
+                    let tape = libraries::warm(server, &visibility, (root, parent), sort, ids)?;
+                    placed(&visibility, ids, tape, waits_for_places)
+                };
                 match compare(&rows, whole, &waits.with(change), order, fresh) {
                     // The library is closed to the account by now, or its order cannot be told: a
                     // playlist can have an entry twice. Reading it says so, and the others go on.
@@ -550,6 +561,15 @@ impl Lists {
             state.owes = true;
             told = true;
         }
+        // Home left out a new title that it could not place.
+        let mut new = change.added.iter().chain(&change.updated);
+        if waits_for_places && new.any(|id| visibility.ancestry_unchecked(*id)) {
+            failed.get_or_insert(Failure::AncestryRefused);
+        }
+        let unplaced = matches!(failed, Some(Failure::AncestryRefused));
+        let mut state = desk.write()?;
+        state.unplaced = if unplaced { state.unplaced + 1 } else { 0 };
+        drop(state);
         failed.map_or(Ok(told), Err)
     }
 
@@ -558,6 +578,7 @@ impl Lists {
         server: &Server,
         visibility: &super::super::Visibility,
         change: &Change,
+        waits_for_places: bool,
     ) -> Result<bool, Failure> {
         let (browse, rows, whole, reading, waits) = {
             let state = desk.write()?;
@@ -591,7 +612,8 @@ impl Lists {
                     }
                     Ok(true)
                 });
-                read.map(|_| Some(tape))
+                read?;
+                placed(visibility, ids, Some(tape), waits_for_places)
             };
             compare(&rows, whole, &waits.with(change), order, fresh)?
         } else {
@@ -612,6 +634,26 @@ impl Lists {
         state.owes = true;
         Ok(true)
     }
+}
+
+/// `tape`, when the server said of each of these new rows where it is. Otherwise a list would leave one
+/// out without a word, and nobody would ask again.
+fn placed(
+    visibility: &super::super::Visibility,
+    ids: &[Uuid],
+    tape: Option<Tape>,
+    waits: bool,
+) -> Result<Option<Tape>, Failure> {
+    if visibility.folders().waiting() {
+        return Err(Failure::FoldersUnavailable);
+    }
+    if !ids.iter().any(|id| visibility.ancestry_unchecked(*id)) {
+        return Ok(tape);
+    }
+    if waits {
+        return Err(Failure::AncestryRefused);
+    }
+    Ok(None)
 }
 
 /// What the server has now where `rows` were read. `order` gives a part of the list and its length,

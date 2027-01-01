@@ -340,10 +340,16 @@ struct JellyfinDirectoryView: View {
 
     private func status(empty: Bool) -> some View {
         VStack(spacing: 8) {
-            ForEach(page.missingPages.keys.sorted(), id: \.self) { offset in
-                Text(page.missingPages[offset] ?? "").foregroundStyle(PaletteRole.danger.swiftUI)
-                Button("Try Again from Item \(offset + 1)") { library.loadMore(page, retry: offset) }
-                    .disabled(page.loading)
+            if page.reloadFolder, let offset = page.missingPages.keys.min() {
+                Text("Some items could not be checked.").foregroundStyle(PaletteRole.danger.swiftUI)
+                Button("Reload Folder") { library.loadMore(page, retry: offset) }
+                    .disabled(page.loading || library.musicSession.playing === page)
+            } else {
+                ForEach(page.missingPages.keys.sorted(), id: \.self) { offset in
+                    Text(page.missingPages[offset] ?? "").foregroundStyle(PaletteRole.danger.swiftUI)
+                    Button("Try Again from Item \(offset + 1)") { library.loadMore(page, retry: offset) }
+                        .disabled(page.loading)
+                }
             }
             if page.loading || wanted != nil || page.currentFound?.searching == true {
                 ProgressView().controlSize(.small).padding()

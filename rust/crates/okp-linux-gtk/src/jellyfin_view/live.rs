@@ -60,6 +60,8 @@ struct Behind {
     id: String,
     entries: Vec<Value>,
     partial: std::collections::BTreeMap<u64, String>,
+    /// One of the pages can only be completed from the start of the folder.
+    reload_folder: bool,
     /// So many rows were on screen.
     enough: usize,
     hidings: u64,
@@ -298,6 +300,7 @@ impl LibrarySurface {
                 id: open.id.clone(),
                 entries: Vec::new(),
                 partial: Default::default(),
+                reload_folder: false,
                 enough: open.entries.len(),
                 hidings: self.hidings.get(),
                 opened: open.opened,
@@ -335,6 +338,7 @@ impl LibrarySurface {
                 behind.entries.extend(rows.cloned());
                 if let Some(why) = reply["missing"].as_str() {
                     behind.partial.insert(offset, why.to_owned());
+                    behind.reload_folder |= reply["reloadFolder"] == true;
                 }
                 let next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 if let Some(next) = next.filter(|_| behind.entries.len() < behind.enough) {
@@ -363,6 +367,7 @@ impl LibrarySurface {
                 }
                 open.entries = behind.entries;
                 open.partial = behind.partial;
+                open.reload_folder = behind.reload_folder;
                 open.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 open.since = reply["news"].as_u64();
                 let renewed = model.renew_covers(&covers);

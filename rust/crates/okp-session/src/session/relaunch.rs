@@ -19,6 +19,7 @@
 use super::*;
 use crate::playlist::{AddedRows, KeptQueue, LibraryChange};
 use crate::protocol::PlaylistState;
+use okp_core::play_on::{self, PlayOn};
 use okp_core::queue_resume::{self, ResumeQueue, Slot, Unshown};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -83,6 +84,19 @@ fn authorize(
     })
 }
 
+/// What a shell sets up by itself while it starts. Every other command is the viewer's, who then
+/// decides what plays.
+pub(super) fn leaves_play_on(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::PlayOn { .. }
+            | Command::RestoreQueue {}
+            | Command::ConfigureUrlResolver { .. }
+            | Command::PrefetchUrl { .. }
+            | Command::SetUriSchemeHandling { .. }
+    )
+}
+
 struct PrivateLocal {
     generation: u64,
     return_to_history: bool,
@@ -145,6 +159,10 @@ pub(super) struct Relaunch {
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     pub(super) restoring: Option<(PlaylistItem, f64)>,
+    // The film may go on by itself when it is back, as it played before an update.
+    pub(super) play_on: Option<PlayOn>,
+    // The last launch ended in the ordinary way and outside a private session.
+    quit_in_public: bool,
     // The last change of the library that Up Next went through.
     library: u64,
     // There was one since the rows were asked for the last time.
@@ -204,11 +222,13 @@ impl Relaunch {
         let wakes = Arc::clone(&signal);
         let watcher: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wakes.notify());
         okp_core::jellyfin::watch_rows(&watcher);
+        let profile = settings.and_then(|s| s.path().parent()).map(Path::to_owned);
         Self {
+            quit_in_public: profile.as_deref().is_some_and(play_on::take_mark),
             signal: Some(signal),
             library: okp_core::jellyfin::row_changes(),
             _library_watcher: Some(watcher),
-            profile: settings.and_then(|s| s.path().parent()).map(Path::to_owned),
+            profile,
             quit_save_timeout: QUIT_SAVE_TIMEOUT,
             quit_answer_timeout: QUIT_SAVE_TIMEOUT / 2,
             ..Self::default()
@@ -262,8 +282,21 @@ impl Relaunch {
         send
     }
 
+    /// Only before the queue is asked for, after an ordinary quit, and from a press that still counts.
+    pub(super) fn may_play_on(&mut self, pressed: &str) -> DispatchResult {
+        let may = std::mem::take(&mut self.quit_in_public) && !self.attempted;
+        self.play_on =
+            PlayOn::read(pressed).filter(|it| may && it.in_time(std::time::SystemTime::now()));
+        if self.play_on.is_some() {
+            DispatchResult::Applied {}
+        } else {
+            DispatchResult::NoOp {}
+        }
+    }
+
     pub(super) fn cancel(&mut self) {
         self.attempted = true;
+        self.play_on = None;
         self.pending = None;
         if let Some(queue) = self.waiting.take() {
             self.waited = Some(queue);
@@ -561,6 +594,10 @@ impl State {
                 self.user_open_serial = self.user_open_serial.wrapping_add(1);
                 self.relaunch.privacy_serial = self.user_open_serial;
                 if *enabled {
+                    // A quit that was called off has left one, and no quit follows after a crash.
+                    if let Some(profile) = &self.relaunch.profile {
+                        let _ = play_on::take_mark(profile);
+                    }
                     // The page is from before this session and goes on waiting.
                     if self.relaunch.closes_on_private_switch {
                         self.queue_waits_aside();
@@ -824,7 +861,7 @@ impl State {
         self.reopen_after_private(engine);
         self.ask_for_rows_again();
         self.poll_page();
-        self.poll_restoring();
+        self.poll_restoring(engine);
         let guest = self.history.is_private() || self.playlist.is_guest();
         if guest && self.relaunch.is_reading_page() {
             return; // the queue shows once the private session is over
@@ -1473,13 +1510,38 @@ impl State {
     }
 
     /// The film that came back has loaded, and the engine says where it is.
-    fn poll_restoring(&mut self) {
+    fn poll_restoring(&mut self, engine: &dyn Engine) {
         let core = self.machine.machine();
         if core.status().is_active()
             && core.status() != PlaybackStatus::Opening
-            && core.snapshot().time_pos.is_some()
+            && let Some(at) = core.snapshot().time_pos
         {
-            self.relaunch.restoring = None;
+            let duration = core.snapshot().duration;
+            // The decision needs the length, and Play the engine to have arrived at the place. Both
+            // come from the engine; when they do not come in time the film stays paused.
+            let arrived = self.presented_generation == Some(self.source_generation);
+            if (duration.is_none() || !arrived)
+                && let Some(play_on) = &self.relaunch.play_on
+                && play_on.in_time(std::time::SystemTime::now())
+            {
+                return;
+            }
+            let paused = core.status() == PlaybackStatus::Paused;
+            let restored = self.relaunch.restoring.take();
+            if let (Some(play_on), Some((row, place))) = (self.relaunch.play_on.take(), restored)
+                && paused
+                && arrived
+                && !self.history.is_private()
+                && play_on.goes_on(
+                    std::time::SystemTime::now(),
+                    (&row, place),
+                    self.playlist.list().current(),
+                    at,
+                    duration,
+                )
+            {
+                self.forward(engine, &Command::SetPaused { paused: false });
+            }
         }
     }
 
@@ -2323,9 +2385,21 @@ impl Session {
     pub(super) fn close_for_quit(&self, queue_incomplete: bool) -> DispatchResult {
         self.finish_album_write();
         let answer = lock(&self.shared.state).relaunch.quit_answer_timeout;
-        self.close_preparing(queue_incomplete, move |profile, queue, slot| {
+        let result = self.close_preparing(queue_incomplete, move |profile, queue, slot| {
             queue_resume::prepare_within(profile, slot, queue, answer)
-        })
+        });
+        // Last, when everything else is on the disk. What a private session has opened may still
+        // play after it, and is not what the next launch brings back.
+        let state = lock(&self.shared.state);
+        if !matches!(result, DispatchResult::Rejected { .. })
+            && !state.history.is_private()
+            && !state.playlist.is_guest()
+            && let Some(profile) = &state.relaunch.profile
+        {
+            let _ = play_on::leave_mark(profile); // without it the next launch stays paused
+        }
+        drop(state);
+        result
     }
 
     pub(super) fn close_preparing(

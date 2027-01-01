@@ -877,6 +877,13 @@ handoff. They use the existing command envelope and playlist events.
   or invalid file leaves the session idle. A file on a drive that is not
   connected leaves it idle too, and the document stays for the next
   launch. No other entry is tried.
+- Send `play_on {"pressed": "…"}` right before `restore_queue` when an installer
+  started the shell with `--play-on=…`, with the value as it came: whole seconds
+  since 1970, the time at which the viewer agreed to the update while the film
+  was playing. `applied` means that the film goes on once it is back, paused, at
+  its place, within a minute of that time. `no_op` means that it stays paused.
+  Every other command that the viewer could have given ends it, so a shell sends
+  its own set-up before. The rule is `okp_core::play_on`.
 - Send `discard_queue_resume {}` for an explicit launch, even when the shell
   rejects the file before sending an open command. New opens, handoffs,
   Close Media and privacy changes also cancel a pending read.
