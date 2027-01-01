@@ -136,10 +136,21 @@ public enum TVOpener {
     /// A TV that was asleep takes a while until OK Player answers.
     public static let patience: TimeInterval = 25
 
-    /// The button tries every way. By itself the app leaves the screen for Shortcuts only if that has worked before, also
-    /// when the service has not opened the player.
+    /// By itself the app leaves the screen for Shortcuts only if that has worked before and not failed since. The button
+    /// goes there without a service, as there is nothing else, and after a service only if the shortcut has worked once.
     @MainActor public static func ways(to id: String, byItself: Bool, hasHomeOpener: Bool, memory: OpeningMemory, at now: Date = Date()) -> [Way] {
-        (hasHomeOpener ? [.home] : []) + (!byItself || memory.usesShortcutByItself(id, at: now) ? [.shortcut] : [])
+        let usesShortcut = byItself ? memory.usesShortcutByItself(id, at: now) : !hasHomeOpener || memory.shortcutHasWorked(id)
+        return (hasHomeOpener ? [.home] : []) + (usesShortcut ? [.shortcut] : [])
+    }
+
+    /// What to say when no player has answered. `way` is the last one that said that it worked.
+    public static func problem(on name: String, hasHomeOpener: Bool, way: Way?) -> String {
+        guard hasHomeOpener, way != .shortcut else {
+            return "\(name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV."
+        }
+        return way == .home
+            ? "The service in your home network answered, but OK Player on \(name) did not. Check Phone Remote in OK Player on Apple TV."
+            : "The service in your home network did not answer. Try again, or open OK Player on \(name) yourself."
     }
 
     /// A way that is nil is not there. `find` looks once at least. The way is the last one that said that it worked.

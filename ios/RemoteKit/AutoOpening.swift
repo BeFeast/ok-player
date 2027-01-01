@@ -182,7 +182,8 @@ public final class OpeningMemory {
         defaults.set(tried, forKey: "tvOpeningTried")
     }
 
-    /// The button always tries the shortcut.
+    /// OK Player has answered after it once, whatever came of it later.
+    func shortcutHasWorked(_ id: String) -> Bool { proven.contains(id) }
     public func usesShortcutByItself(_ id: String, at now: Date = Date()) -> Bool { proven.contains(id) && !isBroken(id, at: now) }
 
     /// A new way was set up, and what came of the others before says nothing about it.
