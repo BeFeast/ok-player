@@ -1358,7 +1358,13 @@ fn edit_audio_settings(
 ) -> bool {
     let PlayerState { mpv, settings, .. } = state;
     match edit_mpv_audio_settings(settings, mpv.as_ref(), action) {
-        okp_session::protocol::DispatchResult::Applied {} => true,
+        okp_session::protocol::DispatchResult::Applied {} => {
+            if matches!(action, AudioSettingsAction::SetLanguage { .. }) {
+                let language = settings.preferred_audio_language();
+                state.url_resolver.set_youtube_audio_language(&language);
+            }
+            true
+        }
         okp_session::protocol::DispatchResult::Rejected { message, .. } => {
             status_toast.show(&message);
             false

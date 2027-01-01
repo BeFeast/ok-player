@@ -44,6 +44,71 @@ use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 pub const DEFAULT_YTDL_FORMAT: &str =
     "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
+// yt-dlp's YouTube extractor marks original audio as language_preference=10.
+// A track marked merely "default" can be an automatic dub. Allow unlabelled
+// legacy formats and manifests, but reject any audio explicitly marked as a dub.
+macro_rules! youtube_original_audio {
+    ($kind:literal) => {
+        concat!(
+            $kind,
+            "[language_preference>=10]/",
+            $kind,
+            "[format_note~='(?i)\\(original\\)']/",
+            $kind,
+            "[language!~=?'.+'][format_note!~=?'(?i)dub|descriptive|\\(default\\)']"
+        )
+    };
+}
+
+/// Built-in selector for a YouTube video when the viewer has picked no language.
+/// The selector is also the cache identity, including the original-audio policy.
+pub const YOUTUBE_ORIGINAL_VOD_FORMAT: &str = concat!(
+    "bestvideo[height=1080]+(",
+    youtube_original_audio!("bestaudio"),
+    ")/",
+    "(",
+    youtube_original_audio!("best[height=1080]"),
+    ")/",
+    "bestvideo[height<=1080]+(",
+    youtube_original_audio!("bestaudio"),
+    ")/",
+    "(",
+    youtube_original_audio!("best[height<=1080]"),
+    ")/",
+    "bestvideo+(",
+    youtube_original_audio!("bestaudio"),
+    ")/",
+    "(",
+    youtube_original_audio!("best"),
+    ")"
+);
+
+/// Prefer the viewer's language for YouTube VOD, then fall back to original audio.
+pub fn youtube_vod_format(language: &str) -> String {
+    let Some(tag) = crate::settings_store::audio_language(language).filter(|tag| !tag.is_empty())
+    else {
+        return YOUTUBE_ORIGINAL_VOD_FORMAT.to_owned();
+    };
+    let (primary, region) = tag.split_once('-').unwrap_or((&tag, ""));
+    let language = crate::subtitle_sidecars::Language::of_code(primary);
+    let codes = language.map_or_else(|| primary.to_owned(), |language| language.codes().join("|"));
+    let suffix = if region.is_empty() {
+        "(?:-|$)".to_owned()
+    } else {
+        format!("-{region}(?:-|$)")
+    };
+    let filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$){suffix}']");
+    format!(
+        "bestvideo[height=1080]+bestaudio{filter}/best[height=1080]{filter}/\
+         bestvideo[height<=1080]+bestaudio{filter}/best[height<=1080]{filter}/\
+         {YOUTUBE_ORIGINAL_VOD_FORMAT}"
+    )
+}
+
+pub(crate) fn is_default_vod_format(format: &str) -> bool {
+    format == DEFAULT_YTDL_FORMAT || format.ends_with(YOUTUBE_ORIGINAL_VOD_FORMAT)
+}
+
 /// Default bounded timeout for resolving a page URL through `yt-dlp`.
 pub const DEFAULT_RESOLVE_TIMEOUT_MS: u64 = 25_000;
 
@@ -608,7 +673,7 @@ pub fn plan_open_url(raw: &str, resolver_available: bool) -> OpenUrlPlan {
 }
 
 /// Select the `yt-dlp` format string for `url`, respecting explicit user
-/// `ytdl-format` options first, then site policy (X/Twitter), then the default.
+/// `ytdl-format` options first, then site policy, then the generic default.
 #[must_use]
 pub fn select_ytdl_format<'a>(
     url: &str,
@@ -616,7 +681,13 @@ pub fn select_ytdl_format<'a>(
 ) -> String {
     network_media::url_load_options(url, configured_options)
         .ytdl_format()
-        .unwrap_or(DEFAULT_YTDL_FORMAT)
+        .unwrap_or_else(|| {
+            if youtube_access::is_vod_watch_target(url) {
+                YOUTUBE_ORIGINAL_VOD_FORMAT
+            } else {
+                DEFAULT_YTDL_FORMAT
+            }
+        })
         .to_owned()
 }
 
@@ -917,7 +988,7 @@ impl StandbyYtDlp {
             timeout,
             control,
         )?;
-        parse_yt_dlp_json_with_format_policy(&stdout, url, format == DEFAULT_YTDL_FORMAT)
+        parse_yt_dlp_json_with_format_policy(&stdout, url, is_default_vod_format(format))
     }
 }
 
@@ -980,7 +1051,7 @@ pub fn resolve_with_yt_dlp_args_and_env(
         MAX_STDOUT_BYTES,
         extra_env,
     )?;
-    parse_yt_dlp_json_with_format_policy(&stdout, url, format == DEFAULT_YTDL_FORMAT)
+    parse_yt_dlp_json_with_format_policy(&stdout, url, is_default_vod_format(format))
 }
 
 /// Both stream and flat playlist lookups use the configured executable, process
@@ -1644,7 +1715,12 @@ fn extract_streams(
                             .and_then(|h| h.user_agent.as_deref())
                             != video_agent =>
                 {
-                    same_agent_audio(entry, video_agent).or(audio)
+                    same_agent_audio(
+                        entry,
+                        video_agent,
+                        allow_h264_tie_break.then_some(audio_fmt),
+                    )
+                    .or(audio)
                 }
                 other => other,
             };
@@ -1715,6 +1791,7 @@ fn extract_streams(
 fn same_agent_audio<'a>(
     entry: &'a RawYtDlpEntry,
     agent: Option<&str>,
+    youtube_audio: Option<&RawFormat>,
 ) -> Option<(String, &'a RawFormat)> {
     entry
         .formats
@@ -1729,6 +1806,7 @@ fn same_agent_audio<'a>(
                     format.vcodec.as_deref(),
                     format.acodec.as_deref(),
                 )
+                && youtube_audio.is_none_or(|selected| selected.same_youtube_audio(format))
                 && format
                     .http_headers
                     .as_ref()
@@ -2106,6 +2184,12 @@ struct RawFormat {
     vcodec: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     acodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    format_note: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    language_preference: Option<f64>,
     #[serde(default, deserialize_with = "lenient::opt_u64")]
     filesize: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_u64")]
@@ -2130,6 +2214,33 @@ struct RawFormat {
     http_headers: Option<RawHeaders>,
     #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
     fragments: Option<Vec<Option<RawFragment>>>,
+}
+
+impl RawFormat {
+    fn same_youtube_audio(&self, other: &Self) -> bool {
+        let original = |format: &Self| {
+            format
+                .language_preference
+                .is_some_and(|score| score >= 10.0)
+                || format.note_contains("(original)")
+        };
+        let same_language = match (self.language.as_deref(), other.language.as_deref()) {
+            (Some(selected), Some(other)) => {
+                (selected.eq_ignore_ascii_case(other)
+                    || crate::subtitle_sidecars::same_language(selected, other))
+                    && !other.to_ascii_lowercase().ends_with("-desc")
+            }
+            (None, None) => !other.note_contains("dub") && !other.note_contains("(default)"),
+            _ => false,
+        };
+        same_language && !other.note_contains("descriptive") && original(self) == original(other)
+    }
+
+    fn note_contains(&self, part: &str) -> bool {
+        self.format_note
+            .as_deref()
+            .is_some_and(|note| note.to_ascii_lowercase().contains(part))
+    }
 }
 
 #[derive(Default)]
@@ -3507,6 +3618,31 @@ mv where.part where
             ),
             Err(UrlResolveError::NotPlayableMedia { .. })
         ));
+    }
+
+    #[test]
+    fn youtube_audio_policy_preserves_language_when_matching_the_video_agent() {
+        let original = "https://youtu.be/fixture0001";
+        let selected_audio = "https://example.test/ru-mismatched.m4a";
+        let compatible_audio = "https://example.test/ru-compatible.m4a";
+        let response = serde_json::json!({
+            "duration": 30,
+            "requested_formats": [
+                {"url":"https://example.test/video.mp4","height":1080,"vcodec":"avc1","acodec":"none",
+                 "http_headers":{"User-Agent":"video-agent"}},
+                {"url":selected_audio,"language":"ru","vcodec":"none","acodec":"mp4a",
+                 "http_headers":{"User-Agent":"other-agent"}}
+            ],
+            "formats": [
+                {"url":compatible_audio,"language":"rus","vcodec":"none","acodec":"mp4a","abr":64,
+                 "http_headers":{"User-Agent":"video-agent"}},
+                {"url":"https://example.test/eng.m4a","language":"eng","vcodec":"none","acodec":"mp4a","abr":256,
+                 "http_headers":{"User-Agent":"video-agent"}}
+            ]
+        });
+        let stream = parse_yt_dlp_json(&response.to_string(), original).unwrap();
+        assert_eq!(stream.video_height, Some(1080));
+        assert_eq!(stream.audio_url.as_deref(), Some(compatible_audio));
     }
 
     #[test]

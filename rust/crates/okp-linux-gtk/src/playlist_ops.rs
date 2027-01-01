@@ -501,6 +501,16 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     true
 }
 
+pub(crate) fn replay_format(state: &PlayerState, url: &str) -> Option<String> {
+    if okp_core::youtube_access::is_vod_watch_target(url) {
+        state.url_resolver.replay_format_for(url)
+    } else {
+        configured_url_load_options(&state.settings, url)
+            .ytdl_format()
+            .map(str::to_owned)
+    }
+}
+
 /// Play the saved copy of a page, if there is a valid one. The page stays the source in
 /// every case. The session's History reopen rule: only that open and the video of the last
 /// start play a copy, never in a private session or while caching is off. With `keeps_queue`
@@ -517,9 +527,7 @@ pub(crate) fn load_saved_copy(
     }
     let cached = {
         let mut state = state.borrow_mut();
-        let selector = configured_url_load_options(&state.settings, url)
-            .ytdl_format()
-            .map(str::to_owned);
+        let selector = replay_format(&state, url);
         let enabled = state.settings.replay_cache_enabled();
         let private_session = state.private_session || state.opening_from_private;
         state
@@ -2000,9 +2008,7 @@ pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: 
     let generation = state.source_generation;
     let enabled =
         state.settings.replay_cache_enabled() && !crate::av1_choice::is_chosen(&state, &url);
-    let format_selector = configured_url_load_options(&state.settings, &url)
-        .ytdl_format()
-        .map(str::to_owned);
+    let format_selector = replay_format(&state, &url);
     // Nothing of a private queue is left on the disk.
     let private_session = names_nothing(&state) || state.opening_from_private;
     state

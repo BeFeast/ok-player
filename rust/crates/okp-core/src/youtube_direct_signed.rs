@@ -494,6 +494,10 @@ impl DirectSignedPlayer {
             Ok(parsed) => parsed,
             Err(reason) => return DirectSignedOutcome::FallbackToYtDlp(reason),
         };
+        if parsed.video.height != Some(1080) {
+            // The account client can expose fewer resolutions than yt-dlp.
+            return DirectSignedOutcome::FallbackToYtDlp("no_direct_1080p");
+        }
 
         // TVHTML5 player replies often omit videoDetails.title and chapters;
         // the public `/next` endpoint supplies them. A reopened video reuses
@@ -964,7 +968,7 @@ fn parse_signed_player_reply(
     let mut has_blocked_high_drm = false;
 
     let mut video_candidates: Vec<(u64, u64, bool, bool, u8, u64, TrackCandidate)> = Vec::new();
-    let mut audio_candidates: Vec<(bool, bool, bool, u64, TrackCandidate)> = Vec::new();
+    let mut audio_candidates: Vec<(bool, bool, u64, TrackCandidate)> = Vec::new();
 
     for format in adaptive {
         let Some(mime) = format.get("mimeType").and_then(Value::as_str) else {
@@ -1022,25 +1026,13 @@ fn parse_signed_player_reply(
                 bitrate,
                 candidate,
             ));
-        } else if is_audio {
-            let is_default_audio = format
-                .pointer("/audioTrack/audioIsDefault")
-                .and_then(Value::as_bool)
-                != Some(false);
-            let is_original = format
-                .pointer("/audioTrack/id")
-                .and_then(Value::as_str)
-                .is_none_or(|id| !id.contains("descriptive"));
+        } else if is_audio
+            && let Some(original) = crate::youtube_access::original_player_audio_rank(format)
+        {
             let preferred_itag =
                 matches!(format.get("itag").and_then(Value::as_u64), Some(140 | 251));
             let bitrate = format.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-            audio_candidates.push((
-                is_default_audio,
-                is_original,
-                preferred_itag,
-                bitrate,
-                candidate,
-            ));
+            audio_candidates.push((original, preferred_itag, bitrate, candidate));
         }
     }
 
@@ -1081,8 +1073,8 @@ fn parse_signed_player_reply(
 
     let audio = audio_candidates
         .into_iter()
-        .max_by_key(|(def, orig, pref, br, _)| (*def, *orig, *pref, *br))
-        .map(|(_, _, _, _, c)| c)
+        .max_by_key(|(orig, pref, br, _)| (*orig, *pref, *br))
+        .map(|(_, _, _, candidate)| candidate)
         .ok_or("missing_audio_track")?;
 
     let mut n_set = HashSet::new();

@@ -494,6 +494,23 @@ pub(crate) fn pick_track(
             chose(&mut state, PickedTracks::only(slot, id).into());
         }
         match slot {
+            TrackSlot::Audio if !private => {
+                let tracks = state
+                    .mpv
+                    .as_ref()
+                    .map(Mpv::observed_tracks)
+                    .unwrap_or_default();
+                let language = tracks.iter().find_map(|track| {
+                    (track.kind == TrackKind::Audio && Some(track.id) == id)
+                        .then_some(track.lang.as_deref())
+                        .flatten()
+                });
+                if let (Some(url), Some(language)) = (state.current_url.clone(), language) {
+                    state
+                        .url_resolver
+                        .remember_youtube_audio_choice(&url, language);
+                }
+            }
             TrackSlot::Audio => {}
             TrackSlot::Subtitle => {
                 if !private {

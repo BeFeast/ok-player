@@ -885,13 +885,35 @@ fn paired_first_clients_args(recovery_first: bool) -> Vec<String> {
 
 #[must_use]
 pub fn is_managed_vod_target(url: &str, format: &str) -> bool {
-    format == url_resolver::DEFAULT_YTDL_FORMAT
-        && youtube_video_id(url).is_some()
+    url_resolver::is_default_vod_format(format) && is_vod_watch_target(url)
+}
+
+/// A video page eligible for the built-in VOD selection policy.
+#[must_use]
+pub fn is_vod_watch_target(url: &str) -> bool {
+    youtube_video_id(url).is_some()
         && !url
             .split(['?', '#'])
             .next()
             .unwrap_or_default()
             .contains("/live/")
+}
+
+/// Original-audio rank for the YouTube player API. A localized default may
+/// be a dub. An unlabelled track is the legacy single-language representation.
+pub(crate) fn original_player_audio_rank(format: &serde_json::Value) -> Option<bool> {
+    let Some(track) = format.get("audioTrack") else {
+        return Some(false);
+    };
+    let name = track["displayName"].as_str().unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    if name.contains("descriptive") {
+        return None;
+    }
+    if track["audioIsOriginal"].as_bool() == Some(true) || name.contains("original") {
+        return Some(true);
+    }
+    (track["id"].as_str().is_none() && name.is_empty()).then_some(false)
 }
 
 /// The `yt-dlp` arguments of the alternative-clients step.

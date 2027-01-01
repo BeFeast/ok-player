@@ -1288,8 +1288,7 @@ impl Run {
         };
         let mut state = self.state.borrow_mut();
         state.settings.set_replay_cache_enabled(true);
-        let options = configured_url_load_options(&state.settings, PAGE);
-        let format = options.ytdl_format().map(str::to_owned);
+        let format = crate::playlist_ops::replay_format(&state, PAGE);
         let root = folder.root.path().join("cache");
         let copy = {
             let files = root.join("replay-cache");

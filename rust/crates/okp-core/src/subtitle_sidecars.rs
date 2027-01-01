@@ -87,6 +87,13 @@ impl Language {
         }
     }
 
+    pub(crate) fn codes(self) -> Vec<&'static str> {
+        [self.alpha2, self.alpha3, self.bibliographic]
+            .into_iter()
+            .filter(|code| !code.is_empty())
+            .collect()
+    }
+
     /// One name for `en-US`, `en` and `eng`; None when no language is named.
     pub(crate) fn name_of_tag(tag: Option<&str>) -> Option<String> {
         let tag = tag?.trim().to_ascii_lowercase();

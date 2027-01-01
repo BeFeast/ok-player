@@ -334,6 +334,7 @@ pub struct SessionUrlResolver {
     recovered_at: Option<Instant>,
     awaiting_recovery_load: bool,
     mpv_options: Vec<(String, String)>,
+    youtube_audio_language: String,
     generation: u64,
     active: Option<ActiveResolution>,
     /// The Open URL dialog's speculative resolve.
@@ -445,6 +446,7 @@ impl SessionUrlResolver {
         Self {
             config: UrlResolverConfig::default(),
             mpv_options,
+            youtube_audio_language: String::new(),
             generation: 0,
             active: None,
             recovered_at: None,
@@ -587,10 +589,14 @@ impl SessionUrlResolver {
         }
         let ephemeral = Arc::clone(&guest);
         self.resolve_guest_ephemeral = Some(Arc::new(move |url, control, refused| {
-            ephemeral.resolve_ephemeral(url, control, refused)
+            ephemeral
+                .resolve_ephemeral(url, control, refused)
+                .filter(|stream| stream.video_height == Some(1080))
         }));
         self.resolve_guest = Some(Arc::new(move |url, control, refused| {
-            guest.resolve_recording_reply(url, control, refused)
+            guest
+                .resolve_recording_reply(url, control, refused)
+                .filter(|stream| stream.video_height == Some(1080))
         }));
     }
 
@@ -1199,6 +1205,7 @@ impl SessionUrlResolver {
             self.recovered_at
                 .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE),
             broker.as_deref(),
+            &url_resolver::youtube_vod_format(&self.youtube_audio_language),
         )
     }
 
@@ -1291,6 +1298,7 @@ impl SessionUrlResolver {
             .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE);
         let standby = Arc::clone(&self.standby);
         let allowed = Arc::clone(&self.standby_allowed);
+        let format = url_resolver::youtube_vod_format(&self.youtube_audio_language);
         let spawned = thread::Builder::new()
             .name("okp-yt-dlp-update".to_owned())
             .spawn(move || {
@@ -1334,6 +1342,7 @@ impl SessionUrlResolver {
                         deno_dir.as_deref(),
                         recovery_first,
                         None,
+                        &format,
                     )
                 {
                     store_standby_if_allowed(&key, &standby, &allowed);
@@ -1398,9 +1407,33 @@ impl SessionUrlResolver {
         url_resolver::plan_open_url(text, self.resolver_expected())
     }
 
-    /// Format selector chosen for `original_url` given this session's mpv options.
+    pub fn set_youtube_audio_language(&mut self, language: &str) {
+        if self.youtube_audio_language != language {
+            self.youtube_audio_language = language.to_owned();
+            self.cancel_prefetch();
+            self.cancel_queue_prefetch();
+            self.clear_standby();
+        }
+    }
+
+    /// Remember an explicit track selection for future YouTube opens in this session.
+    pub fn remember_youtube_audio_choice(&mut self, page: &str, language: &str) {
+        if !self.private
+            && youtube_access::is_vod_watch_target(page)
+            && let Some(language) = okp_core::settings_store::audio_language(language)
+                .filter(|language| !language.is_empty())
+        {
+            self.set_youtube_audio_language(&language);
+        }
+    }
+
+    /// YouTube VOD uses the viewer's audio and 1080p policy. Other sites
+    /// use this session's configured mpv options and the site defaults.
     #[must_use]
     pub fn select_format_for(&self, original_url: &str) -> String {
+        if youtube_access::is_vod_watch_target(original_url) {
+            return url_resolver::youtube_vod_format(&self.youtube_audio_language);
+        }
         url_resolver::select_ytdl_format(
             original_url,
             self.mpv_options
@@ -1447,6 +1480,7 @@ impl SessionUrlResolver {
             candidate.is_some_and(|url| {
                 resolved_stream_cache::page_key(url)
                     == resolved_stream_cache::page_key(&prefetch.url)
+                    && prefetch.format == self.select_format_for(url)
             }) && prefetch.started.elapsed() < PREFETCH_MAX_AGE
         }) {
             return;
@@ -1464,8 +1498,9 @@ impl SessionUrlResolver {
     pub fn prefetch_queue(&mut self, url: Option<&str>) {
         let candidate = self.prefetch_candidate(url);
         if self.queue_prefetch.as_ref().is_some_and(|prefetch| {
-            candidate == Some(prefetch.url.as_str())
-                && prefetch.started.elapsed() < QUEUE_PREFETCH_MAX_AGE
+            candidate.is_some_and(|url| {
+                url == prefetch.url && prefetch.format == self.select_format_for(url)
+            }) && prefetch.started.elapsed() < QUEUE_PREFETCH_MAX_AGE
         }) {
             return;
         }
@@ -1478,7 +1513,9 @@ impl SessionUrlResolver {
         }
         // The dialog is already resolving this page: an open adopts that one.
         if self.prefetch.as_ref().is_some_and(|prefetch| {
-            prefetch.url == url && prefetch.started.elapsed() < PREFETCH_MAX_AGE
+            prefetch.url == url
+                && prefetch.format == self.select_format_for(url)
+                && prefetch.started.elapsed() < PREFETCH_MAX_AGE
         }) {
             return;
         }
@@ -2063,7 +2100,10 @@ impl SessionUrlResolver {
     }
 
     fn allow_guest(&self) -> bool {
+        // The fast guest endpoint can omit alternate languages. Resolve
+        // through the extractor before loading when the viewer chose one.
         self.config.mode == UrlResolverMode::System
+            && self.youtube_audio_language.is_empty()
             && self
                 .mpv_options
                 .iter()
@@ -3154,7 +3194,11 @@ impl SessionUrlResolver {
 
     pub(crate) fn forget_refused_stream(&mut self, url: &str) {
         if !self.private {
-            self.streams.remove(url, &self.select_format_for(url));
+            let format = self.serves(url).map_or_else(
+                || self.select_format_for(url),
+                |served| served.format.clone(),
+            );
+            self.streams.remove(url, &format);
         }
     }
 
@@ -3549,7 +3593,7 @@ impl SessionUrlResolver {
             && !self.private
             && (self.external_cookies.is_none() || self.file_cookies_scope())
             && !self.has_session_po_token()
-            && job.format == url_resolver::DEFAULT_YTDL_FORMAT
+            && job.format == url_resolver::YOUTUBE_ORIGINAL_VOD_FORMAT
             && self.managed_directory_extractor(&job.executable)
             && !self.installing_managed_tools()
             && youtube_access::is_managed_vod_target(&job.original_url, &job.format)
@@ -3753,6 +3797,7 @@ fn standby_key_for_installed(
     deno_cache_dir: Option<&Path>,
     recovery_first: bool,
     ejs_broker: Option<&okp_core::youtube_ejs::EjsBroker>,
+    format: &str,
 ) -> Option<url_resolver::StandbyKey> {
     let is_zip_dir = managed.iter().any(|tool| {
         tool.spec().name == "yt-dlp"
@@ -3779,7 +3824,7 @@ fn standby_key_for_installed(
     };
     Some(youtube_access::public_vod_standby_key(
         executable,
-        url_resolver::DEFAULT_YTDL_FORMAT,
+        format,
         yt_dlp_cache_dir,
         deno_cache_dir,
         &js_runtime,
@@ -6461,7 +6506,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
         let standby_key = resolver.current_standby_key().unwrap();
         let expected_key = youtube_access::public_vod_standby_key(
             &exe,
-            url_resolver::DEFAULT_YTDL_FORMAT,
+            url_resolver::YOUTUBE_ORIGINAL_VOD_FORMAT,
             fg.cache_dir.as_deref(),
             fg.js_cache_dir.as_deref(),
             &fg.js_runtime,

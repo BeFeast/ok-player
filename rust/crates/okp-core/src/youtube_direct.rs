@@ -411,16 +411,14 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         });
     let (audio_fmt, audio_mime, audio) = candidates
         .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
-        .max_by_key(|(format, _, _)| {
-            (
-                format
-                    .pointer("/audioTrack/audioIsDefault")
-                    .and_then(Value::as_bool)
-                    != Some(false),
-                matches!(format["itag"].as_u64(), Some(140 | 251)),
-                format["bitrate"].as_u64(),
-            )
-        })?;
+        .filter_map(|(format, mime, url)| {
+            let original = crate::youtube_access::original_player_audio_rank(format)?;
+            let preferred_itag = matches!(format["itag"].as_u64(), Some(140 | 251));
+            let bitrate = format["bitrate"].as_u64();
+            Some(((original, preferred_itag, bitrate), (format, mime, url)))
+        })
+        .max_by_key(|(rank, _)| *rank)?
+        .1;
     let thumbnail_url = details
         .pointer("/thumbnail/thumbnails")
         .and_then(Value::as_array)
@@ -745,6 +743,35 @@ mod tests {
         assert!(parse_player_reply(&response, "wrong", url).is_none());
         response["streamingData"]["adaptiveFormats"][3]["drmFamilies"] = json!(["DRM"]);
         assert!(parse_player_reply(&response, id, url).is_none());
+    }
+
+    #[test]
+    fn youtube_audio_policy_guest_rejects_a_localized_default_dub() {
+        let id = "fixture0001";
+        let page = "https://youtu.be/fixture0001";
+        let original = "https://v1.googlevideo.com/videoplayback?itag=140";
+        let dub = "https://v1.googlevideo.com/videoplayback?itag=251";
+        let mut response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "lengthSeconds": "60" },
+            "streamingData": { "adaptiveFormats": [
+                { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=135", "height": 480 },
+                { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=137", "height": 1080 },
+                { "mimeType": "audio/mp4", "url": original, "itag": 140,
+                  "audioTrack": { "id": "en.4", "audioIsDefault": false, "displayName": "English (Original)" } },
+                { "mimeType": "audio/webm", "url": dub, "itag": 251,
+                  "audioTrack": { "id": "ru.3", "audioIsDefault": true, "displayName": "Russian" } }
+            ] }
+        });
+
+        let stream = parse_player_reply(&response, id, page).unwrap();
+        assert_eq!(stream.video_height, Some(1080));
+        assert_eq!(stream.audio_url.as_deref(), Some(original));
+        response["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap()
+            .remove(2);
+        assert!(parse_player_reply(&response, id, page).is_none());
     }
 
     /// #1357: a direct guest start carries the page's storyboard for timeline

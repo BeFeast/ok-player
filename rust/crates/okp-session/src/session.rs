@@ -942,6 +942,9 @@ impl Session {
         let audio = AudioState::new(settings.as_ref(), &*engine);
         let mut url_resolver =
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
+        if let Some(store) = settings.as_ref() {
+            url_resolver.set_youtube_audio_language(&store.preferred_audio_language());
+        }
         url_resolver.set_data_dir(data_dir.clone());
         url_resolver.set_cache_dir(cache_dir.clone());
         let private_at_init = history.is_private();
@@ -2381,6 +2384,14 @@ impl Session {
             },
         };
         if matches!(result, DispatchResult::Applied {}) {
+            if matches!(action, AudioSettingsAction::SetLanguage { .. })
+                && let Some(store) = settings.as_ref()
+            {
+                state
+                    .url_resolver
+                    .set_youtube_audio_language(&store.preferred_audio_language());
+                state.sync_queue_prefetch();
+            }
             state.queue.push_once(Event::AudioSettingsChanged {});
         }
         drop(guard);
@@ -8966,6 +8977,18 @@ impl State {
                     } => {
                         self.hand_picked.picked(TrackSlot::Audio, *id, in_private);
                         self.explicit_audio_off = id.is_none();
+                        let snapshot = self.machine.machine().snapshot();
+                        if !in_private
+                            && let Some(PlaylistItem::Url(url)) = snapshot.source.as_ref()
+                            && let Some(language) = snapshot.tracks.iter().find_map(|track| {
+                                (track.kind == CoreTrackKind::Audio && Some(track.id) == *id)
+                                    .then_some(track.lang.as_deref())
+                                    .flatten()
+                            })
+                        {
+                            self.url_resolver
+                                .remember_youtube_audio_choice(url, language);
+                        }
                         if let Some(cached) = &mut self.cached_playback_state
                             && id.is_none()
                         {
@@ -14482,6 +14505,161 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
             };
             assert_eq!(card.source.location, outdated_url);
             assert!(card.message.contains("Update yt-dlp"));
+        }
+
+        fn youtube_audio_policy_open(preference: Option<&str>, has_russian: bool, expected: &str) {
+            let tmp = TestDir::new();
+            let (session, engine) = youtube_audio_policy_session(&tmp, has_russian);
+            if let Some(language) = preference {
+                choose_audio_language(&session, language);
+            }
+            open_youtube_audio_fixture(&session, &["https://www.youtube.com/watch?v=fixture0001"]);
+            wait_for_resolved_open(&session, &engine, tmp.path());
+            let opens = lock(&engine.resolved_opens);
+            eprintln!("resolved loadfile count: {}", opens.len());
+            assert_eq!(opens.len(), 1);
+            assert_youtube_pair(&opens[0].0, expected);
+        }
+
+        #[test]
+        fn youtube_audio_policy_viewer_choice_opens_1080p_once() {
+            youtube_audio_policy_open(Some("ru"), true, "ru");
+        }
+
+        #[test]
+        fn youtube_audio_policy_without_choice_opens_original() {
+            youtube_audio_policy_open(None, true, "eng");
+        }
+
+        #[test]
+        fn youtube_audio_policy_missing_choice_falls_back_to_original() {
+            youtube_audio_policy_open(Some("ru"), false, "eng");
+        }
+
+        #[test]
+        fn youtube_audio_policy_changes_resolved_cache_and_prefetch_identity() {
+            let tmp = TestDir::new();
+            let (session, engine) = youtube_audio_policy_session(&tmp, true);
+            fs::write(tmp.path().join("default-original"), "").unwrap();
+            let urls = [
+                "https://www.youtube.com/watch?v=fixture0001",
+                "https://www.youtube.com/watch?v=fixture0002",
+                "https://www.youtube.com/watch?v=fixture0003",
+            ];
+            choose_audio_language(&session, "eng");
+            open_youtube_audio_fixture(&session, &urls);
+            wait_for_resolved_open(&session, &engine, tmp.path());
+            loaded(&engine, 30.0);
+            assert!(wait_for(|| session.test_queue_prefetch_ready()));
+            assert_eq!(
+                session.dispatch(&Command::PrefetchUrl {
+                    url: Some(urls[2].to_owned())
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(wait_for(|| {
+                let mut state = lock(&session.shared.state);
+                state.url_resolver.poll_prefetch();
+                state.url_resolver.cached_streams() == 2
+            }));
+            choose_audio_language(&session, "ru");
+            for (open_count, index) in [1, 2, 0].into_iter().enumerate() {
+                session.dispatch(&Command::Playlist {
+                    action: PlaylistAction::Jump { index },
+                });
+                assert!(wait_for(
+                    || lock(&engine.resolved_opens).len() > open_count + 1
+                ));
+                loaded(&engine, 30.0);
+            }
+            let opens = lock(&engine.resolved_opens);
+            eprintln!("resolved loadfile count for four opens: {}", opens.len());
+            assert_eq!(opens.len(), 4);
+            assert_youtube_pair(&opens[0].0, "eng");
+            for (open, expected_url) in opens[1..].iter().zip([urls[1], urls[2], urls[0]]) {
+                assert_eq!(open.0.original_url, expected_url);
+                assert_youtube_pair(&open.0, "ru");
+            }
+        }
+
+        fn open_youtube_audio_fixture(session: &Session, urls: &[&str]) {
+            let sources = urls
+                .iter()
+                .map(|url| MediaSource {
+                    kind: SourceKind::Url,
+                    location: (*url).to_owned(),
+                    path_bytes: None,
+                })
+                .collect();
+            let result = session.dispatch(&Command::Playlist {
+                action: PlaylistAction::OpenSaved {
+                    sources,
+                    index: 0,
+                    youtube_titles: vec![Some("Local fixture".to_owned()); urls.len()],
+                },
+            });
+            assert!(
+                matches!(result, DispatchResult::Accepted { .. }),
+                "{result:?}"
+            );
+        }
+
+        fn choose_audio_language(session: &Session, language: &str) {
+            assert_eq!(
+                session.dispatch(&Command::AudioSettings {
+                    action: AudioSettingsAction::SetLanguage {
+                        language: language.to_owned(),
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+        }
+
+        fn assert_youtube_pair(stream: &url_resolver::ResolvedUrlStream, audio: &str) {
+            let expected = format!("http://127.0.0.1:9/{audio}.m4a");
+            assert_eq!(stream.video_height, Some(1080));
+            assert_eq!(stream.media_url, "http://127.0.0.1:9/1080.mp4");
+            assert_eq!(stream.audio_url.as_deref(), Some(expected.as_str()));
+        }
+
+        fn youtube_audio_policy_session(
+            tmp: &TestDir,
+            has_russian: bool,
+        ) -> (Session, Arc<FakeState>) {
+            let engine = Arc::new(FakeState::default());
+            let session = Session::start(
+                Box::new(FakeEngine(Arc::clone(&engine))),
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(SettingsStore::open_at(tmp.path().join("settings.json"))),
+            );
+            if has_russian {
+                fs::write(tmp.path().join("russian"), "").unwrap();
+            }
+            // Model the extractor's available pairs: 480p/eng, 1080p/eng
+            // and (optionally) 1080p/ru. With no audio clause the extractor
+            // defaults to a dub, which is not the viewer's choice.
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --format ]; then format=$2; break; fi
+    shift
+done
+case "$format" in
+    *'language~='*ru*) if [ -f "$(dirname "$0")/russian" ]; then audio=ru; else audio=eng; fi ;;
+    *'language_preference>=10'*) audio=eng ;;
+    *) if [ -f "$(dirname "$0")/default-original" ]; then audio=eng; else audio=es; fi ;;
+esac
+case "$format" in
+    *'height<=1080'*) height=1080 ;;
+    *) height=480 ;;
+esac
+printf '{"title":"Fixture","duration":30,"requested_formats":[{"url":"http://127.0.0.1:9/%s.mp4","height":%s,"vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9/%s.m4a","vcodec":"none","acodec":"mp4a"}]}
+' "$height" "$height" "$audio"
+"#,
+            );
+            configure_fake(&session, fake);
+            (session, engine)
         }
 
         fn configure_fake(session: &Session, fake: String) {

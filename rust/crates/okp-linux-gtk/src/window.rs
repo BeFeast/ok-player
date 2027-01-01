@@ -179,6 +179,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             .replay_cache
             .set_youtube_cookies(external_cookies.as_ref());
         state.url_resolver.set_external_cookies(external_cookies);
+        let audio_language = state.settings.preferred_audio_language();
+        state
+            .url_resolver
+            .set_youtube_audio_language(&audio_language);
         state.url_resolver.enable_managed_tools();
         state.url_resolver.enable_guest_start();
     }

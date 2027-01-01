@@ -90,9 +90,7 @@ fn prepare_input(
     original_url: String,
     requested_title: Option<String>,
 ) -> PrepareInput {
-    let format_selector = configured_url_load_options(&player.settings, &original_url)
-        .ytdl_format()
-        .map(str::to_owned);
+    let format_selector = crate::playlist_ops::replay_format(player, &original_url);
     let private_at_start = player.private_session;
     let current_title = (current_history_source(player)
         == Some(PlaylistItem::Url(original_url.clone())))
@@ -679,9 +677,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let selector = configured_url_load_options(&player.settings, url)
-            .ytdl_format()
-            .map(str::to_owned);
+        let selector = crate::playlist_ops::replay_format(&player, url);
         let cache = player.replay_cache.session_cache();
         cache.offer_stream(url.to_owned(), 1, selector.clone());
         cache.poll(1, Some(url), Some(30.0), true, false);
