@@ -8,6 +8,7 @@ DEVICE is the id of a Simulator from `xcrun simctl list devices tvOS`. Run
 arguments go to xcodebuild, like `-derivedDataPath .build-xcode`. No window opens.
 
 Set OKP_FOCUS_FOLDERS=unavailable to exercise individual ancestor checks after a failed scan.
+Set OKP_FOCUS_LONG=1 to run only the offscreen active library regression with 20 libraries.
 The Shows library has 120 shows in pages of 36, each with three seasons, except:
 2 is empty, 3 opens after three seconds, 4 has 72 seasons whose second page takes three
 seconds, and 5 has 72 whose second page fails the first time.
@@ -28,6 +29,7 @@ SPEC = importlib.util.spec_from_file_location("remote", TVOS / "verify-remote.py
 remote = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(remote)
 SHOWS = remote.fake.SHOWS
+LONG = os.getenv("OKP_FOCUS_LONG") == "1"
 IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number in range(1, 121)]
 
 
@@ -69,6 +71,11 @@ class Jellyfin(remote.Jellyfin):
         child = dict(remote.fake.movie(120), Id=self.child, Name="Hidden child", ParentId=self.hidden,
                      UserData=dict(remote.fake.movie(120)["UserData"], ItemId=self.child),
                      ImageTags={"Primary": "cover"}, BackdropImageTags=["wide"])
+        if LONG and uri.path == "/UserViews":
+            def library(name, ident, kind="movies"):
+                return {"Name": name, "Id": ident, "Type": "CollectionFolder", "CollectionType": kind}
+            extras = [library(f"Extra {n:02}", uuid.UUID(int=700 + n).hex) for n in range(18)]
+            return self.rows(library("Movies", hover.FOLDER), *extras, library("Shows", SHOWS, "tvshows"))
         if uri.path == "/UserItems/Resume":
             return self.rows(child)
         if uri.path == "/Items" and (parent == hover.FOLDER or "sortBy" in params and not parent and "ids" not in params):
@@ -97,9 +104,13 @@ def main():
         Thread(target=server.serve_forever, daemon=True).start()
         # xcodebuild hands variables with this prefix to the tests, without it.
         env = dict(os.environ, TEST_RUNNER_OKP_FOCUS_PORT=str(server.server_port))
+        target = "OKPlayerTVUITests/ReturnFocusTests"
+        if LONG:
+            env["TEST_RUNNER_OKP_FOCUS_LONG"] = "1"
+            target += "/testAViewerWhoGoesElsewhereWhileAPageLoadsKeepsTheFocus"
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
-             "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/ReturnFocusTests",
+             "-destination", f"id={sys.argv[1]}", f"-only-testing:{target}",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env)
         server.shutdown()
     if Jellyfin.leaked:
