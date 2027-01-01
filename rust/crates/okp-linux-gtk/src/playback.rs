@@ -33,7 +33,9 @@ pub(crate) fn with_mpv(
 }
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
-    if !crate::queue_resume::play_page(state, None) {
+    if !crate::queue_resume::pause_play_on_page(state)
+        && !crate::queue_resume::play_page(state, None)
+    {
         play_or_pause(state);
     }
 }

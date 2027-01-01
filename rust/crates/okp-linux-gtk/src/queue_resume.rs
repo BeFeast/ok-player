@@ -311,7 +311,8 @@ fn reopen_queue(
     }
     if queue.current_is_youtube() {
         if let Some(row) = show_queue(state, queue, jellyfin_rows) {
-            wait_for_play(state, row, position);
+            wait_for_play(state, row.clone(), position);
+            play_on_from_page(state, row, position);
         }
         ask_library(state);
         return false;
@@ -324,6 +325,56 @@ fn reopen_queue(
     }
     show_queue(state, queue, jellyfin_rows);
     ask_library(state);
+    true
+}
+
+/// Like the shared session's page restore, this spends the press before asking for
+/// the address, using the duration from History. The lookup may finish later.
+fn play_on_from_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
+    let should_play = {
+        let mut state = state.borrow_mut();
+        let Some(launch) = state.play_on.take() else {
+            return;
+        };
+        !state.private_session
+            && state.last_choice.is_last(launch.choice)
+            && launch.permission.goes_on(
+                SystemTime::now(),
+                (&row, place),
+                Some(&row),
+                place,
+                state.history.duration_of(&row),
+            )
+    };
+    if should_play && open_page_in_front(state, Some(place), false) {
+        let mut state = state.borrow_mut();
+        state.play_on_page = Some(state.source_generation);
+    }
+}
+
+pub(crate) fn can_pause_play_on_page(state: &PlayerState) -> bool {
+    state.play_on_page == Some(state.source_generation) && page_opening(state)
+}
+
+pub(crate) fn pause_play_on_page(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let waiting = {
+        let state = state.borrow();
+        if !can_pause_play_on_page(&state) {
+            return false;
+        }
+        current_history_source(&state)
+            .and_then(|row| state.queue_resume.place_of(&row).map(|place| (row, place)))
+    };
+    let Some((row, place)) = waiting else {
+        return false;
+    };
+    if let Some(mpv) = &state.borrow().mpv {
+        let _ = mpv.stop();
+    }
+    crate::playlist_ops::retire_loaded_media(state);
+    let mut state = state.borrow_mut();
+    state.play_on_page = None;
+    show_waiting_page(&mut state, row, place);
     true
 }
 

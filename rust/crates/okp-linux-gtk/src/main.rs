@@ -424,6 +424,7 @@ struct PlayerState {
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
     play_on: Option<queue_resume::PlayOnLaunch>,
+    play_on_page: Option<u64>,
     /// The queue that waited when a private session began, as it was.
     put_away: Option<queue_resume::PutAway>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches

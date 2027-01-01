@@ -5003,3 +5003,37 @@ fn update_launch_restores_at_saved_place_and_only_plays_with_fresh_permission() 
         assert_eq!(run.index(), Some(1), "{label}");
     }
 }
+
+#[test]
+fn update_play_of_a_waiting_page_can_be_paused_during_its_address_lookup() {
+    for duration in [Some(1200.0), None] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        okp_core::play_on::leave_mark(&folder.root.path().join("config")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let option = format!("--play-on={now}");
+        let run = Run::start(folder.root.path(), &[Path::new(&option)]);
+        run.answer_with(&folder, "exec sleep 10");
+        run.state.borrow_mut().history.record_source_opened(
+            &PlaylistItem::Url(PAGE.to_owned()),
+            duration,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        if duration.is_some() {
+            run.until("the waiting page starts its lookup", |run| {
+                crate::queue_resume::can_pause_play_on_page(&run.state.borrow())
+            });
+            toggle_play_pause(&run.state);
+        } else {
+            run.until_the_video_waits();
+        }
+        assert!(crate::queue_resume::page_waits(&run.state.borrow()));
+        assert!(!run.state.borrow().url_resolver.is_resolving());
+        assert_eq!(run.place(), Some(77.0));
+        assert_eq!(run.index(), Some(0));
+    }
+}

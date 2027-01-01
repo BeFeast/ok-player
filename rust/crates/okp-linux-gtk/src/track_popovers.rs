@@ -296,13 +296,21 @@ pub(crate) fn resolved_player_commands(
         context.playlist_count = 0;
     }
 
-    player_commands::resolve_player_commands(surface, context, |action| {
+    let mut commands = player_commands::resolve_player_commands(surface, context, |action| {
         let labels = shortcuts::chords_for_action(&bindings, action)
             .into_iter()
             .map(|chord| chord.label())
             .collect::<Vec<_>>();
         (!labels.is_empty()).then(|| labels.join(" / "))
-    })
+    });
+    if crate::queue_resume::can_pause_play_on_page(&state.borrow())
+        && let Some(play) = commands
+            .iter_mut()
+            .find(|command| command.id == PlayerCommandId::PlayPause)
+    {
+        play.enabled = true;
+    }
+    commands
 }
 
 /// Shared command-menu search field. Uses a plain `GtkEntry` with a deliberate
