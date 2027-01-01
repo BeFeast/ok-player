@@ -854,7 +854,7 @@ fn public_title(video_id: &str) -> Option<String> {
     struct OEmbed {
         title: String,
     }
-    let agent = ureq::Agent::new_with_config(
+    let agent = crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(3)))
             .max_redirects(0)
@@ -1557,7 +1557,7 @@ type ProbeRequest = ureq::RequestBuilder<ureq::typestate::WithoutBody>;
 
 fn probe_requests(stream: &ResolvedUrlStream) -> impl Iterator<Item = ProbeRequest> {
     let timeout = Duration::from_secs(3);
-    let agent = ureq::Agent::new_with_config(
+    let agent = crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .timeout_connect(Some(timeout.min(Duration::from_secs(2))))

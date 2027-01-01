@@ -49,7 +49,7 @@ pub fn fetch(page_url: &str) -> Option<Vec<JumpPoint>> {
             "clientName": CLIENT_NAME, "clientVersion": CLIENT_VERSION, "hl": "en",
         }}
     });
-    let agent = ureq::Agent::new_with_config(
+    let agent = crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(WAIT))
             .max_redirects(0)
