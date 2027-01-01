@@ -80,3 +80,13 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 - Volume and full screen are shown only if the player lists them in `capabilities`. A player that sends no list keeps both.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
 - Keys and tokens are in the Keychain of this phone only; players and addresses are in UserDefaults.
+
+## Open OK Player on a sleeping Apple TV
+
+On Apple TV turn on **Phone Remote** in OK Player. Pair the iPhone from Home using the code on the TV. Both apps need access to the same Jellyfin film. On the iPhone create a shortcut called **OK TV** with **Wake Apple TV** and **Open App on Apple TV** (choose OK Player), both targeting the same TV. Check that the app appears in the picker before saving.
+
+Choose **This iPhone** on Home to browse its library, set **Play on** to the paired television and change the shortcut name only if needed. Tap a film. A reachable player skips Shortcuts. Otherwise the phone asks Shortcuts to open the app, accepts one return within 60 seconds, then looks for the paired player for up to 25 seconds plus any connection in progress. A cancelled or expired action does not start playback. If the phone app was terminated, choose the film again.
+
+The shortcut receives no film information. The phone searches the TV's Jellyfin library for the title and requires the same item ID, then asks the TV to resume using its own and Jellyfin's viewing history. Long-press for Play from the beginning. A position saved only on the iPhone does not transfer. A private phone session does not offer this destination. The destination resets when the app restarts. The shortcut name is saved for that TV.
+
+While the chosen TV does not answer, every tab has **Open on** with its name, and Home has it beside each remembered TV. It opens the app without selecting a film. The phone connects by itself then and stays on the same tab. A phone can connect while the TV is still signing in. A temporary library refusal retries the search for up to 30 seconds, never Play. TV search returns at most 36 results. If a common episode title is missing, open the show on the TV and choose the episode there.

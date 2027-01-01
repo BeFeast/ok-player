@@ -23,6 +23,10 @@ struct PlayerBar: View {
                 if namesPlayer { Divider().overlay(Color(.borderSubtle)) }
             }
             if namesPlayer { playerButton }
+            // Not twice: without a library the page above has the same button.
+            if namesPlayer, !model.tabs.isEmpty, let tv = model.closedTV {
+                OpenTVButton(tv: tv).fontWeight(.semibold).foregroundStyle(Color(.link)).frame(maxWidth: .infinity, minHeight: 44)
+            }
             // Not twice: without a library the page above says it, with the same button.
             if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
         }
@@ -106,7 +110,8 @@ struct PlayerLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
-            Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
+            Text(model.playbackTV.map { "Play on " + $0.name } ?? model.link.player?.name ?? "Nothing chosen yet")
+                .fontWeight(.semibold)
             if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
