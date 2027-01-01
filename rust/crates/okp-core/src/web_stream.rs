@@ -27,18 +27,34 @@ pub fn is_web_address(location: &str) -> bool {
     scheme.is_some_and(|it| it.eq_ignore_ascii_case("http") || it.eq_ignore_ascii_case("https"))
 }
 
+/// A bare HTTP status describes a request but does not identify its URL.
+#[must_use]
+pub fn is_http_refusal(line: &str) -> bool {
+    http_error_status(&line.to_ascii_lowercase()).is_some_and(is_refusal_status)
+}
+
+fn is_refusal_status(status: u16) -> bool {
+    // A range probe beyond the end of a complete file may return 416.
+    (400..600).contains(&status) && status != 416
+}
+
+fn http_error_status(line: &str) -> Option<u16> {
+    let (_, response) = line.split_once("http error ")?;
+    response
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Whether this line of the log says that a read from the server failed. ffmpeg writes it up to
 /// mpv 0.41, and curl since. A server that answers after that with an error leaves only the first line
 /// of a try behind.
 #[must_use]
 pub fn is_lost_connection(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
-    if let Some((_, response)) = line.split_once("http error ")
-        && let Some(status) = response.split(|c: char| !c.is_ascii_digit()).next()
-        && let Ok(status) = status.parse::<u16>()
-    {
-        // A range probe beyond the end of a complete file may return 416.
-        return (400..600).contains(&status) && status != 416;
+    if let Some(status) = http_error_status(&line) {
+        return is_refusal_status(status);
     }
     (line.contains("http") || line.contains("curl"))
         && [

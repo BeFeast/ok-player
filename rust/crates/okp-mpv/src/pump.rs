@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libc::{c_char, c_void};
-use okp_core::web_stream::{LastSeen, WebEnd, is_lost_connection, is_web_address};
+use okp_core::web_stream::{LastSeen, WebEnd, is_http_refusal, is_lost_connection, is_web_address};
 
 use crate::ffi;
 use crate::ffmpeg_log;
@@ -148,6 +148,9 @@ pub(crate) struct Snapshot {
     false_end: Option<Instant>,
     /// The last of a web address that libmpv reads by itself, until the next file starts.
     web: LastSeen,
+    /// An unattributed status during the current seek. It counts only if the media ends
+    /// before landing, since FFmpeg also logs failures from subtitles and other engines.
+    seek_http_refusal: bool,
     /// How the file that ended last did it, when it was one.
     web_end: WebEnd,
     /// That file has been closed at what libmpv calls its end, and no other one has started.
@@ -282,10 +285,10 @@ impl Snapshot {
             _ if !web => WebEnd::Whole,
             Hold::LetGo { end, .. } | Hold::Stopped { end } if end != WebEnd::Whole => end,
             // The line of a lost connection may have come since the look.
-            Hold::LetGo { .. } | Hold::Stopped { .. } if self.web.end() != WebEnd::Lost => {
+            Hold::LetGo { .. } | Hold::Stopped { .. } if self.web_end_at_eof() != WebEnd::Lost => {
                 WebEnd::Whole
             }
-            _ => self.web.end(),
+            _ => self.web_end_at_eof(),
         };
         (self.hold, self.web_closed) = (Hold::None, web);
         self.leaves_target();
@@ -305,9 +308,31 @@ impl Snapshot {
     /// events when it has read all of them.
     fn loses_connection(&mut self) {
         self.web.lost = true;
-        if self.web_closed && self.web_end == WebEnd::Whole && self.web.end() == WebEnd::Lost {
+        self.recheck_web_end();
+    }
+
+    fn web_end_at_eof(&self) -> WebEnd {
+        let mut web = self.web;
+        web.lost |= self.seek_http_refusal && web.landing.target().is_some();
+        web.end()
+    }
+
+    fn recheck_web_end(&mut self) {
+        if self.web_closed && self.web_end == WebEnd::Whole && self.web_end_at_eof() == WebEnd::Lost
+        {
             self.web_end = WebEnd::Lost;
             self.leaves_target();
+        }
+    }
+
+    fn reads_network_log(&mut self, message: &str) {
+        if is_http_refusal(message) {
+            if self.web.landing.target().is_some() {
+                self.seek_http_refusal = true;
+                self.recheck_web_end();
+            }
+        } else if is_lost_connection(message) {
+            self.loses_connection();
         }
     }
 
@@ -317,6 +342,7 @@ impl Snapshot {
         self.heads(command, now);
         // Two in a row add up, also when nothing has played between them.
         let from = self.web.landing.heads_from(self.playback.time_pos);
+        self.seek_http_refusal = false;
         self.web.landing.asks(seek_target(command, from));
         let again = last && self.hold.is_over();
         if again {
@@ -487,6 +513,7 @@ impl Default for Snapshot {
             seeks_now: false,
             false_end: None,
             web: LastSeen::default(),
+            seek_http_refusal: false,
             web_end: WebEnd::Whole,
             web_closed: false,
             hold: Hold::None,
@@ -1338,17 +1365,17 @@ fn look_at_held_end(shared: &PumpShared) {
     let size = file_size(&reader);
     // The pass that is under way may have read the log before the connection was lost.
     ffmpeg_log::read();
-    let lost = lock(&shared.ffmpeg_lines)
-        .iter()
-        .any(|(_, line)| is_lost_connection(line));
     {
+        let lines = lock(&shared.ffmpeg_lines);
         let mut snapshot = lock(&shared.snapshot);
-        snapshot.web.lost |= lost;
+        for (_, line) in lines.iter() {
+            snapshot.reads_network_log(line);
+        }
         let searched = snapshot.web.searches(clock, duration);
         snapshot.web.held(read, size, duration, searched);
         snapshot.hold = Hold::LetGo {
             since: Instant::now(),
-            end: snapshot.web.end(),
+            end: snapshot.web_end_at_eof(),
             tries: 0,
         };
     }
@@ -1457,9 +1484,7 @@ fn tells(shared: &PumpShared, level: libc::c_int, message: String, lifecycle: &m
             return;
         }
     }
-    if is_lost_connection(&message) {
-        lock(&shared.snapshot).loses_connection();
-    }
+    lock(&shared.snapshot).reads_network_log(&message);
     {
         let mut messages = lock(&shared.diagnostic_messages);
         if messages.len() == 24 {
@@ -1632,6 +1657,7 @@ fn drain_events(
                     (snapshot.course, snapshot.headed) = (None, None);
                     snapshot.false_end = None;
                     snapshot.web = LastSeen::default();
+                    snapshot.seek_http_refusal = false;
                     (snapshot.web_end, snapshot.web_closed) = (WebEnd::Whole, false);
                     snapshot.hold = Hold::None;
                 }
@@ -2777,15 +2803,25 @@ mod tests {
     }
 
     #[test]
+    fn an_http_status_does_not_hold_back_the_place_on_a_healthy_stream() {
+        let now = Instant::now();
+        let mut snapshot = Snapshot {
+            location: Some("http://localhost/film.mp4".into()),
+            ..Snapshot::default()
+        };
+        snapshot.moves_to(Some(60.0), true, now);
+        snapshot.reads_network_log("ffmpeg: http: HTTP error 404 Not Found");
+        snapshot.moves_to(Some(199.5), true, now + Duration::from_millis(50));
+        assert_eq!(snapshot.place, Some(199.5));
+    }
+
+    #[test]
     fn issue_1975_http_refusal_after_end_file_preserves_the_place() {
         let mut snapshot = looked_at_too_early();
         snapshot.web.landing.asks(Some(140.0));
         snapshot.web.landing.seeks(Some(60.0));
         snapshot.ends_web(true, None);
-        let refusal = "[ffmpeg] http: HTTP error 404 Not Found";
-        if is_lost_connection(refusal) {
-            snapshot.loses_connection();
-        }
+        snapshot.reads_network_log("[ffmpeg] http: HTTP error 404 Not Found");
         assert_eq!(snapshot.web_end, WebEnd::Lost);
         assert_eq!(snapshot.place, Some(60.0));
     }
