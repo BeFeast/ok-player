@@ -543,7 +543,10 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(session.run(.skipIntro(first.id)))
         XCTAssertEqual(presses, ["first"])
 
-        session.skipIntro = nil
+        session.withdraw(skipIntro: second.id)
+        XCTAssertEqual(session.remoteState().skipIntro, first.id, "another player has lost a button")
+        XCTAssertEqual(changes, 1)
+        session.withdraw(skipIntro: first.id)
         XCTAssertEqual(changes, 2)
         XCTAssertNil(session.remoteState().skipIntro)
         XCTAssertFalse(session.run(.skipIntro(first.id)), "a late press moves nothing")

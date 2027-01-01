@@ -38,6 +38,11 @@ extension TVSession {
             note: tracks.note, problem: trackProblem ?? subtitlesOn.problem)
     }
 
+    /// The player of the episode before can say it late, when the next one shows a button of its own.
+    func withdraw(skipIntro id: String) {
+        if skipIntro?.id == id { skipIntro = nil }
+    }
+
     func run(_ command: PhoneCommand) -> Bool {
         switch command {
         case .stop: return stop()

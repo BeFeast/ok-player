@@ -41,7 +41,8 @@ final class TVRemoteModel {
             MainActor.assumeIsolated { self?.show(prompt, cancel: cancel) }
         }
         session.onPlaybackChange = { [weak control] in control?.playerChanged(replaced: false) }
-        IntroAction.onChange = { [weak session] in session?.skipIntro = $0 }
+        IntroAction.onOffer = { [weak session] in session?.skipIntro = $0 }
+        IntroAction.onWithdraw = { [weak session] in session?.withdraw(skipIntro: $0) }
         var options = RemoteControl.Options()
         #if targetEnvironment(simulator)
         // A simulator shares this computer's network. Its checks stay on loopback.

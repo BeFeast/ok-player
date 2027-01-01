@@ -4,13 +4,16 @@ import AVKit
 /// AVKit owns focus and the Siri Remote. The core owns the marks for this stream.
 @MainActor
 final class IntroAction {
-    /// The button on the screen, for a phone. Nil: it has gone.
-    static var onChange: (TVSkipIntro?) -> Void = { _ in }
+    /// The button on the screen, for a phone, and its id when it has gone.
+    static var onOffer: (TVSkipIntro) -> Void = { _ in }
+    static var onWithdraw: (String) -> Void = { _ in }
 
     private let controller: AVPlayerViewController
     private let player: AVPlayer
     private let location: String
     private var offered: UUID?
+    /// The id by which a phone knows it.
+    private var told: String?
     private var jumps: NSObjectProtocol?
 
     init(_ controller: AVPlayerViewController, _ player: AVPlayer, _ stream: URL) {
@@ -54,7 +57,9 @@ final class IntroAction {
         #endif
         offered = id
         controller.contextualActions = [UIAction(title: "Skip intro") { [weak self] _ in _ = self?.press(id) }]
-        Self.onChange(TVSkipIntro { [weak self] in self?.press(id) ?? false })
+        let button = TVSkipIntro { [weak self] in self?.press(id) ?? false }
+        told = button.id
+        Self.onOffer(button)
     }
 
     /// From the Siri Remote or from a phone. Whether it was still there.
@@ -69,7 +74,8 @@ final class IntroAction {
     private func dismiss() {
         guard offered != nil else { return }
         offered = nil
-        Self.onChange(nil)
+        told.map(Self.onWithdraw)
+        told = nil
         if controller.player === player { controller.contextualActions = [] }
     }
 }
