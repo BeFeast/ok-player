@@ -32,7 +32,6 @@ struct Point {
 pub(super) struct Share {
     source: String,
     revision: String,
-    length: u64,
     /// What the server had when it last agreed with this device.
     baseline: Value,
     /// What was sent since. An answer can be lost after the server has written the place.
@@ -90,10 +89,11 @@ impl Share {
         let Some(baseline) = playback.baseline.clone() else {
             return earlier.filter(Self::waits);
         };
+        // Without its length nobody can tell where the end is.
+        playback.ticks?;
         let fresh = Self {
             source: playback.source.clone(),
             revision: playback.revision.clone(),
-            length: playback.ticks?,
             baseline,
             sent: Vec::new(),
             waiting: None,
