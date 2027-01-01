@@ -3,6 +3,11 @@ import XCTest
 @testable import OKPlayerShell
 
 final class SkipIntroTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        _ = NSApplication.shared // it delivers the action of a click
+    }
+
     private func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], repeats: Bool = false) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                                        windowNumber: 0, context: nil, characters: "\r",
