@@ -1,13 +1,5 @@
 import Foundation
 
-/// The button over the opening titles. Another id each time it comes, so that a press from a phone that is
-/// late finds nothing.
-struct TVSkipIntro {
-    let id = String(format: "%016llx", UInt64.random(in: 0...UInt64.max))
-    /// Whether it was still there.
-    let press: @MainActor () -> Bool
-}
-
 extension TVSession {
     /// What a phone sees. The core finds the picture by the item.
     func remoteState() -> RemoteHostState {
