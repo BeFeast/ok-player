@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc::Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc::Sender};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -37,12 +37,13 @@ const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
-    /// Where the pictures of the open file are kept: its disk has answered.
-    Folder {
+    ChapterReady {
         generation: u64,
-        folder: PathBuf,
+        request: u64,
+        index: usize,
+        cached: Option<PathBuf>,
+        jpeg: Vec<u8>,
     },
-    ChapterReady,
     StoryboardBatch {
         generation: u64,
         frames: Vec<(i64, Vec<u8>)>,
@@ -76,12 +77,6 @@ fn thumbnail_path(folder: &Path, chapter: &Chapter) -> PathBuf {
     ))
 }
 
-/// The picture of `chapter` in the [`ThumbnailEvent::Folder`] of its file.
-pub fn existing_thumbnail_path(folder: &Path, chapter: &Chapter) -> Option<PathBuf> {
-    let path = thumbnail_path(folder, chapter);
-    path.exists().then_some(path)
-}
-
 pub fn hover_thumbnail_path(media_path: &Path, seconds: f64) -> PathBuf {
     pictures_folder(media_path)
         .join("hover")
@@ -93,16 +88,16 @@ pub fn hover_thumbnail_path(media_path: &Path, seconds: f64) -> PathBuf {
 pub fn warm_chapter_thumbnails(
     media_path: PathBuf,
     chapters: Vec<Chapter>,
-    generation: u64,
-    cancel: Arc<AtomicBool>,
+    job: ChapterThumbnailJob,
     sender: Sender<ThumbnailEvent>,
 ) {
     thread::spawn(move || {
+        let folder = pictures_folder(&media_path);
         make_chapter_pictures(
             &media_path,
+            &folder,
             &chapters,
-            generation,
-            &cancel,
+            &job,
             decode_frame,
             |event| {
                 let _ = sender.send(event);
@@ -111,49 +106,67 @@ pub fn warm_chapter_thumbnails(
     });
 }
 
+pub(crate) struct ChapterThumbnailJob {
+    pub generation: u64,
+    pub request: u64,
+    pub cancel: Arc<AtomicBool>,
+}
+
 fn make_chapter_pictures(
     media_path: &Path,
+    folder: &Path,
     chapters: &[Chapter],
-    generation: u64,
-    cancel: &AtomicBool,
+    job: &ChapterThumbnailJob,
     decode: impl Fn(&Path, f64) -> Option<Vec<u8>>,
-    send: impl Fn(ThumbnailEvent),
+    mut send: impl FnMut(ThumbnailEvent),
 ) {
-    let folder = pictures_folder(media_path);
-    if !cancel.load(Ordering::Acquire) {
-        send(ThumbnailEvent::Folder {
-            generation,
-            folder: folder.clone(),
-        });
+    if job.cancel.load(Ordering::Acquire) {
+        return;
     }
-    for chapter in chapters {
-        if cancel.load(Ordering::Acquire) {
+    for (index, chapter) in chapters.iter().enumerate() {
+        if job.cancel.load(Ordering::Acquire) {
             return;
         }
-        let output = thumbnail_path(&folder, chapter);
-        let keeps = keeps_pictures(media_path);
-        if keeps && output.exists() {
-            continue;
-        }
-        // One that is on the disk may be deleted at any moment: the file was removed from History.
-        let picture = fs::read(&output).ok();
-        let Some(picture) = picture.or_else(|| decode(media_path, chapter.time)) else {
-            continue;
-        };
-        let stored = keeps
-            && output
-                .parent()
-                .is_some_and(|folder| fs::create_dir_all(folder).is_ok())
-            && keep_picture(media_path, &output, &picture);
-        send(if stored {
-            ThumbnailEvent::ChapterReady
-        } else {
-            ThumbnailEvent::StoryboardBatch {
-                generation,
-                frames: vec![(chapter_time_key(chapter.time), picture)],
+        let output = thumbnail_path(folder, chapter);
+        let (jpeg, cached) = match read_chapter_picture(&output) {
+            Some(jpeg) => (jpeg, keeps_pictures(media_path).then_some(output)),
+            None => {
+                let Some(jpeg) = decode(media_path, chapter.time) else {
+                    continue;
+                };
+                let stored = !job.cancel.load(Ordering::Acquire)
+                    && keeps_pictures(media_path)
+                    && fs::create_dir_all(folder).is_ok()
+                    && keep_picture(media_path, &output, &jpeg);
+                (jpeg, stored.then_some(output))
             }
-        });
+        };
+        if !job.cancel.load(Ordering::Acquire) {
+            send(ThumbnailEvent::ChapterReady {
+                generation: job.generation,
+                request: job.request,
+                index,
+                cached,
+                jpeg,
+            });
+        }
     }
+}
+
+// A leftover FIFO in the cache must not hold up the remaining chapters.
+fn read_chapter_picture(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(())?;
+    let mut bytes = Vec::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= 4 * 1024 * 1024).then_some(bytes)
 }
 
 /// Decode a frame with ffmpeg, or take it from the image cache. It is kept there only when
@@ -207,35 +220,72 @@ pub(crate) fn hover_decoder() -> impl Fn(&Path, f64) -> Option<Vec<u8>> + Send +
 }
 
 /// The files whose pictures may stay on the disk: what plays, unless History must not know of it.
-static KEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static KEPT: Mutex<BTreeMap<PathBuf, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+static PICTURE_WRITERS: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
-fn kept() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+fn kept() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Arc<AtomicBool>>> {
     KEPT.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn keeps_pictures(media_path: &Path) -> bool {
-    kept().contains(media_path)
+    kept().contains_key(media_path)
 }
 
-/// Pictures of `next` may be kept from now on, and none of `last`, also when one is under way.
+/// Pictures of `next` may be kept from now on, or revoked without waiting for a writer.
 pub(crate) fn keep_pictures_of(last: Option<&Path>, next: Option<&Path>) {
     let mut kept = kept();
-    if let Some(last) = last {
-        kept.remove(last);
+    if let Some(last) = last
+        && let Some(permit) = kept.remove(last)
+    {
+        permit.store(false, Ordering::Release);
     }
-    kept.extend(next.map(Path::to_owned));
+    if let Some(next) = next {
+        kept.entry(next.to_owned())
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+    }
 }
 
-/// Put a picture into the cache, while that is allowed.
-fn keep_picture(media_path: &Path, output: &Path, picture: &[u8]) -> bool {
-    let kept = kept(); // held, so that nothing is written once it no longer is
-    if !kept.contains(media_path) {
-        return false;
+/// Serialize publication and rollback for this destination among workers only.
+fn picture_writer(output: &Path) -> Arc<Mutex<()>> {
+    let mut writers = PICTURE_WRITERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    writers.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = writers.get(output).and_then(Weak::upgrade) {
+        return lock;
     }
+    let lock = Arc::new(Mutex::new(()));
+    writers.insert(output.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+fn keep_picture(media_path: &Path, output: &Path, picture: &[u8]) -> bool {
+    keep_picture_with(media_path, output, |tmp| fs::write(tmp, picture))
+}
+
+fn keep_picture_with(
+    media_path: &Path,
+    output: &Path,
+    write: impl FnOnce(&Path) -> io::Result<()>,
+) -> bool {
+    let Some(permit) = kept().get(media_path).cloned() else {
+        return false;
+    };
+    let writer = picture_writer(output);
+    let _writer = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = output.with_extension("tmp.jpg");
-    if fs::write(&tmp, picture).is_ok() && fs::rename(&tmp, output).is_ok() {
-        return true;
+    if permit.load(Ordering::Acquire)
+        && write(&tmp).is_ok()
+        && permit.load(Ordering::Acquire)
+        && fs::rename(&tmp, output).is_ok()
+    {
+        if permit.load(Ordering::Acquire) {
+            return true;
+        }
+        let _ = fs::remove_file(output);
     }
     let _ = fs::remove_file(&tmp);
     false
@@ -901,15 +951,6 @@ static POSTER_SHELF: OnceLock<PosterShelf> = OnceLock::new();
 /// that left History.
 static POSTER_PERMITS_ENDED: AtomicU64 = AtomicU64::new(0);
 
-/// Held while a poster is put in its place, and to end the permission.
-static PERMIT_IN_USE: Mutex<()> = Mutex::new(());
-
-fn permit_lock() -> std::sync::MutexGuard<'static, ()> {
-    PERMIT_IN_USE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Whether a missing poster may be made. A question to the disk takes it along: the answer can
 /// come after the permission has ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -929,11 +970,17 @@ impl PosterPermit {
         }
     }
 
-    /// Do `write` if the permission holds. It does not end meanwhile: what deletes a poster comes
-    /// after its end.
-    fn while_it_holds<T>(self, write: impl FnOnce() -> T) -> Option<T> {
-        let _held = permit_lock();
-        self.holds().then(write)
+    /// Roll back a publication if its permission ended during the filesystem call.
+    /// The caller owns this poster key until publication or rollback finishes.
+    fn publish(self, path: &Path, write: impl FnOnce() -> bool) -> bool {
+        if !self.holds() || !write() {
+            return false;
+        }
+        if self.holds() {
+            return true;
+        }
+        let _ = fs::remove_file(path);
+        false
     }
 
     pub(crate) fn holds(self) -> bool {
@@ -1077,7 +1124,6 @@ pub(crate) fn tag_title(item: &HistoryItem) -> Option<String> {
 
 /// No question that is under way may still have a poster made.
 fn end_poster_permits() {
-    let _held = permit_lock();
     POSTER_PERMITS_ENDED.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -1545,6 +1591,75 @@ mod tests {
     }
 
     #[test]
+    fn changing_film_revokes_a_chapter_write_while_the_cache_is_silent() {
+        let root = tempfile::tempdir().unwrap();
+        let film = root.path().join("film.mkv");
+        let other = root.path().join("other.mkv");
+        let output = root.path().join("chapter.jpg");
+        keep_pictures_of(None, Some(&film));
+        let (started, writing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let patience = Duration::from_secs(5);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                keep_picture_with(&film, &output, move |tmp| {
+                    started.send(()).unwrap();
+                    blocked
+                        .recv_timeout(patience)
+                        .expect("film change waited for the cache");
+                    fs::write(tmp, b"late picture")
+                })
+            });
+            writing.recv_timeout(patience).unwrap();
+            keep_pictures_of(Some(&film), Some(&other));
+            release.send(()).unwrap();
+            assert!(!worker.join().unwrap());
+        });
+        keep_pictures_of(Some(&other), None);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn cached_chapter_is_delivered_to_the_panel_without_decoding_again() {
+        let root = tempfile::tempdir().unwrap();
+        let film = root.path().join("film.mkv");
+        let chapter = Chapter {
+            index: 0,
+            time: 0.0,
+            title: None,
+        };
+        let folder = root.path().join("cache");
+        let output = thumbnail_path(&folder, &chapter);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&output, b"cached frame").unwrap();
+        keep_pictures_of(None, Some(&film));
+        let mut frames = Vec::new();
+        make_chapter_pictures(
+            &film,
+            &folder,
+            &[chapter],
+            &ChapterThumbnailJob {
+                generation: 7,
+                request: 2,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            |_, _| panic!("the cached frame needs no decoder"),
+            |event| frames.push(event),
+        );
+        keep_pictures_of(Some(&film), None);
+        assert_eq!(
+            frames,
+            [ThumbnailEvent::ChapterReady {
+                generation: 7,
+                request: 2,
+                index: 0,
+                cached: Some(output),
+                jpeg: b"cached frame".to_vec(),
+            }]
+        );
+    }
+
+    #[test]
     fn the_chapters_of_a_file_that_history_must_not_know_have_pictures_in_memory_only() {
         let root = tempfile::tempdir().unwrap();
         let film = root.path().join("film.mkv");
@@ -1553,25 +1668,29 @@ mod tests {
             time,
             title: None,
         });
+        let cache = root.path().join("cache");
         let made = |cancel: bool| {
             let events = std::cell::RefCell::new(Vec::new());
-            let cancel = AtomicBool::new(cancel);
+            let job = ChapterThumbnailJob {
+                generation: 7,
+                request: 2,
+                cancel: Arc::new(AtomicBool::new(cancel)),
+            };
             let decode = |_: &Path, time: f64| Some(vec![time as u8]);
-            make_chapter_pictures(&film, &chapters, 7, &cancel, decode, |event| {
+            make_chapter_pictures(&film, &cache, &chapters, &job, decode, |event| {
                 events.borrow_mut().push(event);
             });
             events.into_inner()
         };
-        let alone = |time: u8| ThumbnailEvent::StoryboardBatch {
+        let alone = |index, time| ThumbnailEvent::ChapterReady {
             generation: 7,
-            frames: vec![(i64::from(time) * 1000, vec![time])],
+            request: 2,
+            index,
+            cached: None,
+            jpeg: vec![time],
         };
-        let place = ThumbnailEvent::Folder {
-            generation: 7,
-            folder: pictures_folder(&film),
-        };
-        assert_eq!(made(false), [place, alone(0), alone(60)]);
-        assert!(!thumbnail_path(&pictures_folder(&film), &chapters[0]).exists());
+        assert_eq!(made(false), [alone(0, 0), alone(1, 60)]);
+        assert!(!thumbnail_path(&cache, &chapters[0]).exists());
         assert_eq!(made(true), [], "it has closed");
     }
 
@@ -2345,16 +2464,15 @@ fn resolve_audio_poster(dir: &Path, media_path: &Path, permit: PosterPermit) -> 
                 let _ = fs::create_dir_all(&dir);
                 let staging = dir.join(format!("{key}.png.tmp"));
                 texture.save_to_png(&staging).ok()?;
-                let placed = permit.while_it_holds(|| fs::rename(&staging, &output).is_ok());
-                if placed.is_none() {
+                let placed = permit.publish(&output, || fs::rename(&staging, &output).is_ok());
+                if !placed {
                     let _ = fs::remove_file(&staging);
                 }
-                placed.filter(|placed| *placed).map(drop)
+                placed.then_some(())
             });
             if outcome.is_none() {
-                permit.while_it_holds(|| {
-                    let _ = fs::create_dir_all(&dir);
-                    let _ = fs::write(&sentinel, b"");
+                permit.publish(&sentinel, || {
+                    fs::create_dir_all(&dir).is_ok() && fs::write(&sentinel, b"").is_ok()
                 });
             }
             if let Some(in_flight) = AUDIO_IN_FLIGHT.get()

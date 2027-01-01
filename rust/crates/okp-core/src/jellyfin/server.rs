@@ -7,7 +7,8 @@ use super::tv_subtitles::Subtitles;
 use super::visibility::Visibility;
 use serde_json::Value;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     io::Read,
     net::Ipv4Addr,
     sync::{
@@ -22,9 +23,84 @@ use uuid::Uuid;
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
 
+pub(super) type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
+
 thread_local! {
+    /// Whether anybody still waits for what this thread asks.
+    static WANTED: RefCell<Option<Wanted>> = const { RefCell::new(None) };
     /// When the turn of this thread is over.
     static TURN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LISTS: RefCell<Lists> = const { RefCell::new(Lists::FromServer) };
+}
+
+/// The lists that a server gave, by what it was asked.
+#[derive(Default)]
+pub(super) struct Tape(HashMap<String, Value>);
+
+enum Lists {
+    FromServer,
+    /// From the server, and kept.
+    Kept(Tape),
+    /// Only those that were kept. The server is not asked for anything.
+    FromTape(Tape),
+}
+
+fn question(path: &str, params: &[(&str, &str)]) -> String {
+    use std::fmt::Write;
+    let mut question = path.to_owned();
+    for (name, value) in params {
+        let _ = write!(question, "\n{name}={value}");
+    }
+    question
+}
+
+fn with_lists<T>(lists: Lists, work: impl FnOnce() -> T) -> (T, Lists) {
+    struct Restore(Option<Lists>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(before) = self.0.take() {
+                LISTS.set(before);
+            }
+        }
+    }
+    let mut before = Restore(Some(LISTS.replace(lists)));
+    let result = work();
+    let used = LISTS.replace(before.0.take().unwrap_or(Lists::FromServer));
+    (result, used)
+}
+
+/// Do `work` and keep the lists that the server gives.
+pub(super) fn record<T>(work: impl FnOnce() -> T) -> (T, Tape) {
+    match with_lists(Lists::Kept(Tape::default()), work) {
+        (result, Lists::Kept(tape)) => (result, tape),
+        (result, _) => (result, Tape::default()),
+    }
+}
+
+/// Do `work` with the lists of `tape` and without the server: another question fails at once.
+pub(super) fn replay<T>(tape: Tape, work: impl FnOnce() -> T) -> T {
+    in_turn(Duration::ZERO, || with_lists(Lists::FromTape(tape), work).0)
+}
+
+/// Do `work`, and ask the server for nothing more once nobody wants the answer.
+pub(super) fn while_wanted<T>(wanted: Wanted, work: impl FnOnce() -> T) -> T {
+    let before = WANTED.replace(Some(wanted));
+    let result = work();
+    WANTED.set(before);
+    result
+}
+
+/// What [`while_wanted`] was told, for the threads that help with the work.
+pub(super) fn wanted() -> Option<Wanted> {
+    WANTED.with_borrow(Clone::clone)
+}
+
+pub(super) fn is_wanted() -> bool {
+    WANTED.with_borrow(|wanted| wanted.as_ref().is_none_or(|wanted| wanted()))
+}
+
+pub(super) fn is_replay() -> bool {
+    LISTS.with_borrow(|lists| matches!(lists, Lists::FromTape(_)))
 }
 
 /// Do `work`, whose lists and titles take no longer than `limit` together. Somebody waits for all of
@@ -142,7 +218,7 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
-            Self::CollectionsUnavailable => "Some collections could not be checked. Try again.",
+            Self::CollectionsUnavailable => "Some items could not be checked. Try again.",
             Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
             Self::FoldersUnavailable => {
                 "Jellyfin could not list the folders. Try again to load all movies."
@@ -190,6 +266,9 @@ pub(super) struct Server {
     /// The sign-in that this is of.
     pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
+    // Record calls before network scheduling can reorder them across a deadline.
+    #[cfg(test)]
+    pub(super) ancestry_requests: std::sync::Mutex<Vec<Uuid>>,
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
@@ -297,6 +376,8 @@ impl Server {
             stopped: AtomicBool::new(false),
             term: Default::default(),
             visibility: RwLock::default(),
+            #[cfg(test)]
+            ancestry_requests: Default::default(),
         })
     }
 
@@ -337,6 +418,34 @@ impl Server {
 
     pub(super) fn origin(&self) -> &str {
         &self.base
+    }
+
+    /// The question for the connection that tells what changed, and where it goes. Nothing when a proxy
+    /// is set: that one is for requests.
+    pub(super) fn socket(
+        &self,
+    ) -> Option<(
+        tungstenite::handshake::client::Request,
+        Vec<std::net::SocketAddr>,
+    )> {
+        use tungstenite::client::IntoClientRequest;
+        if self.agent.config().proxy().is_some() {
+            return None;
+        }
+        let uri = self.base.parse::<Uri>().ok()?;
+        // `https` becomes `wss`, `http` becomes `ws`.
+        let (_, place) = self.base.split_once("://")?; // the viewer can have typed it in capitals
+        let scheme = if uri.scheme_str()? == "https" {
+            "wss"
+        } else {
+            "ws"
+        };
+        let address = format!("{scheme}://{place}/socket");
+        let mut request = address.into_client_request().ok()?;
+        request
+            .headers_mut()
+            .insert("Authorization", self.auth.clone());
+        Some((request, self.lan.addresses(&uri)?))
     }
 
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
@@ -398,6 +507,24 @@ impl Server {
     }
 
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
+        if is_replay() {
+            return LISTS
+                .with_borrow(|lists| match lists {
+                    Lists::FromTape(Tape(kept)) => kept.get(&question(path, params)).cloned(),
+                    _ => None,
+                })
+                .ok_or(Failure::Unavailable);
+        }
+        let reply = self.get_from_server(path, params)?;
+        LISTS.with_borrow_mut(|lists| {
+            if let Lists::Kept(Tape(kept)) = lists {
+                kept.insert(question(path, params), reply.clone());
+            }
+        });
+        Ok(reply)
+    }
+
+    fn get_from_server(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         let bytes = match self.get_bytes(path, params) {
             Err(refusal @ (Failure::Expired | Failure::Denied))
                 if params.iter().any(|(name, _)| *name == "parentId") && !self.closed() =>
@@ -462,6 +589,8 @@ impl Server {
     /// itself and with a set's members: the others can still be checked. A
     /// 503, a timeout and no connection are a server that is away.
     pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        #[cfg(test)]
+        self.ancestry_requests.lock().unwrap().push(item);
         let path = format!("/Items/{}/Ancestors", item.simple());
         let request = self
             .agent()
@@ -1007,6 +1136,14 @@ impl Server {
             Failure::Denied => Failure::AccountClosed,
             other => other,
         })?;
+        if response.status() != 206
+            || response
+                .headers()
+                .get("Content-Encoding")
+                .is_some_and(|v| v != "identity")
+        {
+            return Err(Failure::InvalidRange);
+        }
         if matches!(route, MediaRoute::Sidecar(_))
             && (response
                 .headers()
@@ -1016,14 +1153,6 @@ impl Server {
                 || !response.headers().contains_key("ETag"))
         {
             return Err(Failure::InvalidReply);
-        }
-        if response.status() != 206
-            || response
-                .headers()
-                .get("Content-Encoding")
-                .is_some_and(|v| v != "identity")
-        {
-            return Err(Failure::InvalidRange);
         }
         Ok(response)
     }
@@ -1072,7 +1201,7 @@ impl Server {
         usual: Duration,
     ) -> Result<Response<ureq::Body>, ureq::Error> {
         let left = turn_left().map_or(usual, |left| left.min(usual));
-        if left.is_zero() {
+        if left.is_zero() || !is_wanted() {
             return Err(ureq::Error::Timeout(ureq::Timeout::Global));
         }
         let config = request.config().timeout_global(Some(left));

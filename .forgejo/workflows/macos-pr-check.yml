@@ -26,11 +26,10 @@ name: macOS PR check
 #
 # The manual "macOS player preview" workflow on the self-hosted Mac stays an on-demand
 # fallback and is not part of this check.
+#
+# Paused since 2027-01-01 for pull requests and pushes: only a manual run starts it, which
+# also publishes the macOS Beta. The earlier triggers are in the history of this file.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       beta_source:

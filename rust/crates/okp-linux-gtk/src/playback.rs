@@ -33,7 +33,9 @@ pub(crate) fn with_mpv(
 }
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
-    if !crate::queue_resume::play_page(state, None) {
+    if !crate::queue_resume::pause_play_on_page(state)
+        && !crate::queue_resume::play_page(state, None)
+    {
         play_or_pause(state);
     }
 }
@@ -41,6 +43,7 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
 /// The viewer presses Play or Pause. Play of what waits for it is the last choice: what was
 /// chosen before, and is not there yet, does not open over it.
 pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    state.borrow_mut().play_on = None;
     if is_over_a_failure(state) {
         return play_failed_song(state);
     }
@@ -103,6 +106,7 @@ pub(crate) fn would_start_what_waits(state: &Rc<RefCell<PlayerState>>) -> bool {
 
 /// The viewer pauses, or ends a pause, and the pause is theirs from now on.
 pub(crate) fn switch_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    state.borrow_mut().play_on = None;
     let starts = would_start_what_waits(state);
     {
         let mut state = state.borrow_mut();
@@ -895,6 +899,7 @@ pub(crate) fn step_frame(state: &Rc<RefCell<PlayerState>>, forward: bool) -> boo
 
 fn advance_seek_generation(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
+    state.play_on = None;
     state.seek_generation = state.seek_generation.wrapping_add(1);
     state.round.sought(Instant::now());
     if let Some(mpv) = state.mpv.as_ref() {
@@ -1158,6 +1163,9 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    if enabled {
+        state.play_on = None;
+    }
     if enabled && !state.private_session {
         crate::file_choices::settle_server_film(state);
     }
@@ -1181,6 +1189,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         state.storyboard_frames.clear();
+        state.chapter_thumbnails.clear();
         state.storyboard_fetch_started = false;
         state.thumbnail_request_key = None; // the pictures of a file are made again
     }
@@ -1240,6 +1249,10 @@ pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
         }
     }
     set_replay_cache_private_session(state, enabled);
+    let library = state.borrow().library.upgrade();
+    if let Some(library) = library {
+        library.private_switched(enabled);
+    }
     if enabled {
         let mut state = state.borrow_mut();
         // The place of a video that waited is not History's.
@@ -1362,6 +1375,7 @@ pub(crate) fn close_current_media(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
 ) -> bool {
+    state.borrow_mut().play_on = None;
     // What is still on its way would begin by itself, maybe minutes later. Close is the later choice.
     let waits_for = what_is_waited_for(&state.borrow());
     if !has_loaded_media(state) {

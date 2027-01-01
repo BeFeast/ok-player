@@ -354,3 +354,107 @@ fn coming_back_to_home_from_the_video_starts_at_its_top() {
         home.window.destroy();
     });
 }
+
+fn library_film(id: &str, continues: bool) -> crate::jellyfin_view::HomeMovieItem {
+    crate::jellyfin_view::HomeMovieItem {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        year: None,
+        episode: None,
+        duration: Some(3600.0),
+        position: continues.then_some(600.0),
+        cover: None,
+        backdrop: false,
+        continues,
+        recent_kind: None,
+    }
+}
+
+fn new_episode(id: &str) -> crate::jellyfin_view::HomeMovieItem {
+    crate::jellyfin_view::HomeMovieItem {
+        recent_kind: Some(crate::jellyfin_view::HomeRecentKind::Episode),
+        ..library_film(id, false)
+    }
+}
+
+/// The names of the shelves on screen, and the cards of the library in each of them.
+fn shelves(home: &PlayingHome) -> Vec<String> {
+    descendants_with_class(
+        home.surface.welcome_host.upcast_ref(),
+        "okp-home-section-title",
+    )
+    .into_iter()
+    .filter(gtk::Widget::is_mapped)
+    .filter_map(|title| Some(title.downcast::<gtk::Label>().ok()?.text().to_string()))
+    .collect()
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn home_names_each_shelf_once_and_shows_no_empty_one() {
+    on_gtk_thread(|| {
+        let home = PlayingHome::open(&half_watched_history());
+        let ways = || {
+            descendants_with_class(
+                home.surface.welcome_host.upcast_ref(),
+                "okp-home-section-link",
+            )
+            .into_iter()
+            .filter(|way| way.is_mapped())
+            .filter_map(|way| way.downcast::<gtk::Button>().ok()?.label())
+            .filter(|label| label == "Library")
+            .count()
+        };
+        let show = |films: &[crate::jellyfin_view::HomeMovieItem]| {
+            home.surface
+                .set_home_movies(films.to_vec(), Default::default());
+            settle_main_loop(20);
+            shelves(&home)
+        };
+        let own = show(&[]);
+        assert!(!own.is_empty());
+        for title in ["Continue from Jellyfin", "Recently added", "New episodes"] {
+            assert!(!own.iter().any(|shown| shown == title), "{own:?}");
+        }
+        let with = |titles: &[&str]| {
+            let mut all: Vec<_> = own.clone();
+            all.extend(titles.iter().map(|title| (*title).to_owned()));
+            all.sort();
+            all
+        };
+        let (begun, added) = (library_film("a", true), library_film("b", false));
+        let episode = new_episode("c");
+        for (films, titles) in [
+            (vec![begun.clone()], vec!["Continue from Jellyfin"]),
+            (vec![added.clone()], vec!["Recently added"]),
+            (vec![episode.clone()], vec!["New episodes"]),
+            (
+                vec![begun.clone(), episode.clone()],
+                vec!["Continue from Jellyfin", "New episodes"],
+            ),
+            (
+                vec![added.clone(), episode.clone()],
+                vec!["Recently added", "New episodes"],
+            ),
+            (
+                vec![begun.clone(), added.clone()],
+                vec!["Continue from Jellyfin", "Recently added"],
+            ),
+            (
+                vec![begun, added, episode],
+                vec!["Continue from Jellyfin", "Recently added", "New episodes"],
+            ),
+        ] {
+            let mut shown = show(&films);
+            shown.sort();
+            assert_eq!(shown, with(&titles));
+            let names: std::collections::HashSet<_> = shown.iter().collect();
+            assert_eq!(
+                names.len(),
+                shown.len(),
+                "two shelves with one name: {shown:?}"
+            );
+            assert_eq!(ways(), 1, "one way to the library");
+        }
+    });
+}

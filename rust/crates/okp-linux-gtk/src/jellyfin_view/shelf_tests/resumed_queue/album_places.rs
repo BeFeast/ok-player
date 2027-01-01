@@ -246,7 +246,7 @@ pub(super) const SPARE: &str = "00000000000000000000000000000923";
 pub(super) fn three_libraries() -> Server {
     let server = two_films_and_an_album();
     for id in [FILM, OTHER] {
-        server.change(id, |film| film["Unlisted"] = true.into());
+        server.change(id, |film| film["AmongFilms"] = true.into());
     }
     let view = |id: &str, name: &str, kind: &str| json!({"Id":id,"Name":name,"Type":"CollectionFolder","CollectionType":kind,"IsFolder":true});
     *server.host.more_views.lock().unwrap() = vec![

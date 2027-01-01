@@ -10,6 +10,7 @@ mod hidden_folders;
 mod identity;
 mod intro;
 mod libraries;
+mod live;
 mod live_parts;
 mod music;
 mod playlists;

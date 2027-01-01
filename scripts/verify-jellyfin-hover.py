@@ -99,7 +99,7 @@ def chaptered_copy(source, folder, duration, ffmpeg="ffmpeg"):
 
 # The player asks once for every folder of the server, to learn which ones are hidden.
 FOLDER_LIST = {
-    "recursive": "true", "includeItemTypes": "Folder,Series,Season,PhotoAlbum",
+    "recursive": "true", "includeItemTypes": "Folder,Series,Season,PhotoAlbum,MusicArtist",
     "fields": "Tags,Genres,CustomRating,ParentId", "collapseBoxSetItems": "false", "enableImages": "false",
     "enableUserData": "false", "sortBy": "SortName", "startIndex": "0", "limit": "500",
 }

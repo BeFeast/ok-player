@@ -888,6 +888,13 @@ handoff. They use the existing command envelope and playlist events.
   rejects the file before sending an open command. New opens, handoffs,
   Close Media and privacy changes also cancel a pending read.
 
+Linux update launchers may pass `--play-on=<unix-seconds>` to a replacement
+build that supports it, using the time the viewer agreed to install while the
+film was playing. A launcher supporting rollback or downgrade should omit the
+flag unless it knows the replacement supports it. Older Linux builds can
+interpret a switch-only launch as an explicit open and skip restoring the queue
+(#1960). A restart without the flag restores the saved queue paused.
+
 Jellyfin rows are saved as references without a grant, so they need a client
 that is signed in to the same profile. Call `okp_session_set_jellyfin(session,
 client)` when that client is ready, and also when it is known to be signed out.
@@ -1505,7 +1512,10 @@ opt-out. A failed disk write cannot guarantee revocation after relaunch.
 answers `queueStream`, the address of a row. Give that to the session with the
 `queue` action and `play_next`: it stands right after what plays, and moves when
 the same film is added again. With nothing open it waits for Play, as a YouTube
-page does (`waiting_at`), and a quit keeps it so. An address like this comes only
+page does (`waiting_at`), and a quit keeps it so. Play on a title whose server does
+not answer opens nothing yet: the playlist says `play_asked`, and the title plays by
+itself once it has its address, for a minute from the press. A pause, a close, any
+other open, a sign-out and a private session end that. An address like this comes only
 from the library in the same process. A link or a phone cannot name one.
 
 The row opens again and again, and each time the server is asked for the film

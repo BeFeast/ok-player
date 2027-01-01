@@ -52,7 +52,8 @@ def comparison_ranges(size):
 
 class History(hover.Fixture):
     def send_response(self, code, message=None):
-        if code >= 400:
+        # This server tells no news. The player asks once whether it does, and that is no error.
+        if code >= 400 and self.path != "/socket":
             self.server.http_errors[str(int(code))] += 1
         super().send_response(code, message)
 
@@ -104,8 +105,15 @@ class History(hover.Fixture):
                 payload["MediaSources"][0]["ETag"] = COPY_REVISION
         super().reply(payload, *args, **kwargs)
 
+    def opens_video(self):
+        """One opening asks for the start of the file once: one byte, or the decoder's whole first range.
+
+        The player keeps that range, so the decoder does not ask for the start again.
+        """
+        return self.headers.get("Range", "").startswith("bytes=0-")
+
     def video_range(self):
-        if self.headers.get("Range") == "bytes=0-0":
+        if self.opens_video():
             self.server.stream_probes += 1
         if self.server.copies:
             self.server.ranges.append((self.headers.get("Range"), self.headers.get("If-Range")))
@@ -189,7 +197,7 @@ class Series(History):
                                 "RunTimeTicks": self.server.fixture[0]["RunTimeTicks"]}]})
                     return
                 if path == f"/Videos/{item}/stream" and params.get("mediaSourceId") == [EDITIONS[n]]:
-                    if self.headers.get("Range") == "bytes=0-0":
+                    if self.opens_video():
                         self.server.events.append(f"play-{n}")
                     self.video_range()
                     return
@@ -294,6 +302,9 @@ class Libraries(History):
         params = parse_qs(uri.query, keep_blank_values=True)
         if not self.authorized() or any(len(v) != 1 for v in params.values()):
             self.send_error(401)
+            return
+        if self.path == "/socket":
+            self.send_error(404)
             return
         args = {key: values[0] for key, values in params.items()}
         if any(key.lower() in {"api_key", "token", "x-emby-token", "userid"} for key in args):

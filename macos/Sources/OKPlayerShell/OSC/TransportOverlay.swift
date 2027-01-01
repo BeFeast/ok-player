@@ -16,6 +16,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     var dispatch: ((Command) -> Void)?
     /// The session's transport view, at a drag position when one is given.
     var query: ((Double?) -> TransportView?)?
+    /// Whether the registry has Play / Pause switched on. While something opens it says so only for a
+    /// film that went on by itself after an update, which Pause takes back.
+    var playPauseEnabled: (() -> Bool)?
     var querySeekDetails: (() -> SeekDetailsView?)?
     var querySeekPreview: ((Double) -> SeekPreviewView?)?
     var copyPreviewFrame: ((String) -> NSImage?)?
@@ -269,7 +272,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private func refresh() {
         let placeholder = snapshot.status == .opening
             || (snapshot.status == .ended && (snapshot.endReason == .error || failureCardShown))
-        playButton.isEnabled = snapshot.source != nil && !placeholder
+        let takesBack = snapshot.status == .opening && playPauseEnabled?() == true
+        playButton.isEnabled = snapshot.source != nil && (!placeholder || takesBack)
         if placeholder {
             showsClockPlaceholder = true
             endScrub()
@@ -315,7 +319,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         muteButton.contentTintColor = (warn ? PaletteRole.warning : PaletteRole.text).transport
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
-        Self.setSymbol(playButton, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
+        let pauses = playing || takesBack
+        Self.setSymbol(playButton, pauses ? "pause.fill" : "play.fill", pauses ? "Pause" : "Play")
         speedButton.isEnabled = playing || snapshot.status == .paused
         updateFullscreenButton()
         autoHide.update(allowed: view.osc.autoHide, hideAfter: view.osc.hideAfter)

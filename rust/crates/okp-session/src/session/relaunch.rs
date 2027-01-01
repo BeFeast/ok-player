@@ -161,6 +161,8 @@ pub(super) struct Relaunch {
     pub(super) restoring: Option<(PlaylistItem, f64)>,
     // The film may go on by itself when it is back, as it played before an update.
     pub(super) play_on: Option<PlayOn>,
+    // The open of the page that went on by itself so, by `user_open_serial`.
+    went_on: Option<u64>,
     // The last launch ended in the ordinary way and outside a private session.
     quit_in_public: bool,
     // The last change of the library that Up Next went through.
@@ -172,8 +174,10 @@ pub(super) struct Relaunch {
     // The films of the library in Up Next, by address. A content policy takes the reference of an
     // address away while its film plays on.
     films: HashMap<String, queue_resume::JellyfinRef>,
-    // The place of the page in the last playlist the shell was sent.
-    announced: Option<u64>,
+    // Play was pressed for the page, which waits for its account.
+    play_asked: Option<PlayAsked>,
+    // The place of the page in the last playlist the shell was sent, and whether Play was asked for.
+    announced: (Option<u64>, bool),
     rows: Option<Receiver<AuthorizedRows>>,
     // Bumped under its lock when the put-back document is dropped. A worker
     // publishes that document under the same lock only if the count is
@@ -190,7 +194,32 @@ pub(super) struct Relaunch {
     pub(super) public_scan: bool,
 }
 
+/// How long a press of Play is remembered. A film that starts long after it would only surprise.
+const PLAY_ASKED_FOR: Duration = Duration::from_secs(60);
+
+/// A press of Play that could not open the page yet.
+struct PlayAsked {
+    until: Instant,
+    // The last thing the viewer opened then. Any other open ends the wish.
+    serial: u64,
+}
+
 impl Relaunch {
+    /// The viewer wants something else, or what waited is not there any more.
+    pub(super) fn forget_play_asked(&mut self) {
+        self.play_asked = None;
+    }
+
+    /// When the press of Play is forgotten, for the thread that polls.
+    pub(super) fn play_asked_until(&self) -> Option<Instant> {
+        self.play_asked.as_ref().map(|asked| asked.until)
+    }
+
+    #[cfg(test)]
+    pub(super) fn play_was_asked_long_ago(&mut self) {
+        self.play_asked.as_mut().unwrap().until = Instant::now();
+    }
+
     pub(super) fn new(settings: Option<&SettingsStore>, signal: Arc<Signal>) -> Self {
         let wakes = Arc::clone(&signal);
         let watcher: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wakes.notify());
@@ -830,9 +859,11 @@ impl State {
         }
         self.poll_library();
         self.poll_authorized_rows();
+        self.play_what_was_asked(engine);
         self.reopen_after_private(engine);
         self.ask_for_rows_again();
         self.poll_page();
+        self.play_on_from_page(engine);
         self.poll_restoring(engine);
         let guest = self.history.is_private() || self.playlist.is_guest();
         if guest && self.relaunch.is_reading_page() {
@@ -1091,6 +1122,7 @@ impl State {
         let goes = |row: &PlaylistItem| crate::playlist::is_of_library(row) && !stays.contains(row);
         if left {
             self.relaunch.finish_checkpoint();
+            self.relaunch.forget_play_asked();
         }
         if left && let Some(queue) = &mut self.relaunch.public_queue {
             queue.account_left();
@@ -1341,6 +1373,7 @@ impl State {
         if let Some(first) = self.playlist.list().current().cloned() {
             let place = self.place_of(&first);
             self.relaunch.page = Some((first, place));
+            self.relaunch.forget_play_asked(); // that was for another one
             self.playlist.set_guest(self.history.is_private());
         }
     }
@@ -1479,6 +1512,65 @@ impl State {
         }
     }
 
+    /// The YouTube video that played before an update came back as a page that waits for Play. It goes on
+    /// as by the viewer's own Play, and YouTube is asked once. The minute from the press is for this
+    /// decision, and not for how long the address takes.
+    fn play_on_from_page(&mut self, engine: &dyn Engine) {
+        if self.relaunch.play_on.is_none() {
+            return;
+        }
+        let Some(place) = self.page_to_play(&Command::TogglePause {}) else {
+            return;
+        };
+        // A film of the library opens by itself when its server answers: then `poll_restoring` decides.
+        let front = self.playlist.list().current();
+        if front.is_none_or(crate::playlist::is_of_library) {
+            return;
+        }
+        let (Some(play_on), Some(front)) = (
+            self.relaunch.play_on.take(),
+            self.playlist.list().current().cloned(),
+        ) else {
+            return;
+        };
+        // Nothing is open, so only History can say where its end is.
+        let duration = self.history.duration_of(&front);
+        if !self.history.is_private()
+            && play_on.goes_on(
+                std::time::SystemTime::now(),
+                (&front, place),
+                Some(&front),
+                place,
+                duration,
+            )
+        {
+            let _ = self.play_page(engine, place);
+            self.relaunch.went_on = Some(self.user_open_serial);
+        }
+    }
+
+    /// The address of a page that went on by itself is looked up. The viewer has not asked for this
+    /// film, so Pause takes it back. During a lookup of their own there is nothing to pause.
+    pub(super) fn pauses_before_it_plays(&self) -> bool {
+        let machine = self.machine.machine();
+        self.relaunch.went_on == Some(self.user_open_serial)
+            && machine.status() == PlaybackStatus::Opening
+            && self
+                .relaunch
+                .page
+                .as_ref()
+                .is_some_and(|(row, _)| machine.snapshot().source.as_ref() == Some(row))
+    }
+
+    /// Pause in that time: the film waits for Play again.
+    pub(super) fn pause_before_it_plays(&mut self, engine: &dyn Engine) -> Option<DispatchResult> {
+        if self.pauses_before_it_plays() {
+            self.cancel_page(engine)
+        } else {
+            None
+        }
+    }
+
     /// The film that came back has loaded, and the engine says where it is.
     fn poll_restoring(&mut self, engine: &dyn Engine) {
         let core = self.machine.machine();
@@ -1582,8 +1674,10 @@ impl State {
     }
 
     pub(super) fn playlist_state(&self) -> PlaylistState {
+        let waiting_at = self.waiting_at();
         PlaylistState {
-            waiting_at: self.waiting_at(),
+            waiting_at,
+            play_asked: waiting_at.is_some() && self.relaunch.play_asked.is_some(),
             ..self.playlist.state()
         }
     }
@@ -1591,6 +1685,7 @@ impl State {
     /// The playlist for the shell, if it changed, or if its page began or ceased to wait.
     pub(super) fn changed_playlist(&mut self) -> Option<PlaylistState> {
         let waiting_at = self.waiting_at();
+        let play_asked = waiting_at.is_some() && self.relaunch.play_asked.is_some();
         let changed = self.playlist.take_changed();
         if changed.is_some() && self.relaunch.public_queue.is_none() {
             // Closed, replaced or taken out by the shell, as at a sign-out.
@@ -1601,12 +1696,13 @@ impl State {
                     .any(|row| matches!(row, PlaylistItem::Url(it) if it == url))
             });
         }
-        if changed.is_none() && waiting_at == self.relaunch.announced {
+        if changed.is_none() && (waiting_at, play_asked) == self.relaunch.announced {
             return None;
         }
-        self.relaunch.announced = waiting_at;
+        self.relaunch.announced = (waiting_at, play_asked);
         Some(PlaylistState {
             waiting_at,
+            play_asked,
             ..changed.unwrap_or_else(|| self.playlist.state())
         })
     }
@@ -1695,8 +1791,15 @@ impl State {
             return DispatchResult::NoOp {};
         };
         if self.keeps_waiting(open.item()) {
+            if self.relaunch.page.is_some() {
+                self.relaunch.play_asked = Some(PlayAsked {
+                    until: Instant::now() + PLAY_ASKED_FOR,
+                    serial: self.user_open_serial,
+                });
+            }
             return self.goes_on_waiting();
         }
+        self.relaunch.forget_play_asked();
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
         // A film of the library has its place in the library, not in the queue.
         let place = match open.item() {
@@ -1711,6 +1814,31 @@ impl State {
             let _ = engine.forward(&Command::SetPaused { paused: false }, 0);
         }
         result
+    }
+
+    /// The page has its address now, and Play was pressed before that: it plays, without another press.
+    fn play_what_was_asked(&mut self, engine: &dyn Engine) {
+        let Some(asked) = &self.relaunch.play_asked else {
+            return;
+        };
+        let stands = asked.serial == self.user_open_serial
+            && Instant::now() < asked.until
+            && !self.history.is_private();
+        // Nothing else is open or being opened, and the page is in front.
+        let place = self.page_to_play(&Command::TogglePause {});
+        let Some(place) = place.filter(|_| stands) else {
+            self.relaunch.forget_play_asked();
+            return;
+        };
+        let front = self.playlist.list().current();
+        if front.is_some_and(waits_for_own_account) {
+            return;
+        }
+        let refused = front.is_none_or(crate::playlist::is_refused);
+        self.relaunch.forget_play_asked();
+        if !refused {
+            self.play_page(engine, place);
+        }
     }
 
     /// Whether `row` cannot open yet, while the film in front waits for the same: the server has not
@@ -1749,7 +1877,11 @@ impl State {
             return;
         }
         let marks = self.history.store().marks(&row);
+        let by_itself = self.relaunch.went_on == Some(self.user_open_serial);
         self.play_page(engine, place);
+        if by_itself {
+            self.relaunch.went_on = Some(self.user_open_serial);
+        }
         // The viewer did not choose the video again.
         self.history.restore_marks(&row, marks);
     }

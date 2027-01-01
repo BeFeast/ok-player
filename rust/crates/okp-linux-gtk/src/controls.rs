@@ -2357,7 +2357,6 @@ pub(crate) fn build_controls(
         media_info_box,
         media_thumb_overlay,
         media_thumb_picture,
-        media_thumb_path: RefCell::new(None),
         media_title_label,
         media_meta_label,
         panel_divider,

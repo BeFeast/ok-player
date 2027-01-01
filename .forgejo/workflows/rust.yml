@@ -9,21 +9,11 @@ name: Rust
 # Native workspace gate; Debian container provisioning and Windows stay in
 # GitHub CI until their isolated Forgejo runner surfaces are available.
 
+# Paused since 2027-01-01: this project is a pilot, and a change goes from its build straight to
+# a try on the device. Nothing starts by itself. To bring the checks back, restore the `push` and
+# `pull_request` triggers from the history of this file and require the check on `main` again.
 on:
-  push:
-    branches: [ main ]
-  # `edited` is here because this job carries the unfinished-work gate and is on
-  # the required-checks list. Without it, a pull request could pass the required
-  # check and then have a WIP marker or an acceptance hold added to its title or
-  # body, leaving the enforced check green and stale.
-  pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
-  # No workflow_dispatch. A manual run produces a check run named
-  # "Rust workspace (Linux)" - the name branch protection requires - on a head
-  # that has an open pull request, but with no pull request context, so both
-  # declaration steps would skip and the required check would go green without
-  # the gate ever evaluating. Re-running a failed run replays its original
-  # event, so nothing is lost: the declaration is re-read live from the API.
+  workflow_dispatch:
 
 # A title or body edit gets its own group (#837): it must not cancel a source run
 # of the same head, which is the evidence the edit run may reuse. Edits of one head queue

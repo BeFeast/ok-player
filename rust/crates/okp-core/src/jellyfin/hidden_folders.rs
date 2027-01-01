@@ -22,7 +22,7 @@ const PAGE: usize = 500;
 const SMALLEST_PAGE: usize = 50;
 const MAX_FOLDERS: usize = 65_536;
 const MAX_TITLES: usize = 65_536;
-const TYPES: [&str; 4] = ["Folder", "Series", "Season", "PhotoAlbum"];
+const TYPES: [&str; 5] = ["Folder", "Series", "Season", "PhotoAlbum", "MusicArtist"];
 /// A folder can be marked while the player is open.
 const FRESH: Duration = Duration::from_secs(600);
 const AGAIN: [Duration; 3] = [
