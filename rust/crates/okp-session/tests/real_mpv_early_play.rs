@@ -115,7 +115,8 @@ fn play_between_sound_and_picture(film: &Path, by: fn(&Session)) -> (bool, f64, 
         text.windows(what.len()).any(|part| part == what.as_bytes())
     };
     let since = Instant::now();
-    while !says("AO: [") {
+    // Before the film counts as open the player takes no Play, and its button is off.
+    while !says("AO: [") || session.snapshot().status != Status::Paused {
         assert!(since.elapsed() < WAIT_LIMIT, "no sound output");
         std::thread::sleep(Duration::from_micros(200));
     }

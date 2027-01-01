@@ -118,9 +118,8 @@ fn order(engine: &FakeState, from: usize) -> Vec<String> {
     all
 }
 
-/// A film that the player has brought back paused, as far as the engine has told so far: it is loaded,
-/// and its first picture is not there yet.
-fn brought_back() -> (tempfile::TempDir, Session, Arc<FakeState>) {
+/// A film that the player brings back, and the engine has not loaded yet.
+fn opening() -> (tempfile::TempDir, Session, Arc<FakeState>) {
     let dir = tempfile::tempdir().unwrap();
     let film = dir.path().join("film.mkv");
     std::fs::write(&film, b"media").unwrap();
@@ -139,15 +138,47 @@ fn brought_back() -> (tempfile::TempDir, Session, Arc<FakeState>) {
     );
     session.dispatch(&Command::RestoreQueue {});
     assert!(wait_for(|| session.snapshot().status == Status::Opening));
-    loaded(&engine, 180.0);
-    publish_and_settle(&engine, |observation| {
+    (dir, session, engine)
+}
+
+/// The film of `opening`, loaded and paused, and its first picture is not there yet.
+fn comes_back(session: &Session, engine: &FakeState) {
+    loaded(engine, 180.0);
+    publish_and_settle(engine, |observation| {
         observation.playback.paused = true;
         observation.playback.time_pos = Some(64.0);
         observation.seeking = true;
     });
     assert!(wait_for(|| session.snapshot().status == Status::Paused));
-    assert_eq!(holds(&engine), []);
+    assert_eq!(holds(engine), []);
+}
+
+fn brought_back() -> (tempfile::TempDir, Session, Arc<FakeState>) {
+    let (dir, session, engine) = opening();
+    comes_back(&session, &engine);
     (dir, session, engine)
+}
+
+#[test]
+fn a_play_before_the_film_is_open_is_refused_and_not_kept_for_later() {
+    let (_dir, session, engine) = opening();
+    let from = engine.forwarded().len();
+    for play in [
+        Command::SetPaused { paused: false },
+        Command::TogglePause {},
+    ] {
+        let DispatchResult::Rejected { reason, .. } = session.dispatch(&play) else {
+            panic!("{play:?} was taken")
+        };
+        assert_eq!(reason, RejectReason::NoActiveMedia);
+        assert_eq!(session.snapshot().status, Status::Opening);
+    }
+    comes_back(&session, &engine);
+    restarted(&engine);
+    publish_and_settle(&engine, |_| {});
+    assert_eq!(session.snapshot().status, Status::Paused);
+    let plays = order(&engine, from).iter().any(|step| step == "play");
+    assert!(!plays, "the refused Play came later");
 }
 
 fn seek_to(session: &Session, seconds: f64) {
