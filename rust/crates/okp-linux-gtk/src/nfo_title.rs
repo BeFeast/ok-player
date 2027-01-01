@@ -192,3 +192,29 @@ pub(crate) fn nfo_result_matches(
     result.source_generation == source_generation
         && current_file == Some(result.media_path.as_path())
 }
+
+// Export filenames need the video identity even while its page title is loading.
+pub(crate) fn current_export_title(state: &PlayerState) -> String {
+    let title = current_media_title(state);
+    let Some(url) = state.current_url.as_deref() else {
+        return title;
+    };
+    let Some(id) = okp_core::youtube_access::youtube_video_id(url) else {
+        return title;
+    };
+    if let Some(resolved) = state
+        .resolved_url_title
+        .as_deref()
+        .filter(|title| okp_core::youtube_access::is_video_title(title))
+    {
+        return resolved.to_owned();
+    }
+    if title != "YouTube" && okp_core::youtube_access::is_saved_video_title(&title) {
+        return title;
+    }
+    state
+        .history
+        .saved_url_title(url)
+        .map(str::to_owned)
+        .unwrap_or(id)
+}

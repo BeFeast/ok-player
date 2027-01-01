@@ -4494,11 +4494,25 @@ impl State {
 
     /// What the player really reads: a finished replay download is a local file,
     /// a resolved page has its own stream addresses.
+    fn signed_export_title(&self, url: &str) -> Option<String> {
+        self.engine_title_is_display_only
+            .then(|| {
+                self.resolved_title
+                    .clone()
+                    .or_else(|| self.history.saved_youtube_title(url).map(str::to_owned))
+                    .or_else(|| okp_core::youtube_access::youtube_video_id(url))
+            })
+            .flatten()
+    }
+
     fn clip_export_source(&self, snapshot: &SessionSnapshot) -> ClipExportSource {
         let mut source = ClipExportSource::from_snapshot(snapshot);
         let Some(url) = source.url.as_deref() else {
             return source;
         };
+        if let Some(title) = self.signed_export_title(url) {
+            source.title = Some(title);
+        }
         // A partial copy is a video without its sound and without its end: not a
         // file to cut a clip from. Its page is not a stream to cut from either.
         if self.playing_partial().is_some() {
@@ -5766,8 +5780,8 @@ impl State {
                 let is_live = is_current && self.resolved_is_live;
                 let current_title = is_current
                     .then(|| {
-                        self.resolved_title
-                            .clone()
+                        self.signed_export_title(&original_url)
+                            .or_else(|| self.resolved_title.clone())
                             .or_else(|| self.queue.published().title.clone())
                     })
                     .flatten();
@@ -13631,6 +13645,74 @@ mod tests {
             );
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
             (fixture, response, startup)
+        }
+
+        #[test]
+        fn signed_export_uses_saved_title_or_video_id_until_metadata_arrives() {
+            for has_saved_title in [false, true] {
+                let tmp = TestDir::new();
+                let (session, engine) = signed_session(tmp.path());
+                if !has_saved_title {
+                    assert!(matches!(
+                        session.dispatch(&Command::History {
+                            action: HistoryAction::Clear {}
+                        }),
+                        DispatchResult::History { .. }
+                    ));
+                }
+                let (_fixture, response, _) = open_with_slow_signed_next(
+                    &session,
+                    &engine,
+                    tmp.path(),
+                    SignedNextReply::Title(SIGNED_NEXT_TITLE),
+                );
+                let assert_titles = |expected: &str| {
+                    let snapshot = session.snapshot();
+                    assert_eq!(
+                        lock(&session.shared.state)
+                            .clip_export_source(&snapshot)
+                            .title
+                            .as_deref(),
+                        Some(expected),
+                    );
+                    let prepared = session.dispatch(&Command::SaveVideo {
+                        action: SaveVideoAction::Prepare {
+                            source_url: None,
+                            title: None,
+                        },
+                    });
+                    let DispatchResult::SaveVideo {
+                        result:
+                            SaveVideoActionResult::Prepared {
+                                job_id,
+                                title,
+                                suggested_filename,
+                                ..
+                            },
+                    } = prepared
+                    else {
+                        panic!("expected save picker, got {prepared:?}");
+                    };
+                    assert_eq!(title, expected);
+                    assert!(suggested_filename.starts_with(expected));
+                    session.dispatch(&Command::SaveVideo {
+                        action: SaveVideoAction::DismissPicker {
+                            job_id,
+                            error: None,
+                        },
+                    });
+                };
+                assert_titles(if has_saved_title {
+                    SAVED_TITLE
+                } else {
+                    "aqz-KE-bpKQ"
+                });
+                poll_after_next(&session, response);
+                assert!(wait_for(
+                    || session.snapshot().title.as_deref() == Some(SIGNED_NEXT_TITLE)
+                ));
+                assert_titles(SIGNED_NEXT_TITLE);
+            }
         }
 
         #[test]

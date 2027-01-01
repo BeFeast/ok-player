@@ -1663,12 +1663,12 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
     av1_notice
 }
 
-fn signed_metadata_load(state: &PlayerState) -> SignedMetadataLoad {
+pub(crate) fn signed_metadata_load(state: &PlayerState) -> SignedMetadataLoad {
     SignedMetadataLoad {
         source_generation: state.source_generation,
         engine_entry: state.current_engine_entry,
         private_switches: state.private_switches,
-        private: state.private_session || state.playlist.is_kept_from_next_start(),
+        private: queue_is_private(state),
     }
 }
 
