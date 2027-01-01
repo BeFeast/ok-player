@@ -787,18 +787,21 @@ fn what_the_news_hide_leaves_an_open_search_that_cannot_be_asked_again() {
     });
 }
 
-/// A library in one folder of the disk, while the server does not list its folders. It does not say
-/// where the second row is.
+/// A library on the disk, while the server does not list its folders. It does not say where the second
+/// row is, which has a folder of its own: otherwise the first one would vouch for it.
 fn a_library_with_an_unchecked_row(rows: usize, change: impl Fn(usize, &mut Value)) -> Server {
     let server = a_library(rows);
     let disk = format!("{:032x}", 0x71);
-    let folder = json!({"Id":disk,"Name":"Disk","Type":"Folder","IsFolder":true});
-    *server.host.all_folders.lock().unwrap() = vec![folder];
+    let own = format!("{:032x}", 0x72);
+    *server.host.all_folders.lock().unwrap() = vec![
+        json!({"Id":disk,"Name":"Disk","Type":"Folder","IsFolder":true}),
+        json!({"Id":own,"Name":"Own","Type":"Folder","IsFolder":true}),
+    ];
     {
         let mut folders = server.host.folders.lock().unwrap();
         let rows = folders.get_mut(MOVIES).unwrap();
         for (index, row) in rows.iter_mut().enumerate() {
-            row["ParentId"] = disk.clone().into();
+            row["ParentId"] = if index == 1 { &own } else { &disk }.clone().into();
             change(index, row);
         }
         *server.host.items.lock().unwrap() = rows.clone();
