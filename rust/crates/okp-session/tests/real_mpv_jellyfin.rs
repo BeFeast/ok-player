@@ -1360,8 +1360,7 @@ fn a_library_film_goes_on_where_it_broke_off() {
             film.session.snapshot().time_pos.is_some_and(|at| at > 2.3)
         });
         if let Some(seconds) = sought {
-            film.session
-                .dispatch(&Command::SetPaused { paused: true });
+            film.session.dispatch(&Command::SetPaused { paused: true });
             film.session.dispatch(&Command::Seek {
                 mode: SeekMode::Absolute,
                 precision: SeekPrecision::Exact,
@@ -1371,8 +1370,7 @@ fn a_library_film_goes_on_where_it_broke_off() {
                 let at = film.session.snapshot().time_pos;
                 at.is_some_and(|at| (at - seconds).abs() < 0.2)
             });
-            film.session
-                .dispatch(&Command::SetPaused { paused: false });
+            film.session.dispatch(&Command::SetPaused { paused: false });
         }
         film.away.store(true, Ordering::SeqCst);
         let mut place = None;

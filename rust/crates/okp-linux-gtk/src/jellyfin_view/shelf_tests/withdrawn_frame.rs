@@ -300,7 +300,10 @@ fn a_film_that_plays_loses_its_cover_in_the_loop_of_the_window() {
         let frames = clock.frame_counter() - frames;
         let after = uncovered.get();
         eprintln!("uncovered after {after:?}, {frames} frames drawn");
-        assert!(after.is_some(), "the film plays under the cover, {frames} frames drawn");
+        assert!(
+            after.is_some(),
+            "the film plays under the cover, {frames} frames drawn"
+        );
         let pixel = canvas_pixel(&stage.window, &stage.root);
         assert!(pixel.is_some_and(|pixel| pixel > 0xaaaaaa), "{pixel:x?}");
         let engine = |stop: &dyn Fn(&Mpv)| stop(stage.state.borrow().mpv.as_ref().unwrap());

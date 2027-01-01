@@ -877,7 +877,8 @@ const PLAYS_ON: Duration = Duration::from_millis(500);
 
 /// Where the last read that went well ended at each address, and when.
 fn read_to() -> MutexGuard<'static, HashMap<String, (u64, Instant)>> {
-    static READ_TO: LazyLock<Mutex<HashMap<String, (u64, Instant)>>> = LazyLock::new(Mutex::default);
+    static READ_TO: LazyLock<Mutex<HashMap<String, (u64, Instant)>>> =
+        LazyLock::new(Mutex::default);
     READ_TO.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

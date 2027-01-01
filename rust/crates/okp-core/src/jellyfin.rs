@@ -77,12 +77,11 @@ pub use direct::saved::{
 pub use direct::stream_read;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, arrived_before_break, audio_choices,
-    awaits_opening, broke_off,
-    cached_load_options, chosen_in_private, direct_play_title, discard_music_stream, goes_on,
-    hold_break, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
-    is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
-    private_session_over, queued_music_album, queued_music_track, resume_pin, retry_load_options,
-    starts_over,
+    awaits_opening, broke_off, cached_load_options, chosen_in_private, direct_play_title,
+    discard_music_stream, goes_on, hold_break, initial_tracks, is_direct_play,
+    is_resume_placeholder, is_sidecar_choice, is_song, is_withdrawn_song, load_options,
+    names_subtitles, opens_again, outlives_policy, played, private_session_over,
+    queued_music_album, queued_music_track, resume_pin, retry_load_options, starts_over,
 };
 pub(crate) use direct::{album_edition, resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
