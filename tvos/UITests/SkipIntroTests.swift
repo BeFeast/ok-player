@@ -58,8 +58,18 @@ final class SkipIntroTests: XCTestCase {
         }
         print("Before Select: \(samples)")
         XCTAssertTrue(samples.dropFirst(count).contains { $0.first == "offer" }, "No new offer from the core")
-        // Allow the transport bar to leave after rewinding. No navigation before Select.
-        try await Task.sleep(for: .milliseconds(count == 0 ? 1500 : 5500))
+        // At startup the transport bar covers the action until about second six.
+        // A rewind also shows the bar. Do not steer focus to dismiss it.
+        if name == "zero" {
+            let limit = Date().addingTimeInterval(15)
+            while Date() < limit {
+                let clock = try await events()
+                if clock.contains(where: { $0.first == "playing" && (Double($0[1]) ?? 0) >= 7 }) { break }
+                try await Task.sleep(for: .milliseconds(150))
+            }
+        } else {
+            try await Task.sleep(for: .milliseconds(count == 0 ? 1500 : 5500))
+        }
         capture("\(name)-before-select")
         if skip.exists { XCTAssertTrue(skip.hasFocus) }
         let before = try await events()
