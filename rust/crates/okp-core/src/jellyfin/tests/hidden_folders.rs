@@ -1809,6 +1809,11 @@ fn unavailable_library_has_one_deadline_for_all_ancestor_requests() {
     }
     let mut client = fake.client(&dir);
     settled(&mut client);
+    let Session::Ready(server) = &client.session else {
+        panic!("nobody is signed in");
+    };
+    let server = Arc::clone(server);
+    server.ancestry_requests.lock().unwrap().clear();
     let start = Instant::now();
     let page = request(&mut client, first_page());
     assert!(
@@ -1824,38 +1829,28 @@ fn unavailable_library_has_one_deadline_for_all_ancestor_requests() {
     );
     // The workers visit folders in hash order. Any particular request may
     // still be in flight at the deadline. Only finished checks can be reused.
-    let Session::Ready(server) = &client.session else {
-        panic!("the deadline signed the viewer out");
-    };
+    // probe_parallel joins every worker. Count calls at the client: a socket
+    // accepted before the deadline can still reach the test server log later.
+    let sent = std::mem::take(&mut *server.ancestry_requests.lock().unwrap());
+    let unique: std::collections::HashSet<_> = sent.iter().copied().collect();
+    assert_eq!(unique.len(), sent.len(), "duplicate in the first page");
     let visibility = server.visibility().unwrap();
     let mut pending = Vec::new();
     for row in fake.world.films.lock().unwrap().iter_mut() {
         row["DelayMs"] = Value::Null;
         let id = Uuid::parse_str(row["Id"].as_str().unwrap()).unwrap();
-        let path = format!("/Items/{}/Ancestors", id.simple());
-        let sent = fake.asked(&path);
-        assert!(sent <= 1, "duplicate in the first page: {path}");
         if visibility.cached_ancestry(id, row, 0) == Some(true) {
-            assert_eq!(sent, 1, "missing proof: {path}");
+            assert!(unique.contains(&id), "missing proof: {id}");
         } else {
-            pending.push(path);
+            pending.push(id);
         }
     }
     assert!(!pending.is_empty() && pending.len() < 36);
-    fake.world.log.lock().unwrap().clear();
     assert_eq!(
         ids(&request(&mut client, first_page())["entries"]).len(),
         36
     );
-    let mut retried: Vec<_> = fake
-        .world
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|path| path.ends_with("/Ancestors"))
-        .cloned()
-        .collect();
+    let mut retried = std::mem::take(&mut *server.ancestry_requests.lock().unwrap());
     pending.sort();
     retried.sort();
     assert_eq!(retried, pending, "retry exactly the unfinished checks");
