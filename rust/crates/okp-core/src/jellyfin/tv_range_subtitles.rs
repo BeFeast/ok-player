@@ -22,7 +22,7 @@ const READ_AHEAD: u64 = 128 * 1024;
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
 const MAX_CUES_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 250_000;
-const CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_WINDOW_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_DECOMPRESSED_BLOCK: u64 = 256 * 1024;
 const MAX_MOOV: u64 = 32 * 1024 * 1024;
@@ -973,9 +973,8 @@ fn extract_mkv_window(
         buf.extend_from_slice(&chunk);
         cursor = chunk_end;
     }
-    if !wanted() {
-        return Err(Failure::Unavailable);
-    }
+    // Once the bytes are already downloaded, parse and return them (~1 ms) so a concurrent retry
+    // for the same part hits `part_cache` instead of downloading the same clusters twice.
 
     let scale_s = idx.scale_ns as f64 / 1e9;
     // Extract ALL supported text tracks from these clusters in one pass so switching tracks

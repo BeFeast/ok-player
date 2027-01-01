@@ -121,6 +121,9 @@ struct Loads {
     part_bytes: usize,
     /// Sliding 30-second window of `(timestamp, bytes_read)` for Range budget enforcement.
     range_budget_log: VecDeque<(Instant, u64)>,
+    /// Last `(track, part)` requested by AVPlayer (used to distinguish a non-sequential seek
+    /// from sequential VOD prefetching before `player.currentTime()` updates).
+    last_asked: Option<(usize, u32)>,
     last_part: Option<(usize, u32)>,
     /// When the first Range extraction started (for telemetry until full Stream.srt arrives).
     first_range_at: Option<Instant>,
@@ -656,6 +659,20 @@ impl Subtitles {
         if let (Some(ordinal), Some(rs)) = (embedded_ordinal, &self.range_source) {
             // Container index is film-wide: load once without tying to part generation.
             if let Some(idx) = self.ensure_index(wanted) {
+                // If AVPlayer jumps non-sequentially (e.g. from part 34 straight to part 182 on a
+                // seek before `player.currentTime()` updates), advance `playback_part` immediately
+                // so the seek target is never deadlocked behind a stale `playback_part`.
+                {
+                    let mut loads = self.loads.lock().unwrap();
+                    let jumped = loads
+                        .last_asked
+                        .is_some_and(|(lt, lp)| lt == track && part != lp && part != lp + 1);
+                    loads.last_asked = Some((track, part));
+                    if jumped {
+                        self.playback_part.store(part, Ordering::Release);
+                        self.text_cv.notify_all();
+                    }
+                }
                 let budget_cap = range_budget_cap(rs.file_size);
                 let est_part_bytes = if idx.has_direct_cue_positions(ordinal) {
                     4096
@@ -1909,5 +1926,64 @@ mod tests {
             "backward seek >= 2 parts into unvisited part must trigger one late"
         );
         assert_eq!(film.report().late, 1);
+    }
+
+    #[test]
+    fn non_sequential_part_request_breaks_stale_playback_part_deadlock() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 12_000_000_000_u64, // 20 min
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Arc::new(
+            Subtitles::of(&source, "edition", Clock::Film, false)
+                .with_range_reader(&source, reader),
+        );
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        // Playing at part 0, AVPlayer requested part 0.
+        film.set_playback_seconds(0.0);
+        let _ = film.part_or_range(0, 0, &|| true).unwrap();
+
+        // AVPlayer seeks straight to part 10 (60s) BEFORE `player.currentTime()` updates
+        // `playback_part` (still stale at 0): must NOT deadlock; must serve part 10 immediately!
+        let t0 = Instant::now();
+        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "non-sequential seek target must not be held behind stale playback_part"
+        );
+        assert!(vtt10.contains("Middle line"));
+
+        // Sequential ahead scan after part 10: part 11 is allowed (+1), part 12 MUST still be held!
+        let _ = film.part_or_range(0, 11, &|| true).unwrap();
+        let film_c = Arc::clone(&film);
+        let served12 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_ref = Arc::clone(&served12);
+        let h = std::thread::spawn(move || {
+            if film_c.part_or_range(0, 12, &|| true).is_some() {
+                served_ref.store(true, Ordering::SeqCst);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !served12.load(Ordering::SeqCst),
+            "sequential part 12 (> 10 + 1) must still be held by Variant A"
+        );
+        film.cancel();
+        h.join().unwrap();
     }
 }
