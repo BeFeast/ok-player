@@ -103,6 +103,7 @@ private final class CaptionMenu {
     private var wanted: Int??
     private var marked: Int??
     private var loadingTrack: Int?
+    private var reselecting = false
     private var changes: NSObjectProtocol?
     #endif
 
@@ -152,6 +153,7 @@ private final class CaptionMenu {
     /// again some segments earlier, and with a slow encoder the picture comes seconds later.
     func look() {
         #if os(tvOS)
+        guard !reselecting else { return }
         var on = item.currentMediaSelection.selectedMediaOption(in: group).flatMap { group.options.firstIndex(of: $0) }
         if let wanted, wanted != on {
             if isShown() { item.select(wanted.map { group.options[$0] }, in: group) }
@@ -195,6 +197,18 @@ private final class CaptionMenu {
         case .track(let name): if let at = names.firstIndex(of: name) { turn(to: at) }
         case .picture: break
         }
+        #endif
+    }
+
+    /// Re-selects the currently active option without letting the transient `select(nil)`
+    /// flash "Off" in the menu or override a viewer track change that just happened.
+    func reselect(_ option: AVMediaSelectionOption) {
+        #if os(tvOS)
+        guard item.currentMediaSelection.selectedMediaOption(in: group) == option else { return }
+        reselecting = true
+        defer { reselecting = false }
+        item.select(nil, in: group)
+        item.select(option, in: group)
         #endif
     }
 
@@ -436,15 +450,30 @@ final class VideoRunner {
                                isShown: { [session] in session.opening.picture != nil },
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
         session.showSubtitles = { [weak menu] in menu?.choose($0) }
+        var lastJumpPos: Double?
+        var jumpDebounce: Task<Void, Never>?
         let jumped = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main
         ) { [session, request, weak player] _ in
             MainActor.assumeIsolated {
                 guard let pos = player?.currentTime().seconds, pos.isFinite, pos >= 0 else { return }
-                Task { _ = await session.captions(request, at: pos) }
+                // Ignore spurious timeJumpedNotification at startup or after network stalls.
+                if let prev = lastJumpPos, abs(pos - prev) <= 1.0 { return }
+                lastJumpPos = pos
+                jumpDebounce?.cancel()
+                jumpDebounce = Task {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    let settled = player?.currentTime().seconds ?? pos
+                    let target = (settled.isFinite && settled >= 0) ? settled : pos
+                    _ = await session.captions(request, at: target)
+                }
             }
         }
-        defer { NotificationCenter.default.removeObserver(jumped) }
+        defer {
+            jumpDebounce?.cancel()
+            NotificationCenter.default.removeObserver(jumped)
+        }
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
         var settled: [Int] = []
@@ -502,9 +531,13 @@ final class VideoRunner {
                 }
                 #endif
                 let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil, track: at ?? 0)
-                if again, let option {
-                    item.select(nil, in: group)
-                    item.select(option, in: group)
+                if again, let option, item.currentMediaSelection.selectedMediaOption(in: group) == option {
+                    if let menu {
+                        menu.reselect(option)
+                    } else {
+                        item.select(nil, in: group)
+                        item.select(option, in: group)
+                    }
                 }
                 // The track was chosen, or its text has come, after the picture.
                 let drawn = [on ?? -1, captions.late, captions.loading ? 1 : 0]

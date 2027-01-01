@@ -31,6 +31,11 @@ const PART: u32 = 6;
 /// Parts ahead of current playback position allowed to read via Range before full Stream.srt arrives.
 /// 1 part ahead = current + next (12 s); distant VOD requests are held until playback approaches.
 const RANGE_WINDOW_AHEAD: u32 = 1;
+/// Forward jump threshold (> 15 unread parts = > 90 s) that triggers one O(1) track re-selection
+/// instead of letting AVPlayer drain hundreds of passed empty parts at ~20 ms/part.
+const FORWARD_SEEK_RESET_PARTS: u32 = 15;
+/// Debounce window to coalesce rapid seeks / scrubbing into a single re-selection on the final spot.
+const SEEK_COALESCE: Duration = Duration::from_millis(120);
 const RANGE_BUDGET_WINDOW: Duration = Duration::from_secs(30);
 const MAX_RANGE_BYTES_30S: u64 = 100 * 1024 * 1024;
 const JUMP_LOOKBACK_SECONDS: f64 = 8.0;
@@ -119,6 +124,8 @@ struct Loads {
     last_part: Option<(usize, u32)>,
     /// When the first Range extraction started (for telemetry until full Stream.srt arrives).
     first_range_at: Option<Instant>,
+    /// Debounced large forward jump waiting for rapid seeks to settle before bumping `late` once.
+    pending_seek_reset: Option<Instant>,
     late: u32,
     last: Option<usize>,
     cancelled: bool,
@@ -194,6 +201,7 @@ pub(super) struct Subtitles {
     active_gen: AtomicU64,
     playback_part: AtomicU32,
     range_bytes_total: AtomicU64,
+    range_bytes_over_budget: AtomicU64,
     range_reads_total: AtomicU64,
 }
 
@@ -234,12 +242,14 @@ impl Subtitles {
             active_gen: AtomicU64::new(0),
             playback_part: AtomicU32::new(0),
             range_bytes_total: AtomicU64::new(0),
+            range_bytes_over_budget: AtomicU64::new(0),
             range_reads_total: AtomicU64::new(0),
         }
     }
 
     /// Update current video playback position and wake any held out-of-window subtitle request.
-    /// If playback jumped backward into a previously skipped past part, bump `late` once.
+    /// Backward seeks into previously skipped parts bump `late` once; large forward jumps (> 15
+    /// unread parts) are coalesced over [`SEEK_COALESCE`] and bump `late` once for the final spot.
     pub(super) fn set_playback_seconds(&self, seconds: f64) {
         if !seconds.is_finite() || seconds < 0.0 {
             return;
@@ -248,18 +258,28 @@ impl Subtitles {
         let prev = self.playback_part.swap(part, Ordering::AcqRel);
         if prev != part {
             let mut loads = self.loads.lock().unwrap();
-            if part < prev
-                && let Some(track) = loads.last
+            if let Some(track) = loads.last
                 && !matches!(loads.texts[track], Text::Here(_))
             {
-                let hit = loads.skipped_past.iter().any(|&(t, p)| {
-                    t == track
-                        && p >= part.saturating_sub(1)
-                        && p <= part.saturating_add(RANGE_WINDOW_AHEAD)
-                });
-                if hit {
-                    loads.skipped_past.retain(|&(t, _)| t != track);
-                    loads.late = loads.late.wrapping_add(1);
+                if part < prev {
+                    let hit = loads.skipped_past.iter().any(|&(t, p)| {
+                        t == track
+                            && p >= part.saturating_sub(1)
+                            && p <= part.saturating_add(RANGE_WINDOW_AHEAD)
+                    });
+                    if hit {
+                        loads.skipped_past.retain(|&(t, _)| t != track);
+                        loads.pending_seek_reset = None;
+                        loads.late = loads.late.wrapping_add(1);
+                    } else if loads.pending_seek_reset.is_some() {
+                        loads.pending_seek_reset = Some(Instant::now());
+                    }
+                } else if (part > prev.saturating_add(FORWARD_SEEK_RESET_PARTS)
+                    && loads.range_ready.contains(&track)
+                    && !loads.part_cache.contains_key(&(track, part)))
+                    || loads.pending_seek_reset.is_some()
+                {
+                    loads.pending_seek_reset = Some(Instant::now());
                 }
             }
             self.text_cv.notify_all();
@@ -367,7 +387,20 @@ impl Subtitles {
     }
 
     pub(super) fn report(&self) -> Report {
-        let loads = self.loads.lock().unwrap();
+        let mut loads = self.loads.lock().unwrap();
+        if let Some(at) = loads.pending_seek_reset
+            && at.elapsed() >= SEEK_COALESCE
+        {
+            loads.pending_seek_reset = None;
+            let play_part = self.playback_part.load(Ordering::Acquire);
+            if let Some(track) = loads.last
+                && !matches!(loads.texts[track], Text::Here(_))
+                && loads.range_ready.contains(&track)
+                && !loads.part_cache.contains_key(&(track, play_part))
+            {
+                loads.late = loads.late.wrapping_add(1);
+            }
+        }
         let last_idx = loads.last;
         let last = last_idx.map(|track| &loads.texts[track]);
         let range_ready = last_idx.is_some_and(|track| loads.range_ready.contains(&track));
@@ -522,6 +555,7 @@ impl Subtitles {
         let mut loads = self.loads.lock().unwrap();
         if matches!(text, Text::Here(_)) {
             loads.budget_waiting.remove(&track);
+            loads.pending_seek_reset = None;
             let had_skipped = loads.skipped_past.iter().any(|&(t, _)| t == track);
             loads.skipped_past.retain(|&(t, _)| t != track);
             if loads.empty.remove(&track) || had_skipped {
@@ -529,9 +563,10 @@ impl Subtitles {
             }
             if let Some(started) = loads.first_range_at.take() {
                 let bytes = self.range_bytes_total.load(Ordering::Relaxed);
+                let over = self.range_bytes_over_budget.load(Ordering::Relaxed);
                 let reads = self.range_reads_total.load(Ordering::Relaxed);
                 eprintln!(
-                    "okp-subtitles: full text arrived in {:.2}s (range_reads={reads}, range_bytes={bytes})",
+                    "okp-subtitles: full text arrived in {:.2}s (range_reads={reads}, range_bytes={bytes}, over_budget_bytes={over})",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -614,6 +649,13 @@ impl Subtitles {
             // Container index is film-wide: load once without tying to part generation.
             if let Some(idx) = self.ensure_index(wanted) {
                 let budget_cap = range_budget_cap(rs.file_size);
+                let est_part_bytes = if idx.has_direct_cue_positions(ordinal) {
+                    4096
+                } else if self.seconds > 0.0 {
+                    ((rs.file_size as f64) * (f64::from(PART) / self.seconds)).ceil() as u64
+                } else {
+                    0
+                };
                 loop {
                     {
                         let mut loads = self.loads.lock().unwrap();
@@ -642,17 +684,15 @@ impl Subtitles {
                             drop(loads);
                             return Some(self.vtt(&[], part));
                         }
+                        let on_screen = part <= play_part;
                         let in_window = part <= play_part.saturating_add(RANGE_WINDOW_AHEAD);
-                        let is_first_for_track = !loads.range_ready.contains(&track);
                         let used_30s = loads.range_bytes_in_window(Instant::now());
-                        let within_budget = is_first_for_track || used_30s < budget_cap;
-                        if in_window && within_budget {
+                        // Account for the upcoming part BEFORE reading so ahead prefetch strictly
+                        // stays within the 5% / 100 MiB budget; never block the on-screen part.
+                        let within_budget = used_30s.saturating_add(est_part_bytes) <= budget_cap;
+                        if on_screen || (in_window && within_budget) {
                             loads.budget_waiting.remove(&track);
                             break;
-                        }
-                        if in_window && !within_budget {
-                            // Budget exhausted: show loading state and hold until Stream.srt or window rolls.
-                            loads.budget_waiting.insert(track);
                         }
                         let (next, _) = self
                             .text_cv
@@ -706,24 +746,51 @@ impl Subtitles {
                     if let Some(cues) = cached {
                         return Some(self.vtt(&cues, part));
                     }
-                    idx.extract_window(ordinal, from, to, lookback_s, &rs.read, &still_wanted)
+                    idx.extract_window_all(ordinal, from, to, lookback_s, &rs.read, &still_wanted)
                 };
-                if let Ok((mut cues, bytes_read)) = extracted {
+                if let Ok(mut w) = extracted {
                     self.range_bytes_total
-                        .fetch_add(bytes_read, Ordering::Relaxed);
+                        .fetch_add(w.bytes_read, Ordering::Relaxed);
                     self.range_reads_total.fetch_add(1, Ordering::Relaxed);
-                    direct(&mut cues);
+                    direct(&mut w.cues);
                     if let Some(prev) = prev_tail {
-                        merge_tail(&mut cues, &prev, from);
+                        merge_tail(&mut w.cues, &prev, from);
                     }
-                    let cues = Arc::new(cues);
+                    let cues = Arc::new(w.cues);
                     let mut loads = self.loads.lock().unwrap();
                     let now = Instant::now();
+                    let used_before = loads.range_bytes_in_window(now);
+                    let over = used_before
+                        .saturating_add(w.bytes_read)
+                        .saturating_sub(budget_cap)
+                        .min(w.bytes_read);
+                    if over > 0 {
+                        self.range_bytes_over_budget
+                            .fetch_add(over, Ordering::Relaxed);
+                    }
                     loads.first_range_at.get_or_insert(now);
-                    loads.record_range_bytes(now, bytes_read);
+                    loads.record_range_bytes(now, w.bytes_read);
                     loads.range_ready.insert(track);
                     loads.budget_waiting.remove(&track);
                     loads.insert_part(track, part, Arc::clone(&cues));
+                    for (sib_ord, mut sib_cues) in w.sibling_cues {
+                        if let Some(sib_track) = self
+                            .tracks
+                            .iter()
+                            .position(|t| t.embedded_ordinal == Some(sib_ord))
+                        {
+                            direct(&mut sib_cues);
+                            if is_seq
+                                && part > 0
+                                && let Some(prev) =
+                                    loads.part_cache.get(&(sib_track, part - 1)).cloned()
+                            {
+                                merge_tail(&mut sib_cues, &prev, from);
+                            }
+                            loads.range_ready.insert(sib_track);
+                            loads.insert_part(sib_track, part, Arc::new(sib_cues));
+                        }
+                    }
                     drop(loads);
                     return Some(self.vtt(&cues, part));
                 }
@@ -804,7 +871,7 @@ fn range_budget_cap(file_size: u64) -> u64 {
     // At most 5% of file size and at most 100 MiB per 30 s window (for tiny test fixtures, allow
     // at least 1 MiB so synthetic unit tests can exercise multi-part playback).
     let five_percent = file_size / 20;
-    five_percent.max(1024 * 1024).min(MAX_RANGE_BYTES_30S)
+    five_percent.clamp(1024 * 1024, MAX_RANGE_BYTES_30S)
 }
 
 impl Loads {
@@ -1605,5 +1672,193 @@ mod tests {
             Ok(b"1\n00:00:01,000 --> 00:00:02,000\nfallback\n".to_vec()),
         );
         assert_eq!(film.report().late, 1);
+    }
+
+    #[test]
+    fn forward_seek_over_15_parts_triggers_one_late_while_30s_jump_and_playback_trigger_none() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 72_000_000_000_u64, // 2 hours
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        let _ = film.part_or_range(0, 0, &|| true).unwrap();
+        assert_eq!(film.report().late, 0);
+
+        // Normal sequential playback: 0 -> 1 -> 2 -> 3 => 0 late.
+        for s in [6.0, 12.0, 18.0] {
+            film.set_playback_seconds(s);
+        }
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(film.report().late, 0, "normal playback must not bump late");
+
+        // 30-second forward jump (5 parts <= 15) => 0 late.
+        film.set_playback_seconds(48.0);
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(film.report().late, 0, "30s jump must not bump late");
+
+        // 1.5-hour forward jump (part 8 -> part 900, > 15 parts) => exactly 1 late after coalesce.
+        film.set_playback_seconds(5400.0);
+        assert_eq!(
+            film.report().late,
+            0,
+            "debounce must hold until SEEK_COALESCE elapses"
+        );
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(film.report().late, 1, "1.5h jump must trigger one late");
+        // Calling report() again must not double-increment.
+        assert_eq!(film.report().late, 1);
+    }
+
+    #[test]
+    fn five_rapid_forward_jumps_coalesce_into_single_late() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 72_000_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        let _ = film.part_or_range(0, 0, &|| true).unwrap();
+
+        // Five rapid jumps 20 ms apart: must coalesce into ONE late for the final position.
+        for s in [600.0, 1200.0, 1800.0, 2400.0, 3000.0] {
+            film.set_playback_seconds(s);
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(film.report().late, 0);
+        }
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(
+            film.report().late,
+            1,
+            "five rapid jumps must produce exactly one late"
+        );
+    }
+
+    #[test]
+    fn track_switch_after_cluster_scan_costs_zero_extra_range_bytes() {
+        use super::super::tv_range_subtitles::tests::build_two_track_mkv_no_rel_pos;
+        let mkv = Arc::new(build_two_track_mkv_no_rel_pos());
+        let reads = Arc::new(AtomicU64::new(0));
+        let mkv_ref = Arc::clone(&mkv);
+        let reads_ref = Arc::clone(&reads);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            reads_ref.fetch_add(1, Ordering::Relaxed);
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 1_200_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "IsExternal": false},
+                {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "rus", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        let vtt_en = film.part_or_range(0, 0, &|| true).unwrap();
+        assert!(vtt_en.contains("Hello"));
+        let reads_after_en = reads.load(Ordering::Relaxed);
+
+        // Switch to track 1 (Russian) at the same part: must hit part_cache with 0 extra Range reads!
+        assert!(film.wanted(uuid::Uuid::nil(), 1).is_some());
+        let vtt_ru = film.part_or_range(1, 0, &|| true).unwrap();
+        assert!(vtt_ru.contains("Привет"));
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            reads_after_en,
+            "track switch on already-scanned cluster must cost 0 extra Range reads"
+        );
+    }
+
+    #[test]
+    fn budget_checked_before_ahead_read_and_never_blocks_on_screen_part() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 1_200_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Arc::new(
+            Subtitles::of(&source, "edition", Clock::Film, false)
+                .with_range_reader(&source, reader),
+        );
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        // Exhaust the 30 s budget completely before asking for part 0 (on-screen) and part 1 (ahead).
+        {
+            let mut loads = film.loads.lock().unwrap();
+            loads.record_range_bytes(Instant::now(), MAX_RANGE_BYTES_30S);
+        }
+        // Part 0 is on-screen (play_part == 0): must NOT be blocked by budget!
+        let vtt0 = film.part_or_range(0, 0, &|| true).unwrap();
+        assert!(vtt0.contains("Line one\nLine two"));
+        assert!(film.range_bytes_over_budget.load(Ordering::Relaxed) > 0);
+
+        // Part 1 is ahead (part > play_part): must be held while over budget until cancelled.
+        let film_c = Arc::clone(&film);
+        let served_ahead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_ref = Arc::clone(&served_ahead);
+        let t = std::thread::spawn(move || {
+            if film_c.part_or_range(0, 1, &|| true).is_some() {
+                served_ref.store(true, Ordering::SeqCst);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !served_ahead.load(Ordering::SeqCst),
+            "ahead part must be held when budget is exhausted"
+        );
+        film.cancel();
+        t.join().unwrap();
     }
 }

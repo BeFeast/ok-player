@@ -102,6 +102,14 @@ pub(super) enum ContainerIndex {
     Mp4(Mp4Index),
 }
 
+/// Result of extracting one subtitle window from a container.
+pub(super) struct ExtractedWindow {
+    pub(super) cues: Vec<srt::SrtCue>,
+    /// Extra `(embedded_sub_ordinal, cues)` extracted for free from the same clusters.
+    pub(super) sibling_cues: Vec<(usize, Vec<srt::SrtCue>)>,
+    pub(super) bytes_read: u64,
+}
+
 impl ContainerIndex {
     pub(super) fn load(
         kind: ContainerKind,
@@ -130,13 +138,13 @@ impl ContainerIndex {
                     return false;
                 }
                 idx.sub_tracks.iter().zip(expected).all(|(t, e)| {
-                    let codec_ok = match (&t.codec, e.codec) {
-                        (MkvSubCodec::Utf8, ExpectedCodec::Utf8) => true,
-                        (MkvSubCodec::Ass, ExpectedCodec::Ass) => true,
-                        (MkvSubCodec::WebVtt, ExpectedCodec::WebVtt) => true,
-                        (MkvSubCodec::Other, ExpectedCodec::Other) => true,
-                        _ => false,
-                    };
+                    let codec_ok = matches!(
+                        (&t.codec, e.codec),
+                        (MkvSubCodec::Utf8, ExpectedCodec::Utf8)
+                            | (MkvSubCodec::Ass, ExpectedCodec::Ass)
+                            | (MkvSubCodec::WebVtt, ExpectedCodec::WebVtt)
+                            | (MkvSubCodec::Other, ExpectedCodec::Other)
+                    );
                     codec_ok && lang_ok(&t.language, &e.language)
                 })
             }
@@ -145,19 +153,33 @@ impl ContainerIndex {
                     return false;
                 }
                 idx.sub_tracks.iter().zip(expected).all(|(t, e)| {
-                    let codec_ok = match (t.codec, e.codec) {
-                        (Mp4SubCodec::Tx3g, ExpectedCodec::Tx3g) => true,
-                        (Mp4SubCodec::Wvtt, ExpectedCodec::WebVtt) => true,
-                        (Mp4SubCodec::Other, ExpectedCodec::Other) => true,
-                        _ => false,
-                    };
+                    let codec_ok = matches!(
+                        (t.codec, e.codec),
+                        (Mp4SubCodec::Tx3g, ExpectedCodec::Tx3g)
+                            | (Mp4SubCodec::Wvtt, ExpectedCodec::WebVtt)
+                            | (Mp4SubCodec::Other, ExpectedCodec::Other)
+                    );
                     codec_ok && lang_ok(&t.language, &e.language)
                 })
             }
         }
     }
 
-    /// Returns `(cues, bytes_read)`.
+    /// Returns `true` when this embedded track can be read directly via per-cue byte offsets
+    /// (MKV `CueRelativePosition` or MP4 sample table), costing kilobytes instead of video clusters.
+    pub(super) fn has_direct_cue_positions(&self, embedded_sub_ordinal: usize) -> bool {
+        match self {
+            Self::Mp4(_) => true,
+            Self::Mkv(idx) => idx.sub_tracks.get(embedded_sub_ordinal).is_some_and(|t| {
+                idx.sub_cue_positions
+                    .get(&t.number)
+                    .is_some_and(|e| !e.is_empty())
+            }),
+        }
+    }
+
+    /// Returns `(cues, bytes_read)` for one track.
+    #[cfg(test)]
     pub(super) fn extract_window(
         &self,
         embedded_sub_ordinal: usize,
@@ -167,6 +189,22 @@ impl ContainerIndex {
         read: &RangeRead,
         wanted: &dyn Fn() -> bool,
     ) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
+        let w =
+            self.extract_window_all(embedded_sub_ordinal, from_s, to_s, lookback_s, read, wanted)?;
+        Ok((w.cues, w.bytes_read))
+    }
+
+    /// Extracts cues for `embedded_sub_ordinal`, and when scanning full MKV clusters also extracts
+    /// all sibling text tracks from the same clusters in one pass so track switches cost 0 bytes.
+    pub(super) fn extract_window_all(
+        &self,
+        embedded_sub_ordinal: usize,
+        from_s: f64,
+        to_s: f64,
+        lookback_s: f64,
+        read: &RangeRead,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<ExtractedWindow, Failure> {
         if !wanted() {
             return Err(Failure::Unavailable);
         }
@@ -181,7 +219,13 @@ impl ContainerIndex {
                 wanted,
             ),
             Self::Mp4(idx) => {
-                extract_mp4_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)
+                let (cues, bytes_read) =
+                    extract_mp4_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)?;
+                Ok(ExtractedWindow {
+                    cues,
+                    sibling_cues: Vec::new(),
+                    bytes_read,
+                })
             }
         }
     }
@@ -445,13 +489,15 @@ fn parse_mkv_tracks(bytes: &[u8]) -> Result<Vec<MkvSubTrack>, Failure> {
     Ok(subs)
 }
 
+type ParsedMkvCues = (Vec<(f64, u64)>, HashMap<u64, Vec<MkvSubCuePos>>);
+
 fn parse_mkv_cues(
     bytes: &[u8],
     seg_data: u64,
     seg_end: u64,
     scale_ns: u64,
     sub_track_numbers: &HashSet<u64>,
-) -> Result<(Vec<(f64, u64)>, HashMap<u64, Vec<MkvSubCuePos>>), Failure> {
+) -> Result<ParsedMkvCues, Failure> {
     let mut points = Vec::new();
     let mut sub_cues: HashMap<u64, Vec<MkvSubCuePos>> = HashMap::new();
     let mut sub_cue_dur_count: HashMap<u64, usize> = HashMap::new();
@@ -695,6 +741,7 @@ fn decompress_mkv_payload(payload: &[u8], comp: &MkvCompression) -> Result<Vec<u
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_mkv_by_rel_pos(
     idx: &MkvIndex,
     track: &MkvSubTrack,
@@ -728,21 +775,33 @@ fn extract_mkv_by_rel_pos(
             if let Some(&cached) = cluster_cache.get(&e.cluster_offset) {
                 cached
             } else {
-                let hdr_end = e.cluster_offset.saturating_add(48).min(idx.seg_end);
+                let hdr_end = e.cluster_offset.saturating_add(64).min(idx.seg_end);
                 let hdr = (read)(e.cluster_offset, hdr_end)?;
                 bytes_read = bytes_read.saturating_add(hdr.len() as u64);
                 let celem = ebml_header(&hdr, e.cluster_offset, idx.seg_end)?;
                 if celem.id != CLUSTER {
                     return Err(Failure::InvalidReply);
                 }
-                let rel_data = (celem.data - e.cluster_offset) as usize;
-                let ts_elem = ebml_header(&hdr[rel_data..], 0, (hdr.len() - rel_data) as u64)?;
-                if ts_elem.id != 0xe7 {
-                    return Err(Failure::InvalidReply);
+                let mut cur = (celem.data - e.cluster_offset) as usize;
+                let mut found_ts: Option<i64> = None;
+                while cur + 2 < hdr.len() {
+                    let sub = ebml_header(&hdr[cur..], 0, (hdr.len() - cur) as u64)?;
+                    match sub.id {
+                        0xe7 => {
+                            found_ts = Some(ebml_uint(
+                                &hdr[cur + sub.data as usize..cur + sub.end as usize],
+                            )? as i64);
+                            break;
+                        }
+                        // Matroska places CRC-32 (0xbf) first in a Cluster (as ffmpeg writes);
+                        // also skip Void (0xec), Position (0xa7) and PrevSize (0xab) before Timestamp.
+                        0xbf | 0xec | 0xa7 | 0xab => {
+                            cur = cur.saturating_add(sub.end as usize);
+                        }
+                        _ => break,
+                    }
                 }
-                let ts = ebml_uint(
-                    &hdr[rel_data + ts_elem.data as usize..rel_data + ts_elem.end as usize],
-                )? as i64;
+                let ts = found_ts.ok_or(Failure::InvalidReply)?;
                 cluster_cache.insert(e.cluster_offset, (celem.data, ts));
                 (celem.data, ts)
             };
@@ -815,7 +874,7 @@ fn extract_mkv_window(
     lookback_s: f64,
     read: &RangeRead,
     wanted: &dyn Fn() -> bool,
-) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
+) -> Result<ExtractedWindow, Failure> {
     let track = idx
         .sub_tracks
         .get(embedded_sub_ordinal)
@@ -827,10 +886,14 @@ fn extract_mkv_window(
     // read ONLY the subtitle blocks (kilobytes instead of tens of megabytes of video clusters).
     if let Some(entries) = idx.sub_cue_positions.get(&track.number)
         && !entries.is_empty()
-        && let Ok(res) =
+        && let Ok((cues, bytes_read)) =
             extract_mkv_by_rel_pos(idx, track, entries, from_s, to_s, lookback_s, read, wanted)
     {
-        return Ok(res);
+        return Ok(ExtractedWindow {
+            cues,
+            sibling_cues: Vec::new(),
+            bytes_read,
+        });
     }
     let search_from = (from_s - lookback_s.max(0.0)).max(0.0);
     let lo_idx = idx
@@ -841,7 +904,11 @@ fn extract_mkv_window(
     let from_off = idx.points[lo_idx].1;
     let to_off = idx.points.get(hi_idx).map_or(idx.seg_end, |&(_, off)| off);
     if to_off <= from_off {
-        return Ok((Vec::new(), 0));
+        return Ok(ExtractedWindow {
+            cues: Vec::new(),
+            sibling_cues: Vec::new(),
+            bytes_read: 0,
+        });
     }
     let total_len = to_off - from_off;
     if total_len > MAX_TOTAL_WINDOW_BYTES {
@@ -867,12 +934,17 @@ fn extract_mkv_window(
     }
 
     let scale_s = idx.scale_ns as f64 / 1e9;
-    let default_dur_s = track
-        .default_duration_ns
-        .map(|ns| ns as f64 / 1e9)
-        .unwrap_or(3.0);
+    // Extract ALL supported text tracks from these clusters in one pass so switching tracks
+    // on the same spot hits cache with zero extra Range reads.
+    let mut track_map: HashMap<u64, usize> = HashMap::new();
+    let mut per_track: HashMap<usize, Vec<srt::SrtCue>> = HashMap::new();
+    for (ord, t) in idx.sub_tracks.iter().enumerate() {
+        if t.codec != MkvSubCodec::Other && t.compression != MkvCompression::Unsupported {
+            track_map.insert(t.number, ord);
+            per_track.insert(ord, Vec::new());
+        }
+    }
 
-    let mut cues = Vec::new();
     let mut pos: usize = 0;
     while pos + 2 < buf.len() {
         let Ok(elem) = ebml_header(&buf[pos..], pos as u64, buf.len() as u64) else {
@@ -895,13 +967,22 @@ fn extract_mkv_window(
                     }
                     0xa3 => {
                         // SimpleBlock
-                        if let Some((start_s, payload)) =
-                            parse_mkv_block(body, track.number, cluster_ts, scale_s)
-                            && let Ok(raw) = decompress_mkv_payload(payload, &track.compression)
-                            && let Some(cue) =
-                                build_mkv_cue(&track.codec, &raw, start_s, start_s + default_dur_s)
+                        if let Some((tnum, start_s, payload)) =
+                            parse_mkv_block_any(body, cluster_ts, scale_s)
+                            && let Some(&ord) = track_map.get(&tnum)
                         {
-                            cues.push(cue);
+                            let t = &idx.sub_tracks[ord];
+                            let default_dur_s = t
+                                .default_duration_ns
+                                .map(|ns| ns as f64 / 1e9)
+                                .unwrap_or(3.0);
+                            if let Ok(raw) = decompress_mkv_payload(payload, &t.compression)
+                                && let Some(cue) =
+                                    build_mkv_cue(&t.codec, &raw, start_s, start_s + default_dur_s)
+                                && let Some(list) = per_track.get_mut(&ord)
+                            {
+                                list.push(cue);
+                            }
                         }
                     }
                     0xa0 => {
@@ -917,17 +998,25 @@ fn extract_mkv_window(
                             }
                         }
                         if let Some(blk) = blk
-                            && let Some((start_s, payload)) =
-                                parse_mkv_block(blk, track.number, cluster_ts, scale_s)
-                            && let Ok(raw) = decompress_mkv_payload(payload, &track.compression)
+                            && let Some((tnum, start_s, payload)) =
+                                parse_mkv_block_any(blk, cluster_ts, scale_s)
+                            && let Some(&ord) = track_map.get(&tnum)
                         {
-                            let dur_s = dur_units
-                                .map(|d| d as f64 * scale_s)
-                                .unwrap_or(default_dur_s);
-                            if let Some(cue) =
-                                build_mkv_cue(&track.codec, &raw, start_s, start_s + dur_s)
-                            {
-                                cues.push(cue);
+                            let t = &idx.sub_tracks[ord];
+                            let default_dur_s = t
+                                .default_duration_ns
+                                .map(|ns| ns as f64 / 1e9)
+                                .unwrap_or(3.0);
+                            if let Ok(raw) = decompress_mkv_payload(payload, &t.compression) {
+                                let dur_s = dur_units
+                                    .map(|d| d as f64 * scale_s)
+                                    .unwrap_or(default_dur_s);
+                                if let Some(cue) =
+                                    build_mkv_cue(&t.codec, &raw, start_s, start_s + dur_s)
+                                    && let Some(list) = per_track.get_mut(&ord)
+                                {
+                                    list.push(cue);
+                                }
                             }
                         }
                     }
@@ -942,8 +1031,27 @@ fn extract_mkv_window(
         pos = cend;
     }
 
-    finalize_cues(&mut cues, from_s, to_s);
-    Ok((cues, total_len))
+    for list in per_track.values_mut() {
+        finalize_cues(list, from_s, to_s);
+    }
+    let cues = per_track.remove(&embedded_sub_ordinal).unwrap_or_default();
+    let sibling_cues = per_track.into_iter().collect();
+    Ok(ExtractedWindow {
+        cues,
+        sibling_cues,
+        bytes_read: total_len,
+    })
+}
+
+fn parse_mkv_block_any(body: &[u8], cluster_ts: i64, scale_s: f64) -> Option<(u64, f64, &[u8])> {
+    let mut rest = body;
+    let tnum = ebml_vint(&mut rest, false).ok()?;
+    if rest.len() < 3 {
+        return None;
+    }
+    let rel = i16::from_be_bytes([rest[0], rest[1]]);
+    let start_s = (cluster_ts + i64::from(rel)) as f64 * scale_s;
+    Some((tnum, start_s.max(0.0), &rest[3..]))
 }
 
 fn parse_mkv_block(
@@ -952,14 +1060,11 @@ fn parse_mkv_block(
     cluster_ts: i64,
     scale_s: f64,
 ) -> Option<(f64, &[u8])> {
-    let mut rest = body;
-    let tnum = ebml_vint(&mut rest, false).ok()?;
-    if tnum != target_track || rest.len() < 3 {
+    let (tnum, start_s, payload) = parse_mkv_block_any(body, cluster_ts, scale_s)?;
+    if tnum != target_track {
         return None;
     }
-    let rel = i16::from_be_bytes([rest[0], rest[1]]);
-    let start_s = (cluster_ts + i64::from(rel)) as f64 * scale_s;
-    Some((start_s.max(0.0), &rest[3..]))
+    Some((start_s, payload))
 }
 
 fn build_mkv_cue(
@@ -2171,5 +2276,163 @@ pub(super) mod tests {
         );
         assert_eq!(out[0].lines, "First indexed");
         assert_eq!(out[1].lines, "Second unindexed");
+    }
+
+    #[test]
+    fn mkv_cue_relative_position_skips_crc32_before_timestamp() {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let tracks = mkv_elem(
+            TRACKS,
+            &mkv_elem(
+                0xae,
+                &[
+                    mkv_elem(0xd7, &[2]),
+                    mkv_elem(0x83, &[0x11]),
+                    mkv_elem(0x86, b"S_TEXT/UTF8"),
+                ]
+                .concat(),
+            ),
+        );
+        // Cluster starts with CRC-32 (0xbf), then Timestamp (0xe7), then 200 KB of video padding,
+        // then the subtitle BlockGroup — just like ffmpeg-muxed MKVs.
+        let crc = mkv_elem(0xbf, &[0x11, 0x22, 0x33, 0x44]);
+        let ts = mkv_elem(0xe7, &1000_u16.to_be_bytes());
+        let video_pad = mkv_elem(0xa3, &vec![0u8; 200_000]);
+        let bg = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 500, b"After CRC-32")),
+                mkv_elem(0x9b, &2000_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let rel_pos = (crc.len() + ts.len() + video_pad.len()) as u64;
+        let c0 = mkv_elem(CLUSTER, &[crc, ts, video_pad, bg].concat());
+        let mk_cues = |c0_pos: u64| {
+            mkv_elem(
+                CUES,
+                &mkv_elem(
+                    0xbb,
+                    &[
+                        mkv_elem(0xb3, &1500_u32.to_be_bytes()),
+                        mkv_elem(
+                            0xb7,
+                            &[
+                                mkv_elem(0xf7, &[2]),
+                                mkv_elem(0xf1, &c0_pos.to_be_bytes()),
+                                mkv_elem(0xf0, &rel_pos.to_be_bytes()),
+                                mkv_elem(0xb2, &2000_u32.to_be_bytes()),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            )
+        };
+        let dummy = mk_cues(0);
+        let c0_pos = (info.len() + tracks.len() + dummy.len()) as u64;
+        let cues = mk_cues(c0_pos);
+        let mkv = [ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat();
+        let rr = reader_for(mkv.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv");
+        assert!(idx.has_direct_cue_positions(0));
+        let (out, bytes_read) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].lines, "After CRC-32");
+        assert!((out[0].start_seconds - 1.5).abs() < 1e-6);
+        assert!((out[0].end_seconds - 3.5).abs() < 1e-6);
+        assert!(
+            bytes_read < 8192,
+            "direct CueRelativePosition must read kilobytes, not 200 KB cluster: {bytes_read}"
+        );
+    }
+
+    pub(crate) fn build_two_track_mkv_no_rel_pos() -> Vec<u8> {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let tracks = mkv_elem(
+            TRACKS,
+            &[
+                mkv_elem(
+                    0xae,
+                    &[
+                        mkv_elem(0xd7, &[2]),
+                        mkv_elem(0x83, &[0x11]),
+                        mkv_elem(0x86, b"S_TEXT/UTF8"),
+                        mkv_elem(0x22b59c, b"eng"),
+                    ]
+                    .concat(),
+                ),
+                mkv_elem(
+                    0xae,
+                    &[
+                        mkv_elem(0xd7, &[3]),
+                        mkv_elem(0x83, &[0x11]),
+                        mkv_elem(0x86, b"S_TEXT/UTF8"),
+                        mkv_elem(0x22b59c, b"rus"),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let ts = mkv_elem(0xe7, &0_u16.to_be_bytes());
+        let bg_en = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 1000, b"Hello")),
+                mkv_elem(0x9b, &1500_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let bg_ru = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(3, 1200, "Привет".as_bytes())),
+                mkv_elem(0x9b, &1500_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let c0 = mkv_elem(CLUSTER, &[ts, bg_en, bg_ru].concat());
+        let mk_cues = |c0_pos: u64| {
+            mkv_elem(
+                CUES,
+                &mkv_elem(
+                    0xbb,
+                    &[
+                        mkv_elem(0xb3, &0_u32.to_be_bytes()),
+                        mkv_elem(
+                            0xb7,
+                            &[mkv_elem(0xf7, &[1]), mkv_elem(0xf1, &c0_pos.to_be_bytes())].concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            )
+        };
+        let dummy = mk_cues(0);
+        let c0_pos = (info.len() + tracks.len() + dummy.len()) as u64;
+        let cues = mk_cues(c0_pos);
+        [ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat()
+    }
+
+    #[test]
+    fn mkv_cluster_scan_extracts_all_sibling_text_tracks_in_one_pass() {
+        let mkv = build_two_track_mkv_no_rel_pos();
+        let rr = reader_for(mkv.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv");
+        let w = idx
+            .extract_window_all(0, 0.0, 6.0, 8.0, &rr, &|| true)
+            .unwrap();
+        assert_eq!(w.cues.len(), 1);
+        assert_eq!(w.cues[0].lines, "Hello");
+        assert_eq!(w.sibling_cues.len(), 1);
+        assert_eq!(w.sibling_cues[0].0, 1);
+        assert_eq!(w.sibling_cues[0].1.len(), 1);
+        assert_eq!(w.sibling_cues[0].1[0].lines, "Привет");
     }
 }
