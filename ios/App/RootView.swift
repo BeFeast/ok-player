@@ -114,13 +114,20 @@ private struct TVBanner: View {
 /// rows would stay under the panel.
 private struct TabChrome: ViewModifier {
     var namesPlayer = true
+    @State private var isTyping = false
 
     func body(content: Content) -> some View {
         VStack(spacing: 0) {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
-            PlayerBar(namesPlayer: namesPlayer)
+            // Between a keyboard and the panel hardly a row would be left of what was found.
+            if !isTyping { PlayerBar(namesPlayer: namesPlayer) }
         }
         .background(Color(.canvas).ignoresSafeArea())
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            // With a keyboard of its own the phone shows at most a low bar.
+            isTyping = frame.height > 120 && frame.minY < UIScreen.main.bounds.height
+        }
     }
 }
 
