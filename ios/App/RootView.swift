@@ -26,6 +26,14 @@ struct RootView: View {
                 TVBanner(text: "Opening OK Player on \(tv.name)…") { model.autoOpening.cancel() }
             }
         }
+        .alert("Open \(model.tvLaunch.offer?.player.name ?? "Apple TV") with this service?",
+               isPresented: Binding(get: { model.tvLaunch.offer != nil }, set: { if !$0 { model.tvLaunch.offer = nil } }),
+               presenting: model.tvLaunch.offer) { offer in
+            Button("Allow") { model.accept(offer) }
+            Button("Cancel", role: .cancel) {}
+        } message: { offer in
+            Text("\(offer.opener.place)\n\nThis iPhone will ask it to wake \(offer.player.name) and open OK Player there. Allow it only if you set it up yourself.")
+        }
         .alert("Apple TV", isPresented: Binding(get: { model.tvLaunch.problem != nil }, set: {
             if !$0 { model.tvLaunch.problem = nil }
         })) {

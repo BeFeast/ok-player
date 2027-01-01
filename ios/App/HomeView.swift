@@ -284,13 +284,30 @@ private struct TVDestination: View {
                                                           set: { launch.setName($0, for: tv.id) }))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                if let opener = launch.openers.opener(for: tv.id) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Opened by your service")
+                            Text(opener.place).font(.footnote).foregroundStyle(Color(.textMuted))
+                        }
+                        Spacer()
+                        Button("Remove", role: .destructive) {
+                            launch.cancel()
+                            launch.openers.remove(tv.id)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("remove-opener")
+                    }
+                }
             }
         } header: {
             Text("Playback destination")
         } footer: {
             if let tv = selected {
-                if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.memory.isBroken(tv.id) {
-                    Text("The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once.")
+                if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.openers.opener(for: tv.id) == nil, !launch.memory.usesShortcutByItself(tv.id) {
+                    Text(launch.memory.isBroken(tv.id)
+                         ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
+                         : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
                 }
                 Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
             }

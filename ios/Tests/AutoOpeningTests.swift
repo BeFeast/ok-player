@@ -87,14 +87,17 @@ final class AutoOpeningTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let then = Date(timeIntervalSince1970: 1_800_000_000)
-        OpeningMemory(defaults: defaults, build: "12").attempted("tv", at: then)
+        let earlier = OpeningMemory(defaults: defaults, build: "12")
+        for id in ["tv", "other"] { earlier.note(.playerAnswered, for: id, at: then) }
+        earlier.attempted("tv", at: then)
         let memory = OpeningMemory(defaults: defaults, build: "12")
-        XCTAssertFalse(memory.opensItself("tv", at: then + 599), "also after the app was started anew")
-        XCTAssertTrue(memory.opensItself("tv", at: then + 600))
-        XCTAssertTrue(memory.opensItself("other", at: then))
-        XCTAssertTrue(memory.opensItself("tv", at: then - 3600), "the clock was set back")
-        memory.forget("tv")
-        XCTAssertTrue(memory.opensItself("tv", at: then))
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: then + 599), "also after the app was started anew")
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false, at: then + 600))
+        XCTAssertTrue(memory.opensItself("other", hasHomeOpener: false, at: then))
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false, at: then - 3600), "the clock was set back")
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: true, at: then + 599), "for every way")
+        memory.startAnew("tv")
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false, at: then), "a new way was set up")
     }
 
     @MainActor func testASuccessOfShortcutsWithoutAnAnswerOfThePlayerProvesNothing() {
@@ -102,11 +105,12 @@ final class AutoOpeningTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let memory = OpeningMemory(defaults: defaults, build: "12"), then = Date(timeIntervalSince1970: 1_800_000_000)
+        memory.note(.playerAnswered, for: "tv", at: then)
         memory.attempted("tv", at: then)
         memory.note(.playerSilent, for: "tv", at: then)
         XCTAssertFalse(memory.isBroken("tv", at: then))
-        XCTAssertFalse(memory.opensItself("tv", at: then + 60))
-        XCTAssertTrue(memory.opensItself("tv", at: then + 600))
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: then + 60))
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false, at: then + 600))
         memory.note(.shortcutFailed, for: "tv", at: then)
         memory.note(.playerSilent, for: "tv", at: then)
         XCTAssertTrue(memory.isBroken("tv", at: then), "it does not mend a broken one either")
@@ -159,20 +163,21 @@ final class AutoOpeningTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let memory = OpeningMemory(defaults: defaults, build: "12")
-        XCTAssertTrue(memory.opensItself("tv"))
+        for id in ["tv", "other"] { memory.note(.playerAnswered, for: id) }
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false))
         memory.shortcut(worked: false, for: "tv")
-        XCTAssertFalse(memory.opensItself("tv"))
-        XCTAssertTrue(memory.opensItself("other"))
-        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv"), "it is known after a restart")
-        XCTAssertFalse(memory.opensItself("tv", at: Date() + 86_000))
-        XCTAssertTrue(memory.opensItself("tv", at: Date() + 86_500), "nobody has to press anything the next day")
-        XCTAssertTrue(OpeningMemory(defaults: defaults, build: "13").opensItself("tv"), "another build tries again")
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false))
+        XCTAssertTrue(memory.opensItself("other", hasHomeOpener: false))
+        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv", hasHomeOpener: false), "it is known after a restart")
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: Date() + 86_000))
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false, at: Date() + 86_500), "nobody has to press anything the next day")
+        XCTAssertTrue(OpeningMemory(defaults: defaults, build: "13").opensItself("tv", hasHomeOpener: false), "another build tries again")
         memory.shortcut(worked: false, for: "tv")
         memory.shortcut(worked: true, for: "tv")
-        XCTAssertTrue(memory.opensItself("tv"))
+        XCTAssertTrue(memory.opensItself("tv", hasHomeOpener: false))
         memory.want(false, for: "tv")
         memory.shortcut(worked: true, for: "tv")
-        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv"))
+        XCTAssertFalse(OpeningMemory(defaults: defaults, build: "12").opensItself("tv", hasHomeOpener: false))
     }
 
     func testHomeIsTheNetworkInWhichThePlayerWas() {

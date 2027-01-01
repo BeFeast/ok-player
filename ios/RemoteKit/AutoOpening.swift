@@ -116,6 +116,9 @@ public final class AutoOpening {
 public final class OpeningMemory {
     private var manual: Set<String>
     private var broken: [String: Date]
+    /// Shortcuts after which OK Player has answered once. Before that the app does not leave the screen by itself.
+    private var proven: Set<String>
+    private var names: [String: String]
     /// The shortcut may have been made or mended meanwhile, and nobody has to press the button for that.
     static let brokenFor: TimeInterval = 86_400
     /// So long it is quiet after every attempt, by itself or by the button, whatever came of it.
@@ -127,12 +130,20 @@ public final class OpeningMemory {
     public init(defaults: UserDefaults = .standard, build: String) {
         self.defaults = defaults
         manual = Set(defaults.stringArray(forKey: "tvOpenedByHand") ?? [])
+        proven = Set(defaults.stringArray(forKey: "tvShortcutWorked") ?? [])
+        names = defaults.dictionary(forKey: "tvShortcutNames") as? [String: String] ?? [:]
         let isSameBuild = defaults.string(forKey: "tvShortcutFailedIn") == build
         let failed = isSameBuild ? defaults.dictionary(forKey: "tvShortcutFailed") as? [String: Date] ?? [:] : [:]
         broken = failed
         defaults.set(build, forKey: "tvShortcutFailedIn")
         defaults.set(failed, forKey: "tvShortcutFailed")
         tried = defaults.dictionary(forKey: "tvOpeningTried") as? [String: Date] ?? [:]
+    }
+
+    public func shortcutName(for id: String) -> String { names[id] ?? TVShortcut.defaultName }
+    public func setShortcutName(_ name: String, for id: String) {
+        names[id] = name
+        defaults.set(names, forKey: "tvShortcutNames")
     }
 
     /// On until it is turned off.
@@ -152,12 +163,15 @@ public final class OpeningMemory {
         defaults.set(broken, forKey: "tvShortcutFailed")
     }
 
-    /// What came of an attempt. Shortcuts says "success" although nothing opened on the TV, so only the player's own
+    /// What came of the shortcut. Shortcuts says "success" although nothing opened on the TV, so only the player's own
     /// answer shows that the shortcut works.
     public enum Outcome: Sendable { case playerAnswered, playerSilent, shortcutFailed }
     public func note(_ outcome: Outcome, for id: String, at now: Date = Date()) {
         switch outcome {
-        case .playerAnswered: shortcut(worked: true, for: id, at: now)
+        case .playerAnswered:
+            shortcut(worked: true, for: id, at: now)
+            proven.insert(id)
+            defaults.set(proven.sorted(), forKey: "tvShortcutWorked")
         case .shortcutFailed: shortcut(worked: false, for: id, at: now)
         case .playerSilent: break
         }
@@ -168,16 +182,29 @@ public final class OpeningMemory {
         defaults.set(tried, forKey: "tvOpeningTried")
     }
 
-    public func opensItself(_ id: String, at now: Date = Date()) -> Bool {
+    /// The button always tries the shortcut.
+    public func usesShortcutByItself(_ id: String, at now: Date = Date()) -> Bool { proven.contains(id) && !isBroken(id, at: now) }
+
+    /// A new way was set up, and what came of the others before says nothing about it.
+    public func startAnew(_ id: String) {
+        tried[id] = nil
+        defaults.set(tried, forKey: "tvOpeningTried")
+    }
+
+    /// `hasHomeOpener`: that way stays on the screen, and a shortcut that does not work says nothing about it.
+    public func opensItself(_ id: String, hasHomeOpener: Bool, at now: Date = Date()) -> Bool {
         // A clock that was set back must not keep it quiet for long.
         let isResting = tried[id].map { abs(now.timeIntervalSince($0)) < Self.pause } ?? false
-        return isWanted(id) && !isBroken(id, at: now) && !isResting
+        return isWanted(id) && (hasHomeOpener || usesShortcutByItself(id, at: now)) && !isResting
     }
     public func forget(_ id: String) {
         want(true, for: id)
         shortcut(worked: true, for: id)
-        tried[id] = nil
-        defaults.set(tried, forKey: "tvOpeningTried")
+        startAnew(id)
+        proven.remove(id)
+        defaults.set(proven.sorted(), forKey: "tvShortcutWorked")
+        names[id] = nil
+        defaults.set(names, forKey: "tvShortcutNames")
     }
 }
 

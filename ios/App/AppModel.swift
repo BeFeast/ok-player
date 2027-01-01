@@ -113,6 +113,10 @@ final class AppModel {
 
     /// An answer from Shortcuts. It may have started this app anew, and that is no reason to go there again.
     func receive(_ url: URL) {
+        if OpenerOffer.isOne(url) {
+            tvLaunch.receive(opener: url, players: remembered)
+            return
+        }
         if active {
             // Shortcuts answered without taking the screen, so no return is due.
             autoOpening.staysHere()
@@ -123,6 +127,11 @@ final class AppModel {
         tvLaunch.receive(url)
     }
 
+    /// The viewer lets this service open the TV. It may do so at once.
+    func accept(_ offer: OpenerOffer) {
+        if tvLaunch.accept(offer), active { openTV() }
+    }
+
     /// The chosen Apple TV opens without a tap, whatever tab is in front.
     private func openTV() {
         guard let tv = link.player else { return }
@@ -131,11 +140,11 @@ final class AppModel {
             guard let self else { return .settled }
             let (own, mask) = WiFi.address
             return AutoOpening.Facts(phase: self.link.phase, isChosenTV: tv.platform == "tvos" && self.link.player?.id == tv.id, isPrivate: self.own.session.privateSession,
-                                     isAllowed: self.tvLaunch.memory.opensItself(tv.id), isOpening: self.tvLaunch.status != nil,
+                                     isAllowed: self.tvLaunch.memory.opensItself(tv.id, hasHomeOpener: self.tvLaunch.openers.opener(for: tv.id) != nil), isOpening: self.tvLaunch.status != nil,
                                      isHome: HomeNetwork.holds(self.link.player?.addresses ?? [], own: own, mask: mask)).sight
         }, open: { [weak self] in
             guard let self else { return }
-            self.tvLaunch.send(nil, from: .resume, to: tv, model: self)
+            self.tvLaunch.send(nil, from: .resume, to: tv, byItself: true, model: self)
         })
     }
 
@@ -255,6 +264,7 @@ final class AppModel {
     func forget(_ player: RememberedPlayer) {
         if tvLaunch.destination == player.id { tvLaunch.destination = "" }
         tvLaunch.memory.forget(player.id)
+        tvLaunch.openers.remove(player.id)
         tvLaunch.cancel()
         if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
