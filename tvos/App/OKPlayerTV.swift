@@ -15,6 +15,7 @@ struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var household: TVHousehold
     @State private var confirmingSignOut = false
+    @State private var confirmingSharing = false
     @State private var libraries = false
     @FocusState private var libraryButtonFocused: Bool
     @State private var waitingForFirstCard = false
@@ -121,7 +122,8 @@ struct OKPlayerTV: App {
                 remote.setAsleep(phase == .background)
             }
             // A question left open would keep the video off the screen.
-            .onChange(of: session.opens) { confirmingSignOut = false }
+            .onChange(of: session.opens) { (confirmingSignOut, confirmingSharing) = (false, false) }
+            .onChange(of: session.user) { confirmingSharing = false }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in
                 TVReceipt.record(snapshot, playback: session.playback)
             }
@@ -134,6 +136,12 @@ struct OKPlayerTV: App {
                         .id(request.id)
                         .pairingCode(remote)
                 }
+            }
+            .alert("Share playback progress with Jellyfin?", isPresented: $confirmingSharing) {
+                Button("Cancel", role: .cancel) {}
+                Button("Allow") { Task { await session.setSharesPlaces(true) } }
+            } message: {
+                Text("When \(session.user ?? "this user") pauses or stops a film, OK Player sends the position and watched status to this Jellyfin profile, so that it goes on there on other devices. Films with several versions and short replays are excluded.")
             }
             .alert("Sign out \(session.user ?? "") on this Apple TV?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
@@ -190,6 +198,13 @@ struct OKPlayerTV: App {
                                 Button("Always Start with \(current.name)", systemImage: "house") { try? users.startWith(current.id) }
                             }
                         }
+                    }
+                    if let shares = session.sharesPlaces {
+                        Toggle("Sync playback progress", isOn: Binding(get: { shares }, set: { on in
+                            session.cancelUpdateRestore()
+                            if on { confirmingSharing = true } else { Task { await session.setSharesPlaces(false) } }
+                        }))
+                        .disabled(session.status != nil)
                     }
                     Button("Refresh") { session.cancelUpdateRestore(); Task { await session.refresh() } }
                         .disabled(session.status != nil)
