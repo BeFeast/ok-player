@@ -39,24 +39,55 @@ final class SkipIntroTests: XCTestCase {
     }
 
     @MainActor
-    private func checkSkip(_ name: String, back: Bool) async throws {
-        try await play(name)
-        XCTAssertTrue(skip.waitForExistence(timeout: 35))
-        XCTAssertTrue(skip.hasFocus)
+    private func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    /// Some AVKit overlays are absent from the accessibility tree. An offer only
+    /// starts the check: a single Select without navigation must cause a real jump.
+    @MainActor
+    private func selectIntro(_ name: String, after count: Int) async throws {
+        let deadline = Date().addingTimeInterval(35)
+        var samples = try await events()
+        while !samples.dropFirst(count).contains(where: { $0.first == "offer" }), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(150))
+            samples = try await events()
+        }
+        print("Before Select: \(samples)")
+        XCTAssertTrue(samples.dropFirst(count).contains { $0.first == "offer" }, "No new offer from the core")
+        // Allow the transport bar to leave after rewinding. No navigation before Select.
+        try await Task.sleep(for: .milliseconds(count == 0 ? 1500 : 5500))
+        capture("\(name)-before-select")
+        if skip.exists { XCTAssertTrue(skip.hasFocus) }
         let before = try await events()
+        let position = try XCTUnwrap(before.last { $0.first == "playing" }.flatMap { Double($0[1]) })
+        XCTAssertLessThan(position, 23, "The film must still be inside the intro before Select")
         XCUIRemote.shared.press(.select)
         let until = Date().addingTimeInterval(12)
         var jump: Double?
         repeat {
             try await Task.sleep(for: .milliseconds(150))
-            let samples = try await events()
+            samples = try await events()
             jump = samples.dropFirst(before.count).first { $0.first == "jump" }.flatMap { Double($0[1]) }
         } while jump == nil && Date() < until
-        XCTAssertEqual(try XCTUnwrap(jump), 24.375, accuracy: 0.5)
+        print("After Select: \(samples.dropFirst(before.count))")
+        try await Task.sleep(for: .milliseconds(750))
+        capture("\(name)-after-select")
+        XCTAssertEqual(try XCTUnwrap(jump, "One Select did not seek"), 24.375, accuracy: 0.5)
         XCTAssertFalse(skip.exists)
+    }
+
+    @MainActor
+    private func checkSkip(_ name: String, back: Bool) async throws {
+        try await play(name)
+        try await selectIntro(name, after: 0)
         if back {
+            let count = try await events().count
             XCUIRemote.shared.press(.left)
-            XCTAssertTrue(skip.waitForExistence(timeout: 10))
+            try await selectIntro("rewound", after: count)
         }
     }
 
