@@ -7,7 +7,7 @@ use okp_core::jellyfin;
 
 /// From the line that the subtitles stand on up to the button, in parts of the height: two lines and
 /// some air.
-const ABOVE_SUBTITLES: f64 = 0.25;
+const ABOVE_SUBTITLES: f64 = 0.17;
 /// Subtitles that are set high do not take it along to the top bar.
 const HIGHEST: f64 = 0.7;
 /// Air to the edge of the window, and to a panel.
@@ -160,10 +160,10 @@ mod tests {
     #[test]
     fn the_button_stands_above_two_lines_of_subtitles_that_the_controls_have_raised() {
         // 16 % for the controls, and the lines.
-        assert_eq!(margin(1_080, 100.0), 442);
+        assert_eq!(margin(1_080, 100.0), 356);
         // In a low window the controls raise the subtitles by more.
-        assert_eq!(margin(400, 100.0), 188);
-        assert_eq!(margin(200, 100.0), 138);
+        assert_eq!(margin(400, 100.0), 156);
+        assert_eq!(margin(200, 100.0), 124);
         // Subtitles in the middle of the picture leave it below the top bar.
         assert_eq!(margin(1_000, 20.0), 700);
     }

@@ -231,6 +231,15 @@ fn is_plain_return(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         && shortcut_modifiers_from_event(modifiers) == ShortcutModifiers::default()
 }
 
+/// Return, unless the viewer has given it something else to do.
+fn is_free_return(
+    key: gdk::Key,
+    modifiers: gdk::ModifierType,
+    shortcut: Option<&ShortcutMatch>,
+) -> bool {
+    shortcut.is_none() && is_plain_return(key, modifiers)
+}
+
 /// Return belongs to the field, the menu, the list or the link that has the focus. A button has it
 /// only when the viewer sees it there: after a click the focus stays on it unseen.
 fn focus_owns_return(window: &impl IsA<gtk::Window>, controls_shown: bool) -> bool {
@@ -350,10 +359,9 @@ pub(crate) fn connect_keyboard(
         }
         let bindings = active_shortcut_bindings(&state.borrow().settings);
         let shortcut = press.shortcut(&bindings, repeats);
-        // Return, unless the viewer has given it something else to do. The controls stay hidden.
-        if shortcut.is_none()
-            && !repeats
-            && is_plain_return(key, modifiers)
+        // The controls stay hidden.
+        if !repeats
+            && is_free_return(key, modifiers, shortcut.as_ref())
             && !focus_owns_return(&shortcut_window, chrome.is_revealed())
             && skip_intro.press()
         {
@@ -835,6 +843,21 @@ mod tests {
             assert!(!focus_owns_return(&window, true));
             window.destroy();
         });
+    }
+
+    #[test]
+    fn return_that_the_viewer_has_bound_is_not_for_skip_intro() {
+        let none = gdk::ModifierType::empty();
+        let free = |config: &str, modifiers: gdk::ModifierType| {
+            let bindings = active_shortcut_bindings(&settings_with(config));
+            let key = gdk::Key::Return;
+            let press = key_press_in_layout(key, 36, modifiers, |_, _| Some(key));
+            is_free_return(key, modifiers, press.shortcut(&bindings, false).as_ref())
+        };
+        assert!(free("", none));
+        assert!(!free("", gdk::ModifierType::SHIFT_MASK));
+        assert!(!free("fullscreen=Return", none), "the viewer's own key");
+        assert!(free("fullscreen=F", none));
     }
 
     #[test]
