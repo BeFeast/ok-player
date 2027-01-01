@@ -52,6 +52,9 @@ final class AppModel {
         }
         // Under the full-screen video SwiftUI does not tell the views that the scene has changed.
         let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updates.resignActive() }
+        }
         for (name, isFront) in [(UIApplication.didEnterBackgroundNotification, false), (UIApplication.didBecomeActiveNotification, true)] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { isFront ? self?.enterForeground() : self?.enterBackground() }

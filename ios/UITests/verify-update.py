@@ -24,11 +24,12 @@ class Jellyfin(subs.Jellyfin):
         uri = urlsplit(self.path)
         if uri.path == "/Items" and parse_qs(uri.query).get("ids", [""])[0].replace("-", "") == remote.MOVIE:
             return self.rows(self.server.fixture[0])
-        if uri.path == "/__request":
+        if uri.path.startswith("/__request/"):
             container = subprocess.check_output(
                 ["xcrun", "simctl", "get_app_container", self.server.device, "com.befeast.okplayer.remote", "data"],
                 text=True, timeout=10).strip()
-            self.server.directory = Path(container) / "Library/Caches/Update"
+            suite = str(uuid.UUID(uri.path.split("/")[-1])).upper()
+            self.server.directory = Path(container) / "Library/Caches/Update" / suite
             request = dict(version=1, id=str(uuid.uuid4()).upper(), build=102, createdAt=int(time.time()))
             (self.server.directory / "request.json").write_text(json.dumps(request))
             return self.reply(request)

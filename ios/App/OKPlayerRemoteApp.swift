@@ -28,7 +28,9 @@ struct OKPlayerRemoteApp: App {
 /// The screens of the app stand upright. Only the video turns with the phone.
 final class Turning: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        var top = window?.rootViewController
+        // The update sheet follows the controller it covers, including a landscape film.
+        let content = (window as? PhoneUpdateWindow)?.covered ?? window
+        var top = content?.rootViewController
         while let next = top?.presentedViewController, !next.isBeingDismissed { top = next }
         return top is AVPlayerViewController ? .allButUpsideDown : .portrait
     }

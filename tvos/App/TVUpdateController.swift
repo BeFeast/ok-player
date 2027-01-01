@@ -70,7 +70,8 @@ final class TVUpdateController {
         let panel = TVUpdateWindow(windowScene: scene)
         panel.onMenu = { [display] in display.cancel() }
         #else
-        let panel = UIWindow(windowScene: scene)
+        let panel = PhoneUpdateWindow(windowScene: scene)
+        panel.covered = key
         #endif
         panel.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: TVUpdatePanel(display: display))
@@ -187,7 +188,11 @@ final class TVUpdateController {
     }
 }
 
-#if os(tvOS)
+#if os(iOS)
+final class PhoneUpdateWindow: UIWindow {
+    weak var covered: UIWindow?
+}
+#elseif os(tvOS)
 /// Menu must not reach the system during the switch from Cancel to the spinner,
 /// even for the instant in which the focus engine has no destination.
 private final class TVUpdateWindow: UIWindow {

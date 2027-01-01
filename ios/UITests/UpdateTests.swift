@@ -4,6 +4,7 @@ import XCTest
 final class UpdateTests: XCTestCase {
     private let app = XCUIApplication()
     private var server = ""
+    private var suite = ""
 
     private struct Answer: Decodable {
         var id: String?
@@ -34,7 +35,8 @@ final class UpdateTests: XCTestCase {
     }
 
     private func launch() {
-        app.launchEnvironment = ["OKP_UPDATE_SUITE": UUID().uuidString, "OKP_UPDATE_BUILD": "101"]
+        suite = UUID().uuidString
+        app.launchEnvironment = ["OKP_UPDATE_SUITE": suite, "OKP_UPDATE_BUILD": "101"]
         app.launch()
     }
 
@@ -62,7 +64,7 @@ final class UpdateTests: XCTestCase {
         field.tap()
         field.typeText(server)
         let cancel = app.buttons["Cancel"].firstMatch
-        let keyboard = try await read("__request")
+        let keyboard = try await read("__request/" + suite)
         _ = try await wait(XCTUnwrap(keyboard.id), for: "shown")
         XCTAssertTrue(cancel.waitForExistence(timeout: 4))
         XCTAssertTrue(cancel.isHittable)
@@ -86,7 +88,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(video.waitForExistence(timeout: 20))
         XCUIDevice.shared.orientation = .landscapeLeft
         try await landscape()
-        let request = try await read("__request")
+        let request = try await read("__request/" + suite)
         _ = try await wait(XCTUnwrap(request.id), for: "shown")
         XCTAssertTrue(cancel.waitForExistence(timeout: 4))
         try await landscape()
@@ -103,7 +105,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(movie.waitForExistence(timeout: 20))
         movie.tap()
         XCTAssertTrue(video.waitForExistence(timeout: 20))
-        let install = try await read("__request")
+        let install = try await read("__request/" + suite)
         let id = try XCTUnwrap(install.id)
         let answer = try await wait(id, for: "go")
         let stamp = try XCTUnwrap(answer.playOn)
