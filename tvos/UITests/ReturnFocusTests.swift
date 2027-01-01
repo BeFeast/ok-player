@@ -154,7 +154,9 @@ final class ReturnFocusTests: XCTestCase {
         enterShows()
         if longList {
             walk(to: "Show 003")
-            for _ in 0..<4 where !focused.hasPrefix("Shows") { press(.left) }
+            // Left goes to the library at the same height, not to the one that is open.
+            for _ in 0..<4 where focused.hasPrefix("Show ") { press(.left) }
+            for _ in 0..<20 where !focused.hasPrefix("Shows") { press(.down) }
             assertFocus("Shows", "the active library is last")
             press(.up, 14)
             XCTAssertTrue(focused.hasPrefix("Extra"))
