@@ -79,6 +79,8 @@ pub(crate) struct SessionHistory {
     writer: Option<Writer>,
     /// Called after each write; kept so a restarted writer calls it too.
     waker: Option<Waker>,
+    /// The session records the delay of each subtitle of the open file itself.
+    pub(crate) own_delays: bool,
     private_session: bool,
     retention: HistoryRetention,
     resume_enabled: bool,
@@ -173,6 +175,8 @@ struct Current {
     resumed_at: Option<f64>,
     /// Remembered tracks and subtitle delay, applied once it has loaded.
     file_choices: Option<Preferences>,
+    /// The same once it has loaded, for the delays of its subtitles.
+    loaded_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
     /// The target of the seek that is under way, with the duration.
@@ -297,6 +301,7 @@ impl SessionHistory {
             snapshot_titles: None,
             writer,
             waker: None,
+            own_delays: false,
             private_session: false,
             retention,
             resume_enabled: true,
@@ -751,6 +756,7 @@ impl SessionHistory {
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
+            loaded_choices: None,
             sample: None,
             target: None,
             title: HistoryTitleUpdate::Preserve,
@@ -995,9 +1001,13 @@ impl SessionHistory {
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
         // save, not now: a slider or a held key sends many.
-        if forwarded {
+        if forwarded && !(self.own_delays && matches!(command, Command::SetSubtitleDelay { .. })) {
             self.record_choice(choice, now);
         }
+    }
+
+    pub(crate) fn take_loaded_choices(&mut self) -> Option<Preferences> {
+        self.current.as_mut()?.loaded_choices.take()
     }
 
     /// Record a per-file secondary subtitle selection for the currently loaded media.
@@ -1032,7 +1042,8 @@ impl SessionHistory {
     }
 
     /// Fold in the session state after the engine's latest report, collect
-    /// what the writer did, and save if a change has waited long enough.
+    /// what the writer did, and save if a change has waited long enough. Returns the second
+    /// subtitle, or none, that came back with a file that has loaded.
     pub(crate) fn refresh(
         &mut self,
         report: Report<'_>,
@@ -1041,7 +1052,7 @@ impl SessionHistory {
         queue: &mut Coalescer,
         now: Instant,
         before_subtitles: &mut dyn FnMut(&FileChoices),
-    ) {
+    ) -> Option<Option<i64>> {
         let snapshot = machine.snapshot();
         let title = match (&self.current, report.title) {
             (Some(current), Some(title)) => Some(engine_title_update(&current.source, title)),
@@ -1058,9 +1069,17 @@ impl SessionHistory {
             title,
         };
         let followed = self.observe(observed, queue, now);
-        if let Some(choices) = followed.apply {
-            apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
+        if let Some(mut choices) = followed.apply {
+            if let Some(current) = &mut self.current
+                && !crate::session::is_server_film(&current.source)
+            {
+                // Each subtitle gets its own (#1880).
+                current.loaded_choices = Some(choices.clone());
+                choices.subtitle_delay = None;
+            }
+            return apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
         }
+        None
     }
 
     /// Collect what the writer did, follow the current media through what the
@@ -2344,13 +2363,14 @@ impl FileChoices {
     }
 }
 
+/// Returns the second subtitle, or none, that the engine has taken.
 fn apply_file_choices(
     choices: &Preferences,
     tracks: &[TrackInfo],
     engine: &dyn Engine,
     queue: &mut Coalescer,
     before_subtitles: &mut dyn FnMut(&FileChoices),
-) {
+) -> Option<Option<i64>> {
     let choices = FileChoices::for_loaded_file(choices, |kind, id| {
         tracks
             .iter()
@@ -2365,9 +2385,11 @@ fn apply_file_choices(
             forward(engine, &Command::SelectTrack { kind, id }, queue);
         }
     }
-    if let Some(target) = choices.secondary_subtitle
+    let mut second = choices.secondary_subtitle;
+    if let Some(target) = second
         && let Err(message) = engine.select_secondary_subtitle(target)
     {
+        second = None;
         queue.push(Event::Error {
             kind: ErrorKind::CommandFailed,
             message,
@@ -2389,6 +2411,7 @@ fn apply_file_choices(
             queue,
         );
     }
+    second
 }
 
 /// Hand the engine a command the session issues on its own behalf.

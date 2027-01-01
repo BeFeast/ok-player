@@ -206,6 +206,13 @@ impl RemoteServer {
         profile: Arc<RemoteProfile>,
         options: RemoteOptions,
     ) -> io::Result<Self> {
+        // macOS and Windows ask whoever sits there whether a program that listens on the
+        // network may do so, again for every new build of the tests.
+        #[cfg(all(test, not(target_os = "linux")))]
+        assert!(
+            options.address.is_loopback(),
+            "a test listens on loopback only"
+        );
         let listener = match TcpListener::bind((options.address, options.port)) {
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 TcpListener::bind((options.address, 0))?
@@ -282,6 +289,13 @@ impl Drop for RemoteServer {
     }
 }
 
+/// Whether a connection that came in on this address of the computer gets an answer. The
+/// listener is on every interface. A network whose address is not offered to phones, an
+/// office VPN for one, gets none.
+fn answers_on(own: io::Result<SocketAddr>, host: &dyn RemoteHost) -> bool {
+    own.is_ok_and(|own| net::own_allowed(own.ip(), || host.addresses()))
+}
+
 fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
     loop {
         let accepted = listener.accept();
@@ -299,12 +313,7 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         if !net::peer_allowed(peer.ip()) || shared.host.private_session() {
             continue;
         }
-        // The listener is on every interface. A network whose address is not
-        // offered to phones, an office VPN for one, gets no answer either.
-        if !stream
-            .local_addr()
-            .is_ok_and(|own| net::own_allowed(own.ip(), || shared.host.addresses()))
-        {
+        if !answers_on(stream.local_addr(), &*shared.host) {
             continue;
         }
         admit(stream, peer.ip(), shared);
@@ -456,6 +465,25 @@ mod tests {
         assert_eq!(open.len(), MAX_STRANGERS + MAX_PER_PEER);
         // Everyone is being answered, and a paired phone never makes room.
         assert_eq!(place(&open, &known, stranger(9)), Place::None);
+    }
+
+    #[test]
+    fn only_an_address_the_player_offers_gets_an_answer() {
+        let host = crate::remote::tests::Shell::default();
+        let on = |own: &str, host: &dyn RemoteHost| {
+            answers_on(Ok(SocketAddr::new(own.parse().unwrap(), 44650)), host)
+        };
+        for own in ["127.0.0.1", "::1", "192.168.7.9", "::ffff:192.168.7.9"] {
+            assert!(on(own, &host), "{own}");
+        }
+        for own in ["192.168.4.5", "10.8.0.2", "2001:db8::1"] {
+            assert!(!on(own, &host), "{own}");
+        }
+        // The host is asked for every connection: a network can come later.
+        host.offer("192.168.4.5".parse().unwrap());
+        assert!(on("192.168.4.5", &host));
+        assert!(!on("10.8.0.2", &host));
+        assert!(!answers_on(Err(io::ErrorKind::NotConnected.into()), &host));
     }
 
     #[test]

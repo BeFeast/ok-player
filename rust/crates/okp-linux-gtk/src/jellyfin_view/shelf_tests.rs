@@ -1334,30 +1334,31 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         shows(&player, None);
-        has_delay(&player, -0.5);
+        has_delay(&player, 0.0);
         pick(&player, Some("heb"));
         crate::playback::adjust_subtitle_delay(&player.state, 0.25);
         crate::playlist_ops::advance_playlist_on_eof(&player.state);
         assert!(player.state.borrow().current_url.is_none());
         let hebrew = json!({"sidecar":{"index":0,"language":"heb"}});
-        assert!(kept().contains(&(hebrew, -0.25)), "{:?}", kept());
+        assert!(kept().contains(&(hebrew, 0.25)), "{:?}", kept());
 
         // The window closes.
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         shows(&player, Some("heb"));
-        has_delay(&player, -0.25);
+        has_delay(&player, 0.25);
         let app = crate::tests::test_application();
         let window = gtk::ApplicationWindow::builder().application(&app).build();
         window.present();
         let state = Rc::clone(&player.state);
         crate::keyboard::connect_progress_persistence(&app, &window, state, Rc::default());
         pick(&player, Some("rus"));
+        has_delay(&player, -0.5); // its own, from the first time
         crate::playback::adjust_subtitle_delay(&player.state, 0.25);
         window.close();
         let kept = kept();
         assert_eq!(kept.len(), 2);
-        assert!(kept.contains(&(russian, 0.0)), "{kept:?}");
+        assert!(kept.contains(&(russian, -0.25)), "{kept:?}");
         settle_main_loop(20); // the shutdown ends
     });
 }

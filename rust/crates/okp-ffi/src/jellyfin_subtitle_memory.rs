@@ -482,11 +482,20 @@ mod tests {
                 wire["now"]["playback"]["selected"] = Value::Null;
                 assert_eq!(
                     memory.ask(&wire)["actions"],
-                    json!([
-                        {"kind":"delay","seconds":-2.0}, {"kind":"select","id":9}
-                    ]),
+                    json!([{"kind":"select","id":9}]),
                     "the film's own remembered subtitle takes precedence over carried Off"
                 );
+                // The delay is that of this subtitle, so it comes once the subtitle is on.
+                wire["now"]["playback"]["selected"] = json!(9);
+                assert_eq!(
+                    memory.ask(&wire)["actions"],
+                    json!([{"kind":"delay","seconds":-2.0}])
+                );
+                wire["now"]["playback"]["delay"] = json!(-2.0);
+                wire["now"]["playback"]["asked_delay"] = json!(-2.0);
+                assert_eq!(memory.ask(&wire)["actions"], json!([]));
+                wire["now"]["playback"]["delay"] = json!(0.0);
+                wire["now"]["playback"]["asked_delay"] = json!(0.0);
             }
 
             // A newly opened queue uses the language of Settings again.

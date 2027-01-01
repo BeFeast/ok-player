@@ -340,7 +340,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
-    advance_source_generation(&mut state, None);
+    advance_source_generation(&mut state, None, None);
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
     state.chapters_snapshot.clear();
@@ -1224,7 +1224,7 @@ fn remember_opened_media_source(
     let mut state = state.borrow_mut();
     let source = PlaylistItem::Local(path.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
-    advance_source_generation(&mut state, None);
+    advance_source_generation(&mut state, Some(&source), None);
     replaces_saved_queue(&mut state, private);
     let told = history_intent(&state, intent, private);
     state
@@ -1855,7 +1855,7 @@ fn remember_url_source(
     let mut state = state.borrow_mut();
     let source = PlaylistItem::Url(url.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
-    advance_source_generation(&mut state, resolves.then_some(url.as_str()));
+    advance_source_generation(&mut state, Some(&source), resolves.then_some(url.as_str()));
     replaces_saved_queue(&mut state, private);
     let told = history_intent(&state, intent, private);
     state
@@ -2894,7 +2894,11 @@ fn replaces_saved_queue(state: &mut PlayerState, private: bool) {
 
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
-fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+fn advance_source_generation(
+    state: &mut PlayerState,
+    next: Option<&PlaylistItem>,
+    resolving: Option<&str>,
+) {
     // Whatever opens or closes wins over a queue that is still coming back. One that nobody has seen
     // stays on disk: see `replaces_saved_queue`.
     state.queue_resume.leaves();
@@ -2909,6 +2913,9 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_web_page = None;
     reset_storyboard_state(state);
     state.presented_generation = None;
+    if let Some(cover) = &state.picture_cover {
+        cover.opens(state, next);
+    }
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
@@ -3004,6 +3011,7 @@ pub(crate) fn save_current_preferences_with_subtitle_delay(
 ) {
     save_current_preferences_impl(state, Some(subtitle_delay), None, None);
     crate::file_choices::delay_asked(&mut state.borrow_mut());
+    refresh_delay_labels(&mut state.borrow_mut());
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed
@@ -3145,6 +3153,8 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
+    crate::file_choices::follow_delays(&mut state.borrow_mut());
+    crate::file_choices::delay_waited(&mut state.borrow_mut());
     crate::youtube_captions::poll(state);
     crate::file_choices::follow_text_direction(&mut state.borrow_mut());
     let (report, jellyfin) = {
@@ -4048,6 +4058,11 @@ fn start_next_subtitle(state: &mut PlayerState) -> bool {
     false
 }
 
+#[cfg(test)]
+pub(crate) fn last_subtitle_request(state: &PlayerState) -> u64 {
+    state.subtitle_commands.back().unwrap().id
+}
+
 fn imported_track(mpv: &Mpv, path: &str) -> Option<i64> {
     mpv.observed_tracks()
         .iter()
@@ -4097,6 +4112,18 @@ pub(crate) fn complete_subtitle_import(
         }
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");
+        // A delay that was asked for while it was read is of what is on.
+        let delay = crate::file_choices::subtitle_delay(state);
+        if pending.select
+            && pending_subtitle_choice(state).is_none()
+            && crate::file_choices::delay_is_not_of_what_is_on(state, delay)
+        {
+            let choice = okp_core::history::Preferences {
+                subtitle_delay: Some(delay),
+                ..Default::default()
+            };
+            crate::file_choices::chose(state, choice);
+        }
     }
     start_next_subtitle(state);
     Some(success)
@@ -4390,7 +4417,7 @@ mod queue_tests {
         let path = root.path().join("movie.mkv");
         let source = PlaylistItem::Local(path.clone());
         let choices = history::PlaybackPreferences {
-            subtitle_delay: Some(0.25),
+            audio_delay: Some(0.25),
             ..history::PlaybackPreferences::default()
         };
         let mut store = history::HistoryStore::open_test(root.path().join("history.json"));
