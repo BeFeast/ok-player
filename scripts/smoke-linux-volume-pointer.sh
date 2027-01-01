@@ -140,10 +140,12 @@ sleep 0.5
 
 failures=0
 
-# Last published geometry line for a phase, written after `marker`.
+# Last published geometry line for a phase, written after `marker`. The app writes a line in
+# pieces, so one without its last field is still being written: leave it for the next look.
 last_line() {
   local phase="$1" marker="$2"
-  tail -n +"$marker" "$LOG" | grep "interaction: volume-pointer phase=$phase " | tail -n1 || true
+  tail -n +"$marker" "$LOG" |
+    grep -E "interaction: volume-pointer phase=$phase .* track-width=[0-9]+$" | tail -n1 || true
 }
 field() {
   sed -E "s/.* $2=([-0-9.]+).*/\1/" <<<"$1"
@@ -211,7 +213,7 @@ track_marker="$(( $(line_count) + 1 ))"
 open_capsule
 track_line=""
 for _ in {1..40}; do
-  track_line="$(tail -n +"$track_marker" "$LOG" | grep 'interaction: volume-track ' | tail -n1 || true)"
+  track_line="$(tail -n +"$track_marker" "$LOG" | grep -E 'interaction: volume-track .* height=[0-9]+$' | tail -n1 || true)"
   [[ -n "$track_line" ]] && break
   sleep 0.1
 done
