@@ -1,6 +1,7 @@
 //! «Next step»: a shelf above For Me with the videos that a service of the viewer's own suggests, and
 //! the viewer's word on each. Without a service, and while it does not answer, there is no shelf, and
 //! the page is as it was. Nothing here waits for the service.
+use super::fold::Fold;
 use super::*;
 use okp_core::video_suggestions::{self as suggestions, Service, Suggestion, Vote, Votes};
 
@@ -8,8 +9,10 @@ use okp_core::video_suggestions::{self as suggestions, Service, Suggestion, Vote
 const FRESH: Duration = Duration::from_secs(6 * 60 * 60);
 /// A service that did not answer is asked again with a later visit.
 const RETRY: Duration = Duration::from_secs(5 * 60);
-/// How long a card takes to come or go, in milliseconds.
+/// How long the shelf takes to come to a page that is there, in milliseconds.
 const SLIDE: u32 = 220;
+/// The service hears of a vote when the cards stand still, and of several in a row at once.
+const TELL_DELAY: Duration = Duration::from_millis(400);
 
 /// A suggested video as its card shows it.
 #[derive(Clone, PartialEq)]
@@ -47,12 +50,14 @@ pub(super) struct Shelf {
     line: Option<gtk::Box>,
     /// The next ones come from the service, to a page that is already there.
     arrives: bool,
+    /// The last vote that is to be told.
+    turn: u64,
 }
 
 /// One video on the page, in a place that opens and closes.
 struct Card {
     offer: Offer,
-    slot: gtk::Revealer,
+    slot: Fold,
     picture: gtk::Picture,
     yes: gtk::Button,
 }
@@ -255,7 +260,17 @@ impl YoutubeView {
         } else {
             self.toast.show(message);
         }
-        self.tell_votes();
+        let turn = {
+            let mut shelf = self.shelf.borrow_mut();
+            shelf.turn += 1;
+            shelf.turn
+        };
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(TELL_DELAY, move || {
+            if let Some(view) = weak.upgrade().filter(|it| it.shelf.borrow().turn == turn) {
+                view.tell_votes();
+            }
+        });
     }
     /// What the shelf has to show: not what the viewer has seen, hidden or voted away, whatever the
     /// service says.
@@ -324,11 +339,13 @@ impl YoutubeView {
         clear(&self.shelf_box);
         self.shelf_box.set_visible(!offers.is_empty());
         let line = row(0);
-        let cards: Vec<Card> = offers.iter().map(|it| self.slot_card(it, width)).collect();
+        let cards: Vec<Card> = offers
+            .iter()
+            .map(|it| self.slot_card(it, width, true))
+            .collect();
         if !offers.is_empty() {
             self.shelf_box.append(&label("Next step", "yt-title"));
             for card in &cards {
-                card.slot.set_reveal_child(true);
                 line.append(&card.slot);
             }
             let strip = gtk::ScrolledWindow::builder()
@@ -380,10 +397,14 @@ impl YoutubeView {
                 self.scroller.grab_focus();
             }
             card.slot.set_can_target(false);
-            if let Some(tile) = card.slot.child() {
-                tile.add_css_class("is-away");
-            }
-            card.slot.set_reveal_child(false);
+            card.slot.go(false, |slot| {
+                let slot = slot.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(line) = slot.parent().and_downcast::<gtk::Box>() {
+                        line.remove(&slot);
+                    }
+                });
+            });
         }
         let mut cards: Vec<Card> = Vec::with_capacity(offers.len());
         let mut comes = Vec::new();
@@ -394,7 +415,7 @@ impl YoutubeView {
                 Some(mut card) => {
                     if !card.offer.reads_like(offer) {
                         let (tile, picture, yes) = self.offer_card(offer, width);
-                        card.slot.set_child(Some(&tile));
+                        card.slot.set_child(&tile);
                         (card.picture, card.yes) = (picture, yes);
                         self.want_picture(&card);
                     }
@@ -411,7 +432,7 @@ impl YoutubeView {
                     card
                 }
                 None => {
-                    let card = self.slot_card(offer, width);
+                    let card = self.slot_card(offer, width, false);
                     self.want_picture(&card);
                     line.insert_child_after(&card.slot, left);
                     comes.push(card.slot.clone());
@@ -422,7 +443,7 @@ impl YoutubeView {
         }
         fit_height(&line, &cards);
         for slot in comes {
-            slot.set_reveal_child(true);
+            slot.go(true, |_| {});
         }
         {
             let mut shelf = self.shelf.borrow_mut();
@@ -454,27 +475,11 @@ impl YoutubeView {
         }
     }
     /// A card in a place that opens and closes. The gap to the next one is in it, and goes with it.
-    fn slot_card(self: &Rc<Self>, offer: &Offer, width: i32) -> Card {
+    fn slot_card(self: &Rc<Self>, offer: &Offer, width: i32, open: bool) -> Card {
         let (tile, picture, yes) = self.offer_card(offer, width);
-        let slot = gtk::Revealer::builder()
-            .transition_type(gtk::RevealerTransitionType::SlideLeft)
-            .transition_duration(SLIDE)
-            .child(&tile)
-            .build();
-        slot.connect_child_revealed_notify(|slot| {
-            // Closed for good: nothing opens one of these again.
-            if !slot.is_child_revealed() && !slot.reveals_child() {
-                let slot = slot.clone();
-                glib::idle_add_local_once(move || {
-                    if let Some(line) = slot.parent().and_downcast::<gtk::Box>() {
-                        line.remove(&slot);
-                    }
-                });
-            }
-        });
         Card {
             offer: offer.clone(),
-            slot,
+            slot: Fold::new(&tile, open),
             picture,
             yes,
         }
@@ -590,7 +595,7 @@ impl YoutubeView {
 /// The strip asks for the height of its cards as if no line in them were broken. It only grows: the
 /// feed below does not move because of one card.
 fn fit_height(line: &gtk::Box, cards: &[Card]) {
-    let tiles = cards.iter().filter_map(|card| card.slot.child());
+    let tiles = cards.iter().filter_map(|card| card.slot.first_child());
     let height = tiles.map(|tile| {
         let (least, ..) = tile.measure(gtk::Orientation::Horizontal, -1);
         tile.measure(gtk::Orientation::Vertical, least).1
@@ -870,6 +875,13 @@ mod tests {
     }
     impl Page {
         fn with(service: Option<Service>) -> Self {
+            let page = Self::closed(service);
+            page.surface.show_youtube();
+            settle_main_loop(40);
+            page
+        }
+        /// The window is there, and the YouTube page was not opened yet.
+        fn closed(service: Option<Service>) -> Self {
             let folder = tempfile::tempdir().unwrap();
             if let Some(service) = service {
                 service.save(folder.path()).unwrap();
@@ -900,16 +912,13 @@ mod tests {
                 .page(Some(&FeedKey::Subscriptions), &page, true);
             window.set_child(Some(surface.widget()));
             window.present();
-            surface.show_youtube();
-            let page = Self {
+            Self {
                 surface,
                 state,
                 window,
                 toast,
                 folder,
-            };
-            settle_main_loop(40);
-            page
+            }
         }
         fn view(&self) -> &Rc<YoutubeView> {
             &self.surface.youtube
@@ -1051,6 +1060,61 @@ mod tests {
             page.toast.action.emit_clicked();
             assert_eq!(page.titles(&first), first);
             assert_eq!(cards()[0], before[0]);
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_slow_frame_is_not_a_leap_of_the_cards() {
+        on_gtk_thread(|| {
+            let there = answers(FOUR);
+            let page = Page::with(service(&there));
+            let first = ["First lesson", "Second lesson", "Third lesson"];
+            assert_eq!(page.titles(&first), first);
+            let shelf = page.view().shelf_box.clone();
+            let cards = descendants_with_class(shelf.upcast_ref(), "yt-offer");
+            let places = || [0, 1].map(|i| cards[i].parent().unwrap().width());
+            let [whole, _] = places();
+            page.press(0, "No");
+            settle_main_loop(2);
+            std::thread::sleep(Duration::from_millis(400));
+            settle_main_loop(1);
+            let [leaves, stays] = places();
+            assert!(
+                leaves > whole / 2,
+                "the slow frame is not skipped: {leaves} of {whole}"
+            );
+            assert_eq!(stays, whole);
+            let next = ["Second lesson", "Third lesson", "Fourth lesson"];
+            assert_eq!(page.titles(&next), next, "and it comes to its end");
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_shelf_is_there_when_the_page_opens() {
+        on_gtk_thread(|| {
+            let there = answers(THREE);
+            let page = Page::closed(service(&there));
+            page.view().prepare(1050);
+            let both = ["First lesson", "Second lesson"];
+            let until = Instant::now() + Duration::from_secs(8);
+            while page.view().shelf.borrow().cards.is_empty() && Instant::now() < until {
+                settle_main_loop(3);
+            }
+            page.surface.show_youtube();
+            settle_main_loop(3);
+            let (height, ..) = page
+                .view()
+                .shelf_box
+                .measure(gtk::Orientation::Vertical, -1);
+            assert!(height > 100);
+            assert!(page.view().shelf_slot.height() >= height, "at once");
+            assert_eq!(page.titles(&both), both);
+            settle_main_loop(40);
+            assert_eq!(there.asked.lock().unwrap().len(), 1, "one question is enough");
             page.window.close();
         });
     }

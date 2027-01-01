@@ -7,6 +7,7 @@ use std::rc::Weak;
 
 mod cards;
 mod controls;
+mod fold;
 mod model;
 mod shelf;
 mod thumbnails;
@@ -460,6 +461,9 @@ impl YoutubeView {
                 v.width.set(width);
                 v.prepared.set(width);
                 v.render();
+                // The viewer's own service, and not YouTube: with its answer there already, the
+                // shelf opens with the page and does not push the feed down a moment later.
+                v.ask_for_suggestions();
             }
         });
     }
