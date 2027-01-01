@@ -552,7 +552,7 @@ extension PlayerApp {
             self?.browser.chrome.queueShown = false
             self?.playWaiting()
         }
-        history.welcome.onPlayWaiting = { [weak self] in self?.playWaiting() }
+        history.welcome.onPlayWaiting = { [weak self] in self?.pressWaiting() }
         browser.chrome.fullQueue = { [weak self] in
             guard let self else { return }
             if jellyfinLibrary.musicTrack != nil {

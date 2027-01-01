@@ -40,7 +40,7 @@ pub fn take_mark(profile: &Path) -> bool {
     std::fs::remove_file(profile.join(MARK)).is_ok()
 }
 
-/// A permission to start one film. Asking it uses it up.
+/// A permission to start one film. The caller consumes it when it starts the film.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlayOn {
     pressed: SystemTime,
@@ -69,15 +69,16 @@ impl PlayOn {
     /// paused: it would begin anew, or the next title would start with nobody there.
     #[must_use]
     pub fn goes_on(
-        self,
+        &self,
         now: SystemTime,
         saved: (&PlaylistItem, f64),
         open: Option<&PlaylistItem>,
         at: f64,
         duration: Option<f64>,
     ) -> bool {
-        let before_the_end =
-            duration.is_some_and(|all| at < crate::recents_shelf::completion_start(all));
+        let before_the_end = duration.is_some_and(|all| {
+            all.is_finite() && all > 0.0 && at < crate::recents_shelf::completion_start(all)
+        });
         self.in_time(now)
             && open == Some(saved.0)
             && saved.1 > 0.0
@@ -150,6 +151,7 @@ mod tests {
         assert!(!goes_on(5396.0, Some(5400.0)));
         assert!(!goes_on(5400.0, Some(5400.0)));
         assert!(!goes_on(300.0, None));
+        assert!(!goes_on(300.0, Some(f64::INFINITY)));
     }
 
     #[test]

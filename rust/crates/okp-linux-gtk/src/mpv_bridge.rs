@@ -2545,6 +2545,7 @@ pub(crate) fn connect_state_poll(
             state.borrow().settings.subtitle_position() as f64,
         );
 
+        let can_pause_page = crate::queue_resume::can_pause_play_on_page(&state.borrow());
         if let Some(playback) = playback {
             try_pending_subtitles(&state);
             let load_state = state.borrow().media_load_state;
@@ -2564,7 +2565,9 @@ pub(crate) fn connect_state_poll(
             };
             try_pending_resume(&state, duration);
 
-            controls.play_button.set_sensitive(has_media);
+            controls
+                .play_button
+                .set_sensitive(has_media || can_pause_page);
             controls.subtitle_button.set_sensitive(has_media);
             controls.audio_button.set_sensitive(has_media);
             controls.speed_button.set_sensitive(has_media);
@@ -2646,7 +2649,9 @@ pub(crate) fn connect_state_poll(
                 ));
         } else {
             chrome.set_auto_hide_enabled(false);
-            controls.play_button.set_sensitive(has_media);
+            controls
+                .play_button
+                .set_sensitive(has_media || can_pause_page);
             controls.subtitle_button.set_sensitive(has_media);
             controls.audio_button.set_sensitive(has_media);
             controls.speed_button.set_sensitive(has_media);

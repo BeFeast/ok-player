@@ -8,8 +8,10 @@ use std::rc::Weak;
 mod cards;
 mod controls;
 mod model;
+mod shelf;
 mod thumbnails;
 use model::{Account, Action, KnownChannel, Model, now};
+pub(crate) use shelf::settings_section as suggestions_settings_section;
 
 fn row(gap: i32) -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, gap)
@@ -140,6 +142,8 @@ pub(crate) struct YoutubeView {
     filters: gtk::Box,
     search: gtk::Entry,
     banner: gtk::Box,
+    shelf_box: gtk::Box,
+    shelf: RefCell<shelf::Shelf>,
     feed: gtk::Box,
     scroller: gtk::ScrolledWindow,
     footer: gtk::Label,
@@ -193,11 +197,18 @@ impl YoutubeView {
         feed.add_css_class("yt-feed");
         let banner = column(2);
         pane.append(&banner);
-        let scroller = scroll(&feed);
+        // The shelf comes and goes above the feed, which knows nothing of it.
+        let shelf_box = column(6);
+        shelf_box.add_css_class("yt-shelf");
+        shelf_box.set_visible(false);
+        let content = column(0);
+        content.append(&shelf_box);
+        content.append(&feed);
+        let scroller = scroll(&content);
         scroller.set_focusable(true);
         pane.append(&scroller);
         let footer = label(
-            "J / K   Move     Enter   Play     Q   Up Next     L   Later     M   Viewed     S   Star     + / −   Taste     H   Hide     Z   Undo",
+            "J / K   Move     Enter   Play     Q   Up Next     L   Later     M   Viewed     S   Favorite     + / −   Like     H   Hide     Z   Undo",
             "yt-footer",
         );
         clip(&footer);
@@ -248,6 +259,8 @@ impl YoutubeView {
             filters,
             search,
             banner,
+            shelf_box,
+            shelf: RefCell::default(),
             feed,
             scroller,
             footer,
@@ -468,6 +481,13 @@ impl YoutubeView {
             }
         }
         self.restore();
+        // Not in the middle of the switch to the page.
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(FILL_DELAY, move || {
+            if let Some(v) = weak.upgrade() {
+                v.ask_for_suggestions();
+            }
+        });
     }
     fn path(&self) -> Option<PathBuf> {
         let p = self.player.upgrade()?;
@@ -484,6 +504,7 @@ impl YoutubeView {
             return;
         }
         self.end_session();
+        self.close_shelf();
         self.thumbnails.clear();
         self.data.borrow_mut().change_session(private);
         self.prepared.set(-1);
@@ -494,7 +515,10 @@ impl YoutubeView {
             self.render();
             if !private {
                 let v = self.clone();
-                glib::idle_add_local_once(move || v.identify(true));
+                glib::idle_add_local_once(move || {
+                    v.identify(true);
+                    v.ask_for_suggestions();
+                });
             }
         }
     }
@@ -848,9 +872,20 @@ impl YoutubeView {
     }
     fn apply(self: &Rc<Self>, a: TriageAction) {
         let tip = a.label();
+        // The card goes away at once, so the way back is where the eyes are.
+        let hides = matches!(a, TriageAction::HideVideo { hidden: true, .. });
         let result = self.data.borrow_mut().manager.apply(a, now());
         if result == Ok(true) {
-            self.toast.show(tip);
+            if hides {
+                let weak = Rc::downgrade(self);
+                self.toast.show_with_action(tip, "Undo", move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.dispatch(Action::Undo);
+                    }
+                });
+            } else {
+                self.toast.show(tip);
+            }
             self.commit();
         }
     }
@@ -861,6 +896,16 @@ impl YoutubeView {
         };
         self.dispatch(a);
         true
+    }
+    fn open(&self, video: &FeedVideo) {
+        let Some(player) = self.player.upgrade() else {
+            return;
+        };
+        if let Some(message) = route_open_url_text(&player, video.watch_url()) {
+            self.toast.show(&message);
+        } else if let Some(played) = self.on_played.borrow().as_ref() {
+            played();
+        }
     }
     fn dispatch(self: &Rc<Self>, action: Action) {
         use Action::*;
@@ -931,13 +976,7 @@ impl YoutubeView {
             return;
         };
         match action {
-            Play => {
-                if let Some(message) = route_open_url_text(&player, video.watch_url()) {
-                    self.toast.show(&message);
-                } else if let Some(played) = self.on_played.borrow().as_ref() {
-                    played();
-                }
-            }
+            Play => self.open(&video),
             Queue => {
                 let url = video.watch_url();
                 let message = match queue_playlist_items(
@@ -993,6 +1032,9 @@ impl YoutubeView {
         };
         if changed {
             self.progress_changed.set(true);
+        }
+        if completed_now {
+            self.suggestion_seen(&id);
         }
         // Watching past the completion mark leaves the Unwatched list at once, the same as
         // playing to the end (#1419): a viewer who stops in the closing credits has watched it.

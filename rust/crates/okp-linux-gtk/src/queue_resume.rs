@@ -11,10 +11,12 @@
 use super::*;
 use okp_core::history::HistoryMarks;
 use okp_core::media_lanes::MediaLane;
+use okp_core::play_on::{self, PlayOn};
 use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
+use std::time::SystemTime;
 
-/// The process started; `explicit` when its command line named anything at all.
+/// The process started; `explicit` when its command line named a launch target.
 pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: bool) {
     let mut state = state.borrow_mut();
     let state = &mut *state;
@@ -24,6 +26,92 @@ pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: boo
         state.private_session,
         state.settings.resume_enabled(),
     );
+}
+
+pub(crate) struct PlayOnLaunch {
+    permission: PlayOn,
+    choice: Choice,
+    restoring: Option<(PlaylistItem, f64, u64)>,
+}
+
+pub(crate) fn begin_play_on(state: &mut PlayerState, explicit: bool, pressed: Option<&str>) {
+    let marked = state
+        .settings
+        .path()
+        .parent()
+        .is_some_and(play_on::take_mark);
+    state.play_on = pressed
+        .filter(|_| {
+            marked && !explicit && !state.private_session && state.settings.resume_enabled()
+        })
+        .and_then(PlayOn::read)
+        .filter(|permission| permission.in_time(SystemTime::now()))
+        .map(|permission| PlayOnLaunch {
+            permission,
+            choice: state.last_choice.last(),
+            restoring: None,
+        });
+}
+
+fn play_on_when_loaded(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    let Some(launch) = &state.play_on else {
+        return;
+    };
+    let now = SystemTime::now();
+    if state.private_session
+        || !state.settings.resume_enabled()
+        || !state.last_choice.is_last(launch.choice)
+        || !launch.permission.in_time(now)
+    {
+        state.play_on = None;
+        return;
+    }
+    let Some((row, place, generation)) = &launch.restoring else {
+        return;
+    };
+    if *generation != state.source_generation
+        || state.media_load_state == network_media::MediaLoadState::Failed
+    {
+        state.play_on = None;
+        return;
+    }
+    if state.media_load_state != network_media::MediaLoadState::Playing {
+        return;
+    }
+    let open = current_history_source(&state);
+    let Some(mpv) = &state.mpv else {
+        return;
+    };
+    let playback = mpv.observed_playback_state();
+    // FileLoaded can precede the report of the duration and the initial seek.
+    if playback.paused
+        && launch.permission.goes_on(
+            now,
+            (row, *place),
+            open.as_ref(),
+            playback.time_pos.unwrap_or(f64::NAN),
+            playback.duration,
+        )
+        && mpv.set_paused(false).is_ok()
+    {
+        state.play_on = None;
+        state.history.release_hold();
+    }
+}
+
+fn load_for_startup(state: &Rc<RefCell<PlayerState>>, row: &PlaylistItem, position: f64) -> bool {
+    let loaded = load_restored(state, row, position, false);
+    let mut state = state.borrow_mut();
+    let generation = state.source_generation;
+    if loaded {
+        if let Some(launch) = &mut state.play_on {
+            launch.restoring = Some((row.clone(), position, generation));
+        }
+    } else {
+        state.play_on = None;
+    }
+    loaded
 }
 
 /// Why the title in front does not open yet, for the viewer.
@@ -176,6 +264,7 @@ pub(crate) fn poll_queue_resume_beside(state: &Rc<RefCell<PlayerState>>, surface
 /// Show the queue of the last start once it has been read, unless something else was opened
 /// meanwhile. Returns whether its current item is loading.
 pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
+    play_on_when_loaded(state);
     follow_place(&mut state.borrow_mut());
     note_page_plays(&mut state.borrow_mut());
     let back = settle_put_away(&mut state.borrow_mut());
@@ -222,7 +311,8 @@ fn reopen_queue(
     }
     if queue.current_is_youtube() {
         if let Some(row) = show_queue(state, queue, jellyfin_rows) {
-            wait_for_play(state, row, position);
+            wait_for_play(state, row.clone(), position);
+            play_on_from_page(state, row, position);
         }
         ask_library(state);
         return false;
@@ -230,11 +320,61 @@ fn reopen_queue(
     let Some(current) = queue.current_source(&jellyfin_rows) else {
         return false;
     };
-    if !load_restored(state, &current, position, false) {
+    if !load_for_startup(state, &current, position) {
         return false;
     }
     show_queue(state, queue, jellyfin_rows);
     ask_library(state);
+    true
+}
+
+/// Like the shared session's page restore, this spends the press before asking for
+/// the address, using the duration from History. The lookup may finish later.
+fn play_on_from_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
+    let should_play = {
+        let mut state = state.borrow_mut();
+        let Some(launch) = state.play_on.take() else {
+            return;
+        };
+        !state.private_session
+            && state.last_choice.is_last(launch.choice)
+            && launch.permission.goes_on(
+                SystemTime::now(),
+                (&row, place),
+                Some(&row),
+                place,
+                state.history.duration_of(&row),
+            )
+    };
+    if should_play && open_page_in_front(state, Some(place), false) {
+        let mut state = state.borrow_mut();
+        state.play_on_page = Some(state.source_generation);
+    }
+}
+
+pub(crate) fn can_pause_play_on_page(state: &PlayerState) -> bool {
+    state.play_on_page == Some(state.source_generation) && page_opening(state)
+}
+
+pub(crate) fn pause_play_on_page(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let waiting = {
+        let state = state.borrow();
+        if !can_pause_play_on_page(&state) {
+            return false;
+        }
+        current_history_source(&state)
+            .and_then(|row| state.queue_resume.place_of(&row).map(|place| (row, place)))
+    };
+    let Some((row, place)) = waiting else {
+        return false;
+    };
+    if let Some(mpv) = &state.borrow().mpv {
+        let _ = mpv.stop();
+    }
+    crate::playlist_ops::retire_loaded_media(state);
+    let mut state = state.borrow_mut();
+    state.play_on_page = None;
+    show_waiting_page(&mut state, row, place);
     true
 }
 
@@ -1425,7 +1565,7 @@ pub(crate) fn answered(
     }
     if let Some(position) = start {
         let current = state.borrow().playlist.list().current().cloned()?;
-        let loaded = load_restored(state, &current, position, false);
+        let loaded = load_for_startup(state, &current, position);
         return loaded.then(|| address(current)).flatten();
     }
     let chosen = chosen?;
@@ -1459,14 +1599,16 @@ pub(crate) fn save_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
     grace: Duration,
 ) -> Option<std::thread::JoinHandle<()>> {
-    save_on_close(state, |side, front| side.quit(front, grace))
+    save_on_close(state, |side, front, was_playing| {
+        side.quit_with_play_on(front, grace, was_playing)
+    })
 }
 
 pub(crate) fn flush_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    save_on_close(state, |side, front| {
-        side.quit_after_flush(front, crate::save_video::SHUTDOWN_GRACE)
+    save_on_close(state, |side, front, was_playing| {
+        side.quit_after_flush(front, crate::save_video::SHUTDOWN_GRACE, was_playing)
     })
 }
 
@@ -1475,6 +1617,7 @@ fn save_on_close(
     quit: impl FnOnce(
         &mut okp_session::queue_handoff::ShellQueueResume,
         &FrontQueue<'_>,
+        bool,
     ) -> Option<std::thread::JoinHandle<()>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
@@ -1496,7 +1639,7 @@ fn save_on_close(
             private_session: false,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return quit(&mut state.queue_resume, &front);
+        return quit(&mut state.queue_resume, &front, false);
     }
     // A song may play over a film that could not open yet. The film is the one that has not
     // had its turn, so it comes back.
@@ -1514,7 +1657,7 @@ fn save_on_close(
             private_session: state.private_session,
             resume_enabled: state.settings.resume_enabled(),
         };
-        return quit(&mut state.queue_resume, &front);
+        return quit(&mut state.queue_resume, &front, false);
     }
     let loaded = state.media_load_state == network_media::MediaLoadState::Playing;
     let source = (loaded || state.media_load_state == network_media::MediaLoadState::Loading)
@@ -1541,7 +1684,10 @@ fn save_on_close(
         private_session: state.private_session,
         resume_enabled: state.settings.resume_enabled(),
     };
-    let writer = quit(&mut state.queue_resume, &front);
+    let was_playing = !state.private_session
+        && !state.remote.is_unnamed(state.source_generation)
+        && playback.is_some_and(|mpv| !mpv.observed_playback_state().paused);
+    let writer = quit(&mut state.queue_resume, &front, was_playing);
     if state.playlist.is_opening() {
         state.queue_resume.kept_rows(state.playlist.list());
     }

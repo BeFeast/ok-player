@@ -704,7 +704,7 @@ impl DirectSignedPlayer {
             "contentCheckOk": true,
             "racyCheckOk": true,
         });
-        let agent = ureq::Agent::new_with_config(
+        let agent = crate::web_agent::agent(
             ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(5)))
                 .timeout_connect(Some(Duration::from_secs(2)))
@@ -766,7 +766,7 @@ impl DirectSignedPlayer {
 }
 
 fn cookie_free_agent(timeout_global: Duration) -> ureq::Agent {
-    ureq::Agent::new_with_config(
+    crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout_global))
             .timeout_connect(Some(timeout_global.min(Duration::from_secs(2))))

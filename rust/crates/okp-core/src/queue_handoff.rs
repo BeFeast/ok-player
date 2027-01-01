@@ -1042,7 +1042,17 @@ impl ShellQueueResume {
     /// comes back. Returns the thread that writes, which publishes nothing once
     /// `grace` has passed.
     pub fn quit(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
-        self.quit_with(front, grace, false)
+        self.quit_with_play_on(front, grace, false)
+    }
+
+    /// Publish the permission mark only after the playing queue is saved.
+    pub fn quit_with_play_on(
+        &mut self,
+        front: &FrontQueue<'_>,
+        grace: Duration,
+        was_playing: bool,
+    ) -> Option<JoinHandle<()>> {
+        self.quit_with(front, grace, false, was_playing)
     }
 
     /// Keep the queue on an ordinary close even if the profile disk is slow. The shell
@@ -1051,8 +1061,9 @@ impl ShellQueueResume {
         &mut self,
         front: &FrontQueue<'_>,
         probe_limit: Duration,
+        was_playing: bool,
     ) -> Option<JoinHandle<()>> {
-        self.quit_with(front, probe_limit, true)
+        self.quit_with(front, probe_limit, true, was_playing)
     }
 
     fn quit_with(
@@ -1060,8 +1071,9 @@ impl ShellQueueResume {
         front: &FrontQueue<'_>,
         grace: Duration,
         wait_for_flush: bool,
+        was_playing: bool,
     ) -> Option<JoinHandle<()>> {
-        let writer = self.keep(front, grace, wait_for_flush);
+        let writer = self.keep(front, grace, wait_for_flush, was_playing);
         self.has_quit = true;
         writer
     }
@@ -1071,6 +1083,7 @@ impl ShellQueueResume {
         front: &FrontQueue<'_>,
         grace: Duration,
         wait_for_flush: bool,
+        was_playing: bool,
     ) -> Option<JoinHandle<()>> {
         let deadline = Instant::now() + grace;
         self.remove_doomed();
@@ -1136,11 +1149,14 @@ impl ShellQueueResume {
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
-                if let Some(queue) = queue
-                    && let Err(error) =
-                        save_on_close(&profile, &queue, deadline, wait_for_flush, &taken_back)
-                {
-                    eprintln!("Could not keep the queue: {}", error.kind());
+                if let Some(queue) = queue {
+                    match save_on_close(&profile, &queue, deadline, wait_for_flush, &taken_back) {
+                        Ok(()) if was_playing && !*lock(&taken_back) => {
+                            let _ = crate::play_on::leave_mark(&profile);
+                        }
+                        Ok(()) => {}
+                        Err(error) => eprintln!("Could not keep the queue: {}", error.kind()),
+                    }
                 }
             })
             .ok()
