@@ -19,6 +19,9 @@ struct HomeView: View {
         NavigationStack(path: $model.homePath) {
             List {
                 ownSection
+                if model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty {
+                    TVDestination()
+                }
                 if model.link.isOwn { otherLibraries }
                 runningSection
                 if !model.missing.isEmpty { missingSection }
@@ -247,5 +250,31 @@ struct AddressView: View {
     private func submit() {
         guard let address = TypedAddress.parse(text) else { isWrong = true; return }
         add(address)
+    }
+}
+
+private struct TVDestination: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var launch = model.tvLaunch
+        Section {
+            Picker("Play on", selection: $launch.destination) {
+                Text("This iPhone").tag("")
+                ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
+            }
+            if model.playbackTV != nil {
+                TextField("Shortcut name", text: $launch.name)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+        } header: {
+            Text("Playback destination")
+        } footer: {
+            if let tv = model.playbackTV {
+                Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+            }
+        }
+        .listRowBackground(Color(.surface))
     }
 }

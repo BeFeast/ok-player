@@ -13,6 +13,7 @@ struct OKPlayerRemoteApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                .onOpenURL { model.tvLaunch.receive($0) }
                 .tint(Color(.link))
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     switch phase {

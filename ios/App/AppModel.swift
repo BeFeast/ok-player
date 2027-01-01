@@ -16,6 +16,12 @@ final class AppModel {
     /// The player inside this app.
     let own: OwnLibrary
     let discovery = PlayerDiscovery()
+    let tvLaunch = TVLaunch()
+    var televisions: [RememberedPlayer] { remembered.filter { $0.platform == "tvos" } }
+    var playbackTV: RememberedPlayer? {
+        guard link.isOwn, !own.session.privateSession else { return nil }
+        return televisions.first { $0.id == tvLaunch.destination }
+    }
     let artwork = ArtworkStore()
     let root: PagedList
     private(set) var remembered: [RememberedPlayer]
@@ -159,6 +165,7 @@ final class AppModel {
     }
 
     func use(_ player: RememberedPlayer) {
+        tvLaunch.cancel()
         remembered = memory.players
         if link.player?.id != player.id { root.clear() }
         link.choose(player)
@@ -188,6 +195,8 @@ final class AppModel {
 
     /// What plays on another player goes on there, and nothing about its pairing changes.
     func useThisPhone() {
+        tvLaunch.destination = ""
+        tvLaunch.cancel()
         if !link.isOwn {
             root.clear()
             link.choose(own.player.player)
@@ -198,12 +207,15 @@ final class AppModel {
 
     /// Other libraries may be shown now, or none. What is on the screen is from before that.
     func ownLibraryChanged() {
+        tvLaunch.cancel()
         guard link.isOwn else { return }
         root.clear()
         if own.session.isOpen { link.resume() }
     }
 
     func forget(_ player: RememberedPlayer) {
+        if tvLaunch.destination == player.id { tvLaunch.destination = "" }
+        tvLaunch.cancel()
         if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
             // Best effort: a player that is off keeps the phone in its list until it is removed there.
@@ -232,6 +244,14 @@ final class AppModel {
     // MARK: Playing
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        if let tv = playbackTV {
+            tvLaunch.send(item, from: start, to: tv, model: self)
+            return
+        }
+        if !link.isOwn, let tv = link.player, tv.platform == "tvos", link.phase != .connected {
+            tvLaunch.send(item, from: start, to: tv, model: self)
+            return
+        }
         link.play(item, from: start)
         // The film itself comes to the front here.
         sheet = link.isOwn ? nil : .nowPlaying

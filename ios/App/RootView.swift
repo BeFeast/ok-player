@@ -19,6 +19,21 @@ struct RootView: View {
             search.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
         }
         .background(Color(.canvas).ignoresSafeArea())
+        .safeAreaInset(edge: .top) {
+            if let status = model.tvLaunch.status {
+                HStack {
+                    ProgressView()
+                    Text(status).font(.subheadline)
+                    Spacer()
+                    Button("Cancel") { model.tvLaunch.cancel() }
+                }.padding().background(.regularMaterial)
+            }
+        }
+        .alert("Apple TV", isPresented: Binding(get: { model.tvLaunch.problem != nil }, set: {
+            if !$0 { model.tvLaunch.problem = nil }
+        })) {
+            Button("OK") { model.tvLaunch.problem = nil }
+        } message: { Text(model.tvLaunch.problem ?? "") }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .nowPlaying: NowPlayingView()

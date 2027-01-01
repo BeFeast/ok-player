@@ -106,7 +106,8 @@ struct PlayerLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
-            Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
+            Text(model.playbackTV.map { "Play on " + $0.name } ?? model.link.player?.name ?? "Nothing chosen yet")
+                .fontWeight(.semibold)
             if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
