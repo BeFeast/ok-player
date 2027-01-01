@@ -381,8 +381,11 @@ mod tests {
             .staging_directory
             .join("media.mp4");
         fs::write(&media, b"complete").unwrap();
+        // With its checksum, as the player saves it: without one nothing is read through.
+        let checksum = okp_core::replay_handoff::compute_content_fingerprint(&media).unwrap();
+        let media = DownloadedMedia::new(media, 8).unwrap();
         cache
-            .complete_download(staging, DownloadedMedia::new(media, 8).unwrap(), 1)
+            .complete_download_with_metadata(staging, media, 1, Some(checksum), None)
             .unwrap()
             .path
     }
