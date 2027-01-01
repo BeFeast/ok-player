@@ -26,14 +26,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Seconds of one part. Small enough that even a high-bitrate 4K MKV Range read takes < 0.4 s.
-const PART: u32 = 6;
+/// Seconds of one part. 3 s keeps normal sequential playback well under [`MAX_DISTANT_HOLD`]
+/// (3.0 s + poll < 3.8 s < 6 s AVPlayer timeout) while keeping per-part Range reads tiny.
+const PART: u32 = 3;
 /// Parts ahead of current playback position allowed to read via Range before full Stream.srt arrives.
-/// 1 part ahead = current + next (12 s); distant VOD requests are held until playback approaches.
+/// 1 part ahead = current + next (6 s); distant VOD requests are held up to [`MAX_DISTANT_HOLD`].
 const RANGE_WINDOW_AHEAD: u32 = 1;
-/// Forward jump threshold (> 15 unread parts = > 90 s) that triggers one O(1) track re-selection
+/// Forward jump threshold (> 30 unread parts = > 90 s) that triggers one O(1) track re-selection
 /// instead of letting AVPlayer drain hundreds of passed empty parts at ~20 ms/part.
-const FORWARD_SEEK_RESET_PARTS: u32 = 15;
+const FORWARD_SEEK_RESET_PARTS: u32 = 30;
 /// Debounce window to coalesce rapid seeks / scrubbing into a single re-selection on the final spot.
 const SEEK_COALESCE: Duration = Duration::from_millis(100);
 /// Grace window after a non-sequential `.vtt` seek request during which stale `currentTime()` polls
@@ -41,6 +42,10 @@ const SEEK_COALESCE: Duration = Duration::from_millis(100);
 const NON_SEQ_SEEK_GRACE: Duration = Duration::from_millis(1500);
 /// Upper bound on holding an in-window / failed-extract part so the picture can never stall for 6 s.
 const MAX_HOLD: Duration = Duration::from_millis(1800);
+/// Unconditional upper bound on holding ANY distant part (`part > play_part + 1`), whether paused,
+/// backgrounded, or prefetching. Strictly below AVPlayer's ~6 s abort timeout so AVPlayer never
+/// hits 7 consecutive aborts and kills the HLS stream.
+const MAX_DISTANT_HOLD: Duration = Duration::from_millis(3800);
 const RANGE_BUDGET_WINDOW: Duration = Duration::from_secs(30);
 const MAX_RANGE_BYTES_30S: u64 = 100 * 1024 * 1024;
 const JUMP_LOOKBACK_SECONDS: f64 = 8.0;
@@ -214,6 +219,8 @@ pub(super) struct Subtitles {
     range_bytes_total: AtomicU64,
     range_bytes_over_budget: AtomicU64,
     range_reads_total: AtomicU64,
+    #[cfg(test)]
+    fake_clock_ms: Option<Arc<AtomicU64>>,
 }
 
 /// What a local name of the player stands for.
@@ -255,7 +262,42 @@ impl Subtitles {
             range_bytes_total: AtomicU64::new(0),
             range_bytes_over_budget: AtomicU64::new(0),
             range_reads_total: AtomicU64::new(0),
+            #[cfg(test)]
+            fake_clock_ms: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_fake_clock(mut self, clock_ms: Arc<AtomicU64>) -> Self {
+        self.fake_clock_ms = Some(clock_ms);
+        self
+    }
+
+    fn elapsed_since(&self, start_real: Instant, start_fake_ms: u64) -> Duration {
+        #[cfg(test)]
+        if let Some(ref clk) = self.fake_clock_ms {
+            return Duration::from_millis(
+                clk.load(Ordering::Acquire).saturating_sub(start_fake_ms),
+            );
+        }
+        let _ = start_fake_ms;
+        start_real.elapsed()
+    }
+
+    fn fake_now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ref clk) = self.fake_clock_ms {
+            return clk.load(Ordering::Acquire);
+        }
+        0
+    }
+
+    fn hold_wait_step(&self) -> Duration {
+        #[cfg(test)]
+        if self.fake_clock_ms.is_some() {
+            return Duration::from_millis(2);
+        }
+        Duration::from_millis(150)
     }
 
     /// Update current video playback position and wake any held out-of-window subtitle request.
@@ -286,25 +328,23 @@ impl Subtitles {
             if let Some(track) = loads.last
                 && !matches!(loads.texts[track], Text::Here(_))
             {
-                if part < prev {
-                    let hit = loads.skipped_past.iter().any(|&(t, p)| {
-                        t == track
-                            && p >= part.saturating_sub(1)
-                            && p <= part.saturating_add(RANGE_WINDOW_AHEAD)
-                    });
-                    if hit {
-                        loads.skipped_past.retain(|&(t, _)| t != track);
-                        loads.pending_seek_reset = None;
-                        loads.late = loads.late.wrapping_add(1);
-                    } else if (prev - part >= 2
+                let hit_skipped = loads.skipped_past.iter().any(|&(t, p)| {
+                    t == track
+                        && p >= part.saturating_sub(1)
+                        && p <= part.saturating_add(RANGE_WINDOW_AHEAD)
+                });
+                if hit_skipped {
+                    loads.skipped_past.retain(|&(t, _)| t != track);
+                    loads.pending_seek_reset = None;
+                    loads.late = loads.late.wrapping_add(1);
+                } else if part < prev {
+                    if (prev - part >= 2
                         && loads.range_ready.contains(&track)
                         && !loads.part_cache.contains_key(&(track, part)))
                         || loads.pending_seek_reset.is_some()
                     {
-                        // Backward jump of >= 2 parts: AVPlayer's single .vtt request may be held
-                        // on `old_part + 2` (which stays > `new_part + 1` until AVPlayer's ~6s
-                        // timeout). Coalesce one `late` re-selection so AVPlayer cancels the held
-                        // request and jumps straight to `part` in ~0.2s.
+                        // Backward jump of >= 2 parts: coalesce one `late` re-selection so
+                        // AVPlayer immediately requests `part`.
                         loads.pending_seek_reset = Some(Instant::now());
                     }
                 } else if (part > prev.saturating_add(FORWARD_SEEK_RESET_PARTS)
@@ -622,13 +662,14 @@ impl Subtitles {
     ) -> Option<String> {
         // 1. Fast check: full text or RAM part cache already present.
         {
-            let loads = self.loads.lock().unwrap();
+            let mut loads = self.loads.lock().unwrap();
             if let Text::Here(cues) = &loads.texts[track] {
                 let cues = Arc::clone(cues);
                 drop(loads);
                 return Some(self.vtt(&cues, part));
             }
             if let Some(cues) = loads.part_cache.get(&(track, part)).cloned() {
+                loads.last_asked = Some((track, part));
                 drop(loads);
                 return Some(self.vtt(&cues, part));
             }
@@ -705,6 +746,7 @@ impl Subtitles {
                     0
                 };
                 let hold_started = Instant::now();
+                let hold_started_fake = self.fake_now_ms();
                 let mut released_empty = false;
                 loop {
                     {
@@ -744,19 +786,27 @@ impl Subtitles {
                             loads.budget_waiting.remove(&track);
                             break;
                         }
-                        // Safety cap: if an in-window part or the very first part of a track is
-                        // held for MAX_HOLD (1.8 s), release empty with `empty` marked so the
-                        // picture never stalls waiting for AVPlayer's 6 s timeout; `late` refreshes
-                        // when Stream.srt arrives. Distant sequential prefetch (`part > play_part + 1`)
-                        // stays held so AVPlayer does not scan the entire VOD playlist.
+                        let held_for = self.elapsed_since(hold_started, hold_started_fake);
+                        // Safety cap: in-window / first-part hold releases at MAX_HOLD (1.8 s).
                         let first_for_track = !loads.range_ready.contains(&track);
-                        if (in_window || first_for_track) && hold_started.elapsed() >= MAX_HOLD {
+                        if (in_window || first_for_track) && held_for >= MAX_HOLD {
+                            loads.skipped_past.insert((track, part));
                             released_empty = true;
                             break;
                         }
+                        // Unconditional cap on EVERY distant hold (`part > play_part + 1`),
+                        // whether paused, backgrounded, or prefetching: strictly < 6 s AVPlayer
+                        // abort timeout so AVPlayer never aborts 7 times and kills the stream.
+                        // Recording `(track, part)` in `skipped_past` ensures resuming playback
+                        // refreshes via one `late` without re-reading already-cached parts.
+                        if !in_window && held_for >= MAX_DISTANT_HOLD {
+                            loads.skipped_past.insert((track, part));
+                            drop(loads);
+                            return Some(self.vtt(&[], part));
+                        }
                         let (next, _) = self
                             .text_cv
-                            .wait_timeout(loads, Duration::from_millis(150))
+                            .wait_timeout(loads, self.hold_wait_step())
                             .unwrap();
                         drop(next);
                     }
@@ -835,7 +885,30 @@ impl Subtitles {
                     loads.record_range_bytes(now, w.bytes_read);
                     loads.range_ready.insert(track);
                     loads.budget_waiting.remove(&track);
-                    loads.insert_part(track, part, Arc::clone(&cues));
+                    let cache_window =
+                        |loads: &mut Loads, t: usize, all: &Arc<Vec<srt::SrtCue>>| {
+                            let part_cues: Vec<srt::SrtCue> = all
+                                .iter()
+                                .filter(|c| c.start_seconds < to && c.end_seconds > from)
+                                .cloned()
+                                .collect();
+                            loads.insert_part(t, part, Arc::new(part_cues));
+                            if let Some(cov_end) = w.covered_end_s {
+                                let mut ep = part + 1;
+                                while f64::from((ep + 1) * PART) <= cov_end {
+                                    let (ef, et) =
+                                        (f64::from(ep * PART), f64::from((ep + 1) * PART));
+                                    let slice: Vec<srt::SrtCue> = all
+                                        .iter()
+                                        .filter(|c| c.start_seconds < et && c.end_seconds > ef)
+                                        .cloned()
+                                        .collect();
+                                    loads.insert_part(t, ep, Arc::new(slice));
+                                    ep += 1;
+                                }
+                            }
+                        };
+                    cache_window(&mut loads, track, &cues);
                     for (sib_ord, mut sib_cues) in w.sibling_cues {
                         if let Some(sib_track) = self
                             .tracks
@@ -851,7 +924,8 @@ impl Subtitles {
                                 merge_tail(&mut sib_cues, &prev, from);
                             }
                             loads.range_ready.insert(sib_track);
-                            loads.insert_part(sib_track, part, Arc::new(sib_cues));
+                            let sib_arc = Arc::new(sib_cues);
+                            cache_window(&mut loads, sib_track, &sib_arc);
                         }
                     }
                     drop(loads);
@@ -1258,13 +1332,13 @@ mod tests {
 
     #[test]
     fn the_parts_cover_the_film_and_a_line_across_two_is_in_both() {
-        let source = json!({"RunTimeTicks": 150_000_000_u64, "MediaStreams": [{"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"heb"}]});
+        let source = json!({"RunTimeTicks": 75_000_000_u64, "MediaStreams": [{"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"heb"}]});
         let film = Subtitles::of(&source, "edition", Clock::Film, false);
         film.wanted(uuid::Uuid::nil(), 0).unwrap();
         film.arrived(
             0,
             Ok(
-                b"1\n00:00:01,500 --> 00:00:02,000\none\n\n2\n00:00:05,000 --> 00:00:07,000\n<i>two</i> & <b>three\n\n3\n00:00:13,000 --> 00:00:14,500\nlast\n"
+                b"1\n00:00:00,500 --> 00:00:01,000\none\n\n2\n00:00:02,500 --> 00:00:04,000\n<i>two</i> & <b>three\n\n3\n00:00:06,500 --> 00:00:07,200\nlast\n"
                     .to_vec(),
             ),
         );
@@ -1272,7 +1346,7 @@ mod tests {
         let lengths: Vec<_> = list.lines().filter(|l| l.starts_with("#EXTINF")).collect();
         assert_eq!(
             lengths,
-            ["#EXTINF:6.000,", "#EXTINF:6.000,", "#EXTINF:3.000,"]
+            ["#EXTINF:3.000,", "#EXTINF:3.000,", "#EXTINF:1.500,"]
         );
         assert!(list.contains("/p/subtitles-0-2.vtt\n#EXT-X-ENDLIST"));
         assert_eq!(film.asked("subtitles-0.m3u8"), Some(Asked::Playlist(0)));
@@ -1285,11 +1359,11 @@ mod tests {
         ] {
             assert_eq!(film.asked(name), None, "{name}");
         }
-        let across = "00:00:05.000 --> 00:00:07.000\ntwo &amp; three\n\n";
+        let across = "00:00:02.500 --> 00:00:04.000\ntwo &amp; three\n\n";
         assert_eq!(
             part(&film, 0),
             format!(
-                "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n00:00:01.500 --> 00:00:02.000\none\n\n{across}"
+                "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n00:00:00.500 --> 00:00:01.000\none\n\n{across}"
             )
         );
         assert!(part(&film, 1).ends_with(&format!("\n\n{across}")));
@@ -1550,30 +1624,31 @@ mod tests {
         assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
         assert!(film.report().loading);
 
-        // Part 0 arrives immediately via Range with exact cue and clears `loading`.
-        let vtt0 = film.part_or_range(0, 0, &|| true).unwrap();
+        // Part 1 (3..6s) arrives immediately via Range with exact cue and clears `loading`.
+        film.set_playback_seconds(3.0);
+        let vtt1 = film.part_or_range(0, 1, &|| true).unwrap();
         assert!(
-            vtt0.contains("00:00:04.500 --> 00:00:07.500\nLine one\nLine two"),
-            "{vtt0}"
+            vtt1.contains("00:00:04.500 --> 00:00:07.500\nLine one\nLine two"),
+            "{vtt1}"
         );
         assert!(
             !film.report().loading,
             "loading clears once Range serves cues"
         );
 
-        // Part 1 (spanning boundary cue) also has the exact same cue via tail carry-over.
-        let vtt1 = film.part_or_range(0, 1, &|| true).unwrap();
+        // Part 2 (6..9s, spanning boundary cue) also has the exact same cue via tail carry-over.
+        let vtt2 = film.part_or_range(0, 2, &|| true).unwrap();
         assert!(
-            vtt1.contains("00:00:04.500 --> 00:00:07.500\nLine one\nLine two"),
-            "{vtt1}"
+            vtt2.contains("00:00:04.500 --> 00:00:07.500\nLine one\nLine two"),
+            "{vtt2}"
         );
 
-        // Seek to middle (part 10 = 60..66s) works immediately via Range once playback moves there.
+        // Seek to middle (part 20 = 60..63s) works immediately via Range once playback moves there.
         film.set_playback_seconds(60.0);
-        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
         assert!(
-            vtt10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
-            "{vtt10}"
+            vtt20.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "{vtt20}"
         );
 
         // Full Stream.srt finally arrives in background: seamless switch, late stays 0, zero extra Range calls.
@@ -1585,9 +1660,9 @@ mod tests {
             "no flicker/re-select when Range already served cues"
         );
         let calls_before = range_calls.load(Ordering::Relaxed);
-        let vtt10_after = film.part_or_range(0, 10, &|| true).unwrap();
+        let vtt20_after = film.part_or_range(0, 20, &|| true).unwrap();
         assert_eq!(
-            vtt10_after, vtt10,
+            vtt20_after, vtt20,
             "seamless parity between Range and full SRT"
         );
         assert_eq!(range_calls.load(Ordering::Relaxed), calls_before);
@@ -1636,12 +1711,12 @@ mod tests {
         film.prefetch_index(&|| true);
         assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
 
-        // Simulated sequential AVPlayer: requests parts 0, 1, 2, 3... one after another.
+        // Simulated sequential AVPlayer: requests parts 0..22 one after another.
         let got_parts = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
         let film_c = Arc::clone(&film);
         let got_c = Arc::clone(&got_parts);
         let player = std::thread::spawn(move || {
-            for p in 0..12 {
+            for p in 0..22 {
                 let Some(vtt) = film_c.part_or_range(0, p, &|| true) else {
                     break;
                 };
@@ -1654,23 +1729,22 @@ mod tests {
         {
             let got = got_parts.lock().unwrap();
             assert_eq!(got.len(), 2, "only current + 1 ahead served: {got:?}");
-            assert!(got[0].1.contains("Line one\nLine two"));
             assert!(got[1].1.contains("Line one\nLine two"));
         }
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
         assert_eq!(film.report().late, 0, "no re-selection needed in Variant A");
 
-        // Advance playback to 60s (part 10) -> releases parts up to 11 without Stream.srt!
+        // Advance playback to 60s (part 20) -> releases parts up to 21 without Stream.srt!
         film.set_playback_seconds(60.0);
         std::thread::sleep(Duration::from_millis(300));
         {
             let got = got_parts.lock().unwrap();
             assert!(
-                got.len() >= 11,
+                got.len() >= 21,
                 "advancing playback releases held parts: {}",
                 got.len()
             );
-            assert!(got[10].1.contains("Middle line"));
+            assert!(got[20].1.contains("Middle line"));
         }
         assert_eq!(film.report().late, 0);
 
@@ -1707,13 +1781,13 @@ mod tests {
         film.prefetch_index(&|| true);
         assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
 
-        // Playback is reported by VideoRunner at 60 s (part 10); video proxy no longer overwrites
+        // Playback is reported by VideoRunner at 60 s (part 20); video proxy no longer overwrites
         // playback_part from prefetched video segments.
         film.set_playback_seconds(60.0);
-        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
         assert!(
-            vtt10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
-            "part 10 must not be skipped when real playback is at 60s: {vtt10}"
+            vtt20.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "part 20 must not be skipped when real playback is at 60s: {vtt20}"
         );
     }
 
@@ -1906,17 +1980,18 @@ mod tests {
             let mut loads = film.loads.lock().unwrap();
             loads.record_range_bytes(Instant::now(), MAX_RANGE_BYTES_30S);
         }
-        // Part 0 is on-screen (play_part == 0): must NOT be blocked by budget!
-        let vtt0 = film.part_or_range(0, 0, &|| true).unwrap();
-        assert!(vtt0.contains("Line one\nLine two"));
+        // Part 1 is on-screen (play_part == 1, 3..6s): must NOT be blocked by budget!
+        film.set_playback_seconds(3.0);
+        let vtt1 = film.part_or_range(0, 1, &|| true).unwrap();
+        assert!(vtt1.contains("Line one\nLine two"));
         assert!(film.range_bytes_over_budget.load(Ordering::Relaxed) > 0);
 
-        // Part 1 is ahead (part > play_part): must be held while over budget until cancelled.
+        // Part 2 is ahead (part > play_part): must be held while over budget until cancelled.
         let film_c = Arc::clone(&film);
         let served_ahead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let served_ref = Arc::clone(&served_ahead);
         let t = std::thread::spawn(move || {
-            if film_c.part_or_range(0, 1, &|| true).is_some() {
+            if film_c.part_or_range(0, 2, &|| true).is_some() {
                 served_ref.store(true, Ordering::SeqCst);
             }
         });
@@ -1953,13 +2028,12 @@ mod tests {
             .with_range_reader(&source, reader);
         film.prefetch_index(&|| true);
         assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
-        // Start playback at 900s (part 150) — parts 0..149 were never visited (not in skipped_past).
+        // Start playback at 900s (part 300) — parts 0..299 were never visited (not in skipped_past).
         film.set_playback_seconds(900.0);
-        let _ = film.part_or_range(0, 150, &|| true).unwrap();
+        let _ = film.part_or_range(0, 300, &|| true).unwrap();
         assert_eq!(film.report().late, 0);
 
-        // Seek backward to 200s (part 33): must coalesce into ONE late (~100ms) instead of
-        // letting a held part 152 block AVPlayer for 6 seconds.
+        // Seek backward to 200s (part 66): must coalesce into ONE late (~100ms).
         film.set_playback_seconds(200.0);
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(
@@ -2000,30 +2074,30 @@ mod tests {
         film.set_playback_seconds(0.0);
         let _ = film.part_or_range(0, 0, &|| true).unwrap();
 
-        // AVPlayer seeks straight to part 10 (60s) BEFORE `player.currentTime()` updates
-        // `playback_part` (still stale at 0): must NOT deadlock; must serve part 10 immediately!
+        // AVPlayer seeks straight to part 20 (60s) BEFORE `player.currentTime()` updates
+        // `playback_part` (still stale at 0): must NOT deadlock; must serve part 20 immediately!
         let t0 = Instant::now();
-        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
         assert!(
             t0.elapsed() < Duration::from_millis(500),
             "non-sequential seek target must not be held behind stale playback_part"
         );
-        assert!(vtt10.contains("Middle line"));
+        assert!(vtt20.contains("Middle line"));
 
-        // Sequential ahead scan after part 10: part 11 is allowed (+1), part 12 MUST still be held!
-        let _ = film.part_or_range(0, 11, &|| true).unwrap();
+        // Sequential ahead scan after part 20: part 21 is allowed (+1), part 22 MUST still be held!
+        let _ = film.part_or_range(0, 21, &|| true).unwrap();
         let film_c = Arc::clone(&film);
-        let served12 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let served_ref = Arc::clone(&served12);
+        let served22 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_ref = Arc::clone(&served22);
         let h = std::thread::spawn(move || {
-            if film_c.part_or_range(0, 12, &|| true).is_some() {
+            if film_c.part_or_range(0, 22, &|| true).is_some() {
                 served_ref.store(true, Ordering::SeqCst);
             }
         });
         std::thread::sleep(Duration::from_millis(200));
         assert!(
-            !served12.load(Ordering::SeqCst),
-            "sequential part 12 (> 10 + 1) must still be held by Variant A"
+            !served22.load(Ordering::SeqCst),
+            "sequential part 22 (> 20 + 1) must still be held by Variant A"
         );
         film.cancel();
         h.join().unwrap();
@@ -2059,22 +2133,22 @@ mod tests {
         film.set_playback_seconds(0.0);
         let _ = film.part_or_range(0, 0, &|| true).unwrap();
 
-        // 1. AVPlayer jumps straight to part 10 (60s) before `player.currentTime()` updates.
+        // 1. AVPlayer jumps straight to part 20 (60s) before `player.currentTime()` updates.
         let reads_before = reads.load(Ordering::Relaxed);
-        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
-        assert!(vtt10.contains("Middle line"));
-        let reads_after_10 = reads.load(Ordering::Relaxed);
-        assert!(reads_after_10 > reads_before);
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
+        assert!(vtt20.contains("Middle line"));
+        let reads_after_20 = reads.load(Ordering::Relaxed);
+        assert!(reads_after_20 > reads_before);
 
-        // 2. Stale poll arrives with old position (0.0s, part 0), then real new position (60.0s, part 10).
+        // 2. Stale poll arrives with old position (0.0s, part 0), then real new position (60.0s, part 20).
         film.set_playback_seconds(0.0);
         film.set_playback_seconds(60.0);
         std::thread::sleep(Duration::from_millis(130));
 
-        // 3. Part 10 served from cache (0 extra reads), NO spurious `late`, NO parts between 0..10 marked empty.
-        let vtt10_again = film.part_or_range(0, 10, &|| true).unwrap();
-        assert!(vtt10_again.contains("Middle line"));
-        assert_eq!(reads.load(Ordering::Relaxed), reads_after_10);
+        // 3. Part 20 served from cache (0 extra reads), NO spurious `late`, NO parts between 0..20 marked empty.
+        let vtt20_again = film.part_or_range(0, 20, &|| true).unwrap();
+        assert!(vtt20_again.contains("Middle line"));
+        assert_eq!(reads.load(Ordering::Relaxed), reads_after_20);
         assert_eq!(
             film.report().late,
             0,
@@ -2129,6 +2203,160 @@ mod tests {
             0,
             Ok(b"1\n00:00:07,000 --> 00:00:09,000\nfull srt\n".to_vec()),
         );
+        assert_eq!(film.report().late, 1);
+    }
+
+    #[test]
+    fn pause_3_and_10_minutes_with_fake_clock_never_holds_past_limit_and_resumes_cleanly() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reads = Arc::new(AtomicU64::new(0));
+        let reads_ref = Arc::clone(&reads);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            reads_ref.fetch_add(1, Ordering::Relaxed);
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 12_000_000_000_u64, // 20 min
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let fake_ms = Arc::new(AtomicU64::new(0));
+        let film = Arc::new(
+            Subtitles::of(&source, "edition", Clock::Film, false)
+                .with_range_reader(&source, reader)
+                .with_fake_clock(Arc::clone(&fake_ms)),
+        );
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        // Playing at part 0 & 1 (0..6s), both cached.
+        let _ = film.part_or_range(0, 0, &|| true).unwrap();
+        let vtt1 = film.part_or_range(0, 1, &|| true).unwrap();
+        assert!(vtt1.contains("Line one\nLine two"));
+        let reads_before_pause = reads.load(Ordering::Relaxed);
+        let bytes_before_pause = film.range_bytes_total.load(Ordering::Relaxed);
+
+        // Simulate 3-minute pause (180 s) then 10-minute pause (600 s) with AVPlayer sequentially
+        // requesting distant parts 2, 3, 4... Every single request must return empty at 3.8 s (< 6 s)
+        // with ZERO Range reads so AVPlayer never aborts or kills the stream.
+        let step_ms = MAX_DISTANT_HOLD.as_millis() as u64;
+        let mut p = 2_u32;
+        let mut empty_releases = 0_u32;
+        for (pause_label, pause_ms) in [("3 min", 180_000_u64), ("10 min", 600_000_u64)] {
+            let mut elapsed_ms = 0_u64;
+            while elapsed_ms < pause_ms {
+                let f = Arc::clone(&film);
+                let clk = Arc::clone(&fake_ms);
+                let part_req = p;
+                let h = std::thread::spawn(move || f.part_or_range(0, part_req, &|| true));
+                std::thread::sleep(Duration::from_millis(4));
+                clk.fetch_add(step_ms, Ordering::AcqRel);
+                let res = h.join().unwrap().expect("must return VTT, not None");
+                assert!(res.starts_with("WEBVTT"), "{pause_label} part {p}");
+                if !res.contains("-->") {
+                    empty_releases += 1;
+                }
+                elapsed_ms += step_ms;
+                p += 1;
+            }
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                reads_before_pause,
+                "{pause_label} pause must perform 0 Range reads"
+            );
+            assert_eq!(
+                film.range_bytes_total.load(Ordering::Relaxed),
+                bytes_before_pause
+            );
+        }
+        assert!(
+            empty_releases >= 100,
+            "3+10 min pause must exercise MAX_DISTANT_HOLD empty releases: {empty_releases}"
+        );
+
+        // Resume playback: cached part 1 comes from part_cache with 0 extra reads; advancing to
+        // part 20 (which was released empty during pause and recorded in skipped_past) bumps `late`.
+        let vtt1_cached = film.part_or_range(0, 1, &|| true).unwrap();
+        assert_eq!(vtt1_cached, vtt1);
+        assert_eq!(reads.load(Ordering::Relaxed), reads_before_pause);
+
+        film.set_playback_seconds(60.0);
+        assert_eq!(
+            film.report().late,
+            1,
+            "resuming into skipped distant part must bump late once"
+        );
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
+        assert!(vtt20.contains("Middle line"));
+    }
+
+    #[test]
+    fn seek_during_pause_and_pause_right_after_seek_never_stall_and_deliver_lines() {
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 12_000_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let fake_ms = Arc::new(AtomicU64::new(0));
+        let film = Arc::new(
+            Subtitles::of(&source, "edition", Clock::Film, false)
+                .with_range_reader(&source, reader)
+                .with_fake_clock(Arc::clone(&fake_ms)),
+        );
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+        let _ = film.part_or_range(0, 0, &|| true).unwrap();
+        let _ = film.part_or_range(0, 1, &|| true).unwrap();
+
+        // 1. Pause at part 0: part 2 times out at 3.8 s.
+        let step_ms = MAX_DISTANT_HOLD.as_millis() as u64;
+        {
+            let f = Arc::clone(&film);
+            let h = std::thread::spawn(move || f.part_or_range(0, 2, &|| true));
+            std::thread::sleep(Duration::from_millis(4));
+            fake_ms.fetch_add(step_ms, Ordering::AcqRel);
+            let vtt2 = h.join().unwrap().unwrap();
+            assert!(!vtt2.contains("-->"));
+        }
+
+        // 2. Seek DURING pause to 60s (part 20): non-sequential request delivers real cue immediately!
+        let vtt20 = film.part_or_range(0, 20, &|| true).unwrap();
+        assert!(vtt20.contains("Middle line"));
+        let _ = film.part_or_range(0, 21, &|| true).unwrap();
+
+        // 3. Pause RIGHT AFTER seek: distant part 22 must also release at 3.8 s (< 6 s), never hang.
+        {
+            let f = Arc::clone(&film);
+            let h = std::thread::spawn(move || f.part_or_range(0, 22, &|| true));
+            std::thread::sleep(Duration::from_millis(4));
+            fake_ms.fetch_add(step_ms, Ordering::AcqRel);
+            let vtt22 = h.join().unwrap().unwrap();
+            assert!(!vtt22.contains("-->"));
+        }
+
+        // 4. Resume after post-seek pause: advancing to part 21 refreshes part 22 via one `late`.
+        film.set_playback_seconds(63.0);
         assert_eq!(film.report().late, 1);
     }
 }

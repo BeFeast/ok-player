@@ -109,6 +109,9 @@ pub(super) struct ExtractedWindow {
     pub(super) cues: Vec<srt::SrtCue>,
     /// Extra `(embedded_sub_ordinal, cues)` extracted for free from the same clusters.
     pub(super) sibling_cues: Vec<(usize, Vec<srt::SrtCue>)>,
+    /// When full MKV clusters were scanned, the exclusive end timestamp covered by those clusters
+    /// so subsequent parts inside the same clusters can be cached without re-downloading.
+    pub(super) covered_end_s: Option<f64>,
     pub(super) bytes_read: u64,
 }
 
@@ -226,6 +229,7 @@ impl ContainerIndex {
                 Ok(ExtractedWindow {
                     cues,
                     sibling_cues: Vec::new(),
+                    covered_end_s: None,
                     bytes_read,
                 })
             }
@@ -936,6 +940,7 @@ fn extract_mkv_window(
         return Ok(ExtractedWindow {
             cues,
             sibling_cues: Vec::new(),
+            covered_end_s: None,
             bytes_read,
         });
     }
@@ -951,6 +956,7 @@ fn extract_mkv_window(
         return Ok(ExtractedWindow {
             cues: Vec::new(),
             sibling_cues: Vec::new(),
+            covered_end_s: None,
             bytes_read: 0,
         });
     }
@@ -1074,14 +1080,21 @@ fn extract_mkv_window(
         pos = cend;
     }
 
+    let covered_end_s = idx
+        .points
+        .get(hi_idx)
+        .map(|&(t, _)| t)
+        .filter(|&t| t > to_s);
+    let keep_to = covered_end_s.unwrap_or(to_s);
     for list in per_track.values_mut() {
-        finalize_cues(list, from_s, to_s);
+        finalize_cues(list, from_s, keep_to);
     }
     let cues = per_track.remove(&embedded_sub_ordinal).unwrap_or_default();
     let sibling_cues = per_track.into_iter().collect();
     Ok(ExtractedWindow {
         cues,
         sibling_cues,
+        covered_end_s,
         bytes_read: total_len,
     })
 }
