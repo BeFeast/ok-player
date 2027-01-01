@@ -200,7 +200,7 @@ struct ItemsView: View {
     }
 }
 
-/// A folder opens, a video plays.
+/// A folder opens, a film shows its page, and a web video plays.
 private struct ItemButton<Label: View>: View {
     @Environment(AppModel.self) private var model
     var item: BrowseItem
@@ -210,7 +210,7 @@ private struct ItemButton<Label: View>: View {
         switch item.kind {
         case .folder: NavigationLink(value: item) { label }.buttonStyle(.plain)
         case .video:
-            Button { model.play(item) } label: { label }
+            Button { model.open(item) } label: { label }
                 .buttonStyle(.plain)
                 .contextMenu {
                     Button("Play", systemImage: "play") { model.play(item) }

@@ -217,14 +217,16 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
     public var duration: Double?
     public var progress: Double?
     public var artwork: String?
+    /// What it is about. Nil from an older player.
+    public var overview: String?
 
     enum CodingKeys: String, CodingKey {
         case kind = "type"
-        case id, title, subtitle, source, role, duration, progress, artwork
+        case id, title, subtitle, source, role, duration, progress, artwork, overview
     }
 
     public init(id: String, kind: Kind, title: String, subtitle: String? = nil, source: String? = nil, role: String? = nil,
-                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil) {
+                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil, overview: String? = nil) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -234,7 +236,13 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         self.duration = duration
         self.progress = progress
         self.artwork = artwork
+        self.overview = overview
     }
+
+    /// A tap shows what it is first. A tap by accident must not turn a TV on.
+    public var hasPage: Bool { kind == .video && source != "youtube" }
+    /// There is a place to go on from.
+    public var isBegun: Bool { (progress ?? 0) > 0 }
 
     public init(from decoder: Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
@@ -251,6 +259,7 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         duration = try box.decodeIfPresent(Double.self, forKey: .duration)
         progress = try box.decodeIfPresent(Double.self, forKey: .progress).map { min(max($0, 0), 1) }
         artwork = try box.decodeIfPresent(String.self, forKey: .artwork)
+        overview = try box.decodeIfPresent(String.self, forKey: .overview)
     }
 }
 

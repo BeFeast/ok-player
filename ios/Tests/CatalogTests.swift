@@ -125,6 +125,24 @@ final class CatalogTests: XCTestCase {
         }
     }
 
+    func testAFilmHasAPageAndAWebVideoPlaysAtOnce() throws {
+        func item(_ more: String) throws -> BrowseItem {
+            try JSONDecoder().decode(BrowseItem.self, from: Data(#"{"id":"a","title":"A","type":"video"\#(more)}"#.utf8))
+        }
+        let film = try item(#","source":"jellyfin","overview":"A ferry.","progress":0.4"#)
+        XCTAssertEqual(film.overview, "A ferry.")
+        XCTAssertTrue(film.hasPage && film.isBegun)
+        let older = try item(#","source":"jellyfin""#)
+        XCTAssertNil(older.overview)
+        XCTAssertTrue(older.hasPage && !older.isBegun)
+        XCTAssertFalse(try item(#","source":"youtube""#).hasPage)
+        XCTAssertFalse(BrowseItem(id: "f", kind: .folder, title: "F").hasPage)
+    }
+
+    func testLength() {
+        XCTAssertEqual([7080, 7200, 2640, 30, nil].map(TimeText.length), ["1 h 58 min", "2 h", "44 min", nil, nil])
+    }
+
     func testTimeText() {
         XCTAssertEqual([0, 5, 303, 3729, .nan].map(TimeText.clock), ["0:00", "0:05", "5:03", "1:02:09", "0:00"])
     }

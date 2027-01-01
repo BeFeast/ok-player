@@ -6,9 +6,18 @@ import UIKit
 /// Ties the player link, discovery and the library's top level together for the screens.
 @MainActor @Observable
 final class AppModel {
-    enum Sheet: String, Identifiable {
+    enum Sheet: Identifiable, Equatable {
         case nowPlaying, feedback
-        var id: String { rawValue }
+        /// A film or an episode, before it plays.
+        case title(BrowseItem)
+
+        var id: String {
+            switch self {
+            case .nowPlaying: "nowPlaying"
+            case .feedback: "feedback"
+            case .title(let item): "title " + item.id
+            }
+        }
     }
     enum Tab: Hashable { case home, movies, shows, youtube, search }
 
@@ -182,6 +191,7 @@ final class AppModel {
 
     /// Nothing of another player, another account or other libraries stays on the screen.
     private func clearLists() {
+        if case .title = sheet { sheet = nil }
         root.clear()
         home.clear()
     }
@@ -406,8 +416,22 @@ final class AppModel {
 
     // MARK: Playing
 
+    /// Where a film plays. Nil: on this phone.
+    var playPlace: String? { link.isOwn ? playbackTV?.name : link.player?.name }
+    func playLabel(isBegun: Bool) -> String {
+        let verb = isBegun ? "Resume" : "Play"
+        return playPlace.map { "\(verb) on \($0)" } ?? verb
+    }
+
+    /// A tap on a title in a list.
+    func open(_ item: BrowseItem) {
+        if item.hasPage { sheet = .title(item) } else { play(item) }
+    }
+
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
         tvLaunch.cancel()
+        // The banner about the TV, and a film on this phone, are under its page.
+        if case .title = sheet { sheet = nil }
         if let tv = playbackTV {
             tvLaunch.send(item, from: start, to: tv, model: self)
             return

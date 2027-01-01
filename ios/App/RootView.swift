@@ -43,6 +43,7 @@ struct RootView: View {
             switch sheet {
             case .nowPlaying: NowPlayingView()
             case .feedback: FeedbackView(screen: model.feedbackScreen)
+            case .title(let item): TitlePage(item: item)
             }
         }
         .task(id: model.link.connections) {

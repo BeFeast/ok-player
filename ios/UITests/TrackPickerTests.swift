@@ -41,6 +41,8 @@ final class TrackPickerTests: XCTestCase {
         app.tabBars.buttons["Movies"].tap()
         see(row("Northbound"), "the films of the TV")
         row("Northbound").tap()
+        see(app.buttons["page-play"], "the page of the film")
+        app.buttons["page-play"].tap()
         if !app.buttons["audio"].waitForExistence(timeout: 5) { app.buttons["mini-bar"].tap() }
     }
 

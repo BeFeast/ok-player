@@ -250,13 +250,8 @@ private struct LeadCard: View {
 
     private var action: String {
         if let now { return now.status == .playing ? "Pause" : "Play" }
-        let verb = isBegun ? "Resume" : "Play"
-        guard let place else { return verb }
-        return "\(verb) on \(place)"
+        return model.playLabel(isBegun: isBegun)
     }
-
-    /// Nil: on this phone.
-    private var place: String? { model.link.isOwn ? model.playbackTV?.name : model.link.player?.name }
 
     /// What plays, if it is this title. The button then stops and goes on, and begins nothing anew.
     private var now: PlayerState? {
@@ -270,7 +265,9 @@ private struct LeadCard: View {
     }
 
     var body: some View {
-        ArtworkView(value: item.artwork, ratio: 0.88, radius: 26)
+        Button { model.open(item) } label: { ArtworkView(value: item.artwork, ratio: 0.88, radius: 26) }
+            .buttonStyle(.plain)
+            .accessibilityLabel("About \(item.title)")
             .overlay(alignment: .bottom) { words }
             .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, 16)
@@ -283,7 +280,7 @@ private struct LeadCard: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(now == nil ? heading : "On \(place ?? "this iPhone") now").font(.subheadline.weight(.semibold)).opacity(0.85)
+            Text(now == nil ? heading : "On \(model.playPlace ?? "this iPhone") now").font(.subheadline.weight(.semibold)).opacity(0.85)
             Text(item.title).font(.largeTitle.bold()).lineLimit(2).minimumScaleFactor(0.6)
             if let subtitle = item.subtitle { Text(subtitle).font(.subheadline).lineLimit(1).opacity(0.85) }
             if let progress = item.progress, progress > 0 {
