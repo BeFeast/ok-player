@@ -520,6 +520,8 @@ struct Asking {
     reached: Option<usize>,
     /// What this play session has still to answer, in the order in which it was asked for.
     open: Vec<usize>,
+    /// The lead-in and exact upstream URL for each pending part.
+    pending: HashMap<usize, (usize, String)>,
     /// How often another copy was begun for a jump.
     restarts: usize,
     /// The requests for the copy that runs.
@@ -709,7 +711,7 @@ struct Attempt {
     /// When the server was asked last. Neither the line nor an earlier part counts.
     asked: Arc<Mutex<Option<Instant>>>,
     /// See [`Asking::way`].
-    way: Vec<usize>,
+    way: Vec<String>,
     /// It asks in its turn, and that lasts as long as this: an earlier part and the one that is
     /// wanted belong together.
     get: Arc<Get>,
@@ -816,12 +818,12 @@ impl Session {
         let begins = earlier.as_deref().and_then(tv_parts::number);
         let begins = begins.unwrap_or(part);
         // Again for each copy that is begun meanwhile, for this part or for one beside it.
-        let mut next = self.first_attempt(part, begins, far);
+        let mut next = self.first_attempt(part, begins, far, path);
         // How often it has failed, and how often its copy was replaced.
         let (mut failed, mut replaced) = (0, 0);
         loop {
             let attempt = next.take();
-            let Some(attempt) = attempt.or_else(|| self.attempt(part, begins, far)) else {
+            let Some(attempt) = attempt.or_else(|| self.attempt(part, begins, far, path)) else {
                 break;
             };
             let Attempt {
@@ -839,12 +841,8 @@ impl Session {
                 patience,
             });
             let mut is_reached = true;
-            for at in &way {
-                let earlier = self.parts().and_then(|parts| parts.address(path, *at));
-                let Some(earlier) = earlier else {
-                    continue;
-                };
-                match self.after_a_jump(&get, &earlier, None, jump.take()) {
+            for earlier in &way {
+                match self.after_a_jump(&get, earlier, None, jump.take()) {
                     // ffmpeg is past it when all of it is here.
                     Answer::Came(Ok(response)) => {
                         is_reached = response.status().is_success() && self.reads_all(response);
@@ -881,6 +879,9 @@ impl Session {
                 if has_come {
                     if let Some(at) = asking.open.iter().position(|open| *open == part) {
                         asking.open.remove(at);
+                        if !asking.open.contains(&part) {
+                            asking.pending.remove(&part);
+                        }
                     }
                     asking.copy = asking.copy.max(Some(part));
                     asking.came.extend([begins, part]);
@@ -922,15 +923,15 @@ impl Session {
 
     /// Which copy to ask for `part`. A new one if the part is behind the one that runs. None if the
     /// player does not want it any more.
-    fn attempt(&self, part: usize, begins: usize, far: usize) -> Option<Attempt> {
-        self.decide(&mut self.asking.lock().unwrap(), part, begins, far)
+    fn attempt(&self, part: usize, begins: usize, far: usize, path: &str) -> Option<Attempt> {
+        self.decide(&mut self.asking.lock().unwrap(), part, begins, far, path)
     }
 
     /// The player asks for `part`. No other request comes between that and its place in line.
-    fn first_attempt(&self, part: usize, begins: usize, far: usize) -> Option<Attempt> {
+    fn first_attempt(&self, part: usize, begins: usize, far: usize, path: &str) -> Option<Attempt> {
         let mut asking = self.asking.lock().unwrap();
         asking.ask(part, begins, far);
-        self.decide(&mut asking, part, begins, far)
+        self.decide(&mut asking, part, begins, far, path)
     }
 
     fn decide(
@@ -939,6 +940,7 @@ impl Session {
         part: usize,
         begins: usize,
         far: usize,
+        path: &str,
     ) -> Option<Attempt> {
         if self.done.load(Ordering::Acquire) {
             return None;
@@ -952,18 +954,33 @@ impl Session {
             self.begin(asking, anew, part, begins);
         }
         asking.goes_to(part, begins, far);
-        Some(self.in_line(asking, part, begins, far))
+        Some(self.in_line(asking, part, begins, far, path))
     }
 
-    fn in_line(&self, asking: &mut Asking, part: usize, begins: usize, far: usize) -> Attempt {
+    fn in_line(
+        &self,
+        asking: &mut Asking,
+        part: usize,
+        begins: usize,
+        far: usize,
+        path: &str,
+    ) -> Attempt {
         asking.open.push(part);
+        asking
+            .pending
+            .entry(part)
+            .or_insert_with(|| (begins, path.to_owned()));
         let (get, place) = (self.get(), Place::last(&asking.line));
         let asked = Arc::<Mutex<Option<Instant>>>::default();
         Attempt {
             restarts: asking.restarts,
             patience: asking.patience(part, far),
             asked: Arc::clone(&asked),
-            way: asking.way(part, begins, far),
+            way: asking
+                .way(part, begins, far)
+                .into_iter()
+                .filter_map(|at| self.parts().and_then(|parts| parts.address(path, at)))
+                .collect(),
             get: Arc::new(move |path: &str, range: Option<&str>| {
                 place.wait();
                 *asked.lock().unwrap() = Some(Instant::now());
@@ -989,6 +1006,7 @@ impl Session {
             self.renew(anew);
         } else {
             asking.open.clear();
+            asking.pending.clear();
             asking.reached = None;
         }
     }
@@ -1062,13 +1080,26 @@ impl Session {
                     && asking.wants(jump.part)
                     && asking.patience(jump.part, jump.far).is_some()
                 {
-                    self.begin(&mut asking, anew, jump.part, jump.begins);
-                    return Answer::Anew(self.in_line(
-                        &mut asking,
-                        jump.part,
-                        jump.begins,
-                        jump.far,
-                    ));
+                    let (_, target) = asking.pending[&jump.part].clone();
+                    let first = asking
+                        .open
+                        .iter()
+                        .copied()
+                        .filter(|part| {
+                            *part < jump.part && asking.wants(*part) && !asking.came.contains(part)
+                        })
+                        .min()
+                        .unwrap_or(jump.part);
+                    let (begins, first_path) = asking.pending[&first].clone();
+                    let begins = begins.min(jump.begins);
+                    self.begin(&mut asking, anew, first, begins);
+                    let mut attempt =
+                        self.in_line(&mut asking, jump.part, begins, jump.far, &target);
+                    // Without a keyframe index, use the earlier request's exact upstream URL.
+                    if first < jump.part && attempt.way.is_empty() {
+                        attempt.way.push(first_path);
+                    }
+                    return Answer::Anew(attempt);
                 }
             }
             break answered.recv().unwrap_or(Err(Failure::Unavailable));
@@ -2557,6 +2588,46 @@ mod tests {
     }
 
     #[test]
+    fn a_later_seek_timeout_restarts_the_copy_only_once() {
+        let film = Copying::start(even_keys(), 0.0, 4, Duration::ZERO);
+        assert!(film.plays(0));
+        film.asked();
+        let session = &film._proxy.session;
+        // 9 gets the first turn, but the player is still waiting for 8 when 9 times out.
+        let later = session.first_attempt(9, 9, 24, "/hls1/main/9.mp4").unwrap();
+        let _earlier = session.first_attempt(8, 8, 24, "/hls1/main/8.mp4").unwrap();
+        let _latest = session
+            .first_attempt(10, 10, 24, "/hls1/main/10.mp4")
+            .unwrap();
+        let answer = session.after_a_jump(
+            &later.get,
+            "/hls1/main/9.mp4",
+            None,
+            Some(Jump {
+                part: 9,
+                begins: 9,
+                far: 24,
+                restarts: later.restarts,
+                patience: later.patience.unwrap(),
+            }),
+        );
+        let Answer::Anew(replacement) = answer else {
+            panic!("the stalled copy should be replaced");
+        };
+        let earlier = session.attempt(8, 8, 24, "/hls1/main/8.mp4").unwrap();
+        assert_eq!(
+            film.asked().iter().filter(|part| *part == "anew").count(),
+            1
+        );
+        assert_eq!(replacement.way.len(), 1);
+        assert_eq!(tv_parts::number(&replacement.way[0]), Some(8));
+        assert!((replacement.get)(&replacement.way[0], None).is_ok());
+        assert!((replacement.get)("/hls1/main/9.mp4", None).is_ok());
+        drop(replacement);
+        assert!((earlier.get)("/hls1/main/8.mp4", None).is_ok());
+    }
+
+    #[test]
     fn a_jump_too_far_and_a_little_back_begins_a_copy_there() {
         let film = Copying::start(even_keys(), 0.0, 10, Duration::ZERO);
         assert!(film.jumps(10, &[30, 25]));
@@ -2645,8 +2716,12 @@ mod tests {
         let film = Copying::start(even_keys(), 0.0, 4, Duration::ZERO);
         assert!(film.jumps(2, &[24]));
         let session = &film._proxy.session;
-        let late = session.first_attempt(24, 24, 24).unwrap();
-        let next = session.first_attempt(23, 23, 24).unwrap();
+        let late = session
+            .first_attempt(24, 24, 24, "/hls1/main/24.mp4")
+            .unwrap();
+        let next = session
+            .first_attempt(23, 23, 24, "/hls1/main/23.mp4")
+            .unwrap();
         assert_eq!(next.restarts, late.restarts + 1);
         assert!((late.get)("/hls1/main/24.mp4", None).is_err());
         let mut answer = (next.get)("/hls1/main/23.mp4", None).unwrap();
@@ -2660,9 +2735,15 @@ mod tests {
         assert!(film.jumps(2, &[24]));
         film.asked();
         let session = &film._proxy.session;
-        let first = session.first_attempt(10, 10, 24).unwrap();
-        let given_up = session.first_attempt(11, 11, 24).unwrap();
-        let second = session.first_attempt(11, 11, 24).unwrap();
+        let first = session
+            .first_attempt(10, 10, 24, "/hls1/main/10.mp4")
+            .unwrap();
+        let given_up = session
+            .first_attempt(11, 11, 24, "/hls1/main/11.mp4")
+            .unwrap();
+        let second = session
+            .first_attempt(11, 11, 24, "/hls1/main/11.mp4")
+            .unwrap();
         drop(given_up);
         thread::scope(|scope| {
             scope.spawn(|| (second.get)("/hls1/main/11.mp4", None).is_ok());
@@ -2680,8 +2761,12 @@ mod tests {
         assert!(film.plays(0));
         film.asked();
         let session = &film._proxy.session;
-        let both = session.first_attempt(12, 11, 24).unwrap();
-        let far = session.first_attempt(38, 38, 24).unwrap();
+        let both = session
+            .first_attempt(12, 11, 24, "/hls1/main/12.mp4")
+            .unwrap();
+        let far = session
+            .first_attempt(38, 38, 24, "/hls1/main/38.mp4")
+            .unwrap();
         assert_eq!((both.restarts, far.restarts), (0, 0));
         thread::scope(|scope| {
             assert!((both.get)("/hls1/main/11.mp4", None).is_ok());
@@ -2876,10 +2961,12 @@ mod tests {
         assert!(film.plays(0));
         let session = &film._proxy.session;
         session.lose(&mut session.asking.lock().unwrap());
-        let first = session.first_attempt(1, 1, 24).unwrap();
-        let again = session.attempt(31, 31, 24).unwrap();
+        let first = session.first_attempt(1, 1, 24, "/hls1/main/1.mp4").unwrap();
+        let again = session.attempt(31, 31, 24, "/hls1/main/31.mp4").unwrap();
         assert_eq!(again.restarts, first.restarts);
-        let behind = session.first_attempt(30, 30, 24).unwrap();
+        let behind = session
+            .first_attempt(30, 30, 24, "/hls1/main/30.mp4")
+            .unwrap();
         assert_eq!(behind.restarts, first.restarts + 1);
     }
 
