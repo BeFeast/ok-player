@@ -41,7 +41,7 @@ final class TrackTests: XCTestCase {
             case "connect": return TVReply(user: "Ada")
             case "visibility": return TVReply(libraries: [])
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
-            case "row":
+            case "row", "tvrestore":
                 let id = request["id"] as? String ?? ""
                 return TVReply(items: [TVRow(id: id, title: id, kind: "Movie")])
             case "tvplay":
@@ -254,6 +254,41 @@ final class TrackTests: XCTestCase {
         XCTAssertEqual(session.trackProblem, TVSession.soundIsGone)
         XCTAssertEqual(session.remoteState().tracks?.audioOn, "one-rus")
         XCTAssertNil(session.remoteState().tracks?.pending)
+    }
+
+    func testAnUpdateBringsTheChosenTracksBackWithTheFilm() async throws {
+        for (subtitles, kept) in [("one-sdh", "sdh"), ("one-off", "")] {
+            let old = await makeSession()
+            _ = try await film(old)
+            let request = try XCTUnwrap(old.presentation)
+            XCTAssertNil(old.keptTracks(of: request), "nothing was chosen")
+            XCTAssertTrue(old.run(.track("one-eng")))
+            try await show(old, FakeTransport())
+            XCTAssertTrue(old.run(.track(subtitles)))
+            let tracks = try XCTUnwrap(old.keptTracks(of: request))
+            XCTAssertEqual(tracks, TVKeptTracks(sound: "one-eng", subtitles: kept))
+
+            let place = TVUpdatePlace(id: UUID(), build: 2, at: 1, account: "a", item: "one", revision: "r", position: 30, tracks: tracks)
+            let read = try JSONDecoder().decode(TVUpdatePlace.self, from: JSONEncoder().encode(place))
+            let new = await makeSession()
+            await new.restoreUpdate(item: read.item, position: read.position, tracks: read.tracks, wanted: { true }) { _, _, _ in false }
+            let player = FakeTransport()
+            try await show(new, player)
+            XCTAssertTrue(player.paused)
+            XCTAssertEqual(plays.last?["audio"] as? String, "one-eng")
+            XCTAssertEqual(plays.last?["start"] as? Double, 30)
+            XCTAssertEqual(new.subtitles(of: try XCTUnwrap(new.presentation)), kept.isEmpty ? .off : .track("sdh"))
+        }
+    }
+
+    func testAnUpdateKeepsNoTrackOfAPrivateSessionAndReadsAnOlderPlace() async throws {
+        let session = await makeSession()
+        await session.setPrivate(true)
+        _ = try await film(session)
+        XCTAssertTrue(session.run(.track("one-heb")))
+        XCTAssertNil(session.keptTracks(of: try XCTUnwrap(session.presentation)))
+        let older = #"{"id":"\#(UUID())","build":2,"at":1,"account":"a","item":"one","revision":"r","position":30}"#
+        XCTAssertNil(try JSONDecoder().decode(TVUpdatePlace.self, from: Data(older.utf8)).tracks)
     }
 
     func testAFilmWithOneSoundAndACoreWithoutTracksPlayAsBefore() async throws {

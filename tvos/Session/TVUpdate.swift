@@ -37,6 +37,8 @@ struct TVUpdatePlace: Codable, Equatable {
     let position: Double
     /// Whose film it was, when it was not that of the household.
     var user: String?
+    /// Missing in a place that an older version has left.
+    var tracks: TVKeptTracks?
 
     func matches(launch: UUID?, installed: Int, account: String) -> Bool {
         id == launch && installed == build && self.account == account &&

@@ -882,7 +882,7 @@ extension TVSession {
 
     /// Recheck the current account's library policy before opening an item that may
     /// never be on Home. Start paused until the engine confirms the actual file.
-    func restoreUpdate(item: String, position: Double, wanted: () -> Bool,
+    func restoreUpdate(item: String, position: Double, tracks: TVKeptTracks? = nil, wanted: () -> Bool,
                        active: () -> Bool = { true }, sameAccount: () -> Bool = { true },
                        playOn: @escaping (String, Double, Double) -> Bool) async {
         let initialSignOuts = signOuts
@@ -912,6 +912,7 @@ extension TVSession {
             guard reply.expired != true, reply.policyRefusal != true, reply.accessDenied != true else { return }
             guard active(), !asleep, user != nil, status == nil, reply.error == nil else { continue }
             guard let row = reply.items?.first, row.id == item else { return }
+            if let tracks { keep(tracks, of: row.item) }
             present(row.item, from: position)
             holds = true
             afterUpdate = playOn
@@ -1120,6 +1121,23 @@ extension TVSession {
         trackProblem = Self.soundFailed
         onPlaybackChange?()
         return true
+    }
+
+    /// For an update, which ends the app in the middle of a film. Not in a private session.
+    func keptTracks(of request: TVPresentation) -> TVKeptTracks? {
+        guard !privateSession else { return nil }
+        var kept = TVKeptTracks(sound: chosenSounds[request.item.id])
+        switch chosenSubtitles[request.item.id] {
+        case .off: kept.subtitles = ""
+        case .track(let name): kept.subtitles = name
+        case .picture, nil: break
+        }
+        return kept == TVKeptTracks() ? nil : kept
+    }
+
+    private func keep(_ tracks: TVKeptTracks, of item: TVItem) {
+        chosenSounds[item.id] = tracks.sound
+        chosenSubtitles[item.id] = tracks.subtitles.map { $0.isEmpty ? .off : .track($0) }
     }
 
     private func soundIsOn() {

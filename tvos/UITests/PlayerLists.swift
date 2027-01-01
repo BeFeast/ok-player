@@ -24,8 +24,9 @@ extension XCTestCase {
     }
 
     /// From the picture to the list of exactly this name, open. `row` is in this list and in no other one.
-    func openList(_ name: String, with row: String, in app: XCUIApplication, line: UInt = #line) {
-        pressRemote(.select)
+    /// `paused`: Select would start the film.
+    func openList(_ name: String, with row: String, paused: Bool = false, in app: XCUIApplication, line: UInt = #line) {
+        if !paused { pressRemote(.select) }
         pressRemote(.up)
         var seen: [String] = []
         for way in [nil] + Array(repeating: XCUIRemote.Button.left, count: 4) + Array(repeating: .right, count: 6) {
@@ -46,5 +47,43 @@ extension XCTestCase {
         for _ in rows where focus(in: app) != row { pressRemote(.down) }
         XCTAssertEqual(focus(in: app), row, line: line)
         pressRemote(.select)
+    }
+
+    /// What is bright on the screen, in parts of its width and height. Nil: nothing is.
+    func bright(_ picture: XCUIScreenshot) throws -> CGRect? {
+        let (width, height) = (960, 540)
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.draw(try XCTUnwrap(picture.image.cgImage), in: CGRect(x: 0, y: 0, width: width, height: height))
+        var (left, right, top, bottom) = (width, -1, height, -1)
+        for y in 0..<height {
+            for x in 0..<width where pixels[y * width + x] > 110 {
+                (left, right, top, bottom) = (min(left, x), max(right, x), min(top, y), max(bottom, y))
+            }
+        }
+        guard bottom >= 0 else { return nil }
+        return CGRect(x: Double(left) / Double(width), y: Double(top) / Double(height),
+                      width: Double(right + 1 - left) / Double(width), height: Double(bottom + 1 - top) / Double(height))
+    }
+
+    /// The lower edge of the line, 1 at the bottom of the screen. The film is black, so the line is all there is to
+    /// see: a loading mark or the transport bar makes it more, and it is looked at again. A mark alone is too narrow
+    /// for a line.
+    func lineAlone(_ when: String, line: UInt = #line) throws -> Double {
+        let end = Date().addingTimeInterval(20)
+        var picture = XCUIScreen.main.screenshot(), seen: CGRect?
+        while Date() < end {
+            picture = XCUIScreen.main.screenshot()
+            seen = try bright(picture)
+            if let seen, seen.height < 0.09, (0.06..<0.5).contains(seen.width), abs(seen.midX - 0.5) < 0.05 { break }
+            seen = nil
+            usleep(300_000)
+        }
+        let shot = XCTAttachment(screenshot: picture)
+        shot.name = when
+        shot.lifetime = .keepAlways
+        add(shot)
+        return try XCTUnwrap(seen, "no line alone on the screen, \(when)", line: line).maxY
     }
 }
