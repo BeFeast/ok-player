@@ -188,7 +188,7 @@ pub fn duplicate_label_suffixes(rows: &[(i64, &str)]) -> Vec<Option<String>> {
 }
 
 /// The name of a language as the menus of subtitles write it. None when it is not known.
-fn subtitle_language(code: Option<&str>) -> Option<String> {
+pub(crate) fn subtitle_language(code: Option<&str>) -> Option<String> {
     let code = clean(code)?.to_ascii_lowercase();
     if matches!(code.as_str(), "und" | "zxx") {
         return None;

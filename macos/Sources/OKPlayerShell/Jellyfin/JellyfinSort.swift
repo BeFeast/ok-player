@@ -56,4 +56,18 @@ struct JellyfinSortStore {
         all[profile] = orders
         defaults.set(all, forKey: Self.key)
     }
+
+    /// Whose sign-in the Keychain has, by the same digest.
+    static let savedProfileKey = "JellyfinSavedProfile"
+    var savedProfile: String? {
+        get { defaults.string(forKey: Self.savedProfileKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.savedProfileKey) }
+    }
+
+    /// Accounts whose files are still to be removed, as the disk took no word of that.
+    static let leftProfilesKey = "JellyfinLeftProfiles"
+    var leftProfiles: [String] {
+        get { defaults.stringArray(forKey: Self.leftProfilesKey) ?? [] }
+        nonmutating set { defaults.set(newValue.isEmpty ? nil : newValue, forKey: Self.leftProfilesKey) }
+    }
 }

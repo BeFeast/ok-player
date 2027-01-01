@@ -26,28 +26,21 @@ pub(crate) fn settings_subtitles_page(
 
     let (delay_row, delay_label, delay_buttons) = settings_stepper_row(
         "Delay",
-        &subtitle_delay::format_label(snapshot.delay_seconds),
+        "",
         &[
             ("-50 ms", SubtitleAdjustment::Delay(-0.05)),
             ("+50 ms", SubtitleAdjustment::Delay(0.05)),
             ("Reset", SubtitleAdjustment::SetDelay(0.0)),
         ],
     );
-    let projected_delay = Rc::new(Cell::new(snapshot.delay_seconds));
+    show_subtitle_delay_in(&state, &delay_label);
 
     for (button, adjustment) in delay_buttons {
         button.set_sensitive(snapshot.has_media);
         let button_state = Rc::clone(&state);
         let button_toast = Rc::clone(&status_toast);
-        let button_delay = delay_label.clone();
-        let projected_delay = Rc::clone(&projected_delay);
         button.connect_clicked(move |_| {
-            if let Some(applied_delay) =
-                apply_subtitle_adjustment(&button_state, adjustment, projected_delay.get())
-            {
-                projected_delay.set(applied_delay);
-            }
-            button_delay.set_text(&subtitle_delay::format_label(projected_delay.get()));
+            apply_subtitle_adjustment(&button_state, adjustment);
             button_toast.show("Subtitle settings updated");
         });
     }
@@ -888,13 +881,10 @@ pub(crate) fn settings_subtitle_snapshot(
                 "No media loaded".to_owned()
             }
         });
-    let (delay_seconds, _) = read_subtitle_adjustments(state);
-
     SettingsSubtitleSnapshot {
         has_media,
         primary,
         secondary,
-        delay_seconds,
     }
 }
 

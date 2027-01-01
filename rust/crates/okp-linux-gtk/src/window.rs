@@ -166,8 +166,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
     if let Some(folder) = crate::history::viewing_directory() {
-        let choices =
+        let mut choices =
             okp_core::jellyfin::SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        choices.avoid_waiting_for_index();
         state.borrow_mut().server_film.memory = okp_core::jellyfin::SubtitleMemory::new(choices);
     }
     {
@@ -201,6 +202,14 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // design, so this changes only the in-memory session and never writes a setting.
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
+    }
+    if !state.borrow().private_session {
+        let store = state.borrow().server_film.memory.choices.storage_handle();
+        std::thread::spawn(move || {
+            if let Err(error) = store.reconcile_stored_subtitles(false) {
+                eprintln!("Could not reconcile stored Jellyfin subtitles: {error}");
+            }
+        });
     }
     let explicit_launch = match &launch {
         CommandLineLaunch::Args(launch_args) => launch_args.explicit,
@@ -666,6 +675,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         overlay.add_overlay(&preview);
         overlay.set_measure_overlay(&preview, !compact_preview);
     }
+    let picture_cover = picture_cover::PictureCover::new(&state);
+    overlay.add_overlay(picture_cover.widget());
+    state.borrow_mut().picture_cover = Some(picture_cover);
     overlay.add_overlay(empty_surface.widget());
     // The lyrics surface sits above the (audio-black) video plane but below the window chrome, the
     // OSC, and the side panel, so those stay on top and interactive while lyrics play underneath.
@@ -3521,6 +3533,7 @@ pub(crate) fn install_resize_frame(
     content.set_overflow(gtk::Overflow::Hidden);
     layer.set_child(Some(content));
     window_frame::add_outline(&layer);
+    layer.add_overlay(&window_frame::always_drawn());
     for grip in grips {
         layer.add_overlay(grip);
     }

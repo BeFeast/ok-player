@@ -688,6 +688,39 @@ final class JellyfinLibrary {
         return .film(JellyfinSubtitleMemory.digest(account: preferenceProfile, item: item, version: edition))
     }
 
+    /// The same film by its names, for the files that are kept for it. None while the files from before a
+    /// sign-out are still to be marked for removal: a new one would go with them.
+    func subtitleEdition(_ listing: JellyfinSubtitleReply?) -> JellyfinStoredSubtitles.Edition? {
+        guard !privateSession, let preferenceProfile, let item = listing?.item, let edition = listing?.edition,
+              sortStore?.leftProfiles.contains(preferenceProfile) != true
+        else { return nil }
+        return .init(account: preferenceProfile, item: item, edition: edition)
+    }
+
+    /// The viewer signed out of this account, and nothing of it stays here. Not when it has only expired. False
+    /// when its files could not even be marked for removal.
+    @ObservationIgnored var accountSignedOut: ((String) -> Bool)?
+    /// The account that is here, or was until its sign-in ended.
+    @ObservationIgnored private var knownProfile: String?
+
+    /// Whose sign-in the Keychain has. It can be forgotten in a launch that did not reach its server, and it need
+    /// not be the account that was used last.
+    private func keychainHas(_ profile: String?) { sortStore?.savedProfile = profile }
+
+    private func leaves(_ account: String) {
+        guard accountSignedOut?(account) == false else { return }
+        sortStore?.leftProfiles.append(account)
+        sessionNotice = "Signed out. The subtitles kept for this account could not be removed yet. Free some space on the disk, then open OK Player again."
+    }
+
+    /// Those of an earlier launch that could not be marked then.
+    func removeLeftAccounts() {
+        guard let sortStore, let accountSignedOut else { return }
+        let left = sortStore.leftProfiles
+        guard !left.isEmpty else { return }
+        sortStore.leftProfiles = left.filter { !accountSignedOut($0) }
+    }
+
     func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
 
     /// What this library opened as `source`, while its account is signed in.
@@ -1010,7 +1043,7 @@ final class JellyfinLibrary {
 
     /// The first policy of a new sign-in failed. A saved one that is waited for is not part of that.
     private func leaveNewSignIn() {
-        guard let saved = unreached else { signOut(forgetMusic: false); return }
+        guard let saved = unreached else { signOut(byViewer: false); return }
         reset()
         send(["action": "logout"]) { _ in }
         goBackToWaiting(saved)
@@ -1106,6 +1139,7 @@ final class JellyfinLibrary {
         sessionStore.forget { [weak self, generation = sessionGeneration] success in
             guard let self else { return }
             defer { signInWriteCompleted() }
+            if success { keychainHas(nil) }
             guard generation == sessionGeneration, !privateSession, !success else { return }
             sessionNotice = "Couldn’t remove the old Jellyfin sign-in from Keychain."
         }
@@ -1125,6 +1159,7 @@ final class JellyfinLibrary {
             defer { signInWriteCompleted() }
             guard generation == sessionGeneration, !privateSession else { return }
             usingSavedLogin = success
+            if success { keychainHas(knownProfile) }
             if !success { sessionNotice = "Signed in for this session only. Couldn’t save the Jellyfin sign-in in Keychain." }
         }
         send(["action": "credential"]) { [weak self] reply in
@@ -1225,6 +1260,12 @@ final class JellyfinLibrary {
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
+        if let preferenceProfile {
+            knownProfile = preferenceProfile
+            // Before this account keeps anything new.
+            if sortStore?.leftProfiles.contains(preferenceProfile) == true { removeLeftAccounts() }
+            if restoring { keychainHas(preferenceProfile) }
+        }
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
         viewingWritable = viewingAvailable && reply.writable == true
@@ -2659,21 +2700,26 @@ final class JellyfinLibrary {
         }
     }
 
-    func signOut() {
-        signOut(forgetMusic: true)
-    }
+    func signOut() { signOut(byViewer: true) }
 
-    private func signOut(forgetMusic: Bool) {
+    /// `byViewer`: not a sign-in that has ended by itself or did not come about. Its account may come back, and
+    /// finds its album and the files that are kept for it.
+    private func signOut(byViewer: Bool) {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
         if discard {
             hintCache()?.clear()
-            if forgetMusic { forgetAlbum() }
+            if byViewer { forgetAlbum() }
         }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
         let waiting = discard ? nil : unreached
+        let left = !discard || !byViewer ? nil : user != nil ? knownProfile : sortStore?.savedProfile ?? knownProfile
         reset()
+        if let left {
+            knownProfile = nil
+            leaves(left)
+        }
         if discard { forgetSignIn() }
         send(["action": "logout"]) { _ in }
         goBackToWaiting(waiting)
@@ -2795,7 +2841,7 @@ final class JellyfinLibrary {
         cancelComparison()
         if user == nil {
             // Navigation during auto-restore must never revoke the saved token.
-            if !restoring && (busy || pairing != nil) { signOut(forgetMusic: false) }
+            if !restoring && (busy || pairing != nil) { signOut(byViewer: false) }
         } else if !applyingVisibility {
             // A pending Play must not replace the movie after returning to it.
             revision += 1

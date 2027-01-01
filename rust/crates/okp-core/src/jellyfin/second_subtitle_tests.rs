@@ -7,18 +7,18 @@ const ENGLISH: (i32, &str) = (9, "eng");
 
 impl Player {
     /// A player of its own, which keeps the choices in `folder`.
-    fn of(folder: &std::path::Path, preferred: &str) -> Self {
+    pub(super) fn of(folder: &std::path::Path, preferred: &str) -> Self {
         let mut player = Self::new(preferred);
         let choices = SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
         player.memory = SubtitleMemory::new(choices);
         player
     }
 
-    fn choose_second(&mut self, id: Option<i64>) {
+    pub(super) fn choose_second(&mut self, id: Option<i64>) {
         self.ask(Request::Second(id), Action::Second(id));
     }
 
-    fn both(&self) -> (Option<i64>, Option<i64>) {
+    pub(super) fn both(&self) -> (Option<i64>, Option<i64>) {
         (self.now.selected, self.now.other)
     }
 
@@ -26,7 +26,7 @@ impl Player {
         self.memory.choices.choice(film)?.second
     }
 
-    fn arrive_all(&mut self, files: &[(i32, &str)]) {
+    pub(super) fn arrive_all(&mut self, files: &[(i32, &str)]) {
         for file in files {
             self.arrive(*file);
         }
