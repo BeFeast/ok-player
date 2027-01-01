@@ -2,89 +2,15 @@ import AVFoundation
 import AVKit
 import Observation
 
-/// What a phone reads and moves. AVKit keeps owning the picture and the Siri Remote.
-@MainActor
-private final class PlayerTransport: TVTransport {
-    private let player: AVPlayer
-    private var target: Double?
-    private var seeks = 0
-    /// `settle` moves the picture. For everybody else the film is paused.
-    private(set) var settling = false
-    /// It opened paused, and nobody has played it since.
-    private var isStill = true
-
-    init(_ player: AVPlayer, from start: Double) {
-        self.player = player
-        target = start > 0 ? start : nil
-    }
-
-    var position: Double {
-        let now = player.currentTime().seconds
-        return target ?? (now.isFinite ? max(0, now) : 0)
-    }
-    var duration: Double? {
-        player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-    }
-    var seeking: Bool { target != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
-    var paused: Bool { settling || player.timeControlStatus == .paused }
-    private(set) var pausedByViewer = false
-    func setPaused(_ paused: Bool) {
-        pausedByViewer = paused
-        if !paused { isStill = false }
-        // `settle` ends by itself as the viewer wants it.
-        if settling { player.isMuted = paused } else { paused ? player.pause() : player.play() }
-    }
-    func seek(to seconds: Double) {
-        // Now, not when the task runs: the phone's reply already shows it.
-        let mine = aim(at: seconds)
-        Task { await move(to: seconds, mine) }
-    }
-
-    /// The stream itself opens at the resume point. Until then that is the position.
-    func opened() { if seeks == 0 { target = nil } }
-
-    /// A film that opens paused keeps the loading mark of AVKit over its picture, and draws no subtitles, until
-    /// something moves. This moves it to where it is, without a sound and for nobody to see.
-    func settle() async {
-        #if os(tvOS)
-        if player.timeControlStatus != .paused, !settling { isStill = false }
-        guard isStill, pausedByViewer, !settling, player.currentItem?.status == .readyToPlay else { return }
-        let time = player.currentTime()
-        let mine = aim(at: time.seconds)
-        settling = true
-        player.isMuted = true
-        defer {
-            settling = false
-            player.isMuted = false
-            if mine == seeks { target = nil }
-        }
-        // Like a viewer who steps back half a second and stops at the same place: the lines are drawn as the film
-        // passes them.
-        let start = CMTimeMaximum(.zero, CMTimeSubtract(time, CMTime(seconds: 0.5, preferredTimescale: 600)))
-        _ = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-        guard mine == seeks, pausedByViewer else { return pausedByViewer ? () : player.play() }
-        player.play()
-        let end = ContinuousClock.now + .seconds(5)
-        while mine == seeks, pausedByViewer, ContinuousClock.now < end, !Task.isCancelled,
-              player.timeControlStatus != .playing || player.currentTime() < time {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        if pausedByViewer { player.pause() }
-        #endif
-    }
-
-    private func aim(at seconds: Double) -> Int {
-        target = seconds
-        seeks += 1
-        return seeks
-    }
-
-    private func move(to seconds: Double, _ mine: Int) async {
-        let margin = CMTime(seconds: 1, preferredTimescale: 600)
-        _ = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                              toleranceBefore: margin, toleranceAfter: margin)
-        // A newer seek keeps its own target.
-        if mine == seeks { target = nil }
+extension AVPlayer: TVEngine {
+    var isReady: Bool { currentItem?.status == .readyToPlay }
+    var isPaused: Bool { timeControlStatus == .paused }
+    var isPlaying: Bool { timeControlStatus == .playing }
+    var seconds: Double { currentTime().seconds }
+    var length: Double? { currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+    func jump(to seconds: Double, within margin: Double) async {
+        let margin = CMTime(seconds: margin, preferredTimescale: 600)
+        _ = await seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: margin, toleranceAfter: margin)
     }
 }
 
@@ -353,7 +279,7 @@ final class VideoRunner {
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
         prepare(player)
-        let transport = PlayerTransport(player, from: session.place)
+        let transport = TVPlayerTransport(player, from: session.place)
         controller.player = player
         #if os(tvOS)
         listSounds()
@@ -384,12 +310,12 @@ final class VideoRunner {
                 transport.opened()
                 session.reached(.ready, request)
             }
-            if Self.playLimit?.isOver(paused: transport.paused, playing: player.timeControlStatus == .playing && !transport.settling) == true {
+            if Self.playLimit?.isOver(paused: transport.paused, playing: transport.playing) == true {
                 transport.setPaused(true)
             }
             let visible = controller.isReadyForDisplay
             let away = isAway()
-            let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing && !transport.settling)
+            let moves = watch.moves(to: player.currentTime().seconds, playing: transport.playing)
             if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
                 #if os(tvOS)
@@ -401,13 +327,15 @@ final class VideoRunner {
                 session.checkUpdateAtPicture(request)
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
+                #if os(tvOS)
                 await transport.settle()
+                #endif
             }
             #if os(tvOS)
             intro?.refresh()
             #endif
             session.rememberPlace(request)
-            let playing = player.timeControlStatus == .playing && !transport.settling
+            let playing = transport.playing
             #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
             if shown && playing { introSample("playing", player) }
             #if OKP_UPDATE_TEST
@@ -524,7 +452,7 @@ final class VideoRunner {
                 let drawn = [on ?? -1, captions.late, captions.loading ? 1 : 0]
                 if session.opening.picture != nil, !captions.loading, drawn != settled {
                     settled = drawn
-                    await (session.transport as? PlayerTransport)?.settle()
+                    await (session.transport as? TVPlayerTransport)?.settle()
                 }
                 if self.note != note { self.note = note }
                 let problem = !chosen ? nil

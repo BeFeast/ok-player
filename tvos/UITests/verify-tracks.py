@@ -54,6 +54,9 @@ class Jellyfin(lines.Jellyfin):
             return self.reply({})
         if uri.path == "/__looks":
             return self.reply([sum(event == "playing" for event, _ in events)])
+        if uri.path == "/__parts":
+            last = max((at for at, (event, _) in enumerate(events) if event == "stream"), default=0)
+            return self.reply([sum(event == "part" for event, _ in events[last:])])
         sound = parse_qs(uri.query).get("AudioStreamIndex", [None])[0]
         if uri.path.endswith("/master.m3u8"):
             events.append(("stream", sound))

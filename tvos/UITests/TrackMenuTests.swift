@@ -18,6 +18,12 @@ final class TrackMenuTests: XCTestCase {
         _ = try Data(contentsOf: XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__case/\(name)")))
     }
 
+    /// The parts of the film that were asked for since it was last opened.
+    private func parts() throws -> Int {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__parts"))
+        return try JSONDecoder().decode([Int].self, from: Data(contentsOf: url))[0]
+    }
+
     private func plays() throws -> Bool {
         let before = try looks()
         usleep(1_500_000)
@@ -51,6 +57,38 @@ final class TrackMenuTests: XCTestCase {
         sleep(6)
         XCTAssertGreaterThan(try lineAlone("paused with the other sound"), 0.6)
         XCTAssertEqual(try looks(), before, "it has not played for a moment")
+    }
+
+    /// Play right after another sound was chosen, while the picture is still on its way or moves by itself.
+    func testPlayWinsWhileAPausedFilmOpensWithAnotherSound() throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_TRACKS_PORT"] else {
+            throw XCTSkip("Run UITests/verify-tracks.py")
+        }
+        self.port = port
+        try begin("play")
+        continueAfterFailure = false
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
+        app.launchEnvironment["OKP_INTRO_PORT"] = port
+        app.launch()
+        let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(film.waitForExistence(timeout: 30))
+        for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
+        pressRemote(.playPause)
+        sleep(7)
+        let sounds = ["English", "Hebrew · Commentary"]
+        for (round, wait) in [UInt32(200_000), 600_000, 1_000_000].enumerated() {
+            if try plays() { pressRemote(.playPause) }
+            XCTAssertFalse(try plays())
+            openList("Audio Language", with: sounds[1], paused: true, in: app)
+            chooseRow(sounds[(round + 1) % 2], of: sounds, in: app)
+            for _ in 0..<100 where try parts() == 0 { usleep(50_000) }
+            XCTAssertGreaterThan(try parts(), 0)
+            usleep(wait)
+            pressRemote(.playPause)
+            sleep(3)
+            keepPicture("played after \(wait / 1000) ms")
+            XCTAssertTrue(try plays(), "Play after \(wait / 1000) ms")
+        }
     }
 
     /// `--pause-after`, for a check in a room where nobody asked for a film.

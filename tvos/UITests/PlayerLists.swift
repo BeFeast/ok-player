@@ -8,6 +8,16 @@ extension XCTestCase {
         usleep(600_000)
     }
 
+    /// The focus takes its time. Another press before it has moved would go one row too far.
+    private func step(_ button: XCUIRemote.Button, in app: XCUIApplication) {
+        let before = focus(in: app)
+        XCUIRemote.shared.press(button)
+        for _ in 0..<10 {
+            usleep(200_000)
+            if focus(in: app) != before { return }
+        }
+    }
+
     func focus(in app: XCUIApplication) -> String {
         app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.label
     }
@@ -29,8 +39,10 @@ extension XCTestCase {
         if !paused { pressRemote(.select) }
         pressRemote(.up)
         var seen: [String] = []
-        for way in [nil] + Array(repeating: XCUIRemote.Button.left, count: 4) + Array(repeating: .right, count: 6) {
+        for way in [nil] + Array(repeating: XCUIRemote.Button.right, count: 3) + Array(repeating: .left, count: 5) {
             if let way { pressRemote(way) }
+            // A paused film hides its buttons after a while.
+            if focus(in: app).isEmpty { pressRemote(.up) }
             let at = focus(in: app)
             seen.append(at)
             if at == name, !shows(row, in: app) { pressRemote(.select) }
@@ -43,8 +55,8 @@ extension XCTestCase {
     /// `rows` of the open list from the top. A track that loads has more behind its name.
     func chooseRow(_ row: String, of rows: [String], in app: XCUIApplication, line: UInt = #line) {
         for name in rows { XCTAssertTrue(shows(name, in: app), name, line: line) }
-        for _ in rows where focus(in: app) != rows[0] { pressRemote(.up) }
-        for _ in rows where focus(in: app) != row { pressRemote(.down) }
+        for _ in rows where focus(in: app) != rows[0] { step(.up, in: app) }
+        for _ in rows where focus(in: app) != row { step(.down, in: app) }
         XCTAssertEqual(focus(in: app), row, line: line)
         pressRemote(.select)
     }
