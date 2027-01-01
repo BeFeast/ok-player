@@ -28,6 +28,8 @@ const MAX_DECOMPRESSED_BLOCK: u64 = 256 * 1024;
 const MAX_MOOV: u64 = 32 * 1024 * 1024;
 const MAX_MP4_SAMPLES: usize = 250_000;
 const MAX_MP4_COALESCE_GAP: u64 = 64 * 1024;
+const MAX_MKV_COALESCE_GAP: u64 = 64 * 1024;
+const MAX_MKV_COALESCE_SPAN: u64 = 512 * 1024;
 const MAX_MP4_SAMPLE_BYTES: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -767,6 +769,8 @@ fn extract_mkv_by_rel_pos(
     let mut cues = Vec::new();
     let mut bytes_read: u64 = 0;
 
+    // 1. Resolve cluster headers (usually 1–2 clusters per window) and collect `(block_off, cluster_ts)`.
+    let mut blocks: Vec<(u64, i64)> = Vec::with_capacity(end_i - start_i);
     for e in &entries[start_i..end_i] {
         if !wanted() {
             return Err(Failure::Unavailable);
@@ -812,55 +816,95 @@ fn extract_mkv_by_rel_pos(
         if block_off >= idx.seg_end {
             return Err(Failure::InvalidReply);
         }
-        let probe_end = block_off.saturating_add(4096).min(idx.seg_end);
-        let mut buf = (read)(block_off, probe_end)?;
-        bytes_read = bytes_read.saturating_add(buf.len() as u64);
-        let elem = ebml_header(&buf, block_off, idx.seg_end)?;
-        if elem.id != 0xa0 && elem.id != 0xa3 {
-            return Err(Failure::InvalidReply);
+        blocks.push((block_off, cluster_ts));
+    }
+    blocks.sort_by_key(|&(off, _)| off);
+    blocks.dedup_by_key(|b| b.0);
+
+    // 2. Coalesce nearby subtitle block offsets (within 64 KiB, up to 512 KiB per span) so dense
+    // ASS openings with dozens of cues take 1–4 Range requests instead of 80+.
+    let mut i = 0;
+    while i < blocks.len() {
+        if !wanted() {
+            return Err(Failure::Unavailable);
         }
-        if elem.end > probe_end {
-            let total = elem.end - block_off;
-            if total > MAX_DECOMPRESSED_BLOCK {
+        let span_start = blocks[i].0;
+        let mut span_end = span_start.saturating_add(4096).min(idx.seg_end);
+        let mut j = i + 1;
+        while j < blocks.len() {
+            let next_off = blocks[j].0;
+            let next_end = next_off.saturating_add(4096).min(idx.seg_end);
+            if next_off <= span_end.saturating_add(MAX_MKV_COALESCE_GAP)
+                && next_end.saturating_sub(span_start) <= MAX_MKV_COALESCE_SPAN
+            {
+                span_end = span_end.max(next_end);
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let span_buf = (read)(span_start, span_end)?;
+        bytes_read = bytes_read.saturating_add(span_buf.len() as u64);
+
+        for &(block_off, cluster_ts) in &blocks[i..j] {
+            let rel = (block_off - span_start) as usize;
+            if rel >= span_buf.len() {
                 return Err(Failure::InvalidReply);
             }
-            let rest = (read)(probe_end, elem.end)?;
-            bytes_read = bytes_read.saturating_add(rest.len() as u64);
-            buf.extend_from_slice(&rest);
-        }
-        let body = &buf[(elem.data - block_off) as usize..(elem.end - block_off) as usize];
-        let parsed = match elem.id {
-            0xa3 => parse_mkv_block(body, track.number, cluster_ts, scale_s).and_then(
-                |(start_s, payload)| {
-                    let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
-                    build_mkv_cue(&track.codec, &raw, start_s, start_s + default_dur_s)
-                },
-            ),
-            0xa0 => {
-                let mut blk: Option<&[u8]> = None;
-                let mut dur_units: Option<u64> = None;
-                for entry in ebml_children(body) {
-                    let Ok((bid, bbody)) = entry else { break };
-                    match bid {
-                        0xa1 => blk = Some(bbody),
-                        0x9b => dur_units = ebml_uint(bbody).ok(),
-                        _ => {}
-                    }
-                }
-                blk.and_then(|blk| parse_mkv_block(blk, track.number, cluster_ts, scale_s))
-                    .and_then(|(start_s, payload)| {
-                        let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
-                        let dur_s = dur_units
-                            .map(|d| d as f64 * scale_s)
-                            .unwrap_or(default_dur_s);
-                        build_mkv_cue(&track.codec, &raw, start_s, start_s + dur_s)
-                    })
+            let slice = &span_buf[rel..];
+            let elem = ebml_header(slice, block_off, idx.seg_end)?;
+            if elem.id != 0xa0 && elem.id != 0xa3 {
+                return Err(Failure::InvalidReply);
             }
-            _ => None,
-        };
-        if let Some(cue) = parsed {
-            cues.push(cue);
+            let owned_buf;
+            let body = if elem.end <= span_end {
+                &span_buf[(elem.data - span_start) as usize..(elem.end - span_start) as usize]
+            } else {
+                let total = elem.end - block_off;
+                if total > MAX_DECOMPRESSED_BLOCK {
+                    return Err(Failure::InvalidReply);
+                }
+                let mut full = slice.to_vec();
+                let rest = (read)(span_end, elem.end)?;
+                bytes_read = bytes_read.saturating_add(rest.len() as u64);
+                full.extend_from_slice(&rest);
+                owned_buf = full;
+                &owned_buf[(elem.data - block_off) as usize..(elem.end - block_off) as usize]
+            };
+            let parsed = match elem.id {
+                0xa3 => parse_mkv_block(body, track.number, cluster_ts, scale_s).and_then(
+                    |(start_s, payload)| {
+                        let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
+                        build_mkv_cue(&track.codec, &raw, start_s, start_s + default_dur_s)
+                    },
+                ),
+                0xa0 => {
+                    let mut blk: Option<&[u8]> = None;
+                    let mut dur_units: Option<u64> = None;
+                    for entry in ebml_children(body) {
+                        let Ok((bid, bbody)) = entry else { break };
+                        match bid {
+                            0xa1 => blk = Some(bbody),
+                            0x9b => dur_units = ebml_uint(bbody).ok(),
+                            _ => {}
+                        }
+                    }
+                    blk.and_then(|blk| parse_mkv_block(blk, track.number, cluster_ts, scale_s))
+                        .and_then(|(start_s, payload)| {
+                            let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
+                            let dur_s = dur_units
+                                .map(|d| d as f64 * scale_s)
+                                .unwrap_or(default_dur_s);
+                            build_mkv_cue(&track.codec, &raw, start_s, start_s + dur_s)
+                        })
+                }
+                _ => None,
+            };
+            if let Some(cue) = parsed {
+                cues.push(cue);
+            }
         }
+        i = j;
     }
     finalize_cues(&mut cues, from_s, to_s);
     Ok((cues, bytes_read))
@@ -2434,5 +2478,88 @@ pub(super) mod tests {
         assert_eq!(w.sibling_cues[0].0, 1);
         assert_eq!(w.sibling_cues[0].1.len(), 1);
         assert_eq!(w.sibling_cues[0].1[0].lines, "Привет");
+    }
+
+    #[test]
+    fn mkv_cue_relative_position_coalesces_dense_blocks_into_single_span() {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+        let tracks = mkv_elem(
+            TRACKS,
+            &mkv_elem(
+                0xae,
+                &[
+                    mkv_elem(0xd7, &[2]),
+                    mkv_elem(0x83, &[0x11]),
+                    mkv_elem(0x86, b"S_TEXT/UTF8"),
+                ]
+                .concat(),
+            ),
+        );
+        let ts = mkv_elem(0xe7, &0_u16.to_be_bytes());
+        let mut cluster_body = ts.clone();
+        let mut rel_positions = Vec::new();
+        for i in 0..10_u16 {
+            let rel_pos = cluster_body.len() as u64;
+            let text = format!("Dense cue {i}");
+            let bg = mkv_elem(
+                0xa0,
+                &[
+                    mkv_elem(0xa1, &mkv_block(2, (i * 400) as i16, text.as_bytes())),
+                    mkv_elem(0x9b, &300_u16.to_be_bytes()),
+                ]
+                .concat(),
+            );
+            cluster_body.extend_from_slice(&bg);
+            rel_positions.push((u32::from(i) * 400, rel_pos));
+        }
+        let c0 = mkv_elem(CLUSTER, &cluster_body);
+        let mk_cues = |c0_pos: u64| {
+            let mut body = Vec::new();
+            for &(t_ms, rp) in &rel_positions {
+                body.extend_from_slice(&mkv_elem(
+                    0xbb,
+                    &[
+                        mkv_elem(0xb3, &t_ms.to_be_bytes()),
+                        mkv_elem(
+                            0xb7,
+                            &[
+                                mkv_elem(0xf7, &[2]),
+                                mkv_elem(0xf1, &c0_pos.to_be_bytes()),
+                                mkv_elem(0xf0, &rp.to_be_bytes()),
+                                mkv_elem(0xb2, &300_u32.to_be_bytes()),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ));
+            }
+            mkv_elem(CUES, &body)
+        };
+        let dummy = mk_cues(0);
+        let c0_pos = (info.len() + tracks.len() + dummy.len()) as u64;
+        let cues = mk_cues(c0_pos);
+        let mkv = [ebml, mkv_elem(SEGMENT, &[info, tracks, cues, c0].concat())].concat();
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mkv_arc = Arc::new(mkv.clone());
+        let reads_ref = Arc::clone(&reads);
+        let rr: RangeRead = Arc::new(move |from, to| {
+            reads_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mkv_arc
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+            .expect("valid mkv");
+        let before = reads.load(std::sync::atomic::Ordering::Relaxed);
+        let (out, _) = idx.extract_window(0, 0.0, 6.0, 8.0, &rr, &|| true).unwrap();
+        let extract_reads = reads.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(out.len(), 10);
+        assert_eq!(
+            extract_reads, 2,
+            "10 nearby cues must coalesce into 2 Range reads (1 cluster header + 1 span), got {extract_reads}"
+        );
     }
 }
