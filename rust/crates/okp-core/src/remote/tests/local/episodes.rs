@@ -261,14 +261,19 @@ fn a_server_that_is_busy_is_asked_again_after_a_while() {
             .filter(|line| line.contains("/Episodes"))
             .count()
     };
-    for _ in 0..40 {
-        assert_eq!(can(&remote.state()), (false, false));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let failed = lists();
+    // The thread that asks has time to come back and ask again, if it would.
+    let asks = || {
+        for _ in 0..40 {
+            assert_eq!(can(&remote.state()), (false, false));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lists()
+    };
+    let failed = asks();
     assert!(failed > 0);
-    remote.state();
-    assert_eq!(lists(), failed, "not with every question of the phone");
+    assert_eq!(asks(), failed, "not with every question of the phone");
+    remote.player.at(9);
+    assert_eq!(asks(), failed, "nor before the pause is over");
     server.busy.lock().unwrap().clear();
     remote.player.at(11);
     assert_eq!(can(&remote.settled(&server, FIRST)), (false, true));
