@@ -2286,6 +2286,7 @@ fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly
         youtube: false,
         volume: false,
         fullscreen: false,
+        tracks: false,
     };
     assert_eq!(
         capabilities(&player),
@@ -2321,4 +2322,76 @@ fn narrow_1667_continue_asks_resume_first_for_an_open_library() {
     let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![page(vec![], 0)]);
     let _ = client.lock().unwrap().remote_continue();
     assert!(calls.join().unwrap()[2].line.contains("/UserItems/Resume"));
+}
+
+#[test]
+fn a_phone_picks_a_track_of_what_plays_and_a_late_choice_picks_nothing() {
+    use crate::playing_tracks::{PlayingTrack, PlayingTracks, TrackId};
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let film = |film: &str| {
+        let track = |name: &str| PlayingTrack {
+            id: TrackId::of(film, name),
+            name: name.to_owned(),
+        };
+        let tracks = PlayingTracks {
+            audio: vec![track("Russian"), track("English")],
+            subtitles: vec![track("Off"), track("Hebrew")],
+            audio_on: Some(track("Russian").id),
+            subtitles_on: Some(track("Off").id),
+            ..PlayingTracks::default()
+        };
+        HostState {
+            status: PlaybackStatus::Paused,
+            title: Some(film.to_owned()),
+            tracks: Some(tracks),
+            ..HostState::default()
+        }
+    };
+    let pick = |id: &str, track: Value| {
+        let body = json!({"id":id,"action":"track","value":track});
+        player.post("/v1/command", &token, &body)
+    };
+    let commands = || std::mem::take(&mut *player.shell.commands.lock().unwrap());
+    let info = || player.get("/v1/info", &token).json()["capabilities"].clone();
+
+    // A player from before says nothing of tracks, and a command changes nothing there.
+    *player.shell.state.lock().unwrap() = HostState {
+        tracks: None,
+        ..film("One")
+    };
+    let old = player.get("/v1/state", &token).json();
+    assert!(old.get("tracks").is_none(), "{old}");
+    assert!(!info().as_array().unwrap().contains(&json!("tracks")));
+    let hebrew = TrackId::of("One", "Hebrew");
+    let reply = pick("old", json!(hebrew));
+    assert_eq!((reply.status, reply.json()), (200, old));
+    assert!(commands().is_empty());
+
+    player.shell.features.lock().unwrap().tracks = true;
+    assert!(info().as_array().unwrap().contains(&json!("tracks")));
+    *player.shell.state.lock().unwrap() = film("One");
+    let tracks = player.get("/v1/state", &token).json()["tracks"].clone();
+    assert_eq!(tracks["audio"][1]["name"], "English");
+    assert_eq!(tracks["subtitles"][0]["name"], "Off");
+    assert_eq!(tracks["audio_on"], tracks["audio"][0]["id"]);
+    assert_eq!(pick("a", tracks["subtitles"][1]["id"].clone()).status, 200);
+    assert_eq!(commands(), [Command::Track(hebrew)]);
+    // The reply is what the player says, and not what was asked for.
+    assert_eq!(pick("b", json!(hebrew)).json()["tracks"], tracks);
+    assert_eq!(commands().len(), 1);
+    // The same tap sent twice.
+    pick("b", json!(hebrew));
+    assert!(commands().is_empty());
+
+    *player.shell.state.lock().unwrap() = film("Two");
+    for (id, late) in [("c", "Hebrew"), ("d", "Off"), ("e", "English")] {
+        let reply = pick(id, json!(TrackId::of("One", late)));
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.json()["item"]["title"], "Two");
+    }
+    assert!(commands().is_empty());
+    for wrong in [json!(3), json!("3"), Value::Null] {
+        assert_eq!(pick("f", wrong).status, 400);
+    }
 }

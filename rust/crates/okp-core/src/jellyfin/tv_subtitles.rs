@@ -5,6 +5,7 @@
 //! one without any plays as it did.
 use super::Failure;
 use crate::{
+    playing_tracks::{PlayingTrack, TrackId},
     srt, subtitle_format,
     subtitle_kind::{SubtitleKind, kind_of},
     subtitle_sidecars::Language,
@@ -148,6 +149,34 @@ impl Subtitles {
             failed: matches!(last, Some(Text::Failed(_))),
             silent: matches!(last, Some(Text::Here(cues)) if cues.is_empty()),
             late: loads.late,
+        }
+    }
+
+    /// The rows of a list outside the player, "Off" first. The names are those in the playlist.
+    pub(super) fn rows(&self, film: &str) -> Vec<PlayingTrack> {
+        let rows = self.tracks.iter().map(|track| {
+            let (index, language) = (track.index, track.language.as_deref().unwrap_or(""));
+            let id = TrackId::of(film, &format!("subtitles {index} {language}"));
+            let name = track.name.clone();
+            PlayingTrack { id, name }
+        });
+        let off = (!self.tracks.is_empty()).then(|| PlayingTrack {
+            id: TrackId::of(film, "subtitles off"),
+            name: "Off".to_owned(),
+        });
+        off.into_iter().chain(rows).collect()
+    }
+
+    /// What the viewer looks for in vain in that list.
+    pub(super) fn note(&self) -> Option<String> {
+        match (self.tracks.is_empty(), self.pictures) {
+            (true, 0) => Some("None for this video".to_owned()),
+            (true, _) => Some("Pictures only, which this player cannot show".to_owned()),
+            (false, 0) => None,
+            (false, 1) => Some("1 more is pictures, which this player cannot show".to_owned()),
+            (false, n) => Some(format!(
+                "{n} more are pictures, which this player cannot show"
+            )),
         }
     }
 
@@ -373,13 +402,15 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
             picture_tracks.retain(|track| track.index != index);
             continue;
         }
-        let title = row["Title"].as_str().map(plain).filter(|t| !t.is_empty());
+        let said = row["Title"].as_str();
+        // Not an address and not the name of a file.
+        let title = super::subtitles::shown_title(row).map(plain);
         let kind = kind_of(
             SubtitleKind {
                 forced: row["IsForced"] == true,
                 hearing_impaired: row["IsHearingImpaired"] == true,
             },
-            title.as_deref(),
+            said,
         );
         let code = row["Language"].as_str().unwrap_or("");
         let language = Language::of_code(code);
@@ -392,10 +423,10 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
         };
         if kind.hearing_impaired && !kind_of(SubtitleKind::default(), Some(&name)).hearing_impaired
         {
-            name.push_str(" (SDH)");
+            name.push_str(" · SDH");
         }
         if kind.forced && !kind_of(SubtitleKind::default(), Some(&name)).forced {
-            name.push_str(" (Forced)");
+            name.push_str(" · Forced");
         }
         let names = if is_picture {
             &mut picture_names
@@ -425,7 +456,7 @@ fn tracks(streams: &Value) -> (Vec<Track>, usize, Vec<Pictures>) {
 }
 
 /// A title that fits into a quoted attribute and into a menu.
-fn plain(title: &str) -> String {
+pub(super) fn plain(title: &str) -> String {
     let title: String = title
         .chars()
         .map(|c| match c {
@@ -494,7 +525,7 @@ mod tests {
                     "{start}\"Hebrew\",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"he\",URI=\"/p/subtitles-2.m3u8\""
                 ),
                 format!(
-                    "{start}\"English (SDH)\",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",CHARACTERISTICS=\"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound\",URI=\"/p/subtitles-3.m3u8\""
+                    "{start}\"English · SDH\",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"en\",CHARACTERISTICS=\"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound\",URI=\"/p/subtitles-3.m3u8\""
                 ),
             ]
         );
@@ -636,7 +667,7 @@ mod tests {
             {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"},
         ]));
         let media = film.media("/p");
-        assert!(media.contains("FORCED=YES") && media.contains("NAME=\"English (Forced)\""));
+        assert!(media.contains("FORCED=YES") && media.contains("NAME=\"English · Forced\""));
         let report = film.report();
         assert_eq!((report.tracks, report.forced, report.pictures), (0, 1, 1));
     }

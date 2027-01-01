@@ -504,7 +504,7 @@ fn a_tv_without_a_directory_gets_a_file_revision_but_no_local_place() {
     let play = json!({"action":"tvplay","id":hex(FILM),"start":12.5,"hdr":true,"safe":false});
     let reply = window(&mut client, play);
     let keys: Vec<_> = reply.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["copied", "fileRevision", "stream"]);
+    assert_eq!(keys, ["copied", "fileRevision", "stream", "tracks"]);
     let revision = base64::engine::general_purpose::STANDARD
         .decode(reply["fileRevision"].as_str().unwrap())
         .unwrap();

@@ -75,6 +75,7 @@ pub mod play_on;
 pub mod playback_failure;
 pub mod player;
 pub mod player_commands;
+pub mod playing_tracks;
 pub mod playlist;
 pub mod playlist_library;
 pub mod poster_frame;

@@ -50,11 +50,13 @@ mod tv_format;
 mod tv_parts;
 mod tv_proxy;
 mod tv_resume;
+mod tv_sounds;
 mod tv_subtitles;
 mod viewers;
 mod viewing;
 mod visibility;
 
+use crate::playing_tracks::TrackId;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -232,6 +234,8 @@ enum Action {
         #[serde(default)]
         safe: bool,
         picture: Option<u32>,
+        /// A sound from `tracks` of an earlier reply. One that this film does not have changes nothing.
+        audio: Option<String>,
         tv: Option<tv_format::Tv>,
         #[serde(default)]
         iphone: bool,
@@ -1107,6 +1111,7 @@ impl Jellyfin {
                         hdr,
                         safe,
                         picture,
+                        audio,
                         tv,
                         iphone,
                         resume,
@@ -1122,6 +1127,10 @@ impl Jellyfin {
                         let keeps = self.viewing.settled();
                         let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
                         let (source, multiple, edition) = server::tv_source(&info, edition)?;
+                        // Another file of the film has tracks of its own.
+                        let film = format!("{} {}", item.simple(), source["Id"]);
+                        let audio = audio.as_deref().and_then(TrackId::parse);
+                        let sounds = tv_sounds::Sounds::of(&film, source, audio);
                         let phone_resume = phone_resume.filter(|_| !iphone);
                         let mut row = std::borrow::Cow::Borrowed(row);
                         let (mut start, mut named) = (start, false);
@@ -1169,13 +1178,23 @@ impl Jellyfin {
                             true => tv_format::Tv::iphone(hdr),
                             false => tv_format::Tv::apple(hdr),
                         });
-                        let opened = server.tv_stream(item, source, start, &tv, safe, picture);
+                        let opened = server.tv_stream(
+                            item,
+                            source,
+                            start,
+                            &tv,
+                            safe,
+                            picture,
+                            sounds.chosen(),
+                        );
                         if opened.is_err() {
                             self.viewing.forget_streams(place.take());
                         }
                         let (stream, copied) = opened?;
                         let mut reply = json!({"stream":stream.url(),"copied":copied,
-                            "fileRevision": direct::options::revision(source, multiple)});
+                            "fileRevision": direct::options::revision(source, multiple),
+                            "tracks": {"audio":sounds.tracks,"audioOn":sounds.on(),
+                                "subtitles":stream.rows(&film),"note":stream.note()}});
                         if let Some(place) = &place {
                             reply["place"] = place.as_str().into();
                         }

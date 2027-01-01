@@ -1263,6 +1263,91 @@ fn the_server_draws_a_track_of_pictures_into_the_film_when_it_is_chosen() {
 }
 
 #[test]
+fn another_sound_is_another_stream_of_the_same_film_and_a_strange_one_changes_nothing() {
+    use crate::playing_tracks::TrackId;
+    let item = format!("{:032x}", 2);
+    let film = |video: &str| {
+        json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+            "RunTimeTicks":1_250_000_000_u64,
+            "MediaStreams":[{"Type":"Video","Index":0,"Codec":video,"Profile":"High","Level":40,
+                "Width":1920,"Height":1080,"VideoRangeType":"SDR"},
+                {"Type":"Audio","Index":1,"Codec":"dts","Channels":6,"Language":"rus"},
+                {"Type":"Audio","Index":2,"Codec":"ac3","Channels":6,"Language":"eng"},
+                {"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"heb","IsExternal":true}]}]})
+        .to_string()
+    };
+    let play = |video: &str, extra: Value| {
+        let (origin, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film(video)),
+            body("#EXTM3U\n"),
+            (204, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let mut play = json!({"action":"tvplay","id":item,"start":40.0});
+        for (key, value) in extra.as_object().unwrap() {
+            play[key] = value.clone();
+        }
+        let reply = request(&mut client, play);
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent();
+        let stream = reply["stream"].as_str().unwrap();
+        agent.get(stream).call().unwrap();
+        request(&mut client, json!({"action":"tvstop"}));
+        (reply, calls.join().unwrap()[4].line.clone())
+    };
+    let (first, asked) = play("h264", json!({}));
+    let tracks = &first["tracks"];
+    let names = |kind: &str| -> Vec<String> {
+        let rows = tracks[kind].as_array().unwrap().iter();
+        rows.map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("audio"), ["Russian", "English"]);
+    assert_eq!(names("subtitles"), ["Off", "Hebrew"]);
+    assert_eq!(tracks["audioOn"], tracks["audio"][0]["id"]);
+    assert!(!asked.contains("AudioStreamIndex"), "{asked}");
+    assert!(asked.contains("AudioCodec=aac&AudioBitrate"), "{asked}");
+
+    let english = tracks["audio"][1]["id"].clone();
+    // Copied: Dolby Digital goes as it is, which the first sound does not.
+    let (reply, asked) = play("h264", json!({"audio":english}));
+    assert_eq!(
+        (&reply["copied"], &reply["tracks"]["audioOn"]),
+        (&json!(true), &english)
+    );
+    assert!(asked.contains("AudioCodec=ac3"), "{asked}");
+    assert!(asked.contains("&AudioStreamIndex=2"), "{asked}");
+    // Encoded, because of the film or after a copy has failed.
+    for (video, extra) in [
+        ("vc1", json!({"audio":english})),
+        ("h264", json!({"audio":english,"safe":true})),
+    ] {
+        let (reply, asked) = play(video, extra);
+        assert_eq!(
+            (&reply["copied"], &reply["tracks"]["audioOn"]),
+            (&json!(false), &english)
+        );
+        assert!(asked.contains("&AudioStreamIndex=2"), "{asked}");
+    }
+    for strange in [
+        json!(TrackId::of("another film", "audio 2 ac3 eng")),
+        json!("2"),
+    ] {
+        let (reply, asked) = play("h264", json!({"audio":strange}));
+        assert_eq!(reply["tracks"]["audioOn"], tracks["audio"][0]["id"]);
+        assert!(!asked.contains("AudioStreamIndex"), "{asked}");
+    }
+}
+
+#[test]
 fn a_tv_gets_a_copy_of_what_it_names_and_an_apple_tv_names_nothing() {
     let item = format!("{:032x}", 2);
     let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",

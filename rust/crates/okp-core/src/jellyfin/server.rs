@@ -841,7 +841,8 @@ impl Server {
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
     /// `source` is one that [`tv_source`] found. `drawn`: the track of pictures that the server
-    /// is to draw into the film.
+    /// is to draw into the film. `sound`: the number of the one that the viewer chose.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
@@ -850,13 +851,20 @@ impl Server {
         tv: &super::tv_format::Tv,
         safe: bool,
         drawn: Option<u32>,
+        sound: Option<i64>,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
         let drawn = super::tv_subtitles::drawable(source, drawn);
+        // What can be copied depends on the sound as well.
+        let heard = sound.map(|index| super::tv_sounds::only(source, index));
+        let heard = heard.as_ref().unwrap_or(source);
         let mut format = match drawn {
-            Some(track) => super::tv_format::draw(source, tv, track),
-            None => super::tv_format::choose(source, tv, safe),
+            Some(track) => super::tv_format::draw(heard, tv, track),
+            None => super::tv_format::choose(heard, tv, safe),
         };
+        if let Some(index) = sound {
+            format.query.push_str(&format!("&AudioStreamIndex={index}"));
+        }
         // Only a copy is cut where the film allows it. An encoder can cut anywhere.
         let copied = format.copies_video && tv.is_avplayer();
         let cuts = if copied && super::tv_parts::is_listed(source) {
