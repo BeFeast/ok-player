@@ -10,7 +10,7 @@ fn clip(id: &str, name: &str) -> Value {
 }
 
 /// A library with a folder of three videos.
-fn a_folder_of_videos() -> Server {
+pub(super) fn a_folder_of_videos() -> Server {
     let clips = [
         clip(FILM, "Part 1"),
         clip(OTHER, "Part 2"),
