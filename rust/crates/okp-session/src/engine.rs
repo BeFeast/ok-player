@@ -159,6 +159,13 @@ pub(crate) trait Engine: Send + Sync {
         None
     }
 
+    /// Set pause in load order, so a replaced load cannot leave a queued pause behind.
+    fn set_opening_pause(&self, paused: bool, request_id: u64) -> Result<bool, String> {
+        let previous = self.observe().playback.paused;
+        self.forward(&Command::SetPaused { paused }, request_id)?;
+        Ok(previous)
+    }
+
     fn release_guest_start(&self) -> Result<(), String> {
         self.forward(&Command::SetPaused { paused: false }, 0)
             .map(|_| ())
@@ -2043,6 +2050,12 @@ impl Engine for MpvEngine {
             return None;
         }
         okp_core::youtube_stream::handoff_refusal(&uris)
+    }
+
+    fn set_opening_pause(&self, paused: bool, _request_id: u64) -> Result<bool, String> {
+        self.mpv
+            .replace_paused_sync(paused)
+            .map_err(|error| error.to_string())
     }
 
     fn release_guest_start(&self) -> Result<(), String> {

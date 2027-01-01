@@ -19,7 +19,11 @@ pub(crate) fn parse_launch_args_from_cwd(
         .collect::<Vec<_>>();
     let parsed = launch_args::parse(&utf8_args);
     let mut launch = LaunchArgs {
-        explicit: !args.is_empty(),
+        play_on: utf8_args
+            .iter()
+            .take_while(|arg| **arg != "--")
+            .find_map(|arg| arg.strip_prefix(okp_core::play_on::ARGUMENT))
+            .map(str::to_owned),
         directives: LaunchDirectives {
             resume_seconds: parsed.resume_seconds,
             subtitle: parsed.sub,
@@ -36,11 +40,19 @@ pub(crate) fn parse_launch_args_from_cwd(
 
     // Preserve non-UTF-8 POSIX paths. The portable parser intentionally handles strings only;
     // raw filesystem arguments still follow the existing path classification in the shell.
-    for arg in args.into_iter().filter(|arg| arg.to_str().is_none()) {
-        if !ok_player_uri::is_link(&arg) {
+    let mut options = true;
+    for arg in args {
+        if arg == "--" {
+            options = false;
+        } else if arg.to_str().is_none()
+            && (!options || !arg.as_encoded_bytes().starts_with(b"-"))
+            && !ok_player_uri::is_link(&arg)
+        {
             named.push(PlaylistItem::Local(absolute_arg(arg.into(), cwd)));
         }
     }
+
+    launch.explicit = !named.is_empty();
 
     // A file named with `..` would have other History entries than the same file opened elsewhere.
     // All are asked together: there is no window yet, and their disk may be silent.
@@ -211,11 +223,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             }
         });
     }
-    let explicit_launch = match &launch {
-        CommandLineLaunch::Args(launch_args) => launch_args.explicit,
-        CommandLineLaunch::Link(_) => true,
+    let (explicit, play_on) = match &launch {
+        CommandLineLaunch::Args(args) => (args.explicit, args.play_on.as_deref()),
+        CommandLineLaunch::Link(_) => (true, None),
     };
-    crate::queue_resume::begin_queue_resume(&state, explicit_launch);
+    crate::queue_resume::begin_queue_resume(&state, explicit);
+    crate::queue_resume::begin_play_on(&mut state.borrow_mut(), explicit, play_on);
     apply_playback_settings_defaults(&state);
     let auto_check_updates = state.borrow().settings.auto_check_updates()
         && env::var_os("OKP_SKIP_UPDATE_CHECK").is_none();
@@ -234,6 +247,24 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         .default_height(800)
         .decorated(false)
         .build();
+    if state.borrow().play_on.is_some() {
+        let input = gtk::EventControllerLegacy::new();
+        input.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let input_state = Rc::clone(&state);
+        input.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gdk::EventType::KeyPress
+                    | gdk::EventType::ButtonPress
+                    | gdk::EventType::TouchBegin
+                    | gdk::EventType::Scroll
+            ) {
+                input_state.borrow_mut().play_on = None;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(input);
+    }
     if let Some((w, h)) = env::var("OKP_WINDOW_SIZE")
         .ok()
         .and_then(|raw| {

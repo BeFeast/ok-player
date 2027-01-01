@@ -4110,7 +4110,7 @@ esac
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$*" in
-  *--cookies*) echo $$ > signed; echo signed >> calls; exec sleep 600 ;;
+  *--cookies*) echo signed >> calls; echo $$ > signed; exec sleep 600 ;;
 esac
 echo public >> calls
 {public}

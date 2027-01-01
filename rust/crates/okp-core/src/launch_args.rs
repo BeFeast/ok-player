@@ -263,10 +263,11 @@ impl<T> LaunchDelivery<T> {
 }
 
 /// Parse the command-line arguments **excluding** the executable (i.e. what
-/// `std::env::args().skip(1)` yields).
+/// `std::env::args().skip(1)` yields). After `--`, nonempty tokens are positional.
 pub fn parse<S: AsRef<str>>(args: &[S]) -> LaunchArgs {
     let mut parsed = LaunchArgs::default();
 
+    let mut options = true;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_ref();
@@ -277,7 +278,11 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> LaunchArgs {
 
         // `.or(<prev>)`: a malformed/missing value yields None but must not wipe an earlier
         // valid one (e.g. `--sub 2 --sub bad` keeps 2). A later *valid* repeat still wins.
-        if let Some(inline) = try_match_option(arg, "resume") {
+        if !options {
+            parsed.files.push(arg.to_string());
+        } else if arg == "--" {
+            options = false;
+        } else if let Some(inline) = try_match_option(arg, "resume") {
             parsed.resume_seconds = consume(inline, args, &mut i, |s| time_code::parse(Some(s)))
                 .or(parsed.resume_seconds);
         } else if let Some(inline) = try_match_option(arg, "sub") {
@@ -360,6 +365,20 @@ mod tests {
     use super::*;
 
     const MOVIE: &str = r"C:\media\movie.mkv";
+
+    #[test]
+    fn end_of_options_preserves_dash_prefixed_paths() {
+        let launch = parse(&["--audio=2", "--", "-film.mkv", "--resume=90"]);
+        assert_eq!(launch.files, ["-film.mkv", "--resume=90"]);
+        assert_eq!(launch.audio, Some(TrackSelection::Id(2)));
+        assert_eq!(launch.resume_seconds, None);
+    }
+
+    #[test]
+    fn play_on_does_not_name_a_replacement_file() {
+        let pressed = format!("{}1800000000", crate::play_on::ARGUMENT);
+        assert!(parse(&[pressed]).files.is_empty());
+    }
 
     #[test]
     fn parse_empty_returns_empty() {

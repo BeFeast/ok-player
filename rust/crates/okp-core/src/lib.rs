@@ -146,6 +146,7 @@ pub mod viewer_file;
 pub mod visual_search;
 pub mod volume;
 pub mod watch_activity;
+pub mod web_agent;
 pub mod web_page;
 pub mod web_stream;
 pub mod window_fit;

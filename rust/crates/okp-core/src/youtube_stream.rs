@@ -516,7 +516,7 @@ fn probe_vod_track_with_budget(
 static SHARED_HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| build_http_agent(8, 3));
 
 fn build_http_agent(max_idle: usize, max_idle_per_host: usize) -> ureq::Agent {
-    ureq::Agent::new_with_config(
+    crate::web_agent::agent(
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(3)))
             // Keep RecvResponse >= RecvBody to avoid ureq's cumulative RecvBody clamping.

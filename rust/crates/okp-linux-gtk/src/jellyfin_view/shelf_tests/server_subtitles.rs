@@ -141,6 +141,17 @@ fn kept_copies(folder: &Path) -> Vec<String> {
     kept
 }
 
+fn wait_for_added_file(player: &Player, file: &Path) {
+    let toast = crate::StatusToast::new();
+    after_polls(player, "the engine has finished adding the file", || {
+        crate::track_popovers::drain_mpv_events(&player.state, &toast);
+        // The track can be visible before the reply to selecting it. Handling
+        // that reply finishes the import and hands the file to the store.
+        player.state.borrow().subtitle_commands.is_empty()
+            && files(player).iter().any(|it| Path::new(it) == file)
+    });
+}
+
 /// #1879: a film that came back with the player plays before its account is known, and the viewer adds a file.
 /// It is kept once the account is there, but not over a private session or a cleared history in between.
 #[test]
@@ -161,12 +172,7 @@ fn a_file_that_is_added_before_the_account_is_known_is_kept() {
                 &player.state,
                 file.clone()
             ));
-            let toast = crate::StatusToast::new();
-            let is_there = || {
-                crate::track_popovers::drain_mpv_events(&player.state, &toast);
-                files(&player).iter().any(|it| Path::new(it) == file)
-            };
-            after_polls(&player, "the engine has the file", is_there);
+            wait_for_added_file(&player, &file);
             assert_eq!(kept_copies(folder.path()), [""; 0]);
             match between {
                 "private" => short_private_session(&player),
@@ -263,12 +269,7 @@ fn a_file_of_a_private_session_is_never_kept_for_the_film() {
             if added != answered {
                 crate::playback::switch_private_session(&player.state);
             }
-            let toast = crate::StatusToast::new();
-            let is_there = || {
-                crate::track_popovers::drain_mpv_events(&player.state, &toast);
-                files(&player).iter().any(|it| Path::new(it) == file)
-            };
-            after_polls(&player, "the engine has the file", is_there);
+            wait_for_added_file(&player, &file);
             let keeps = !added && !answered;
             if keeps {
                 after_polls(&player, "it is kept", || {

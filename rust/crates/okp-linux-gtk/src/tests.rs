@@ -4823,13 +4823,19 @@ fn two_transcripts_of_one_video_are_told_apart_in_the_menu() {
     let code = |digit: &str| format!("{}.srt", digit.repeat(64));
     let mut tracks = vec![track(1, "mine.srt".to_owned()), track(2, code("a"))];
     let own = "mine.srt · SRT · External";
-    assert_eq!(track_labels(&tracks), [own, "Scribe · SRT · External"]);
+    assert_eq!(
+        track_labels(&tracks, &Default::default()),
+        [own, "Scribe · SRT · External"]
+    );
     tracks.push(track(3, code("b")));
     let two = [
         "Scribe · SRT · External · #2",
         "Scribe · SRT · External · #3",
     ];
-    assert_eq!(track_labels(&tracks), [own, two[0], two[1]]);
+    assert_eq!(
+        track_labels(&tracks, &Default::default()),
+        [own, two[0], two[1]]
+    );
 }
 
 #[test]
@@ -5436,6 +5442,7 @@ fn load_launch_args_uses_explicit_playlist_for_multiple_items() {
         subtitles: Vec::new(),
         directives: LaunchDirectives::default(),
         explicit: true,
+        ..LaunchArgs::default()
     };
 
     assert!(load_launch_args(&state, &launch));

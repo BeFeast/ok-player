@@ -46,10 +46,15 @@ impl Run {
             ..PlayerState::default()
         }));
         let args = args.iter().map(|arg| arg.as_os_str().to_owned()).collect();
-        let CommandLineLaunch::Args(launch) = command_line_launch(args, None, None) else {
+        let CommandLineLaunch::Args(launch) = command_line_launch(args, Some(root), None) else {
             panic!("not a link");
         };
         begin_queue_resume(&state, launch.explicit);
+        crate::queue_resume::begin_play_on(
+            &mut state.borrow_mut(),
+            launch.explicit,
+            launch.play_on.as_deref(),
+        );
         let delivery = Rc::new(RefCell::new(launch_args::LaunchDelivery::with_startup(
             LaunchRequest::Args(launch),
         )));
@@ -177,6 +182,45 @@ impl Folder {
     fn document(&self) -> PathBuf {
         self.root.path().join("config/queue-resume.json")
     }
+}
+
+#[test]
+fn launch_switches_without_media_restore_the_saved_queue() {
+    for flag in ["--something=1", "--play-on=1800000000"] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        let items = run.items();
+        run.stop();
+        assert!(folder.document().exists());
+
+        let next = Run::start(folder.root.path(), &[Path::new(flag)]);
+        assert!(
+            next.state.borrow().queue_resume.is_reading(),
+            "{flag} removed the saved queue at startup"
+        );
+        next.until_loaded();
+        assert_eq!(next.items(), items, "{flag}");
+        assert_eq!(next.index(), Some(1), "{flag}");
+        assert!(next.playback().paused, "{flag}");
+        next.stop();
+    }
+}
+
+#[test]
+fn a_dash_prefixed_file_opens_after_end_of_options() {
+    let folder = Folder::new();
+    let film = folder.root.path().join("-film.wav");
+    tone(&film, 120);
+    let run = Run::start(
+        folder.root.path(),
+        &[Path::new("--"), Path::new("-film.wav")],
+    );
+    assert_eq!(
+        run.state.borrow().current_file.as_deref(),
+        Some(film.as_path())
+    );
+    run.until_loaded();
+    run.stop();
 }
 
 #[test]
@@ -4946,4 +4990,89 @@ fn an_unseen_queue_outlives_two_immediate_refusals_in_private() {
         next.items(),
         [folder.item(0), folder.item(1), folder.item(2)]
     );
+}
+
+#[test]
+fn update_launch_restores_at_saved_place_and_only_plays_with_fresh_permission() {
+    for (label, age, paused, private, position, plays) in [
+        ("fresh", Some(0), false, false, 37.0, true),
+        ("ordinary", None, false, false, 37.0, false),
+        ("expired", Some(61), false, false, 37.0, false),
+        ("paused", Some(0), true, false, 37.0, false),
+        ("near end", Some(0), false, false, 116.0, false),
+        ("private", Some(0), false, true, 37.0, false),
+    ] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        assert!(seek_absolute(&run.state, position));
+        run.until("at the position to save", |run| run.position() >= position);
+        if paused {
+            crate::mpris::set_playback_paused(&run.state, true);
+            run.until("paused before quit", |run| run.playback().paused);
+        }
+        if private {
+            run.private(true);
+        }
+        run.stop();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let flag = age.map(|age| format!("--play-on={}", now - age));
+        let args: Vec<_> = flag.as_deref().map(Path::new).into_iter().collect();
+        let run = Run::start(folder.root.path(), &args);
+        run.until_loaded();
+        run.until("the saved seek is visible", |run| {
+            (run.position() - position).abs() < 2.0
+        });
+        if plays {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while run.playback().paused {
+                assert!(Instant::now() < deadline, "the film stays paused");
+                run.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            for _ in 0..10 {
+                run.poll();
+                assert!(run.playback().paused, "{label}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(run.index(), Some(1), "{label}");
+    }
+}
+
+#[test]
+fn update_play_of_a_waiting_page_can_be_paused_during_its_address_lookup() {
+    for duration in [Some(1200.0), None] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        okp_core::play_on::leave_mark(&folder.root.path().join("config")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let option = format!("--play-on={now}");
+        let run = Run::start(folder.root.path(), &[Path::new(&option)]);
+        run.answer_with(&folder, "exec sleep 10");
+        run.state.borrow_mut().history.record_source_opened(
+            &PlaylistItem::Url(PAGE.to_owned()),
+            duration,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        if duration.is_some() {
+            run.until("the waiting page starts its lookup", |run| {
+                crate::queue_resume::can_pause_play_on_page(&run.state.borrow())
+            });
+            toggle_play_pause(&run.state);
+        } else {
+            run.until_the_video_waits();
+        }
+        assert!(crate::queue_resume::page_waits(&run.state.borrow()));
+        assert!(!run.state.borrow().url_resolver.is_resolving());
+        assert_eq!(run.place(), Some(77.0));
+        assert_eq!(run.index(), Some(0));
+    }
 }

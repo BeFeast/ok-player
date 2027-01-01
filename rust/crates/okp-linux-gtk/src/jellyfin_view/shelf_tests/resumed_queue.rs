@@ -4339,3 +4339,59 @@ fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
         }
     });
 }
+
+#[test]
+#[ignore = "needs a display server"]
+fn update_press_resumes_a_restored_jellyfin_film_unless_the_viewer_acts_during_lookup() {
+    on_gtk_thread(|| {
+        for action in ["nothing", "pause", "seek", "close"] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let saved = Player::watched(&server, folder.path());
+            okp_core::play_on::leave_mark(folder.path()).unwrap();
+            let player = Player::plain_start(folder.path());
+            let pressed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            crate::queue_resume::begin_play_on(
+                &mut player.state.borrow_mut(),
+                false,
+                Some(&pressed),
+            );
+            player.shows_the_film();
+            match action {
+                "pause" => crate::mpris::set_playback_paused(&player.state, true),
+                "seek" => {
+                    crate::playback::seek_absolute(&player.state, 10.0);
+                }
+                "close" => {
+                    assert!(crate::playback::close_current_media(
+                        &player.state,
+                        &crate::StatusToast::new(),
+                    ));
+                }
+                _ => {}
+            }
+            player.sign_in(&server);
+            if action == "close" {
+                player.settle();
+                assert!(player.state.borrow().playlist.list().is_empty());
+                assert!(player.state.borrow().current_url.is_none());
+                continue;
+            }
+            player.until("the film is back at its place", || {
+                poll_queue_resume(&player.state);
+                let playback = player.playback();
+                if playback.time_pos.is_some_and(|at| (at - saved).abs() < 2.0) {
+                    player.state.borrow_mut().media_load_state =
+                        network_media::MediaLoadState::Playing;
+                    poll_queue_resume(&player.state);
+                    return player.playback().paused == (action != "nothing");
+                }
+                false
+            });
+        }
+    });
+}

@@ -42,13 +42,11 @@ fn download(url: &str) -> Option<image::RgbImage> {
     if !allowed(url) {
         return None;
     }
-    let mut reply = ureq::get(url)
-        .config()
+    let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(7)))
-        .build()
-        .call()
-        .ok()?;
+        .build();
+    let mut reply = okp_core::web_agent::agent(config).get(url).call().ok()?;
     let bytes = reply
         .body_mut()
         .with_config()

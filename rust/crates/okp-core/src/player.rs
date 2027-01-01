@@ -338,6 +338,7 @@ pub struct PlayerMachine {
     next_request_id: u64,
     /// The newest pause/resume command the engine has not settled yet.
     pause_request: Option<PauseRequest>,
+    opening_paused: Option<bool>,
 }
 
 /// A pause or resume the core asked the engine for, still in flight: the engine
@@ -384,6 +385,11 @@ impl PlayerMachine {
         self.pause_request
     }
 
+    /// The last explicit Pause or Play accepted during the current opening.
+    pub fn opening_paused(&self) -> Option<bool> {
+        self.opening_paused
+    }
+
     /// Validate `command` against the current state, apply the optimistic lifecycle
     /// transition, and report whether it should be forwarded to the engine. Only an
     /// [`CommandOutcome::Accepted`] consumes a request id.
@@ -404,6 +410,7 @@ impl PlayerMachine {
                 let mute = self.snapshot.mute;
                 let speed = self.snapshot.speed;
                 self.pause_request = None;
+                self.opening_paused = None;
                 self.snapshot = PlaybackSnapshot {
                     status: PlaybackStatus::Opening,
                     source: Some(request.source.clone()),
@@ -423,6 +430,7 @@ impl PlayerMachine {
                 let mute = self.snapshot.mute;
                 let speed = self.snapshot.speed;
                 self.pause_request = None;
+                self.opening_paused = None;
                 self.snapshot = PlaybackSnapshot {
                     volume,
                     mute,
@@ -469,6 +477,7 @@ impl PlayerMachine {
     pub fn apply_event(&mut self, event: PlayerEvent) {
         match event {
             PlayerEvent::Loaded { duration } => {
+                self.opening_paused = None;
                 // A load completes an `Opening` transition (or replaces current media);
                 // a stray load with nothing in flight is ignored.
                 if self.snapshot.status != PlaybackStatus::Idle {
@@ -483,6 +492,7 @@ impl PlayerMachine {
                 if self.snapshot.status != PlaybackStatus::Idle {
                     // Nothing is left to pause; a late reply changes nothing.
                     self.pause_request = None;
+                    self.opening_paused = None;
                     self.snapshot.status = PlaybackStatus::Ended;
                     self.snapshot.end_reason = Some(reason);
                 }
@@ -560,14 +570,20 @@ impl PlayerMachine {
             } else {
                 PlaybackStatus::Playing
             };
-            let outcome = self.accept();
-            if let CommandOutcome::Accepted { request_id } = outcome {
-                self.pause_request = Some(PauseRequest { request_id, paused });
-            }
-            outcome
+        } else if self.snapshot.status == PlaybackStatus::Opening
+            && (paused || self.opening_paused.is_some())
+        {
+            self.opening_paused = Some(paused);
         } else {
-            CommandOutcome::Rejected(RejectReason::NoActiveMedia)
+            return CommandOutcome::Rejected(RejectReason::NoActiveMedia);
         }
+        // An explicit Pause can reach the engine during a load. The media is
+        // still opening until the engine reports it loaded.
+        let outcome = self.accept();
+        if let CommandOutcome::Accepted { request_id } = outcome {
+            self.pause_request = Some(PauseRequest { request_id, paused });
+        }
+        outcome
     }
 
     fn accept(&mut self) -> CommandOutcome {
