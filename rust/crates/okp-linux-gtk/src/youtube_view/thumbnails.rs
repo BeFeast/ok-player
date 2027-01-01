@@ -96,6 +96,12 @@ impl Thumbnails {
         self.reset_targets();
         self.cache.replace(Lru::default());
     }
+    /// A picture that is there already needs no empty frame first.
+    pub fn show_loaded(&self, picture: &gtk::Picture, url: &str) {
+        if let Some(texture) = self.cache.borrow_mut().get(url) {
+            picture.set_paintable(Some(texture));
+        }
+    }
     pub fn request(self: &Rc<Self>, picture: &gtk::Picture, url: &str) {
         self.pending
             .borrow_mut()
