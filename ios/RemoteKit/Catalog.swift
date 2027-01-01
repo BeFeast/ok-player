@@ -77,6 +77,8 @@ public final class PagedList {
     public private(set) var isLoaded = false
     public private(set) var isLoading = false
     public private(set) var problem: RemoteProblem?
+    /// Something is not in the list because the player could not check it.
+    public private(set) var notice: String?
     @ObservationIgnored private var next: String?
     @ObservationIgnored private var run = 0
     @ObservationIgnored private var fetch: Fetch
@@ -111,6 +113,12 @@ public final class PagedList {
         isLoaded = false
         isLoading = false
         problem = nil
+        notice = nil
+    }
+
+    /// Each page counts for itself, so no sentence of one page is right for two.
+    private static func notice(_ told: [String]) -> String? {
+        told.count > 1 ? "Some entries could not be checked. Try again." : told.first
     }
 
     private func load(cursor: String?) async {
@@ -122,6 +130,8 @@ public final class PagedList {
             var page = try await fetch(cursor)
             guard current == run else { return }
             var asked = cursor
+            // Also of the pages that are passed over: what is left out can be all there was on one.
+            var told = [cursor == nil ? nil : notice, page.missing].compactMap { $0 }
             // A page can repeat an item when the library changed in between.
             var known = Set(cursor == nil ? [] : items.map(\.id))
             var fresh = page.items.filter { known.insert($0.id).inserted }
@@ -131,11 +141,13 @@ public final class PagedList {
                 asked = further
                 page = try await fetch(further)
                 guard current == run else { return }
+                if let missing = page.missing { told.append(missing) }
                 fresh = page.items.filter { known.insert($0.id).inserted }
             }
             items = cursor == nil ? fresh : items + fresh
             layout = cursor == nil ? page.layout : layout
             next = page.next == asked ? nil : page.next
+            notice = Self.notice(told)
             isLoaded = true
             isLoading = false
         } catch {
@@ -154,6 +166,13 @@ public enum TimeText {
         let whole = Int(min(seconds, 359_999))
         let (hours, minutes, rest) = (whole / 3600, whole / 60 % 60, whole % 60)
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
+    }
+
+    /// What is left of a title that was begun: 1 h 13 min left. Nil when nobody knows.
+    public static func left(duration: Double?, progress: Double?) -> String? {
+        guard let duration, duration.isFinite, duration > 0, let progress, progress > 0, progress < 1 else { return nil }
+        let minutes = max(1, Int((min(duration, 359_999) * (1 - progress) / 60).rounded()))
+        return minutes < 60 ? "\(minutes) min left" : minutes % 60 == 0 ? "\(minutes / 60) h left" : "\(minutes / 60) h \(minutes % 60) min left"
     }
 }
 

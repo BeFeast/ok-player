@@ -120,7 +120,7 @@ private struct LibraryChoice: View {
     }
 }
 
-/// The libraries that this phone shows, from Home.
+/// The libraries that this phone shows, from Settings.
 struct OwnLibraries: View {
     @Environment(AppModel.self) private var model
 
@@ -132,7 +132,9 @@ struct OwnLibraries: View {
                     Button("Try again") { Task { await session.refresh() } }.buttonStyle(FilledButton())
                 }
             } else {
-                LibraryChoice(session: session, action: "Save") { model.homePath = NavigationPath() }.disabled(session.status != nil)
+                LibraryChoice(session: session, action: "Save") { model.goHome() }.disabled(session.status != nil)
+                    // The server may have other libraries by now. A new list closes a film that floats.
+                    .refreshable { if session.presentation == nil { await session.refresh() } }
             }
         }
         .background(Color(.canvas).ignoresSafeArea())
@@ -161,15 +163,6 @@ struct OwnServerSettings: View {
                 if let text = session.warning ?? session.error { Text(text).foregroundStyle(Color(.warning)) }
             }
             .listRowBackground(Color(.surface))
-            if session.user != nil {
-                Section {
-                    Toggle("Private Session", isOn: Binding(get: { session.privateSession }, set: { on in Task { await session.setPrivate(on) } }))
-                        .accessibilityIdentifier("private-session")
-                } footer: {
-                    Text("What you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
-                }
-                .listRowBackground(Color(.surface))
-            }
             Section {
                 Button("Use Another Server") { leaving = .changes }.accessibilityIdentifier("change-server")
                 Button("Sign Out", role: .destructive) { leaving = .signsOut }.accessibilityIdentifier("sign-out")
@@ -193,8 +186,8 @@ struct OwnServerSettings: View {
     private func leave(_ way: Leaving) {
         Task {
             await model.own.session.signOut()
-            // The form for the next server stands in the tabs of the library.
-            if way == .changes { model.useThisPhone() } else { model.goHome() }
+            // The form for the next server stands on Home.
+            if way == .changes { model.useThisPhone() } else { model.openSettings() }
         }
     }
 }

@@ -1,6 +1,6 @@
 # OK Player Remote
 
-An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. It starts at **Home**, which offers two things: watch on this iPhone, where the app itself plays films and episodes of a Jellyfin library, or control a player. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
+An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. It watches on this iPhone, where the app itself plays films and episodes of a Jellyfin library, or controls a player. It starts at **Home**, which shows what the chosen one has to go on with. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
 
 ```
 RemoteKit/   the logic: protocol models, HTTP and TLS over NWConnection, discovery, pairing, reconnecting (Swift package)
@@ -33,9 +33,10 @@ CI builds neither this app nor the Apple TV app.
 
 ## Screens
 
-- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait, so Home stays one tap away.
-- **Home** begins with the players in the network, then the remembered ones that are away, this phone with its choice of libraries and its server, and every library without a tab. Without a player it says what to open and where to turn remotes on, and the list fills by itself. An address is typed only as the last way, at the end of the list. The line above the other tabs names what is chosen and leads there.
-- **Send Feedback** is in the corner of every list and on Home. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
+- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait.
+- **Home** has the rows of the player that is chosen: Continue Watching, Next Episode, Recently Added and films like the last one that was watched, then every library without a tab. The core makes them (`jellyfin/remote/home.rs`), `HomeShelves` loads them, and `HomeRows` only draws them: the title that was begun last stands large with its Play button, and the rows follow. An empty row is left out, and one that did not load says why. An older player has Continue Watching only. Without a player or a sign-in Home leads to it with one tap.
+- **Settings**, behind the gear on Home, has the players in the network and their pairing, this phone with its libraries, its server and the Private Session, and where its films play. Without a player it says what to open and where to turn remotes on, and the list fills by itself. An address is typed only as the last way, at the end of the list. The line above the tabs names what is chosen and leads there.
+- **Send Feedback** is in the corner of every list and in Settings. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
 ## This iPhone
 
@@ -47,7 +48,7 @@ CI builds neither this app nor the Apple TV app.
 - **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.
 - **Locked screen and Picture in Picture.** A film that plays goes on: behind the locked screen with its sound, on the Home Screen in Picture in Picture. A film that is paused out of sight gives its stream back after 20 seconds, because nothing keeps a silent app running. Play, or coming back, opens it again at its place. `VideoPresence` tells a closed film from a floating one, and `TVWatch` tells one that plays out of sight from one that got stuck.
 - **Subtitles.** The core serves the text subtitles of a film as for an Apple TV (`tvos/README.md`). The menu of the system player has one row for each language, so the player has a button of ours at the top with every track (`SubtitleButton`). It comes and goes with the buttons of AVKit, which tells about them only by `prefersStatusBarHidden`. A track that did not load says so and can be chosen again. The choice, Off too, comes back with the next stream of the film. The app says when they are loading, when they did not load, when a film has none, and when they are pictures, which cannot be shown.
-- **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
+- **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone does not play the next one by itself. Home offers it.
 
 ## Pairing without a finger on the screen
 
@@ -78,5 +79,26 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 - A search that fails, is not allowed or finds nothing gives way to a new one (`Discovery.swift`), and a player that was closed while the app was away leaves the list.
 - Of the addresses a player reports, only private and overlay IPv4 ones are remembered. Typed ones stay as they are.
 - Volume and full screen are shown only if the player lists them in `capabilities`. A player that sends no list keeps both.
+- **Audio** and **Subtitles** on Now Playing are there only for a player with `tracks` in `capabilities`. They show what the player has on. A tap sends the id of the row and marks nothing by itself.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
 - Keys and tokens are in the Keychain of this phone only; players and addresses are in UserDefaults.
+
+## Open OK Player on a sleeping Apple TV
+
+On Apple TV turn on **Phone Remote** in OK Player. Pair the iPhone in Settings using the code on the TV. Both apps need access to the same Jellyfin film. On the iPhone create a shortcut called **OK TV** with **Wake Apple TV** and **Open App on Apple TV** (choose OK Player), both targeting the same TV. Check that the app appears in the picker before saving.
+
+Choose **This iPhone** in Settings to browse its library, set **Play on** to the paired television and change the shortcut name only if needed. Tap a film. A reachable player skips Shortcuts. Otherwise the phone asks Shortcuts to open the app, accepts one return within 60 seconds, then looks for the paired player for up to 25 seconds plus any connection in progress. A cancelled or expired action does not start playback. If the phone app was terminated, choose the film again.
+
+The shortcut receives no film information. The phone searches the TV's Jellyfin library for the title and requires the same item ID, then asks the TV to resume using its own and Jellyfin's viewing history. Long-press for Play from the beginning. A position saved only on the iPhone does not transfer. A private phone session does not offer this destination. The destination resets when the app restarts. The shortcut name is saved for that TV.
+
+When the app is opened in the Wi-Fi network of the chosen TV and the TV does not answer, it says "Opening OK Player on" with the name, and after three seconds with **Cancel** it does so by itself (`AutoOpening.swift`). That happens once after the app was opened: not after a return from Shortcuts, a lost connection, Cancel or a failure, and not within ten minutes after any attempt. **Open automatically** in Settings turns it off. A shortcut that did not work is not tried by itself again for a day, or until the button has worked once or another build was installed. Whatever plays on the TV in another app is interrupted, because the phone cannot see it.
+
+A service in the home network can do this without Shortcuts. It is set up by a link, which the viewer has to allow:
+
+```
+okplayerremote://opener?player=<id of the TV>&url=<https address, percent-encoded>&token=<token>
+```
+
+The phone sends `POST` to that address with `Authorization: Bearer <token>` and no body, and takes any 2xx within ten seconds as "order taken". It follows no redirect. The service comes first and the shortcut second, when the service refuses, is silent, or OK Player does not answer within 25 seconds after it. Only an answer of OK Player counts as success, for both. The address and the token are in the Keychain of this phone, and **Remove** in Settings or forgetting the TV deletes them. By itself the app goes to Shortcuts only after the button has led to an answer that way once. With a service set up the button keeps to this too and says that the service did not answer, so a shortcut is tried for the first time without one.
+
+While the chosen TV does not answer, every tab has **Open on** with its name, and Settings has it beside each remembered TV. It opens the app without selecting a film. The phone connects by itself then and stays on the same tab. A phone can connect while the TV is still signing in. A temporary library refusal retries the search for up to 30 seconds, never Play. TV search returns at most 36 results. If a common episode title is missing, open the show on the TV and choose the episode there.

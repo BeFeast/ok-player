@@ -18,7 +18,19 @@ extension TVSession {
         state.position = now.position
         state.duration = now.duration
         state.canSeek = now.canSeek
+        state.tracks = tracks.map(remoteTracks)
         return state
+    }
+
+    private func remoteTracks(_ tracks: TVTracks) -> RemoteHostState.Tracks {
+        let row = { (track: TVTrack) in RemoteHostState.Tracks.Track(id: track.id, name: track.name) }
+        let shown = subtitlesOn.name.flatMap { name in tracks.subtitles.dropFirst().first { $0.name == name }?.id }
+        let subtitles = shown ?? tracks.subtitles.first?.id
+        return RemoteHostState.Tracks(
+            audio: tracks.audio.map(row), subtitles: tracks.subtitles.map(row),
+            audioOn: tracks.audioOn, subtitlesOn: subtitles,
+            pending: soundChange?.wanted ?? (subtitlesOn.loading ? shown : nil),
+            note: tracks.note, problem: trackProblem ?? subtitlesOn.problem)
     }
 
     func run(_ command: PhoneCommand) -> Bool {
@@ -29,6 +41,7 @@ extension TVSession {
         case .toggle: return pause(nil)
         case .seek(let seconds): return move(to: seconds)
         case .skip(let seconds): return skip(by: seconds)
+        case .track(let id): return choose(track: id)
         // The Siri Remote and the TV own the volume, and there is no window.
         case .next, .previous, .volume, .mute, .fullscreen: return false
         }
@@ -59,9 +72,11 @@ final class TVRemotePlayer: RemotePlayer {
             failed("Apple TV cannot play this.")
             return
         }
-        let start = request.resume ? request.media.position ?? 0 : 0
+        let resumes = request.resume
+        let start = resumes ? request.media.position ?? 0 : 0
+        let edition = resumes ? request.media.edition : nil
         Task { @MainActor [session] in
-            await session.playChosen(item, from: start, wanted: wanted, failed: failed)
+            await session.playChosen(item, from: start, resumes: resumes, edition: edition, wanted: wanted, failed: failed)
         }
     }
 }

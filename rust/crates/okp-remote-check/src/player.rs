@@ -519,9 +519,19 @@ impl World {
         }))
     }
 
+    fn state(&mut self) -> Value {
+        if self.platform == "tvos" {
+            self.playback.state_with_tracks()
+        } else {
+            self.playback.state()
+        }
+    }
+
     fn info(&self, paired: bool, seen: Option<Fingerprint>, host: IpAddr) -> Value {
         let mut capabilities = vec!["browse", "search", "play", "transport"];
-        if self.platform != "tvos" {
+        if self.platform == "tvos" {
+            capabilities.push("tracks");
+        } else {
             capabilities.extend(["volume", "fullscreen"]);
         }
         let mut info = json!({
@@ -656,11 +666,14 @@ impl World {
         let cursor = query("cursor");
         let cursor = cursor.as_deref();
         match (request.method(), path) {
-            ("GET", "/v1/state") => ok(self.playback.state()),
-            ("POST", "/v1/command") => ok(self.playback.command(&request.json()?, opening)?),
+            ("GET", "/v1/state") => ok(self.state()),
+            ("POST", "/v1/command") => {
+                self.playback.command(&request.json()?, opening)?;
+                ok(self.state())
+            }
             ("POST", "/v1/play") => {
-                let state = self.playback.play(&request.json()?, opening)?;
-                Ok(Reply::json(202, &state))
+                self.playback.play(&request.json()?, opening)?;
+                Ok(Reply::json(202, &self.state()))
             }
             ("GET", "/v1/browse") => {
                 ok(library::browse(query("node").as_deref(), cursor, youtube)?)

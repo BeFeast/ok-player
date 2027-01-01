@@ -21,6 +21,14 @@ public enum RemoteProblem: Error, Equatable, Sendable {
     case busy(String)
     case other(String)
 
+    /// OK Player is probably closed there, or the device sleeps. Opening it is the way out.
+    public var mayBeClosed: Bool {
+        switch self {
+        case .unreachable, .notListening: return true
+        default: return false
+        }
+    }
+
     public var title: String {
         switch self {
         case .localNetworkDenied: return "Local Network is off"

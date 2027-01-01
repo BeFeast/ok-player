@@ -414,7 +414,7 @@ final class PhoneTests: XCTestCase {
         let session = makeSession(own: false)
         await session.pair()
         XCTAssertEqual(Set(actions("visibility")[0].keys), ["action", "private_libraries", "show_adult", "libraries"])
-        let (request, player) = try await film(session)
+        let (request, player) = try await film(session, resumes: false)
         XCTAssertEqual(Set(actions("tvplay")[0].keys), ["action", "id", "start", "hdr", "safe"])
         XCTAssertEqual(session.place, 0)
         player.position = 2000

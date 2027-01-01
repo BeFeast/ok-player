@@ -314,7 +314,16 @@ pub(super) fn project_with_identity(
             .as_u64()
             .is_some_and(|n| n > 1)
             .into();
-        result["played"] = (row["UserData"]["Played"] == true).into();
+        let data = &row["UserData"];
+        if data["Played"] != true
+            && data["PlaybackPositionTicks"]
+                .as_u64()
+                .is_some_and(|ticks| ticks > 0)
+            && let Some(edition) = super::tv_resume::listed_edition(row)
+        {
+            result["positionEdition"] = edition.into();
+        }
+        result["played"] = (data["Played"] == true).into();
         result["favorite"] = (row["UserData"]["IsFavorite"] == true).into();
         result["backdrop"] = result["backdropTag"].is_string().into();
     }

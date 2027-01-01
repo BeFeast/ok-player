@@ -107,6 +107,42 @@ pub unsafe extern "C" fn okp_string_free(text: *mut c_char) {
     }
 }
 
+/// Is the one-shot installer handoff still fresh?
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_update_fresh(pressed: u64) -> bool {
+    okp_core::play_on::PlayOn::read(&pressed.to_string())
+        .is_some_and(|ticket| ticket.in_time(std::time::SystemTime::now()))
+}
+
+/// Apply the shared #1957 rule at the first picture, using stable item and file identities.
+///
+/// # Safety
+/// Both identities must be null or valid nul-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_update_play_on(
+    pressed: u64,
+    saved: *const c_char,
+    opened: *const c_char,
+    position: f64,
+    at: f64,
+    duration: f64,
+) -> bool {
+    let Some(ticket) = okp_core::play_on::PlayOn::read(&pressed.to_string()) else {
+        return false;
+    };
+    let Some(saved) = (unsafe { decode_source(saved, true) }) else {
+        return false;
+    };
+    let opened = unsafe { decode_source(opened, true) };
+    ticket.goes_on(
+        std::time::SystemTime::now(),
+        (&saved, position),
+        opened.as_ref(),
+        at,
+        Some(duration),
+    )
+}
+
 /// Periodic checks in Velopack follow the AppImage interval.
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_update_interval_seconds() -> u32 {

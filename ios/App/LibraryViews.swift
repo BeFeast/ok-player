@@ -67,7 +67,7 @@ struct FolderView: View {
 
     /// A tab of this iPhone is also empty when no library of its kind was chosen.
     private var empty: String {
-        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen on Home." : "Nothing here yet"
+        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen in Settings." : "Nothing here yet"
     }
 
     private var picker: some View {
@@ -98,17 +98,7 @@ private struct ShelfView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let list, !list.items.isEmpty {
-                Text(folder.title).font(.title3.bold()).foregroundStyle(Color(.text)).padding(.horizontal, 16)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(list.items) { item in
-                            ItemButton(item: item) { ShelfCell(item: item, ratio: list.layout == .posters ? ArtworkView.poster : ArtworkView.wide) }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
+            if let list, !list.items.isEmpty { ShelfRow(title: folder.title, items: list.items, isWide: list.layout != .posters) }
         }
         // What was watched changes with every video, so this loads again when one starts or stops.
         .task(id: Key(connections: model.link.connections, title: model.link.state?.item?.title)) {
@@ -126,6 +116,28 @@ private struct ShelfView: View {
     }
 }
 
+/// Titles side by side under a heading.
+struct ShelfRow: View {
+    var title: String
+    var items: [BrowseItem]
+    var isWide: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.title3.bold()).foregroundStyle(Color(.text)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(items) { item in
+                        ItemButton(item: item) { ShelfCell(item: item, ratio: isWide ? ArtworkView.wide : ArtworkView.poster) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// A loaded list with its waiting, empty and failed states.
 struct PagedItems: View {
     var list: PagedList
@@ -138,16 +150,32 @@ struct PagedItems: View {
             if list.problem != nil, list.hasMore {
                 Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding()
             }
+            notice
         } else if let problem = list.problem {
             ProblemView(problem: problem) { Task { await list.reload() } }.padding(.top, 40)
         } else if list.isLoaded, list.hasMore {
             // Many pages without anything to show.
             Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding(.top, 80)
+            notice
+        } else if list.isLoaded, list.notice != nil {
+            notice.padding(.top, 80)
         } else if list.isLoaded {
             Text(empty).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center).padding(.horizontal, 32)
                 .frame(maxWidth: .infinity).padding(.top, 80)
         } else {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
+        }
+    }
+
+    /// The list is not complete. Trying again loads it from its beginning.
+    @ViewBuilder private var notice: some View {
+        if let text = list.notice {
+            VStack(spacing: 4) {
+                Text(text).font(.footnote).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center)
+                Button("Try again") { Task { await list.reload() } }.frame(minHeight: 44).disabled(list.isLoading)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 32)
         }
     }
 }

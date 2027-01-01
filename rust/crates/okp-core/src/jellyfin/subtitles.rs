@@ -104,7 +104,7 @@ fn language(row: &Value) -> Option<&str> {
 
 /// The title that the server has for a track, if it can be shown. It takes some from the name of a
 /// file, and that is not for the viewer to read.
-fn shown_title(row: &Value) -> Option<&str> {
+pub(super) fn shown_title(row: &Value) -> Option<&str> {
     let title = row["Title"].as_str()?.trim();
     let lower = title.to_lowercase();
     let path = row["Path"].as_str().unwrap_or_default().to_lowercase();

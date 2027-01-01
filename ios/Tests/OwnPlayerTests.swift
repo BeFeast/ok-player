@@ -270,6 +270,30 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertTrue(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 45))
     }
 
+    func testAFilmThatStandsStillSaysSoAfterASecond() {
+        let start = Date(timeIntervalSince1970: 1000)
+        func told(after seconds: TimeInterval, waiting: Bool = true, picture: Bool = true, away: Bool = false, controls: Bool = false) -> Bool {
+            var wait = VideoWait()
+            _ = wait.isTold(isWaiting: waiting, hadPicture: picture, isOutOfSight: away, controlsShown: controls, at: start)
+            return wait.isTold(isWaiting: waiting, hadPicture: picture, isOutOfSight: away, controlsShown: controls, at: start + seconds)
+        }
+        XCTAssertFalse(told(after: 0.9), "a jump on a quick server")
+        XCTAssertTrue(told(after: 1))
+        XCTAssertFalse(told(after: 60, waiting: false), "it plays or is paused")
+        XCTAssertFalse(told(after: 60, picture: false), "the panel says that it opens")
+        XCTAssertFalse(told(after: 60, away: true))
+        XCTAssertFalse(told(after: 60, controls: true))
+
+        // The buttons go away while it still waits: at once then.
+        var wait = VideoWait()
+        XCTAssertFalse(wait.isTold(isWaiting: true, hadPicture: true, isOutOfSight: false, controlsShown: true, at: start))
+        XCTAssertTrue(wait.isTold(isWaiting: true, hadPicture: true, isOutOfSight: false, controlsShown: false, at: start + 2))
+        // It went on for a moment: the time starts anew.
+        XCTAssertFalse(wait.isTold(isWaiting: false, hadPicture: true, isOutOfSight: false, controlsShown: false, at: start + 3))
+        XCTAssertFalse(wait.isTold(isWaiting: true, hadPicture: true, isOutOfSight: false, controlsShown: false, at: start + 3.5))
+        XCTAssertTrue(wait.isTold(isWaiting: true, hadPicture: true, isOutOfSight: false, controlsShown: false, at: start + 4.5))
+    }
+
     func testOutOfSightOnlySoundNeedsNoTime() {
         XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: false), .takesTime, "Play on the lock screen after a rest")
         XCTAssertEqual(VideoErrand(isPaused: true, isOpening: false, isAsleep: false), .takesTime)

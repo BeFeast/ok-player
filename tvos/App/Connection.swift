@@ -38,13 +38,23 @@ final class TVConnection: @unchecked Sendable {
     }
 
     func send(_ request: [String: Any]) async -> TVReply {
+        let reply = await requestData(request, as: TVReply.self)
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        if let action = request["action"] as? String, ["connect", "poll", "tvrestore", "tvplay"].contains(action) {
+            updateTrace("\(action) success=\(reply != nil && reply?.error == nil) rows=\(reply?.items?.count ?? 0) stream=\(reply?.stream != nil)")
+        }
+        #endif
+        return reply ?? TVReply(error: "Could not read the server response.")
+    }
+
+    /// Screen-specific replies use the same ordered queue without changing playback decoding.
+    func requestData<Answer: Decodable>(_ request: [String: Any], as type: Answer.Type) async -> Answer? {
         let request = leavesAccount(request)
-        let failure = TVReply(error: "Could not read the server response.")
-        guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return failure }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return nil }
         return await withCheckedContinuation { continuation in
             let answer = { (data: Data?) in
-                let reply = data.flatMap { try? JSONDecoder().decode(TVReply.self, from: $0) }
-                continuation.resume(returning: reply ?? failure)
+                let reply = data.flatMap { try? JSONDecoder().decode(type, from: $0) }
+                continuation.resume(returning: reply)
             }
             guard let places else {
                 worker.async { [self] in answer(call(bytes) { okp_jellyfin_request(handle, $0) }) }

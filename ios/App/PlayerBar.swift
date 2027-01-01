@@ -4,7 +4,7 @@ import SwiftUI
 /// The bar above the tabs: what plays, and the button that leads to the choice of players.
 struct PlayerBar: View {
     @Environment(AppModel.self) private var model
-    /// Not on Home, which has the choice itself.
+    /// Not in Settings, which has the choice itself.
     var namesPlayer = true
 
     private var playing: (NowPlayingItem, PlayerState)? {
@@ -23,6 +23,10 @@ struct PlayerBar: View {
                 if namesPlayer { Divider().overlay(Color(.borderSubtle)) }
             }
             if namesPlayer { playerButton }
+            // Not twice: without a library the page above has the same button.
+            if namesPlayer, !model.tabs.isEmpty, let tv = model.closedTV {
+                OpenTVButton(tv: tv).fontWeight(.semibold).foregroundStyle(Color(.link)).frame(maxWidth: .infinity, minHeight: 44)
+            }
             // Not twice: without a library the page above says it, with the same button.
             if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
         }
@@ -92,9 +96,9 @@ struct PlayerBar: View {
     }
 
     private var playerButton: some View {
-        Button { model.goHome() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
+        Button { model.openSettings() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .accessibilityHint("Goes to Home, where another one can be chosen")
+            .accessibilityHint("Opens Settings, where another one can be chosen")
             .accessibilityIdentifier("player-button")
     }
 }
@@ -106,7 +110,8 @@ struct PlayerLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
-            Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
+            Text(model.playbackTV.map { "Play on " + $0.name } ?? model.link.player?.name ?? "Nothing chosen yet")
+                .fontWeight(.semibold)
             if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")

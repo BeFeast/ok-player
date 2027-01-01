@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
+mod home;
+
 /// Rows a phone can still play or show a picture for, newest list first.
 const OFFERED: usize = 2048;
 /// Rows handed over to the window's own catalogue for playback.
@@ -140,9 +142,6 @@ impl Jellyfin {
             rows.retain(|(row, _)| !discover::dismissed(&hides, row));
             if me.remote.own {
                 me.viewing.show_places(rows.iter_mut().map(|(row, _)| row));
-                // One that was seen to its end here has no place to go on from, and the server does
-                // not know that.
-                rows.retain(|(row, _)| row["played"] != true || row["position"] != 0.0);
                 let id = |row: &Value| Uuid::try_parse(row["id"].as_str()?).ok();
                 let listed = rows.iter().filter_map(|(row, _)| id(row)).collect();
                 let begun = me.viewing.begun_here(server, policy, &listed)?;
@@ -150,6 +149,9 @@ impl Jellyfin {
                     let root = id(&row).and_then(|item| policy.proven_root(item));
                     (row, root.map(|root| (root, root)))
                 }));
+                // A row recovered from local history can have a newer completion on
+                // the server. Apply the same rule to both sources after reconciliation.
+                rows.retain(|(row, _)| row["played"] != true || row["position"] != 0.0);
             }
             if let Some(why) = missing.filter(|_| rows.is_empty()) {
                 return Err(why);

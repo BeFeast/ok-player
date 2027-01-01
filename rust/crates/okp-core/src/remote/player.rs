@@ -127,6 +127,9 @@ impl Player {
             view["position"] = 0.0.into();
             view["duration"] = Value::Null;
             view["can"]["seek"] = false.into();
+            if let Some(view) = view.as_object_mut() {
+                view.remove("tracks"); // of what played before
+            }
         } else if let Some(failure) = &tracked.failure {
             // Whatever still plays keeps playing. Only an idle player shows
             // the failure as its state.
@@ -168,7 +171,7 @@ fn describe(state: &HostState, catalogue: &RemoteCatalogue) -> Value {
     } else {
         item(&current(state, catalogue))
     };
-    json!({
+    let mut view = json!({
         "status": state.status,
         "item": shown,
         "position": seconds(state.position),
@@ -178,7 +181,15 @@ fn describe(state: &HostState, catalogue: &RemoteCatalogue) -> Value {
         "fullscreen": state.fullscreen,
         "can": {"seek":state.can_seek,"next":state.can_next,"previous":state.can_previous},
         "message": state.message.as_deref().filter(|_| state.status == PlaybackStatus::Error),
-    })
+    });
+    if let Some(tracks) = state.tracks.as_ref().filter(|_| !shown_nothing(state)) {
+        view["tracks"] = json!(tracks);
+    }
+    view
+}
+
+fn shown_nothing(state: &HostState) -> bool {
+    matches!(state.status, PlaybackStatus::Idle | PlaybackStatus::Error)
 }
 
 fn current(state: &HostState, catalogue: &RemoteCatalogue) -> Known {
@@ -265,7 +276,7 @@ pub(super) fn wait_for(
     }
 }
 
-fn can_apply(command: Command, state: &HostState) -> bool {
+pub(super) fn can_apply(command: Command, state: &HostState) -> bool {
     let loaded = matches!(
         state.status,
         PlaybackStatus::Playing | PlaybackStatus::Paused
@@ -276,6 +287,7 @@ fn can_apply(command: Command, state: &HostState) -> bool {
         Command::Stop => state.status != PlaybackStatus::Idle,
         Command::Next => state.can_next,
         Command::Previous => state.can_previous,
+        Command::Track(id) => state.tracks.as_ref().is_some_and(|tracks| tracks.has(id)),
         Command::Volume(_) | Command::Mute(_) | Command::Fullscreen(_) => true,
     }
 }
@@ -296,5 +308,6 @@ fn applied(command: Command, before: &HostState, now: &HostState) -> bool {
         Command::Volume(level) => (now.volume - level).abs() < 1.0 || (level == 0.0 && now.muted),
         Command::Mute(muted) => now.muted == muted,
         Command::Fullscreen(fullscreen) => now.fullscreen == fullscreen,
+        Command::Track(id) => now.tracks.as_ref().is_none_or(|tracks| tracks.answers(id)),
     }
 }

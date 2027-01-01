@@ -1,14 +1,15 @@
 # OK Player for Apple TV
 
 This development alpha uses the desktop player's Rust Jellyfin client. It checks
-the saved server and account, lists visible libraries in server order and opens
-the first page. Browse folders with the Siri Remote. **Load More** requests
-another page. **Refresh** renews library access.
+the saved server and account and checks folder visibility before showing Home.
+Move across **Continue Watching** and **Recently Added** with the Siri Remote.
+Select opens details. Play/Pause starts the highlighted video directly.
+**Libraries** opens the poster grid and the episodes of a season. **Load More**
+requests the next page. The account menu offers **Refresh** and **Sign Out**.
 
 ## Play a video
 
-Starting with 0.1.0 (3), select a movie, episode, home video or music video
-with a play symbol to open the full-screen player. Use the remote to pause,
+Choose **Play** or **Resume** on the details page to open the full-screen player. Use the remote to pause,
 resume or scrub. **Back** returns to the same folder. If the connection
 fails, choose **Try Again** or **Back to Library**. Opening a folder never
 starts playback.
@@ -16,7 +17,15 @@ starts playback.
 AVKit receives a temporary loopback HLS URL for the selected video. The core
 keeps the Jellyfin token and server URLs out of the player. The server needs to
 allow remuxing or transcoding for the account and be able to process the source.
-The text subtitles of a video, inside its file or beside it, are in the menu of the player.
+The transport bar has two lists side by side, **Subtitles** and **Audio Language** (a globe): show
+the bar and press Up. The button with a wave is of tvOS and has only the loudness of the sound.
+**Audio Language** has every sound of the file by language and title. The stream carries one of them, so
+another one opens the stream again, at the same second and paused if it was. If it does not
+open, the sound from before comes back and a note says so. Both choices are kept for the film
+until the app ends, the account signs out, or a private session begins or ends.
+
+**Subtitles** has Off and the text subtitles of a video, inside its file or beside it, and tells
+full, SDH and forced ones apart.
 The core turns them into WebVTT on the clock of the picture. The server may need a minute to
 take the text out of a large film for the first time; the film goes on, a note says that the
 subtitles are loading, and they appear by themselves. Subtitles that are pictures (PGS, VobSub)
@@ -27,8 +36,19 @@ Closing the video retires the URL and requests cleanup for that play session.
 When the app leaves the screen or the Apple TV sleeps, the stream is given back. On
 return the same video opens at the same place, paused. That lasts as long as tvOS keeps
 the app in memory; after a new launch the library is shown.
+
+The place in a film is kept on this Apple TV, by the same rules of the core as on an
+iPhone: per account and file, not for a film that was seen to its end, and not in a private
+session. Jellyfin is not told. **Resume** compares the time of the last viewing on this Apple TV
+with Jellyfin's LastPlayedDate. The more recent viewing wins even if it is nearer the
+beginning. After a rewind of more than two minutes, watch for three minutes before the
+earlier position replaces the saved one.
+
+tvOS may empty the caches, the only place where an app can write files, so a
+copy of the document is kept in the settings of the app and put back at the next launch. A
+sign-out removes both.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
-the video. This alpha does not report playback to Jellyfin History, save a resume point,
+the video. This alpha does not report playback to Jellyfin History,
 download media for offline use or play audio-only albums.
 
 ### Copied and encoded video
@@ -61,7 +81,9 @@ episodes and controls what plays here
 top of the app and turn the switch on. It is off by default, and the server runs only
 while the app is on screen. Pairing shows a code of six letters over the whole screen.
 
-- A choice replaces what plays. **Resume** starts at the point the phone's list shows.
+- A choice replaces what plays. **Resume** starts at the last place that the server or
+  this Apple TV knows, and at the point of the phone's list if neither answers.
+- The phone gets the same two lists, and what is on.
 - There is no YouTube here, and the TV keeps its own volume. The app reports that in
   `capabilities`, and answers such a command with the unchanged state.
 - tvOS lets an app write files only to its caches, which it may empty. A copy of the
@@ -86,6 +108,7 @@ four minutes. CI does not run it, nor any other test of `tvos/`.
 `tvos/UITests/verify-lines.py DEVICE` chooses a track, lets the app sleep once and measures in a
 picture of the screen that the line stands at the bottom again. Its film is black, so the line is
 the only thing to see. It needs ffmpeg and takes about a minute and a half.
+`tvos/UITests/verify-tracks.py DEVICE` chooses from both lists with the buttons of the Siri Remote.
 
 ## Build
 
