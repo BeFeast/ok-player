@@ -112,6 +112,11 @@ final class TrackPickerTests: XCTestCase {
         XCTAssertTrue(last.isHittable, "the last row of \(list)", line: line)
     }
 
+    /// A row that is half under the title can be "hit" already, and the tap goes to the title.
+    private func scrollBack(to row: XCUIElement, below title: XCUIElement) {
+        for _ in 1...20 where !(row.exists && row.isHittable && row.frame.minY >= title.frame.maxY) { app.swipeDown() }
+    }
+
     private func checkTheEndsOfAllLists() throws {
         try openFilm()
         if app.buttons["Close"].exists { app.buttons["Close"].tap() }
@@ -121,7 +126,7 @@ final class TrackPickerTests: XCTestCase {
         app.tabBars.buttons["TV Shows"].tap()
         see(row("Harbour Lights"), "the shows")
         reachEnd("Room for Two", "the shows")
-        for _ in 1...5 where !row("Harbour Lights").isHittable { app.swipeDown() }
+        scrollBack(to: row("Harbour Lights"), below: app.navigationBars.firstMatch)
         row("Harbour Lights").tap()
         see(row("Season 1"), "the seasons")
         row("Season 1").tap()
@@ -214,7 +219,7 @@ final class TrackPickerTests: XCTestCase {
         keep("the last episode")
         app.buttons["episodes"].tap()
         see(on, "the list")
-        for _ in 1...20 where !find(1, "1. Arrivals").isHittable { app.swipeDown() }
+        scrollBack(to: find(1, "1. Arrivals"), below: app.buttons["episodes-done"])
         find(1, "1. Arrivals").tap()
         plays("1. Arrivals")
         sleep(2)
