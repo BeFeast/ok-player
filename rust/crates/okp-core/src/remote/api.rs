@@ -3,7 +3,7 @@
 use super::catalogue::{Known, Node, no_picture};
 use super::http::{ApiError, Reply, Request};
 use super::pairing::{Offer, Pairing, StartError, StepError};
-use super::player::{current_picture, wait_for};
+use super::player::{can_apply, current_picture, wait_for};
 use super::server::Shared;
 use super::signed::Signature;
 use super::{
@@ -490,8 +490,11 @@ fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, Api
         if matches!(command, Command::Stop | Command::Next | Command::Previous) {
             shared.player.settle();
         }
-        shared.host.command(command);
-        wait_for(shared.host.as_ref(), command, &before, || shared.stopping());
+        // A track of a film that is gone. The reply tells what there is now.
+        if !matches!(command, Command::Track(_)) || can_apply(command, &before) {
+            shared.host.command(command);
+            wait_for(shared.host.as_ref(), command, &before, || shared.stopping());
+        }
     }
     Ok(Reply::Json(200, shared.state()))
 }

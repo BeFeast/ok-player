@@ -21,6 +21,32 @@ final class SessionTests: XCTestCase {
     private let root = TVItem(id: "root", title: "Music", kind: "CollectionFolder", folder: true, collection: "music")
     private let album = TVItem(id: "album", title: "Live", kind: "MusicAlbum", folder: true, collection: nil)
 
+    @MainActor func testHomeWaitsForHiddenParentsAndDoesNotOpenAnUnfilteredPage() async {
+        for state in ["ready", "later", "unknown"] {
+            var polls = 0
+            let session = TVSession(store: MemoryStore(), address: "https://example.org",
+                                    device: TVDevice(opensHome: true), waitForPoll: {}) { [self] request in
+                switch request["action"] as? String {
+                case "connect": return TVReply(user: "Ada")
+                case "visibility":
+                    XCTAssertEqual(request["check_folders"] as? Bool, true)
+                    return TVReply(libraries: [root])
+                case "credential": return TVReply(server: "https://example.org", credential: "opaque")
+                case "folders":
+                    polls += 1
+                    if polls == 1 { return TVReply(folders: "loading", hiddenSet: 0) }
+                    return TVReply(folders: state, hiddenSet: state == "ready" ? 1 : 0)
+                default: XCTFail("Home must not open the first library"); return TVReply()
+                }
+            }
+            await session.pair()
+            XCTAssertEqual(polls, 2)
+            XCTAssertEqual(session.awaitingFolderIndex, state != "ready")
+            XCTAssertEqual(session.libraries, state == "unknown" ? [] : [root])
+            XCTAssertEqual(session.error == nil, state != "unknown")
+        }
+    }
+
     func testEnrollmentRequiresSecureOriginAndValidIdentity() throws {
         for value in ["http://example.org", "https://name:pw@example.org", "https://example.org?a=b", "https://example.org/#a"] {
             var copy = fields
@@ -130,6 +156,19 @@ final class SessionTests: XCTestCase {
         }
         await session.start()
         return session
+    }
+
+    @MainActor func testMissingNoticeFollowsTheFolderAcrossPages() async throws {
+        let session = try await browsing { [self] parent, offset in
+            guard parent == root.id else { return TVReply(entries: []) }
+            if offset == 0 { return TVReply(entries: [folder(1)], nextOffset: 2, missing: "Unavailable") }
+            return TVReply(entries: [folder(2)])
+        }
+        XCTAssertTrue(session.hasMissingItems)
+        await session.open([root], offset: 2)
+        XCTAssertTrue(session.hasMissingItems)
+        await session.open([root, folder(1)])
+        XCTAssertFalse(session.hasMissingItems)
     }
 
     @MainActor func testBackRestoresFolderOnThirdPage() async throws {

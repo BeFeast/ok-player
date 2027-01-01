@@ -14,33 +14,63 @@ private extension Color {
 struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var confirmingSignOut = false
+    @State private var libraries = false
+    @FocusState private var libraryButtonFocused: Bool
+    @State private var waitingForFirstCard = false
+    @State private var videoDismissals = 0
+    @State private var updates = TVUpdateController()
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
     private let connection: TVConnection
 
     init() {
-        let connection = TVConnection()
+        let connection = TVConnection(keepsPlaces: true)
         self.connection = connection
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
-                                               recordPlayback: TVReceipt.record,
+                                               device: TVDevice(places: Self.places(), opensHome: true), recordPlayback: TVReceipt.record,
                                                send: connection.send))
+    }
+
+    private static func places() -> TVPlaces {
+        let root = URL.cachesDirectory.appending(path: "Places", directoryHint: .isDirectory)
+        #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+        if let name = ProcessInfo.processInfo.environment["OKP_UPDATE_SUITE"], let defaults = UserDefaults(suiteName: name) {
+            return TVPlaces(directory: root.appendingPathComponent(name), copy: TVDefaultsPlaceCopy(defaults: defaults))
+        }
+        #endif
+        return TVPlaces(directory: root, copy: TVDefaultsPlaceCopy())
     }
 
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 34) {
-                header
+                header.focusSection().zIndex(1)
                 if let warning = session.warning {
-                    Text(warning).font(.caption).foregroundStyle(Color(.warning))
+                    Text(warning).font(.caption).foregroundStyle(Color(.warning)).zIndex(1)
                 }
                 if showingRemote {
                     TVRemoteScreen(model: remote) { showingRemote = false }
                 } else if session.user != nil {
-                    LibraryScreen(session: session)
+                    if session.libraries.isEmpty {
+                        if let status = session.status {
+                            ProgressView(status)
+                        } else {
+                            Text(session.error ?? "No visible libraries for this account.")
+                            Button("Try Again") { session.cancelUpdateRestore(); Task { await session.refresh() } }.systemLabel()
+                        }
+                        Spacer()
+                    } else {
+                        TVHome(session: session, connection: connection, libraries: $libraries,
+                               videoDismissals: videoDismissals,
+                               mayFocusFirstCard: { waitingForFirstCard && libraryButtonFocused }) {
+                            libraryButtonFocused = true
+                        }
+                            .id(session.policies)
+                    }
                 } else {
                     SignInScreen(session: session)
                 }
@@ -52,9 +82,24 @@ struct OKPlayerTV: App {
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .pairingCode(remote)
+            .onChange(of: session.user) { _, user in
+                libraries = false
+                waitingForFirstCard = user != nil
+                libraryButtonFocused = user != nil
+            }
+            .onChange(of: session.libraries.isEmpty) { _, empty in
+                if empty && session.user != nil && !showingRemote && !libraries {
+                    waitingForFirstCard = true
+                    libraryButtonFocused = true
+                }
+            }
+            .onChange(of: libraryButtonFocused) { _, focused in
+                if !focused { waitingForFirstCard = false }
+            }
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
+                defer { updates.start(session) }
                 #if targetEnvironment(simulator)
                 if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {
                     session.address = server
@@ -66,6 +111,7 @@ struct OKPlayerTV: App {
                 await session.start()
             }
             .onChange(of: phase) { _, phase in
+                if phase != .active { updates.resignActive() }
                 session.setAsleep(phase == .background)
                 if phase == .background { TVLastErrand.run { [session] in await session.settled() } }
                 remote.setAsleep(phase == .background)
@@ -78,7 +124,7 @@ struct OKPlayerTV: App {
             // One cover for all videos: one that replaces another swaps inside it.
             .fullScreenCover(isPresented: Binding(get: { session.presentation != nil }, set: { shown in
                 if !shown, let current = session.presentation { session.closeVideo(current) }
-            })) {
+            }), onDismiss: { videoDismissals += 1 }) {
                 if let request = session.presentation {
                     TVVideoScreen(session: session, request: request)
                         .id(request.id)
@@ -100,17 +146,25 @@ struct OKPlayerTV: App {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 13))
                 .accessibilityHidden(true)
             Text("OK Player").font(.headline)
-            Text("Jellyfin").foregroundStyle(Color(.textMuted))
+            if !showingRemote, session.user != nil {
+                Button(libraries ? "Home" : "Libraries") {
+                    waitingForFirstCard = false
+                    session.cancelUpdateRestore()
+                    libraries.toggle()
+                }
+                    .systemLabel().focused($libraryButtonFocused)
+            }
             Spacer()
             // The page has its own way out, and its switch must get the focus.
-            if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
+            if !showingRemote { Button("Phone Remote") { session.cancelUpdateRestore(); showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
-                Label(user, systemImage: "person.crop.circle")
-                    .lineLimit(1).font(.callout)
-                Button("Refresh") { Task { await session.refresh() } }
-                    .systemLabel()
-                    .disabled(session.status != nil)
-                Button("Sign Out") { confirmingSignOut = true }.systemLabel()
+                Menu {
+                    Button("Refresh") { session.cancelUpdateRestore(); Task { await session.refresh() } }
+                        .disabled(session.status != nil)
+                    Button("Sign Out", role: .destructive) { session.cancelUpdateRestore(); confirmingSignOut = true }
+                } label: {
+                    Label(user, systemImage: "person.crop.circle").lineLimit(1)
+                }.systemLabel()
             }
         }
     }
@@ -143,12 +197,15 @@ private struct SignInScreen: View {
                         .multilineTextAlignment(.center)
                 }
                 if session.saved || session.error != nil {
-                    Button("Try Again") { Task { await session.retry() } }.systemLabel()
+                    Button("Try Again") { session.cancelUpdateRestore(); Task { await session.retry() } }.systemLabel()
                 }
                 if session.saved {
                     Button("Forget This Account") { Task { await session.signOut() } }.systemLabel()
                 } else {
-                    TextField("Server address", text: $session.address)
+                    TextField("Server address", text: Binding(get: { session.address }, set: { value in
+                        session.cancelUpdateRestore()
+                        session.address = value
+                    }))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .systemLabel()
@@ -157,7 +214,7 @@ private struct SignInScreen: View {
                                isOn: $session.allowHTTP)
                             .systemLabel()
                     }
-                    Button("Quick Connect") { Task { await session.pair() } }
+                    Button("Quick Connect") { session.cancelUpdateRestore(); Task { await session.pair() } }
                         .disabled(session.address.isEmpty)
                         .systemLabel()
                 }
@@ -167,12 +224,19 @@ private struct SignInScreen: View {
     }
 }
 
-private struct LibraryScreen: View {
+struct LibraryScreen: View {
+    let artwork: TVArtwork
+    let inspect: (TVCard) -> Void
+    let playNow: (TVCard) -> Void
+    let inspecting: Bool
+    let videoDismissals: Int
+    @Binding var libraries: Bool
     let session: TVSession
     private enum Spot: Hashable {
         case row(String), library(String), back, more, loading
     }
     @FocusState private var focus: Spot?
+    @Namespace private var gridScope
     /// Where a choice leaves the focus until its page has loaded. It is only moved on from there:
     /// once the viewer has gone elsewhere meanwhile, it is theirs.
     @State private var left: Spot?
@@ -180,43 +244,52 @@ private struct LibraryScreen: View {
     @State private var arrived = false
     /// The row that gets the focus. A distant one exists only after the list has scrolled to it.
     @State private var target: String?
+    @State private var beforeMore: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("Libraries · \(session.libraries.count)").font(.headline)
-                ScrollView {
-                    LazyVStack(spacing: 20) {
-                        ForEach(session.libraries) { library in
-                            Button {
-                                open([library], from: .library(library.id))
-                            } label: {
-                                HStack {
-                                    Image(systemName: symbol(library))
-                                        .frame(width: 46)
-                                    Text(library.title).lineLimit(1)
-                                    Spacer()
-                                    if library.id == session.path.first?.id {
-                                        Image(systemName: "checkmark")
+            if !episodes {
+                VStack(alignment: .leading, spacing: 22) {
+                    Text("Libraries · \(session.libraries.count)").font(.headline)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 20) {
+                                ForEach(session.libraries) { library in
+                                    Button {
+                                        open([library], from: .library(library.id))
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: symbol(library))
+                                                .frame(width: 46)
+                                            Text(library.title).lineLimit(1)
+                                            Spacer()
+                                            if library.id == session.path.first?.id {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                        .font(.callout)
+                                        .padding(.horizontal, 16)
+                                        .frame(maxWidth: .infinity, minHeight: 72)
+                                        .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
                                     }
+                                    .buttonStyle(.card)
+                                    .focused($focus, equals: .library(library.id))
+                                    .id(library.id)
                                 }
-                                .font(.callout)
-                                .padding(.horizontal, 16)
-                                .frame(maxWidth: .infinity, minHeight: 72)
-                                .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
                             }
-                            .buttonStyle(.card)
-                            .focused($focus, equals: .library(library.id))
+                            .padding(.horizontal, 30).padding(.vertical, 24)
+                        }
+                        // Left needs a live button even when the user scrolled the
+                        // current library off screen before opening a folder.
+                        .onChange(of: session.status != nil, initial: true) { _, loading in
+                            guard loading, left == .loading, let root = session.path.first else { return }
+                            proxy.scrollTo(root.id)
                         }
                     }
-                    .padding(12)
                 }
-                Label(session.verifiedLAN ? "Verified LAN · HTTPS" :
-                        (session.address.lowercased().hasPrefix("http://") ? "Connected · HTTP" : "Connected · HTTPS"),
-                      systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(Color(.success)).font(.caption)
+                .frame(width: 511)
+                .focusSection()
             }
-            .frame(width: 475)
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     if session.path.count > 1 {
@@ -226,20 +299,27 @@ private struct LibraryScreen: View {
                     }
                     Text(session.path.last?.title ?? "Jellyfin").font(.title2).lineLimit(1)
                     Spacer()
-                    if session.status == nil, session.error == nil, !session.path.isEmpty {
-                        Text("\(session.entries.count) loaded").foregroundStyle(Color(.textMuted))
-                    }
                 }
                 if loadsMore {
                     // Told beside the button.
                 } else if let error = session.error {
                     Text(error).foregroundStyle(Color(.warning))
-                    Button("Try Again") { Task { await session.refresh() } }.systemLabel()
+                    Button("Try Again") { session.cancelUpdateRestore(); Task { await session.refresh() } }.systemLabel()
                 } else if let status = session.status {
                     HStack { ProgressView(); Text(status) }
                         // The rows are gone, and the focus would jump to the libraries.
                         .focusable(left == .loading)
                         .focused($focus, equals: .loading)
+                        .onMoveCommand { direction in
+                            // While the grid is empty there may be no library
+                            // aligned with the loading indicator.
+                            if direction == .left, let root = session.path.first {
+                                arrived = true
+                                focus = .library(root.id)
+                            } else if direction == .up, session.path.count > 1 {
+                                focus = .back
+                            }
+                        }
                         .onChange(of: left, initial: true) { _, left in
                             if left == .loading { focus = .loading }
                         }
@@ -247,19 +327,52 @@ private struct LibraryScreen: View {
                     Text(session.libraries.isEmpty ? "No visible libraries for this account." :
                             (session.nextOffset == nil ? "No visible items here." : "No visible items on this page."))
                 }
+                if episodes, let activeEpisode {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(activeEpisode.video?.series ?? "").font(.title2)
+                        Text(activeEpisode.title).font(.system(size: 60, weight: .bold)).lineLimit(1)
+                        Text(card(activeEpisode).subtitle ?? "").font(.headline)
+                    }
+                    .shadow(color: .black, radius: 6)
+                    .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
+                }
                 contents
-                if session.entries.contains(where: { $0.video != nil }) {
-                    Label("Select a video to play", systemImage: "play.circle")
+                if session.hasMissingItems {
+                    Text("Some items could not be checked. Reopen this library to try again.")
+                        .font(.caption).foregroundStyle(Color(.warning))
+                } else if session.entries.contains(where: { $0.video != nil }) {
+                    Label("Select for details   ·   Play/Pause to watch", systemImage: "play.circle")
                         .font(.caption).foregroundStyle(Color(.textMuted))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .modifier(FolderExit(enabled: session.path.count > 1 && session.presentation == nil, back: back))
-        .onChange(of: session.presentation?.id) { old, current in
-            if old != nil, current == nil { focus = lastPlayed.map(Spot.row) }
+        .background {
+            if episodes, let activeEpisode {
+                TVPicture(artwork: artwork, id: activeEpisode.id, wide: true)
+                    .overlay(LinearGradient(colors: [.black.opacity(0.82), .black.opacity(0.22)],
+                                            startPoint: .leading, endPoint: .trailing))
+                    .tvBackdrop()
+            }
         }
-        .onChange(of: focus) { _, focus in
+        .task {
+            if session.path.isEmpty, let first = session.libraries.first {
+                await session.open([first])
+            }
+        }
+        .focusScope(gridScope)
+        .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
+            if session.path.count > 1 { back() } else { libraries = false }
+        })
+        .onChange(of: session.path.last?.id) { _, folder in
+            episodeArtwork.update(folder: folder, episodeIndex: nil)
+        }
+        .onChange(of: focus) { old, focus in
+            if case let .row(id) = focus, episodes {
+                episodeArtwork.update(folder: session.path.last?.id,
+                                      episodeIndex: session.entries.firstIndex { $0.id == id })
+            }
+            if focus == .more, case let .row(id) = old { beforeMore = id }
             if focus == left { arrived = true }
         }
         .onChange(of: session.status) { _, status in
@@ -276,58 +389,126 @@ private struct LibraryScreen: View {
     private var contents: some View {
         ScrollViewReader { proxy in
             rows
+                .onChange(of: videoDismissals) { _, _ in
+                    restoreCard(using: proxy)
+                }
+                .onChange(of: inspecting) { _, visible in
+                    if !visible { restoreCard(using: proxy) }
+                }
                 .onChange(of: session.returnFocusID, initial: true) { _, id in
                     guard let id else { return }
                     session.didFocusEntry(id)
                     guard mayMoveFocus else { return }
                     target = id
-                    proxy.scrollTo(id, anchor: .center)
+                    scrollToEntry(id, using: proxy)
                 }
         }
         .id(session.path.last?.id)
         .focusSection()
     }
 
+    // The cover owns focus until onDismiss. Scroll first so even a distant
+    // card can consume the same target as folder Back.
+    private func restoreCard(using proxy: ScrollViewProxy) {
+        guard !inspecting, session.presentation == nil, let id = lastPlayed,
+              session.entries.contains(where: { $0.id == id }) else { return }
+        target = id
+        scrollToEntry(id, using: proxy)
+    }
+
+    @State private var episodeArtwork = TVEpisodeArtwork()
+
+    private func scrollToEntry(_ id: String, using proxy: ScrollViewProxy) {
+        if episodes, let index = session.entries.firstIndex(where: { $0.id == id }) {
+            proxy.scrollTo(index / TVEpisodeArtwork.columns, anchor: .center)
+        } else {
+            proxy.scrollTo(id, anchor: .center)
+        }
+    }
+
+    // Make each row a single scroll destination and a full-width focus section.
+    // Keep every focus target alive, but load artwork only around the active row.
+    private var episodeRows: some View {
+        let items = session.entries
+        let columns = TVEpisodeArtwork.columns
+        let count = (items.count + columns - 1) / columns
+        return VStack(spacing: 32) {
+            ForEach(0..<count, id: \.self) { row in
+                let start = row * columns
+                let end = min(start + columns, items.count)
+                HStack(spacing: 32) {
+                    ForEach(items[start..<end]) { item in
+                        entryButton(item, height: 272, showArtwork: episodeArtwork.includes(row))
+                            .frame(maxWidth: .infinity)
+                    }
+                    ForEach(0..<(start + columns - end), id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .focusSection()
+                .id(row)
+            }
+        }
+    }
+
+    private func entryButton(_ item: TVItem, height: CGFloat, showArtwork: Bool = true) -> some View {
+        Button {
+            if item.folder {
+                open(session.path + [item], from: .loading)
+            } else {
+                lastPlayed = item.id
+                inspect(card(item))
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack {
+                    Color(.surfaceRaised)
+                    Image(systemName: symbol(item)).font(.title)
+                    if showArtwork {
+                        TVPicture(artwork: artwork, id: item.id,
+                                  fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
+                                  tag: item.kind == "BoxSet" ? item.artworkTag : nil)
+                    }
+                }
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                Text(item.title).font(.callout).lineLimit(1)
+                if let subtitle = card(item).subtitle {
+                    Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
+                }
+            }
+            .padding(10).background(Color(.surface))
+        }
+        .buttonStyle(.card)
+        .disabled(!item.folder && item.video == nil)
+        .focused($focus, equals: .row(item.id))
+        .prefersDefaultFocus(lastPlayed == item.id, in: gridScope)
+        .accessibilityLabel(item.title)
+        .onPlayPauseCommand {
+            if item.video != nil {
+                lastPlayed = item.id
+                playNow(card(item))
+            }
+        }
+        .onChange(of: target, initial: true) { _, id in
+            guard id == item.id else { return }
+            focus = .row(item.id)
+            target = nil
+        }
+    }
+
     private var rows: some View {
         ScrollView {
-            LazyVStack(spacing: 18) {
-                ForEach(session.entries) { item in
-                    Button {
-                        if item.folder {
-                            open(session.path + [item], from: .loading)
-                        } else {
-                            lastPlayed = item.id
-                            session.play(item)
+            VStack(spacing: 24) {
+                if episodes {
+                    episodeRows
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: 4),
+                              alignment: .leading, spacing: 32) {
+                        ForEach(session.entries) { item in
+                            entryButton(item, height: 354)
                         }
-                    } label: {
-                        HStack(spacing: 24) {
-                            Image(systemName: symbol(item)).frame(width: 48).foregroundStyle(Color(.focus))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title).lineLimit(1)
-                                if let video = item.video, let series = video.series {
-                                    Text(episodeLabel(series, video))
-                                        .font(.caption).foregroundStyle(Color(.textMuted)).lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            if let year = item.video?.year {
-                                Text(String(year)).font(.caption).foregroundStyle(Color(.textMuted))
-                            }
-                            Text(item.kind).font(.caption).foregroundStyle(Color(.textMuted))
-                            if item.folder { Image(systemName: "chevron.right") }
-                            else if item.video != nil { Image(systemName: "play.fill") }
-                        }
-                        .padding(.horizontal, 28)
-                        .frame(maxWidth: .infinity, minHeight: 80)
-                        .background(Color(.surface))
-                    }
-                    .buttonStyle(.card)
-                    .disabled(!item.folder && item.video == nil)
-                    .focused($focus, equals: .row(item.id))
-                    .onChange(of: target, initial: true) { _, id in
-                        guard id == item.id else { return }
-                        focus = .row(item.id)
-                        target = nil
                     }
                 }
                 if let offset = session.nextOffset {
@@ -336,6 +517,11 @@ private struct LibraryScreen: View {
                         Button("Load More") { open(session.path, offset: offset, from: .more) }
                             .systemLabel()
                             .focused($focus, equals: .more)
+                            .onMoveCommand { direction in
+                                guard direction == .up, let beforeMore,
+                                      session.entries.contains(where: { $0.id == beforeMore }) else { return }
+                                focus = .row(beforeMore)
+                            }
                         if loadsMore {
                             if let error = session.error {
                                 Text(error).font(.callout).foregroundStyle(Color(.warning))
@@ -345,10 +531,29 @@ private struct LibraryScreen: View {
                             }
                         }
                     }
+                    // Each column needs a focus target directly below it.
+                    .frame(maxWidth: .infinity, minHeight: 88)
+                    .focusSection()
                 }
             }
             .padding(18)
         }
+    }
+
+    private var activeEpisode: TVItem? {
+        if case let .row(id) = focus, let item = session.entries.first(where: { $0.id == id }) { return item }
+        if let lastPlayed, let item = session.entries.first(where: { $0.id == lastPlayed }) { return item }
+        return session.entries.first { $0.kind == "Episode" }
+    }
+
+    private var episodes: Bool {
+        !session.entries.isEmpty && session.entries.allSatisfy { !$0.folder && $0.kind == "Episode" }
+    }
+
+    private func card(_ item: TVItem) -> TVCard {
+        var caption = item.video?.year.map { String($0) }
+        if let video = item.video, let series = video.series { caption = episodeLabel(series, video) }
+        return TVCard(id: item.id, title: item.title, subtitle: caption)
     }
 
     private func episodeLabel(_ series: String, _ video: TVVideo) -> String {
@@ -362,6 +567,9 @@ private struct LibraryScreen: View {
     private var mayMoveFocus: Bool { left != nil && (focus == left || !arrived) }
 
     private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
+        session.cancelUpdateRestore()
+        lastPlayed = nil
+        if spot != .more { beforeMore = nil }
         left = spot
         arrived = focus == spot
         target = nil
@@ -385,8 +593,8 @@ private struct FolderExit: ViewModifier {
     let enabled: Bool
     let back: () -> Void
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if enabled { content.onExitCommand(perform: back) }
-        else { content }
+    func body(content: Content) -> some View {
+        // Switching view branches here discards the grid while details or video owns Menu.
+        content.onExitCommand(perform: enabled ? back : nil)
     }
 }

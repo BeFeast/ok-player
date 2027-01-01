@@ -427,3 +427,28 @@ impl Profile {
         write(&self.file, &self.pages.book)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Apple TV keeps a copy in the settings of the app, which hold 500 KB.
+    #[test]
+    fn a_full_document_is_small() {
+        let mark = Mark {
+            item: Uuid::max(),
+            revision: "f".repeat(64),
+            when: u64::from(u32::MAX),
+            position: 12345.678901234567,
+            duration: 12345.678901234567,
+            finished: false,
+            preview: Some(12345.678901234567),
+        };
+        let book = Book {
+            identity: "f".repeat(64),
+            sync: false,
+            marks: vec![mark; LIMIT],
+        };
+        assert!(serde_json::to_vec(&book).unwrap().len() < 100_000);
+    }
+}

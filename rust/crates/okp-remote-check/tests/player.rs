@@ -82,6 +82,44 @@ fn a_phone_pairs_browses_plays_and_unpairs() {
     assert_eq!(phone.get("/v1/state").unwrap().code(), "unpaired");
 }
 
+/// The lists of an Apple TV. Every other platform is a player from before them.
+#[test]
+fn only_an_apple_tv_has_tracks_and_a_late_choice_changes_nothing() {
+    let films = |phone: &mut Phone| {
+        let page = phone.get("/v1/browse?node=movies").unwrap().json;
+        [0, 1].map(|at| page["items"][at]["id"].clone())
+    };
+    let mut desk = Player::with(&["--set", r#"{"opening":0.0}"#]);
+    let mut phone = desk.paired();
+    let [film, _] = films(&mut phone);
+    let old = phone.post("/v1/play", &json!({"id":"a","item":film}));
+    assert!(old.unwrap().json.get("tracks").is_none());
+
+    let mut tv = Player::with(&["--platform", "tvos", "--set", r#"{"opening":0.0}"#]);
+    let mut phone = tv.paired();
+    let info = phone.get("/v1/info").unwrap().json;
+    let capabilities = info["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("tracks")) && !capabilities.contains(&json!("volume")));
+    let [one, two] = films(&mut phone);
+    let first = phone
+        .post("/v1/play", &json!({"id":"a","item":one}))
+        .unwrap();
+    let first = first.json["tracks"].clone();
+    let (sound, text) = (&first["audio"][1]["id"], &first["subtitles"][3]["id"]);
+    for (id, track) in [("b", sound), ("c", text)] {
+        let body = json!({"id":id,"action":"track","value":track});
+        assert_eq!(phone.post("/v1/command", &body).unwrap().status, 200);
+    }
+    let now = phone.get("/v1/state").unwrap().json["tracks"].clone();
+    assert_eq!((&now["audio_on"], &now["subtitles_on"]), (sound, text));
+    let next = phone
+        .post("/v1/play", &json!({"id":"d","item":two}))
+        .unwrap();
+    let late = json!({"id":"e","action":"track","value":sound});
+    let after = phone.post("/v1/command", &late).unwrap();
+    assert_eq!(after.json["tracks"], next.json["tracks"]);
+}
+
 #[test]
 fn a_restart_keeps_the_certificate_the_id_and_the_phones() {
     let folder = tempfile::tempdir().unwrap();

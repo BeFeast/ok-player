@@ -196,6 +196,14 @@ impl Proxy {
         self.subtitles.ask_again();
     }
 
+    pub(super) fn rows(&self, film: &str) -> Vec<crate::playing_tracks::PlayingTrack> {
+        self.subtitles.rows(film)
+    }
+
+    pub(super) fn note(&self) -> Option<String> {
+        self.subtitles.note()
+    }
+
     pub(super) fn subtitles(&self) -> Report {
         self.subtitles.report()
     }
@@ -1939,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_track_that_names_a_web_site_is_in_the_menu_and_the_film_plays() {
+    fn a_track_that_names_a_web_site_is_in_the_menu_without_it_and_the_film_plays() {
         let id = Uuid::new_v4();
         let title = "Subtitles by https://example.org/?api_key=none";
         let source = serde_json::json!({"RunTimeTicks": 1_300_000_000_u64, "MediaStreams": [
@@ -1966,10 +1974,8 @@ mod tests {
         let url = proxy.url().parse::<Uri>().unwrap();
         let master = load(&url, url.path(), "");
         assert!(master.starts_with("HTTP/1.1 200"), "{master}");
-        assert!(
-            master.contains(&format!("NAME=\"English · {title}\"")),
-            "{master}"
-        );
+        assert!(master.contains("NAME=\"English\""), "{master}");
+        assert!(!master.contains("example.org"), "{master}");
         assert!(!master.contains("secret"));
         // An address of the server itself is refused as before.
         for line in [

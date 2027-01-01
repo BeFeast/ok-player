@@ -8,6 +8,7 @@ struct TVItem: Decodable, Identifiable, Equatable {
     let folder: Bool
     let collection: String?
     var video: TVVideo?
+    var artworkTag: String?
 }
 
 /// A folder that a refusal has closed, under the library that listed it.
@@ -25,13 +26,17 @@ struct TVLibraryChoice: Decodable, Identifiable, Equatable {
 
 /// What a device is called, and what it does with a library that is its own.
 struct TVDevice {
-    /// Set on a device that keeps places and shows chosen libraries only. An Apple TV does neither.
+    /// Set on a device that keeps places and shows chosen libraries only. An Apple TV shows all.
     struct Own {
         /// The folder for the places. They leave neither the device nor that folder.
         var places: URL
     }
     var name = "Apple TV"
     var own: Own?
+    /// Where an Apple TV keeps places. Nil: it keeps none.
+    var places: TVPlaces?
+    /// Home mixes entries from different libraries. Check their parents before showing anything.
+    var opensHome = false
 }
 
 struct TVReply: Decodable {
@@ -46,6 +51,7 @@ struct TVReply: Decodable {
     var libraries: [TVItem]?
     var entries: [TVItem]?
     var nextOffset: Int?
+    var missing: String?
     var server: String?
     var credential: String?
     var stream: String?
@@ -53,12 +59,16 @@ struct TVReply: Decodable {
     var copied: Bool?
     var times: TVServerTimes?
     var choices: [TVLibraryChoice]?
+    var fileRevision: String?
     var place: String?
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
+    var tracks: TVTracks?
     /// The server may still copy a film that was closed.
     var ending: Bool?
+    var folders: String?
+    var hiddenSet: UInt64?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -74,6 +84,11 @@ final class TVSession {
     private let waitForPoll: () async throws -> Void
     private var source = TVGrantSource.none
     private var epoch = 0
+    private var signOuts = 0
+    @ObservationIgnored private var viewerChose = false
+
+    /// A deliberate action takes precedence over the one-shot launch request.
+    func cancelUpdateRestore() { viewerChose = true }
     private var privateLibraries: [String] = []
     private(set) var started = false
     private(set) var user: String?
@@ -87,6 +102,8 @@ final class TVSession {
     private(set) var libraries: [TVItem] = []
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
+    private(set) var awaitingFolderIndex = false
+    private(set) var hasMissingItems = false
     private(set) var nextOffset: Int?
     /// The row that the focus belongs on after a load, unless the viewer has moved it meanwhile.
     private(set) var returnFocusID: String?
@@ -100,7 +117,7 @@ final class TVSession {
 
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
-    private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool)
+    private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool, missing: Bool)
     /// A repeated choice must not replace the original page with its loading screen.
     private var returnPage: Page?
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core
@@ -124,8 +141,12 @@ final class TVSession {
             guard presentation?.id != oldValue?.id else { return }
             opens &+= 1
             transport = nil
+            fileRevision = nil
+            afterUpdate = nil
             resumed = false
             lacks = TVLacks()
+            (tracks, subtitlesOn, trackProblem, soundChange) = (nil, TVSubtitlesOn(), nil, nil)
+            (openAnew, showSubtitles) = (nil, nil)
             onPlaybackChange?()
         }
     }
@@ -133,6 +154,8 @@ final class TVSession {
     private(set) var opens: UInt64 = 0
     /// The player on screen, once it has a stream.
     @ObservationIgnored private(set) var transport: TVTransport?
+    @ObservationIgnored private(set) var fileRevision: String?
+    @ObservationIgnored private var afterUpdate: ((String, Double, Double) -> Bool)?
     /// Whether this Apple TV and its screen show HDR.
     @ObservationIgnored var showsHDR: () -> Bool = { false }
     /// How the current video opened. Every report of its playback carries it.
@@ -168,11 +191,36 @@ final class TVSession {
     @ObservationIgnored private var keeper: String?
     @ObservationIgnored private var length: Double?
     @ObservationIgnored private var samples: Task<Void, Never>?
+    /// When the places were last copied, and what the core was last told on an Apple TV.
+    @ObservationIgnored private lazy var copied = clock()
+    @ObservationIgnored private lazy var told = (playing: false, at: clock())
     /// What the open video has and this device does not play yet.
     private(set) var lacks = TVLacks()
     @ObservationIgnored private var stopping: Task<Void, Never>?
     /// Only in memory: until the app ends, somebody signs out or a private session begins or ends.
     @ObservationIgnored private var chosenSubtitles: [String: TVSubtitleChoice] = [:]
+    /// The sounds, by their ids and for as long as the subtitles.
+    @ObservationIgnored private var chosenSounds: [String: String] = [:]
+    /// The tracks of the stream that was opened last.
+    private(set) var tracks: TVTracks?
+    private(set) var subtitlesOn = TVSubtitlesOn() {
+        didSet { if subtitlesOn != oldValue { onPlaybackChange?() } }
+    }
+    /// One sentence for a while after a sound that did not open.
+    private(set) var trackProblem: String?
+    /// Another sound is another stream. This is there from the choice until the picture is back.
+    struct SoundChange: Equatable {
+        /// What was chosen before. Nil: nothing.
+        var before: String?
+        var length: Double?
+        /// The new one. Nil: it did not open, and the one from before comes back.
+        var wanted: String?
+    }
+    @ObservationIgnored private(set) var soundChange: SoundChange?
+    /// The screen of the video opens its stream once more, or changes its subtitles.
+    @ObservationIgnored var openAnew: (() -> Void)?
+    @ObservationIgnored var showSubtitles: ((TVSubtitleChoice) -> Void)?
+    @ObservationIgnored var problemTime = Duration.seconds(10)
     var address: String
     var allowHTTP = false
 
@@ -250,13 +298,16 @@ final class TVSession {
     }
 
     func signOut() async {
-        chosenSubtitles = [:]
+        signOuts &+= 1
+        (chosenSubtitles, chosenSounds) = ([:], [:])
         let current = begin("Signing out…")
-        if device.own != nil {
+        if device.own != nil || device.places != nil {
             close()
             // The core forgets the places with the account. The last one has to be there first.
             if let presentation { closeVideo(presentation) }
             await samples?.value
+            // An Apple TV is shared by a household. Nothing of what was watched stays on it.
+            await device.places?.forget()
             guard current == epoch else { return }
         }
         clearAccount()
@@ -283,6 +334,7 @@ final class TVSession {
         libraries = []
         path = []
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         loaded = false
         choices = []
@@ -329,6 +381,7 @@ final class TVSession {
         libraries = []
         path = []
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         loaded = false
         resetNavigation()
@@ -336,6 +389,12 @@ final class TVSession {
             "action": "visibility", "private_libraries": privateLibraries,
             "show_adult": false, "libraries": true,
         ]
+        if let places = device.places {
+            await samples?.value
+            await places.restore()
+            guard current == epoch else { return }
+            policy["viewing"] = ["directory": places.directory.path]
+        }
         if let own = device.own {
             close()
             // The core ends the stream with the old policy. Its place has to be there first.
@@ -346,6 +405,7 @@ final class TVSession {
             policy["private_session"] = privateSession
             policy["viewing"] = ["directory": own.places.path]
         }
+        if device.opensHome { policy["check_folders"] = true }
         let result = await send(policy)
         guard accept(result, current) else { return }
         guard let roots = result.libraries else {
@@ -368,6 +428,33 @@ final class TVSession {
                 warning = "Could not save this connection. Sign in again next time."
             }
             status = nil
+        }
+        if device.opensHome {
+            // During the first scan the core has no answer. After a failure it verifies
+            // each offered item instead, keeping unverified titles out of every list.
+            let deadline = ContinuousClock.now + .seconds(15)
+            awaitingFolderIndex = true
+            status = "Checking libraries…"
+            while current == epoch {
+                let reply = await send(["action": "folders"])
+                guard current == epoch else { return }
+                if reply.error != nil { _ = accept(reply, current); return }
+                if reply.folders == "later" { break }
+                if reply.folders == "ready", (reply.hiddenSet ?? 0) > 0 {
+                    awaitingFolderIndex = false
+                    break
+                }
+                guard reply.folders == "loading", !Task.isCancelled, ContinuousClock.now < deadline else {
+                    status = nil
+                    error = "Could not check library folders. Try again shortly."
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard current == epoch else { return }
+            status = nil
+            libraries = roots
+            return
         }
         libraries = roots
         guard device.own == nil else {
@@ -410,7 +497,7 @@ final class TVSession {
         // Nor does a report say how long such a film took.
         opening = TVOpening()
         privateSession = on
-        chosenSubtitles = [:]
+        (chosenSubtitles, chosenSounds) = ([:], [:])
         if user != nil { await refresh() }
     }
 
@@ -466,13 +553,14 @@ final class TVSession {
         let folder = TVClosedFolder(root: root.id, id: parent.id)
         let alreadyClosed = refused[folder] != nil
         let previous = (destination == path ? returnPage : nil)
-            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
+            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded, missing: hasMissingItems)
         returnPage = previous
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
         path = destination
         if offset == 0 {
             entries = []
+            hasMissingItems = false
             nextOffset = nil // The rest of a list stays on offer while it loads, and holds the focus.
         }
         loaded = false
@@ -503,6 +591,7 @@ final class TVSession {
         var seen = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
         pages = offset == 0 ? 1 : pages + 1
+        hasMissingItems = hasMissingItems || reply.missing != nil
         nextOffset = reply.nextOffset
         loaded = true
         return true
@@ -517,12 +606,14 @@ final class TVSession {
         if open.count == page.path.count, page.loaded || open.isEmpty {
             path = open
             entries = page.entries.filter { !$0.folder || !gone($0) }
+            hasMissingItems = page.missing
             nextOffset = page.next
             loaded = page.loaded
             return true
         }
         path = open
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         guard !open.isEmpty else { return true }
         guard await load(open, offset: 0) else { return false }
@@ -588,7 +679,7 @@ extension TVSession {
     }
 
     /// Replaces the video on screen, if there is one.
-    func present(_ item: TVItem, from start: Double = 0, resumes: Bool = false,
+    func present(_ item: TVItem, from start: Double = 0, resumes: Bool = false, edition: String? = nil,
                  asked: ContinuousClock.Instant = .now) {
         if let presentation { closeVideo(presentation) }
         opening = TVOpening()
@@ -597,7 +688,7 @@ extension TVSession {
         place = start
         holds = asleep
         playback = TVPlayback(phase: .loading)
-        presentation = TVPresentation(item: item, start: start, resumes: resumes, asked: asked)
+        presentation = TVPresentation(item: item, start: start, resumes: resumes, edition: edition, asked: asked)
     }
 
     enum OpeningStage { case url, ready, picture }
@@ -613,6 +704,7 @@ extension TVSession {
         case .picture:
             guard opening.picture == nil else { return }
             opening.picture = time
+            soundIsOn()
             Task { [send] in
                 let times = await send(["action": "tvtimes"]).times
                 guard presentation?.id == request.id else { return }
@@ -662,18 +754,33 @@ extension TVSession {
             "duration": length, "playing": playing, "stopped": stopped, "finished": finished,
         ]
         let earlier = samples
-        samples = Task { [send] in
+        let copies = !playing || copied.duration(to: clock()) >= .seconds(60)
+        if copies { copied = clock() }
+        samples = Task { [send, places = device.places] in
             await earlier?.value
             _ = await send(sample)
+            if copies { await places?.keep() }
         }
     }
+
+    /// For an Apple TV, whose player asks often: at every change between playing and paused, and
+    /// every few seconds while it plays.
+    func keepPlaceInTurn(_ request: TVPresentation, playing: Bool) {
+        guard device.places != nil, presentation?.id == request.id, keeper != nil, opening.picture != nil else { return }
+        guard playing != told.playing || (playing && told.at.duration(to: clock()) >= .seconds(5)) else { return }
+        told = (playing, clock())
+        keepPlace(playing: playing)
+    }
+
+    /// The last place has reached the core. A list that is read before shows the one from before.
+    func placeIsKept() async { await samples?.value }
 
     /// The address of the stream went while the app was suspended. The same video opens again at
     /// its place, and paused if it was.
     func lostStream(_ request: TVPresentation) {
         guard presentation?.id == request.id else { return }
         rememberPlace(request)
-        holds = transport?.paused ?? holds
+        holds = (opening.picture == nil ? transport?.pausedByViewer : transport?.paused) ?? holds
         releaseStream(request)
         opening = TVOpening()
         countsAnew = true
@@ -684,6 +791,7 @@ extension TVSession {
     func setAsleep(_ value: Bool) {
         guard value != asleep else { return }
         asleep = value
+        if value { afterUpdate = nil }
         guard value, let presentation else { return }
         rememberPlace(presentation)
         holds = true
@@ -694,7 +802,58 @@ extension TVSession {
     }
 
     /// The viewer wants it to play.
-    func release() { holds = false }
+    func release() {
+        afterUpdate = nil
+        holds = false
+    }
+
+    /// Recheck the current account's library policy before opening an item that may
+    /// never be on Home. Start paused until the engine confirms the actual file.
+    func restoreUpdate(item: String, position: Double, wanted: () -> Bool,
+                       active: () -> Bool = { true }, sameAccount: () -> Bool = { true },
+                       playOn: @escaping (String, Double, Double) -> Bool) async {
+        let initialSignOuts = signOuts
+        func eligible() -> Bool {
+            !viewerChose && !Task.isCancelled && wanted() && signOuts == initialSignOuts &&
+                !privateSession && presentation == nil && opens == 0 && (user == nil || sameAccount())
+        }
+        var first = true
+        while eligible() {
+            if !first {
+                do { try await Task.sleep(for: retryPause) } catch { return }
+                guard eligible() else { return }
+            }
+            first = false
+            guard active(), !asleep, status == nil else { continue }
+            if user == nil {
+                // Only reconnect an existing saved grant. Never begin pairing or
+                // replace a sign-in the viewer started while the app was opening.
+                guard saved else { continue }
+                await retry()
+                guard eligible(), active(), !asleep, user != nil, status == nil else { continue }
+            }
+            let policy = policies
+            let reply = await send(["action": "tvrestore", "id": item])
+            guard eligible() else { return }
+            guard policies == policy else { continue }
+            guard reply.expired != true, reply.policyRefusal != true, reply.accessDenied != true else { return }
+            guard active(), !asleep, user != nil, status == nil, reply.error == nil else { continue }
+            guard let row = reply.items?.first, row.id == item else { return }
+            present(row.item, from: position)
+            holds = true
+            afterUpdate = playOn
+            return
+        }
+    }
+
+    func checkUpdateAtPicture(_ request: TVPresentation) {
+        guard let decision = afterUpdate, presentation?.id == request.id else { return }
+        afterUpdate = nil
+        guard holds, !asleep, !privateSession, let transport, let duration = transport.duration,
+              let fileRevision, decision(fileRevision, transport.position, duration) else { return }
+        release()
+        transport.setPaused(false)
+    }
 
     /// The Siri Remote's button while a video opens paused. Once there is a picture, the
     /// player answers it.
@@ -704,13 +863,16 @@ extension TVSession {
         transport?.setPaused(false)
     }
 
-    enum FailureAnswer { case ignore, encode, tell }
+    enum FailureAnswer { case ignore, encode, earlierSound, tell }
 
     /// A copied stream that shows nothing is asked for once more, encoded. What the old
-    /// player still reports after the app has left the screen means nothing.
+    /// player still reports after the app has left the screen means nothing. A sound that does
+    /// not open gives way to the one before it.
     func answer(_ stage: TVPlayback.FailureStage, _ request: TVPresentation, safe: Bool) -> FailureAnswer {
         guard presentation?.id == request.id, !asleep else { return .ignore }
-        return opening.copied && opening.picture == nil && !safe && stage != .audioSession ? .encode : .tell
+        guard opening.picture == nil, stage != .audioSession else { return .tell }
+        if opening.copied, !safe { return .encode }
+        return takeBackSound(request) ? .earlierSound : .tell
     }
 
     /// Moves the player. The place is kept even if the video fails before it gets there.
@@ -727,11 +889,12 @@ extension TVSession {
         onPlaybackChange?()
     }
 
-    /// `safe` asks for the encoded stream after a copied one has failed.
-    func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
+    /// `safe` asks for the encoded stream after a copied one has failed. `current` turns false when
+    /// the screen has begun another attempt.
+    func stream(_ request: TVPresentation, safe: Bool = false, current: () -> Bool = { true }) async -> URL? {
         let begun = clock()
         await stopping?.value
-        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil,
+        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil, current(),
               let video = request.item.video else { return nil }
         streamOwner = request.id
         if countsAnew { (countsFrom, countsAnew) = (begun, false) }
@@ -741,23 +904,31 @@ extension TVSession {
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
         if case .picture(let index) = subtitles(of: request) { play["picture"] = index }
+        let sound = chosenSounds[request.item.id]
+        if let sound { play["audio"] = sound }
         if device.own != nil {
             play["iphone"] = true
             play["resume"] = request.resumes && !resumed
-            await samples?.value
+        } else if request.resumes, !resumed {
+            // The list can be old. The core asks the server, and takes the last place it knows.
+            var listed: [String: Any] = ["position": place]
+            listed["edition"] = request.edition
+            play["phoneResume"] = listed
         }
+        await samples?.value
         // The network can take a while to return after sleep.
         streamRefusal = nil
-        let patient = holds
+        // A sound that does not open has another one to give way to, at once.
+        let patient = holds && soundChange?.wanted == nil
         let deadline = ContinuousClock.now + retryLimit
         var reply = await send(play)
         while patient, reply.error != nil, reply.expired != true, reply.accessDenied != true,
               reply.policyRefusal != true, .now + retryPause < deadline {
             do { try await Task.sleep(for: retryPause) } catch { return nil }
-            guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
+            guard presentation?.id == request.id, streamOwner == request.id, !asleep, current() else { return nil }
             reply = await send(play)
         }
-        guard presentation?.id == request.id, !asleep, !Task.isCancelled else { return nil }
+        guard presentation?.id == request.id, !asleep, !Task.isCancelled, current() else { return nil }
         if reply.expired == true || reply.accessDenied == true {
             reportFailure(request, at: .openStream)
             closeVideo(request, phase: .failed)
@@ -769,11 +940,19 @@ extension TVSession {
             reportFailure(request, at: .openStream)
             return nil
         }
+        fileRevision = reply.fileRevision
         opening.copied = reply.copied == true
+        if let start = reply.start { place = start }
+        resumed = true
+        tracks = reply.tracks
+        if let sound, let tracks, tracks.audioOn != sound {
+            // Another file plays than the one it was chosen in.
+            chosenSounds[request.item.id] = nil
+            soundChange?.wanted = nil
+            trackProblem = Self.soundIsGone
+        }
+        keeper = device.own != nil || device.places != nil ? reply.place : nil
         if device.own != nil {
-            if let start = reply.start { place = start }
-            resumed = true
-            keeper = reply.place
             lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
         }
         reached(.url, request)
@@ -830,5 +1009,61 @@ extension TVSession {
         releaseStream(request, finished: phase == .ended)
         if playback.phase != .failed { playback.phase = phase }
         presentation = nil
+    }
+}
+
+// The tracks of the open film, for the menu on the screen and for a phone.
+extension TVSession {
+    static let soundIsGone = "This audio track is no longer there."
+    static let soundFailed = "The audio track did not open. The one from before plays on."
+
+    /// The choice of the viewer by the id of the track. An id of another film is not in the lists.
+    func choose(track id: String) -> Bool {
+        guard let presentation, !asleep, playback.phase != .failed, let tracks else { return false }
+        if let at = tracks.subtitles.firstIndex(where: { $0.id == id }) {
+            let choice = at == 0 ? TVSubtitleChoice.off : .track(tracks.subtitles[at].name)
+            keepSubtitles(choice, of: presentation)
+            showSubtitles?(choice)
+            return true
+        }
+        guard tracks.audio.contains(where: { $0.id == id }) else { return false }
+        trackProblem = nil
+        // The stream of a change that runs is not the one that `tracks` is about.
+        guard id != (soundChange == nil ? tracks.audioOn : soundChange?.wanted) else { return true }
+        let item = presentation.item.id
+        soundChange = SoundChange(before: soundChange == nil ? chosenSounds[item] : soundChange?.before,
+                                  length: soundChange?.length ?? transport?.duration, wanted: id)
+        chosenSounds[item] = id
+        onPlaybackChange?()
+        openAnew?()
+        return true
+    }
+
+    /// Whether there is a sound to go back to. The next stream has it.
+    func takeBackSound(_ request: TVPresentation) -> Bool {
+        guard presentation?.id == request.id, let change = soundChange, change.wanted != nil else { return false }
+        chosenSounds[request.item.id] = change.before
+        soundChange?.wanted = nil
+        trackProblem = Self.soundFailed
+        onPlaybackChange?()
+        return true
+    }
+
+    private func soundIsOn() {
+        soundChange = nil
+        guard let problem = trackProblem else { return }
+        // Only now is there somebody to read it.
+        Task { [problemTime, opens] in
+            try? await Task.sleep(for: problemTime)
+            guard trackProblem == problem, opens == self.opens else { return }
+            trackProblem = nil
+            onPlaybackChange?()
+        }
+    }
+
+    /// The player says what it has on.
+    func shows(_ subtitles: TVSubtitlesOn, _ request: TVPresentation) {
+        guard presentation?.id == request.id, subtitlesOn != subtitles else { return }
+        subtitlesOn = subtitles
     }
 }

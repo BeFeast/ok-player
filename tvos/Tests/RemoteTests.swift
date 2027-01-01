@@ -44,7 +44,7 @@ final class RemoteTests: XCTestCase {
             case "connect": return TVReply(user: "Ada")
             case "visibility": return TVReply(libraries: [])
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
-            case "row":
+            case "row", "tvrestore":
                 guard let row = rows[request["id"] as? String ?? ""] else { return TVReply(error: "Unknown") }
                 return TVReply(items: [row])
             case "tvplay":
@@ -69,6 +69,78 @@ final class RemoteTests: XCTestCase {
         var failure: String?
         await session.playChosen(id, from: start, wanted: wanted) { failure = $0 }
         return failure
+    }
+
+    func testUpdateStartsPausedAndChecksTheFirstPictureOnlyOnce() async throws {
+        for play in [false, true] {
+            let session = await makeSession()
+            var decisions = 0
+            policyReply = TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", fileRevision: "copy")
+            await session.restoreUpdate(item: "episode", position: 400, wanted: { true }) { file, at, duration in
+                decisions += 1
+                XCTAssertEqual(file, "copy")
+                XCTAssertEqual(at, 400)
+                XCTAssertEqual(duration, 5400)
+                return play
+            }
+            let video = try XCTUnwrap(session.presentation)
+            XCTAssertEqual(video.start, 400)
+            _ = await session.stream(video)
+            let transport = FakeTransport()
+            transport.position = 400
+            session.attach(transport, for: video)
+            XCTAssertTrue(transport.paused)
+            session.checkUpdateAtPicture(video)
+            XCTAssertEqual(transport.paused, !play)
+            session.checkUpdateAtPicture(video)
+            XCTAssertEqual(decisions, 1)
+        }
+    }
+
+    func testUpdateRestoresTheEpisodeChosenByAPhone() async throws {
+        let old = await makeSession()
+        let player = TVRemotePlayer(session: old) { _ in }
+        let json = """
+        {"id":"1","title":"Arrival","resume":false,"media":{"source":"jellyfin","item":"episode"}}
+        """
+        let request = try JSONDecoder().decode(PhonePlay.self, from: Data(json.utf8))
+        player.play(request, wanted: { true }) { XCTFail($0) }
+        for _ in 0..<200 where old.presentation == nil { await Task.yield() }
+        let first = try XCTUnwrap(old.presentation)
+        policyReply = TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", fileRevision: "same")
+        _ = await old.stream(first)
+        let clock = FakeTransport()
+        clock.position = 87
+        old.attach(clock, for: first)
+        old.reached(.picture, first)
+        XCTAssertTrue(old.pause(true))
+        old.rememberPlace(first)
+        let item = try XCTUnwrap(old.standing.item)
+        XCTAssertEqual(item, "episode")
+        let fresh = await makeSession()
+        await fresh.restoreUpdate(item: item, position: old.place, wanted: { true }) { file, at, _ in
+            file == old.fileRevision && at == 87
+        }
+        let restored = try XCTUnwrap(fresh.presentation)
+        XCTAssertEqual(restored.start, 87)
+        _ = await fresh.stream(restored)
+        let resumed = FakeTransport()
+        resumed.position = restored.start
+        fresh.attach(resumed, for: restored)
+        XCTAssertTrue(resumed.paused)
+        fresh.reached(.picture, restored)
+        fresh.checkUpdateAtPicture(restored)
+        XCTAssertFalse(resumed.paused)
+        XCTAssertEqual(fresh.standing.item, item)
+    }
+
+    func testCancelledUpdateCannotReplaceAViewersChoice() async throws {
+        let session = await makeSession()
+        await session.restoreUpdate(item: "episode", position: 90, wanted: { false }) { _, _, _ in true }
+        XCTAssertNil(session.presentation)
+        _ = await choose(session, "film")
+        await session.restoreUpdate(item: "episode", position: 90, wanted: { true }) { _, _, _ in true }
+        XCTAssertEqual(session.presentation?.item.id, "film")
     }
 
     func testAPhonesChoiceOpensTheRowItWasGivenAtItsResumePoint() async throws {
@@ -453,6 +525,28 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(session.remoteState().status, .error)
         XCTAssertEqual(session.remoteState().message, "The video took too long to load.")
         XCTAssertFalse(session.run(.play))
+    }
+
+    /// #1799
+    func testAPhoneThatResumesSendsTheFileOfItsPlaceAndOneThatDoesNotSendsNone() async throws {
+        let session = await makeSession()
+        let player = TVRemotePlayer(session: session) { _ in }
+        for resume in [true, false] {
+            let text = """
+            {"id":"1","title":"Last Local","resume":\(resume),
+             "media":{"source":"jellyfin","item":"film","position":1500,"edition":"cut"}}
+            """
+            let request = try JSONDecoder().decode(PhonePlay.self, from: Data(text.utf8))
+            let before = session.opens
+            player.play(request, wanted: { true }) { XCTFail($0) }
+            for _ in 0..<200 where session.opens == before { await Task.yield() }
+            let shown = try XCTUnwrap(session.presentation)
+            _ = await session.stream(shown)
+            let listed = plays.last?["phoneResume"] as? [String: Any]
+            XCTAssertEqual(listed?["position"] as? Double, resume ? 1500 : nil)
+            XCTAssertEqual(listed?["edition"] as? String, resume ? "cut" : nil)
+            XCTAssertEqual(plays.last?["start"] as? Double, resume ? 1500 : 0)
+        }
     }
 
     func testPhonesAndTheSwitchSurviveEmptiedCaches() throws {

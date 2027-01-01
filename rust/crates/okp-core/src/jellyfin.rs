@@ -51,11 +51,14 @@ mod trickplay;
 mod tv_format;
 mod tv_parts;
 mod tv_proxy;
+mod tv_resume;
+mod tv_sounds;
 mod tv_subtitles;
 mod viewers;
 mod viewing;
 mod visibility;
 
+use crate::playing_tracks::TrackId;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -213,6 +216,10 @@ enum Action {
         folders: Vec<OpenFolder>,
     },
     Children(libraries::Page),
+    /// Recheck a title after replacement of the app, before its shelves are loaded.
+    TvRestore {
+        id: Uuid,
+    },
     QueueMusic {
         root: Uuid,
         parent: Uuid,
@@ -233,11 +240,18 @@ enum Action {
         #[serde(default)]
         safe: bool,
         picture: Option<u32>,
+        /// A sound from `tracks` of an earlier reply. One that this film does not have changes nothing.
+        audio: Option<String>,
         tv: Option<tv_format::Tv>,
         #[serde(default)]
         iphone: bool,
         #[serde(default)]
         resume: bool,
+        /// The first open on an Apple TV of a film that goes on, from a phone or from its own
+        /// lists: the place there. The server is asked for a newer one, and with a directory in
+        /// `viewing` the last of that and the one kept here counts. The reply has `start`.
+        #[serde(rename = "phoneResume")]
+        phone_resume: Option<tv_resume::PhoneResume>,
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
@@ -1151,11 +1165,14 @@ impl Jellyfin {
                         hdr,
                         safe,
                         picture,
+                        audio,
                         tv,
                         iphone,
                         resume,
+                        phone_resume,
                     } => {
                         self.catalogue.title(&id)?;
+                        let row = self.catalogue.row(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
@@ -1164,7 +1181,29 @@ impl Jellyfin {
                         let keeps = self.viewing.settled();
                         let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
                         let (source, multiple, edition) = server::tv_source(&info, edition)?;
-                        let mut start = start;
+                        // Another file of the film has tracks of its own.
+                        let film = format!("{} {}", item.simple(), source["Id"]);
+                        let audio = audio.as_deref().and_then(TrackId::parse);
+                        let sounds = tv_sounds::Sounds::of(&film, source, audio);
+                        let phone_resume = phone_resume.filter(|_| !iphone);
+                        let mut row = std::borrow::Cow::Borrowed(row);
+                        let (mut start, mut named) = (start, false);
+                        if let Some(phone) = &phone_resume {
+                            let multiple = multiple || row["multiple"] == true;
+                            let place = match self.viewing.private {
+                                true => tv_resume::Place::default(),
+                                false => phone.resolve(server, item, source, multiple)?,
+                            };
+                            (start, named) = (place.position, place.named);
+                            // A place kept here is weighed against what the server says now, and
+                            // not against the list.
+                            let row = row.to_mut();
+                            row["position"] = start.into();
+                            if let (Some(when), Some(fields)) = (place.when, row.as_object_mut()) {
+                                fields.insert("lastPlayed".into(), when.into());
+                                fields.remove("device");
+                            }
+                        }
                         let mut place = None;
                         if keeps {
                             // The loopback address is another one each time and ends with it.
@@ -1174,16 +1213,18 @@ impl Jellyfin {
                             let mut kept = json!({"stream":key, "canReport":false});
                             let original = viewing::Original {
                                 item,
-                                row: self.catalogue.row(&id)?,
+                                row: &row,
                                 source,
                                 multiple,
                                 length: 0,
                             };
-                            let own = viewing::Own { edition };
+                            let own = viewing::Own { edition, named };
                             self.viewing
                                 .open_for(Some(own), server, original, &mut kept)?;
-                            if resume {
-                                start = kept["resumeAt"].as_f64().unwrap_or(0.0);
+                            if resume || phone_resume.is_some() {
+                                // Without a document there is only what the server said.
+                                let otherwise = if resume { 0.0 } else { start };
+                                start = kept["resumeAt"].as_f64().unwrap_or(otherwise);
                             }
                             place = Some(key);
                         }
@@ -1191,14 +1232,27 @@ impl Jellyfin {
                             true => tv_format::Tv::iphone(hdr),
                             false => tv_format::Tv::apple(hdr),
                         });
-                        let opened = server.tv_stream(item, source, start, &tv, safe, picture);
+                        let opened = server.tv_stream(
+                            item,
+                            source,
+                            start,
+                            &tv,
+                            safe,
+                            picture,
+                            sounds.chosen(),
+                        );
                         if opened.is_err() {
                             self.viewing.forget_streams(place.take());
                         }
                         let (stream, copied) = opened?;
-                        let mut reply = json!({"stream":stream.url(),"copied":copied});
+                        let mut reply = json!({"stream":stream.url(),"copied":copied,
+                            "fileRevision": direct::options::revision(source, multiple),
+                            "tracks": {"audio":sounds.tracks,"audioOn":sounds.on(),
+                                "subtitles":stream.rows(&film),"note":stream.note()}});
                         if let Some(place) = &place {
                             reply["place"] = place.as_str().into();
+                        }
+                        if place.is_some() || phone_resume.is_some() {
                             reply["start"] = start.into();
                         }
                         if iphone {
@@ -1791,6 +1845,21 @@ impl Jellyfin {
                         let found = similar(server, visibility, &id, self.viewing.private)?;
                         return self.catalogue.relate(&id, found, &self.viewing);
                     }
+                    Action::TvRestore { id } => {
+                        if self.viewing.private || !matches!(self.scope, Scope::Configured) {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let row =
+                            match title(server, visibility, id, &self.viewing, TitleUse::Restore) {
+                                Err(Failure::Hidden) => return Err(Failure::NotListed),
+                                result => result?,
+                            };
+                        return self.catalogue.update(
+                            Shelf::Lookup,
+                            json!({"items":[row]}),
+                            &self.viewing,
+                        );
+                    }
                     Action::Row { id } => {
                         let mut page = json!({"items":[self.catalogue.row(&id)?]});
                         self.viewing.redact(&mut page);
@@ -1830,7 +1899,8 @@ impl Jellyfin {
                                 }
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                                found = title(server, visibility, item, &self.viewing)?;
+                                found =
+                                    title(server, visibility, item, &self.viewing, TitleUse::Play)?;
                                 &found
                             }
                             listed => listed?,
@@ -2089,12 +2159,18 @@ fn later(error: &Failure) -> bool {
     )
 }
 
+enum TitleUse {
+    Play,
+    Restore,
+}
+
 /// The row of one title, as a shelf would list it, when the content policy allows it.
 fn title(
     server: &Server,
     visibility: &Visibility,
     item: Uuid,
     viewing: &viewing::Viewing,
+    usage: TitleUse,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
     let reply = server.get(
@@ -2116,11 +2192,24 @@ fn title(
         [row] => {
             let title = allowed(server, visibility, item, row)?;
             let folders = visibility.folders();
-            if !viewing.is_playing(item) {
+            let restoring = matches!(usage, TitleUse::Restore);
+            if restoring || !viewing.is_playing(item) {
                 if folders.waiting() || folders.hides_some() {
                     visibility.prepare_found(server, rows)?;
                     if !visibility.permits_found(row) {
+                        if restoring
+                            && visibility
+                                .cached_ancestry(item, row, folders.set())
+                                .is_none()
+                        {
+                            folders.require_list_or_fallback()?;
+                        }
                         return Err(Failure::Hidden);
+                    }
+                    // Restore goes through the Lookup shelf and then tvplay. Both must
+                    // see this proof until the complete folder list replaces it.
+                    if restoring {
+                        folders.prove(item);
                     }
                 }
                 // The complete list may have arrived while the ancestry was in flight.

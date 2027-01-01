@@ -172,6 +172,7 @@ fn a_phone_pairs_controls_the_player_and_loses_it_in_a_private_session() {
                 media: PlayMedia::Jellyfin {
                     item: "x".into(),
                     position: 0.0,
+                    edition: None,
                 },
                 resume: true,
             },

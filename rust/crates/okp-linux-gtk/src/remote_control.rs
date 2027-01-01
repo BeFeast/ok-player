@@ -659,6 +659,8 @@ fn run_command(
             }
             return;
         }
+        // This player does not name its tracks to a phone yet, so none can ask for one.
+        RemoteCommand::Track(_) => return,
     };
     handle_mpris_command(window, state, status_toast, mpris);
 }
@@ -670,7 +672,7 @@ fn play(state: &Rc<RefCell<PlayerState>>, request: PlayRequest) {
     } = request;
     state.borrow_mut().remote.wanted_play = Some(id.clone());
     match media {
-        PlayMedia::Jellyfin { item, position } => {
+        PlayMedia::Jellyfin { item, position, .. } => {
             let Some(library) = state.borrow().library.upgrade() else {
                 report_failure(state, &id, "The library is not available.");
                 return;

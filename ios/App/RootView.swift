@@ -8,7 +8,7 @@ struct RootView: View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
             HomeView()
-                .modifier(TabChrome(namesPlayer: model.homeFolders > 0))
+                .modifier(TabChrome(namesPlayer: model.settingsPages == 0))
                 .tabItem { Label("Home", systemImage: "house") }
                 .tag(AppModel.Tab.home)
             library(.movies).tabItem { Label("Movies", systemImage: "film") }.tag(AppModel.Tab.movies)
@@ -135,9 +135,9 @@ private struct NothingToBrowse: View {
 
     var body: some View {
         MessageView(icon: "tray", title: "Nothing to browse",
-                    detail: model.link.isOwn ? "Choose other libraries on Home." : "Connect Jellyfin or YouTube in OK Player on the computer.") {
+                    detail: model.link.isOwn ? "Choose other libraries in Settings." : "Connect Jellyfin or YouTube in OK Player on the computer.") {
             Button("Try again") { Task { await model.root.reload() } }.buttonStyle(FilledButton())
-            Button("Go to Home") { model.goHome() }.frame(minHeight: 44)
+            Button("Open Settings") { model.openSettings(model.link.isOwn ? .libraries : nil) }.frame(minHeight: 44)
         }
     }
 }
@@ -149,7 +149,8 @@ struct StartView: View {
     var body: some View {
         if model.link.phase == .noPlayer {
             MessageView(icon: "house", title: "Choose where to watch", detail: "Watch on this iPhone, or control an OK Player in your network.") {
-                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
+                Button("Watch on this iPhone") { model.useThisPhone() }.buttonStyle(FilledButton()).accessibilityIdentifier("start-own")
+                Button("Control a player") { model.openSettings() }.frame(minHeight: 44).accessibilityIdentifier("start-player")
             }
         } else if let problem = model.obstacle {
             ProblemView(problem: problem) {

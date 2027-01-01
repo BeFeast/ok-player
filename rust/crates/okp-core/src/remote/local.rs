@@ -49,6 +49,7 @@ impl RemoteHost for ThisDevice {
             youtube: false,
             volume: false,
             fullscreen: false,
+            tracks: false,
         }
     }
     fn is_this_device(&self) -> bool {

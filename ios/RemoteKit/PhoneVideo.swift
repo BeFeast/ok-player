@@ -41,6 +41,24 @@ public struct VideoRest: Sendable {
     }
 }
 
+/// When a film that stands still after its first picture says that it is loading.
+public struct VideoWait: Sendable {
+    /// A jump on a quick server is over before that, and nothing flickers.
+    public static let patience: TimeInterval = 1
+    private var since: Date?
+
+    public init() {}
+
+    /// `isWaiting`: the player wants to play and has nothing to show. `controlsShown`: AVKit has its
+    /// own sign among its buttons, so the time runs on and nothing is shown beside it.
+    public mutating func isTold(isWaiting: Bool, hadPicture: Bool, isOutOfSight: Bool, controlsShown: Bool, at now: Date = Date()) -> Bool {
+        guard isWaiting, hadPicture, !isOutOfSight else { since = nil; return false }
+        let since = self.since ?? now
+        self.since = since
+        return !controlsShown && now.timeIntervalSince(since) >= Self.patience
+    }
+}
+
 /// What a video that is out of sight does with the time that iOS lends the app. Sound keeps the app
 /// running, and nothing else does: neither a paused film nor one whose stream is still being opened.
 public enum VideoErrand: Sendable {

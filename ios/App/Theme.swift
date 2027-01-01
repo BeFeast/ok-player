@@ -96,16 +96,16 @@ struct ProblemView: View {
         MessageView(icon: problem.icon, title: problem.title, detail: problem.detail) {
             switch problem {
             case .localNetworkDenied:
-                Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
-                goHome
+                Button("Open iPhone Settings", action: AppModel.openSystemSettings).buttonStyle(FilledButton())
+                choose
             case .noPlayers:
-                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
+                Button("Choose a Player") { model.openSettings() }.buttonStyle(FilledButton())
             case .pairAgain, .anotherDevice:
                 Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton())
             case .wrongPlayer, .searchFailed:
-                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
+                Button("Choose a Player") { model.openSettings() }.buttonStyle(FilledButton())
             case .updateNeeded, .updatePlayer:
-                goHome
+                choose
             default:
                 // With a library, the line above the tabs has this button on every page.
                 if problem.mayBeClosed, model.tabs.isEmpty, let tv = model.closedTV {
@@ -114,11 +114,11 @@ struct ProblemView: View {
                 } else {
                     Button("Try again", action: retry).buttonStyle(FilledButton())
                 }
-                goHome
+                choose
             }
         }
     }
 
     /// Another player, or this phone itself.
-    private var goHome: some View { Button("Go to Home") { model.goHome() }.frame(minHeight: 44) }
+    private var choose: some View { Button("Choose another player") { model.openSettings() }.frame(minHeight: 44) }
 }

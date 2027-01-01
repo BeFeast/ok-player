@@ -46,8 +46,14 @@ class Jellyfin(remote.Jellyfin):
         elif path.endswith("/Ancestors"):
             # The core shows nothing whose library it does not know.
             item = path.split("/")[2]
-            above = {fake.SHOW: fake.SHOWS, GARDEN: HOME_VIDEOS}.get(item, fake.hover.FOLDER)
+            above = {fake.SHOW: fake.SHOWS, fake.NEXT: fake.SHOWS, GARDEN: HOME_VIDEOS}.get(item, fake.hover.FOLDER)
             self.reply([{"Id": above, "Type": "CollectionFolder", "Name": "Library"}])
+        elif uri.path == "/UserItems/Resume":
+            self.rows(*[self.server.fixture[0]] * (parent == fake.hover.FOLDER))
+        elif uri.path == "/Shows/NextUp":
+            self.rows(fake.following(self.server.fixture[0]))
+        elif path.endswith("/Similar"):
+            self.rows()
         elif uri.path == "/Items" and parent == HOME_VIDEOS:
             self.rows({"Id": GARDEN, "ParentId": HOME_VIDEOS, "Name": "Garden", "Type": "Video", "MediaType": "Video"})
         else:

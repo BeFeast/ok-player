@@ -29,6 +29,7 @@ pub use server::{RemoteOptions, RemoteServer};
 pub use signed::phone_authorization;
 
 use crate::jellyfin::Jellyfin;
+use crate::playing_tracks::{PlayingTracks, TrackId};
 use crate::youtube_access::WebCookie;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -82,7 +83,7 @@ pub trait RemoteHost: Send + Sync + 'static {
     }
 }
 
-/// A computer has all of it. A phone neither sees nor reaches what is false.
+/// A computer has all but the tracks. A phone neither sees nor reaches what is false.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostFeatures {
@@ -90,6 +91,8 @@ pub struct HostFeatures {
     /// The player's own level, which `mute` belongs to as well.
     pub volume: bool,
     pub fullscreen: bool,
+    /// It names its tracks in [`HostState::tracks`] and changes them.
+    pub tracks: bool,
 }
 
 impl Default for HostFeatures {
@@ -98,6 +101,7 @@ impl Default for HostFeatures {
             youtube: true,
             volume: true,
             fullscreen: true,
+            tracks: false,
         }
     }
 }
@@ -108,6 +112,7 @@ impl HostFeatures {
         match command {
             Command::Volume(_) | Command::Mute(_) => self.volume,
             Command::Fullscreen(_) => self.fullscreen,
+            Command::Track(_) => self.tracks,
             _ => true,
         }
     }
@@ -116,6 +121,7 @@ impl HostFeatures {
         let mut list = vec!["browse", "search", "play", "transport"];
         list.extend(self.volume.then_some("volume"));
         list.extend(self.fullscreen.then_some("fullscreen"));
+        list.extend(self.tracks.then_some("tracks"));
         list
     }
 }
@@ -165,6 +171,8 @@ pub struct HostState {
     pub can_seek: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    /// Of what plays, if the shell names them.
+    pub tracks: Option<PlayingTracks>,
     /// One plain sentence for `Error`.
     pub message: Option<String>,
     /// The last [`PlayRequest`] that failed before anything was opened.
@@ -194,6 +202,8 @@ pub enum Command {
     Volume(f64),
     Mute(bool),
     Fullscreen(bool),
+    /// A sound or subtitles from [`HostState::tracks`], "Off" among them.
+    Track(TrackId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +223,9 @@ pub enum PlayMedia {
     Jellyfin {
         item: String,
         position: f64,
+        /// Source of this position, when the list identified it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edition: Option<String>,
     },
     Youtube {
         url: String,
