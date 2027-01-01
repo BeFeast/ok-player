@@ -19028,6 +19028,9 @@ exit 1
             let (_root, session, handle) =
                 switching_with_subtitle_attachment(AbLoopPoints::default());
             load_handoff_copy(&session, &handle);
+            // Keep the pump report stale through commit. Otherwise a subsequent
+            // report of the viewer's write can hide a commit-time overwrite.
+            *lock(&handle.lagging_ab_loop) = Some(okp_mpv::AbLoopState::default());
             session.dispatch(&Command::SeekDetails {
                 action: SeekDetailsAction::ToggleAbLoop {},
             });
