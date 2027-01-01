@@ -1934,3 +1934,77 @@ fn review_playlist_inside_a_set_does_not_acquire_a_denial() {
         assert!(ids(&page["entries"]).contains(&0x501), "{page}");
     }
 }
+
+#[test]
+fn tvrestore_proves_visible_titles_before_the_list_or_after_failure() {
+    for list in [List::Waits, List::Fails] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(list);
+        let mut client = fake.client(&dir);
+        if list == List::Waits {
+            assert_eq!(folders(&mut client)["folders"], "loading");
+        } else {
+            assert_eq!(settled(&mut client)["folders"], "later");
+        }
+        let reply = request(
+            &mut client,
+            json!({"action":"tvrestore","id":hex(OPEN_FILM)}),
+        );
+        assert_eq!(reply["items"][0]["id"], hex(OPEN_FILM), "{reply}");
+        // The fixture offers direct play only. Admission to playback reaches PlaybackInfo.
+        request(&mut client, json!({"action":"tvplay","id":hex(OPEN_FILM)}));
+        assert_eq!(fake.asked("/PlaybackInfo"), 1);
+    }
+}
+
+#[test]
+fn tvrestore_never_admits_a_hidden_film_during_or_after_the_scan() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    for ready in [false, true] {
+        if ready {
+            fake.lists(List::Answers);
+            assert_eq!(settled(&mut client)["folders"], "ready");
+        }
+        let reply = request(
+            &mut client,
+            json!({"action":"tvrestore","id":hex(HIDDEN_FILM)}),
+        );
+        assert!(reply["items"].is_null(), "{reply}");
+        let play = request(
+            &mut client,
+            json!({"action":"tvplay","id":hex(HIDDEN_FILM)}),
+        );
+        assert!(play["stream"].is_null());
+        assert_eq!(fake.asked("/PlaybackInfo"), 0);
+    }
+}
+
+#[test]
+fn tvrestore_reports_unresolved_ancestry_as_retryable_while_loading() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Waits);
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["Id"] == hex(OPEN_FILM))
+        .unwrap()["AncestorFailure"] = json!(404);
+    let mut client = fake.client(&dir);
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    let reply = request(
+        &mut client,
+        json!({"action":"tvrestore","id":hex(OPEN_FILM)}),
+    );
+    assert_eq!(
+        reply["error"], "Jellyfin folders are still loading. Try again shortly.",
+        "{reply}"
+    );
+    for flag in ["expired", "accessDenied", "policyRefusal"] {
+        assert_ne!(reply[flag], true);
+    }
+    assert!(reply["items"].is_null());
+}
