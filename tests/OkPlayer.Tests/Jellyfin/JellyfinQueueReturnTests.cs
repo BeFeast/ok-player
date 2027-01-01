@@ -168,6 +168,112 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(jellyfinFirst ? (double?)null : Left, away.Position);
     });
 
+    private const string SignOutMovie = "okpjellyfin://movie/Jellyfin.mkv";
+    private const string SignOutSong = "okpjellyfin://song/Music.audio";
+
+    [Theory]
+    [InlineData(false, false, SongName)]
+    [InlineData(true, false, File)]
+    [InlineData(true, true, SongName)]
+    public Task Sign_out_leaves_the_next_local_entry_waiting(bool shuffle, bool wrap, string next) => Ui.RunAsync(async () =>
+    {
+        int[] order = !shuffle ? [] : wrap ? [2, 0, 1] : [1, 0, 2];
+        var queue = Playlist.Restore([File, SignOutMovie, SongName], 1, order, wrap ? RepeatMode.All : RepeatMode.Off);
+        await StartSignOutAsync(queue);
+
+        await _app.Service.SignOutAsync();
+
+        AssertWaitingAfterSignOut(queue, next);
+        Assert.Equal(wrap ? RepeatMode.All : RepeatMode.Off, queue.Repeat);
+        Assert.Equal(shuffle, queue.Shuffle);
+        Assert.Equal(!shuffle ? [] : wrap ? new[] { 1, 0 } : new[] { 0, 1 }, queue.ShuffledOrder);
+    });
+
+    [Theory]
+    [InlineData(SignOutMovie)]
+    [InlineData(SignOutSong)]
+    public Task Sign_out_closes_a_Jellyfin_only_queue(string stream) => Ui.RunAsync(async () =>
+    {
+        var queue = new Playlist([stream], stream);
+        await StartSignOutAsync(queue);
+
+        await _app.Service.SignOutAsync();
+
+        Assert.Empty(queue.Items);
+        Assert.Null(_player.Queue);
+        Assert.Null(_player.Shown);
+        Assert.False(_player.Active);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Sign_out_leaves_local_playback_alone(bool mixed) => Ui.RunAsync(async () =>
+    {
+        var queue = new Playlist(mixed ? [File, SignOutMovie, SongName] : [File, SongName], File, sort: false);
+        await StartSignOutAsync(queue);
+
+        await _app.Service.SignOutAsync();
+
+        Assert.Same(queue, _player.Queue);
+        Assert.Equal([File, SongName], queue.Items);
+        Assert.Equal(File, queue.Current);
+        Assert.Equal(File, _player.Shown);
+        Assert.True(_player.Active);
+        Assert.Equal(Left, _player.Place);
+    });
+
+    [Fact]
+    public Task Sign_out_leaves_the_next_entry_waiting_while_logout_is_blocked() => Ui.RunAsync(async () =>
+    {
+        var queue = new Playlist([File, SignOutSong, SongName], SignOutSong, sort: false);
+        await StartSignOutAsync(queue);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        Server["logout"] = _ =>
+        {
+            entered.SetResult();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return "{}";
+        };
+
+        try
+        {
+            await _app.Service.SignOutAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(_app.Service.Retiring.IsCompleted);
+            AssertWaitingAfterSignOut(queue, SongName);
+        }
+        finally
+        {
+            release.Set();
+            await _app.Service.Retiring.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    });
+
+    private const string SongName = "b.flac";
+
+    private async Task StartSignOutAsync(Playlist queue)
+    {
+        var lanes = new MediaLanes();
+        _app.Service.SignedOut += () => _return.SignedOut(
+            lanes, path => _titles.TitleOf(path) ?? path, _history.IsFromPrivate, _player.ShowWaiting, _player.Closes);
+        await _app.SignInAsync();
+        (_player.Queue, _player.Shown, _player.Active, _player.Place) = (queue, queue.Current, true, Left);
+    }
+
+    private void AssertWaitingAfterSignOut(Playlist queue, string next)
+    {
+        Assert.Same(queue, _player.Queue);
+        Assert.Equal([File, SongName], queue.Items);
+        Assert.Equal(next, queue.Current);
+        Assert.Equal(next, _player.Shown);
+        Assert.False(_player.Active);
+        Assert.Equal(0, _player.Place.GetValueOrDefault());
+        Assert.Empty(_player.Loads);
+        Assert.Empty(_player.WentOn);
+    }
+
     [Fact]
     public Task The_queue_is_there_at_once_and_the_saved_sign_in_brings_the_film_back_paused() => Ui.RunAsync(async () =>
     {

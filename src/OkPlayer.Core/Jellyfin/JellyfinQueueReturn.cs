@@ -632,6 +632,41 @@ public sealed class JellyfinQueueReturn(
         Settle();
     }
 
+    /// <summary>Retire the account's queues when the service signs out, before it asks the server to log out.</summary>
+    public void SignedOut(
+        MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isFromPrivate,
+        Action<string> wait, Action close)
+    {
+        bool parked = resume.JellyfinSignedOut(lanes, titleOf, isFromPrivate, KeepsOnSignOut);
+        string? shown = player.Shown;
+        bool retiring = shown is not null && JellyfinPlayback.IsStream(shown)
+            && (player.Active || !KeepsOnSignOut(shown));
+
+        var gone = (player.Queue?.Items ?? []).Where(row =>
+            JellyfinPlayback.IsStream(row) && (retiring || !KeepsOnSignOut(row))).ToHashSet(StringComparer.Ordinal);
+        if (retiring)
+            gone.Add(shown!);
+        if (gone.Count == 0)
+        {
+            if (parked)
+                player.Refresh();
+            return;
+        }
+
+        var (then, next) = RefusedSongs.TakeOut(player.Queue, gone, shown, plays: false, autoAdvance: false);
+        switch (then)
+        {
+            case AfterRefusal.Waits:
+                wait(next!);
+                break;
+            case AfterRefusal.Closes:
+                close();
+                Settle();
+                break;
+        }
+        player.Refresh();
+    }
+
     /// <summary>The server does not give these songs any more.</summary>
     public void Withdraw(IReadOnlySet<string> songs) => resume.PutAway?.Queue?.Withdraw(songs);
 
