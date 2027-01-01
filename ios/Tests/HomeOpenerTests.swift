@@ -121,10 +121,10 @@ final class HomeOpenerTests: XCTestCase {
     // MARK: The order
 
     /// What was done, in order, and what came of it.
-    @MainActor private func open(home: Bool?, shortcut: Bool?, answersAfter: String?, cancelAfter: String? = nil) async -> ([String], String?, TVOpening.Way?) {
+    @MainActor private func open(home: Bool?, shortcut: Bool?, answersAfter: String?, cancelAfter: String? = nil) async -> ([String], String?, TVOpener.Way?) {
         var steps: [String] = []
         func step(_ name: String, _ result: Bool) -> () async -> Bool { { steps.append(name); return result } }
-        let result = await TVOpening.open(home: home.map { step("home", $0) }, shortcut: shortcut.map { step("shortcut", $0) },
+        let result = await TVOpener.open(home: home.map { step("home", $0) }, shortcut: shortcut.map { step("shortcut", $0) },
                                           valid: { cancelAfter.map { !steps.contains($0) } ?? true }) { patience -> String? in
             steps.append("look \(Int(patience))")
             return answersAfter.map { steps.contains($0) } == true ? "player" : nil
@@ -133,7 +133,7 @@ final class HomeOpenerTests: XCTestCase {
     }
 
     @MainActor func testTheServiceComesFirstAndTheShortcutOnlyWhenThePlayerStaysAway() async {
-        let cases: [(Bool?, Bool?, String?, [String], TVOpening.Way?)] = [
+        let cases: [(Bool?, Bool?, String?, [String], TVOpener.Way?)] = [
             (true, true, "home", ["home", "look 25"], .home),
             // Refused or too late, but it has opened.
             (false, true, "home", ["home", "look 0"], .home),
@@ -152,7 +152,7 @@ final class HomeOpenerTests: XCTestCase {
     }
 
     @MainActor func testWithoutAnAnswerOfThePlayerNothingHasWorked() async {
-        let cases: [(Bool?, Bool?, [String], TVOpening.Way?)] = [
+        let cases: [(Bool?, Bool?, [String], TVOpener.Way?)] = [
             (true, true, ["home", "look 25", "shortcut", "look 25"], .shortcut), (true, false, ["home", "look 25", "shortcut"], .home),
             (true, nil, ["home", "look 25"], .home), (false, nil, ["home", "look 0"], nil), (nil, false, ["shortcut"], nil), (nil, nil, [], nil),
         ]
@@ -186,8 +186,8 @@ final class HomeOpenerTests: XCTestCase {
         XCTAssertFalse(memory.isBroken("tv", at: then), "the new build forgets the failure")
         XCTAssertFalse(memory.usesShortcutByItself("tv", at: then), "but nothing has worked yet")
         XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: then))
-        func ways(_ byItself: Bool, _ hasHomeOpener: Bool) -> [TVOpening.Way] {
-            TVOpening.ways(to: "tv", byItself: byItself, hasHomeOpener: hasHomeOpener, memory: memory, at: then)
+        func ways(_ byItself: Bool, _ hasHomeOpener: Bool) -> [TVOpener.Way] {
+            TVOpener.ways(to: "tv", byItself: byItself, hasHomeOpener: hasHomeOpener, memory: memory, at: then)
         }
         XCTAssertEqual(ways(true, false), [])
         XCTAssertEqual(ways(true, true), [.home], "a silent service does not lead to Shortcuts")

@@ -130,7 +130,7 @@ public final class HomeOpeners {
 
 /// Which way is taken first, and when the next one. Both may say that it worked although nothing opened on the TV, so only
 /// an answer of OK Player ends it.
-public enum TVOpening {
+public enum TVOpener {
     public enum Way: Equatable, Sendable { case home, shortcut }
 
     /// A TV that was asleep takes a while until OK Player answers.

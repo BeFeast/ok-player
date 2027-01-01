@@ -92,12 +92,12 @@ final class TVLaunch {
                 memory.attempted(tv.id)
                 status = "Opening OK Player on \(tv.name)…"
                 let opener = openers.opener(for: tv.id)
-                let ways = TVOpening.ways(to: tv.id, byItself: byItself, hasHomeOpener: opener != nil, memory: memory)
+                let ways = TVOpener.ways(to: tv.id, byItself: byItself, hasHomeOpener: opener != nil, memory: memory)
                 var home: (() async -> Bool)?
                 if ways.contains(.home), let opener { home = { await opener.open() } }
                 var byShortcut: (() async -> Bool)?
                 if ways.contains(.shortcut) { byShortcut = { await self.wake(tv, model.autoOpening) } }
-                let opened = await TVOpening.open(home: home, shortcut: byShortcut, valid: valid) { patience -> PlayerClient? in
+                let opened = await TVOpener.open(home: home, shortcut: byShortcut, valid: valid) { patience -> PlayerClient? in
                     if patience > 0 { self.status = "Waiting for \(tv.name)…" }
                     let end = ContinuousClock.now + .seconds(patience)
                     repeat {
