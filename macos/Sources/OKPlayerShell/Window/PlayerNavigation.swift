@@ -643,6 +643,7 @@ extension PlayerApp {
         browser.updatePause(client?.store.snapshot.status == .paused)
         let show = navigation.section != nil || osc.isRevealed
         tabs.isHidden = !show || miniPlayer.isActive || music.isActive || errorShown
+        syncSkipIntro()
     }
 
     @MainActor @objc func toggleJellyfinLibrary() {

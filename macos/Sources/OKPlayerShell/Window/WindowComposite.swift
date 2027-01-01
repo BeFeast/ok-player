@@ -27,7 +27,7 @@ extension PlayerApp {
         if let host = jellyfinHost, host.window === root.window { planes.append(host) }
         if let video { planes.append(video) }
         if !music.isActive { planes.append(lyrics.panel) }
-        planes += [osc.scrim, osc.panel, miniPlayer.controls, music.view,
+        planes += [osc.scrim, osc.panel, skipIntro.button, miniPlayer.controls, music.view,
                    statusLayer.overlay, prompt,
                    controller.titleChrome.label]
         if let tabs = browser.tabs { planes += [tabs, browser.pause, browser.move, browser.close] }

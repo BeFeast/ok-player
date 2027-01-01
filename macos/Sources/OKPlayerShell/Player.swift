@@ -33,6 +33,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let prompt = NSStackView()
     /// The floating transport controls over the video.
     let osc = TransportOverlay()
+    let skipIntro = SkipIntroLayer()
     let miniPlayer = MiniPlayer()
     let music = CompactMusic()
     let youTubeChannel = YouTubeChannelLookup()
@@ -252,6 +253,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         browser.install(in: root, video: videoArea, full: videoLayout)
         connectBrowser()
         history.firstRun.openButton.allowsKeyFocus = verification?.control != "welcome_focus_disabled"
+        skipIntro.install(in: root, above: osc, controls: osc.panel)
+        skipIntro.button.video = videoArea
         upNext.install(in: root, below: browser.tabs, above: osc.panel)
         lyrics.install(in: root, above: videoArea, below: osc)
         lyrics.syncsActiveLine = verification?.control != "lyrics_active_highlight_disabled"
@@ -270,6 +273,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, !["panel_pin_disabled", "queue_pin_disabled"].contains(self.verification?.control ?? "") else { return }
             self.statusLayer.overlay.queuePanel = visible && !self.music.isActive ? self.upNext.panel : nil
             self.osc.showPanel(visible ? self.upNext.panel.selectedTab : nil)
+            self.skipIntro.panelWidth = visible && !self.music.isActive ? 352 + 14 : 0
             if visible { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             if self.music.isActive {
                 if visible { self.lyrics.hide() }
@@ -323,6 +327,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.tracks.dismissPopover()
             self.upNext.hide()
             self.osc.suspend(active)
+            self.syncSkipIntro()
             self.commands.invalidate()
         }
         miniPlayer.showCommands = { [weak self] point in self?.commandPopover.show(at: point) }
@@ -358,6 +363,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.osc.setPinned(!active && self.lyrics.isShown, by: .panel)
             self.osc.setPinned(false, by: .context)
             self.osc.suspend(active)
+            self.syncSkipIntro()
             self.commands.invalidate()
         }
         tracks.window = window
@@ -395,7 +401,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.miniPlayer.isActive { return self.miniPlayer.handle(event) }
             if self.music.isActive { return self.music.handle(event) }
             let trackInput = event.type != .keyDown && self.tracks.handleWindowInput(event)
-            return trackInput || self.osc.handleWindowInput(event)
+            return trackInput || self.skipIntro.button.handleKey(event, focus: self.window.firstResponder)
+                || self.osc.handleWindowInput(event)
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }
         behaviour.window.onPasteURL = { [weak self] in self?.pasteURLFromClipboard() }
@@ -946,9 +953,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The transport controls showed or hid.
     func oscRevealChanged(_ revealed: Bool) {
         windowBehaviour?.oscVisibilityChanged(revealed, animated: true)
+        skipIntro.controlsChanged(shown: revealed)
         syncBrowserChrome()
         MainActor.assumeIsolated { syncFocusButton() }
         smokeRun?.oscRevealChanged(revealed)
+    }
+    /// The button belongs to the film in the whole window.
+    func syncSkipIntro() {
+        skipIntro.allowed = navigation.section == nil && !miniPlayer.isActive && !music.isActive && !errorShown
     }
     func keyPressed() {
         keyPresses += 1
@@ -1151,6 +1163,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 break
             }
         }
+        syncSkipIntro()
         screenshots.sessionChanged(presented)
         tracks.sessionChanged(snapshot)
         prompt.isHidden = snapshot.source != nil || !statusLayer.display.isClear
