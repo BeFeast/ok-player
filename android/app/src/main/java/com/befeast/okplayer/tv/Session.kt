@@ -207,7 +207,10 @@ class Session(
         val selected = path.firstOrNull()?.id
         clearLibrary()
         val result = send(
-            action("visibility", "private_libraries" to JSONArray(), "show_adult" to false, "libraries" to true),
+            action(
+                "visibility", "private_libraries" to JSONArray(), "show_adult" to false,
+                "libraries" to true, "check_folders" to true,
+            ),
         )
         if (!accept(result, current)) return
         val roots = result.libraries
@@ -215,6 +218,7 @@ class Session(
             error = "Jellyfin did not return a library list."
             return
         }
+        if (roots.isNotEmpty()) status = "Checking Jellyfin folders…"
         // Without HTTPS the sign-in lasts for this session only. The core refuses to keep it too.
         if (remember && mayKeep(address.trim())) {
             val grant = send(action("credential"))
@@ -226,8 +230,33 @@ class Session(
                 warning = "Could not save this connection. Sign in again next time."
             }
         }
+        val root = roots.find { it.id == selected } ?: roots.firstOrNull() ?: return
+        if (!waitForFolders(current)) return
         libraries = roots
-        (roots.find { it.id == selected } ?: roots.firstOrNull())?.let { open(listOf(it)) }
+        open(listOf(root))
+    }
+
+    /** The core owns discovery and its backoff. Keep the first page pending until it has a list. */
+    private suspend fun waitForFolders(current: Int): Boolean {
+        while (current == epoch) {
+            val reply = send(action("folders"))
+            if (current != epoch) return false
+            if (reply.error != null) return accept(reply, current)
+            when (reply.folders) {
+                "ready" -> return true
+                "loading" -> {
+                    status = "Checking Jellyfin folders…"
+                    delay(250)
+                }
+                "later" -> {
+                    val seconds = reply.again?.takeIf { it > 0 } ?: return accept(Reply.unreadable, current)
+                    status = "Waiting to retry Jellyfin folder checks…"
+                    delay(seconds * 1_000L)
+                }
+                else -> return accept(Reply.unreadable, current)
+            }
+        }
+        return false
     }
 
     suspend fun open(destination: List<Item>, offset: Int = 0) {

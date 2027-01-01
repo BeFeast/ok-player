@@ -29,6 +29,7 @@ class FakeCore(scope: CoroutineScope, val store: MemoryGrants = MemoryGrants()) 
         "connect" to { Reply(user = "Ada") },
         "restore" to { Reply(user = "Ada") },
         "visibility" to { Reply(libraries = listOf(MOVIES)) },
+        "folders" to { Reply(folders = "ready") },
         "children" to { Reply(entries = listOf(FILM)) },
         "credential" to { Reply(server = "https://example.org", credential = "opaque") },
         "row" to { request ->

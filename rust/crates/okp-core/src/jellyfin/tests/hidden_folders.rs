@@ -714,6 +714,57 @@ fn waiting_for_folders_blocks_neither_shelf_requests_nor_shutdown() {
 }
 
 #[test]
+fn tv_folder_status_retries_after_503_and_then_opens_a_filtered_library() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Waits);
+    for film in fake.world.films.lock().unwrap().iter_mut() {
+        film["AtRoot"] = true.into();
+    }
+    let mut client = Jellyfin::default();
+    login(&mut client, &fake.url);
+    let policy = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],
+            "check_folders":true,"viewing":{"directory":dir.path()}}),
+    );
+    assert!(ids(&policy["libraries"]).contains(&LIBRARY));
+    let Session::Ready(server) = &client.session else {
+        panic!("nobody is signed in");
+    };
+    assert_eq!(
+        server.visibility().unwrap().folders().progress(),
+        super::super::hidden_folders::Progress::Loading,
+        "visibility needs to start the scan before the first status poll"
+    );
+    assert_eq!(folders(&mut client)["folders"], "loading");
+
+    fake.lists(List::Unavailable);
+    let failed = settled(&mut client);
+    assert_eq!(failed["folders"], "later", "{failed}");
+    assert_eq!(failed["hiddenSet"], 0);
+    assert!((1..=31).contains(&failed["again"].as_u64().unwrap()));
+    fake.lists(List::Waits);
+    assert_eq!(folders(&mut client)["folders"], "later");
+    assert_eq!(fake.asked(FOLDERS), 1);
+
+    time_passes(&client);
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    fake.lists(List::Answers);
+    let ready = settled(&mut client);
+    assert_eq!(ready["folders"], "ready", "{ready}");
+    assert_eq!(ready["hiddenSet"], 1);
+    assert_eq!(fake.asked(FOLDERS), 2);
+
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
+    );
+    let entries = ids(&page["entries"]);
+    assert!(entries.contains(&OPEN_FILM), "{page}");
+    assert!(!entries.contains(&HIDDEN_FILM), "{page}");
+}
+
+#[test]
 fn a_failed_first_list_keeps_shelves_private_until_retry() {
     for list in [
         List::Fails,

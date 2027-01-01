@@ -4,7 +4,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,8 +81,89 @@ class SessionTest {
         assertEquals(listOf(FakeCore.FILM), core.session.entries)
         assertEquals(Grant("https://example.org", "opaque"), core.store.grant)
         // The policy is in place before the sign-in is kept or a folder is read.
-        assertEquals(listOf("visibility", "credential", "children"), core.actions.takeLast(3))
+        assertEquals(listOf("visibility", "credential", "folders", "children"), core.actions.takeLast(4))
         assertFalse(core.requests.first { it.getString("action") == "visibility" }.getBoolean("show_adult"))
+    }
+
+    @Test
+    fun applyingTheLibraryPolicyRequestsHiddenFolderDiscovery() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        val policy = core.requests.single { it.getString("action") == "visibility" }
+        assertTrue(policy.optBoolean("check_folders"))
+    }
+
+    @Test
+    fun theFirstLibraryWaitsForFolderDiscoveryAndOpensWhenTheListArrives() = runTest {
+        val core = FakeCore(this)
+        var discovery = """{"folders":"loading","hiddenSet":0}"""
+        core.replies["folders"] = { Reply.parse(discovery) }
+        val signIn = launch { core.session.pair() }
+        runCurrent()
+
+        assertEquals(listOf("connect", "visibility", "credential", "folders"), core.actions)
+        assertNotNull(core.session.status)
+        assertTrue(core.session.entries.isEmpty())
+        assertNull(core.session.error)
+
+        discovery = """{"folders":"ready","hiddenSet":1}"""
+        advanceTimeBy(250)
+        runCurrent()
+        signIn.join()
+        assertEquals(listOf("folders", "children"), core.actions.takeLast(2))
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNull(core.session.status)
+    }
+
+    @Test
+    fun folderDiscoveryRetriesAfterTheCoreBackoffAndRecoversWithoutRefresh() = runTest {
+        val core = FakeCore(this)
+        val replies = ArrayDeque(listOf(
+            """{"folders":"later","again":2,"hiddenSet":0}""",
+            """{"folders":"loading","hiddenSet":0}""",
+            """{"folders":"ready","hiddenSet":1}""",
+        ))
+        core.replies["folders"] = { Reply.parse(replies.removeFirst()) }
+        val signIn = launch { core.session.pair() }
+        runCurrent()
+        assertEquals(1, core.actions.count { it == "folders" })
+        assertNotNull(core.session.status)
+        assertFalse("children" in core.actions)
+
+        advanceTimeBy(1_999)
+        runCurrent()
+        assertEquals(1, core.actions.count { it == "folders" })
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+        assertNotNull(core.session.status)
+        assertFalse("children" in core.actions)
+
+        advanceTimeBy(250)
+        runCurrent()
+        signIn.join()
+        assertEquals(3, core.actions.count { it == "folders" })
+        assertEquals(1, core.actions.count { it == "visibility" })
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNull(core.session.status)
+        assertNull(core.session.error)
+    }
+
+    @Test
+    fun signingOutDuringFolderDiscoveryStopsThePendingLibraryLoad() = runTest {
+        val core = FakeCore(this)
+        core.replies["folders"] = { Reply.parse("""{"folders":"later","again":2,"hiddenSet":0}""") }
+        val signIn = launch { core.session.pair() }
+        runCurrent()
+        core.session.signOut()
+        advanceUntilIdle()
+        signIn.join()
+
+        assertEquals(listOf("connect", "visibility", "credential", "folders", "logout"), core.actions)
+        assertNull(core.session.user)
+        assertNull(core.session.status)
+        assertTrue(core.session.entries.isEmpty())
     }
 
     @Test
