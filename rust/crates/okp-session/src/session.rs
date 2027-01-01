@@ -7,7 +7,7 @@ pub use relaunch::JellyfinAuthorizer;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -238,6 +238,7 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
+    pending_signed_metadata: Option<PendingSignedOpenMetadata>,
     resolved_youtube: Option<YoutubeVideo>,
     resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
@@ -403,6 +404,12 @@ struct State {
     default_subtitle_scale: Option<f64>,
     /// Asynchronous Save Video coordinator (download, staging, copy, privacy-aware store).
     save_video: SessionSaveVideo,
+}
+
+struct PendingSignedOpenMetadata {
+    source_generation: u64,
+    load: Option<i64>,
+    metadata: Box<okp_core::youtube_direct_signed::PendingSignedMetadata>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1020,6 +1027,7 @@ impl Session {
                 told_captions: Vec::new(),
                 resolved_engine_url: None,
                 resolved_title: None,
+                pending_signed_metadata: None,
                 resolved_youtube: None,
                 resolved_web_page: None,
                 resolved_resume_from: None,
@@ -3548,6 +3556,7 @@ impl State {
         self.reconcile_observation(engine, &observation);
         self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
+        self.poll_signed_metadata(engine);
         self.poll_relaunch(engine);
         self.poll_link_dispatcher(engine);
         self.poll_replay_cache(engine, &observation);
@@ -5106,6 +5115,7 @@ impl State {
         self.resolved_engine_url = None;
         self.clip_stream = None;
         self.resolved_title = None;
+        self.pending_signed_metadata = None;
         self.resolved_youtube = None;
         self.resolved_web_page = None;
         self.resolved_resume_from = None;
@@ -5400,6 +5410,14 @@ impl State {
                         self.clip_stream = Some(ClipStream::resolved(&resolved));
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
+                        self.pending_signed_metadata =
+                            completion
+                                .signed_metadata
+                                .map(|metadata| PendingSignedOpenMetadata {
+                                    source_generation: self.source_generation,
+                                    load: entry,
+                                    metadata,
+                                });
                         if resolved.is_live {
                             self.handle_policy_flip(engine, "resolved stream is live");
                         }
@@ -5477,6 +5495,62 @@ impl State {
                     &diagnostic,
                 );
             }
+        }
+    }
+
+    fn poll_signed_metadata(&mut self, engine: &dyn Engine) {
+        let Some(mut pending) = self.pending_signed_metadata.take() else {
+            return;
+        };
+        let status = self.machine.machine().status();
+        if pending.source_generation != self.source_generation || pending.load != self.load {
+            return;
+        }
+        // The engine's chapter list belongs to the previous media until FileLoaded.
+        if status == PlaybackStatus::Opening {
+            self.pending_signed_metadata = Some(pending);
+            return;
+        }
+        if !is_loaded(status) || self.end_failed {
+            return;
+        }
+        let metadata = match pending.metadata.try_complete() {
+            Ok(metadata) => metadata,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_signed_metadata = Some(pending);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return,
+        };
+        if let Some(title) = metadata
+            .title
+            .filter(|title| okp_core::youtube_access::is_video_title(title))
+        {
+            self.history
+                .enrich_current_url_title(&metadata.original_url, &title, &mut self.queue);
+            self.playlist
+                .set_url_title(metadata.original_url.clone(), title.clone());
+            self.resolved_title = Some(title);
+        }
+        self.resolved_youtube = metadata.youtube;
+        if metadata.storyboard.is_some()
+            && !self.history.is_private()
+            && !self.playlist.is_guest()
+            && !self.chapter_frames.has_plan()
+        {
+            self.chapter_frames.reset(metadata.storyboard);
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        }
+        if !metadata.chapters.is_empty() && self.machine.machine().snapshot().chapters.is_empty() {
+            if status.is_active() {
+                engine.apply_resolved_chapters(&metadata.chapters);
+            }
+            if let Some(meta) = &mut self.active_resolved_meta {
+                meta.chapters.clone_from(&metadata.chapters);
+            }
+            self.kept_chapters = Some(metadata.chapters);
+            self.machine
+                .apply_event(PlayerEvent::Chapters(self.kept_chapter_infos()));
         }
     }
 
@@ -13438,6 +13512,224 @@ mod tests {
                 audio_track: None,
                 subtitle_track: None,
             }
+        }
+
+        const SIGNED_PAGE: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        const SIGNED_NEXT_TITLE: &str = "Fixture late title";
+
+        fn open_with_slow_signed_next(
+            session: &Session,
+            engine: &FakeState,
+            root: &Path,
+        ) -> (
+            crate::url_resolve::SignedLoopback,
+            mpsc::Receiver<()>,
+            Duration,
+        ) {
+            use crate::url_resolve::{signed_loopback, signed_test_cookies};
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+
+            let (completed, response) = mpsc::channel();
+            let signal = Arc::clone(&session.shared.signal);
+            let fixture = signed_loopback(
+                &mut lock(&session.shared.state).url_resolver,
+                root,
+                Some(Duration::from_secs(2)),
+                Arc::new(move || {
+                    signal.notify();
+                    let _ = completed.send(());
+                }),
+            );
+            engine.report_loads.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(SIGNED_PAGE)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| {
+                session.drain_events().into_iter().any(|event| {
+                    let Event::YoutubeAccess {
+                        event: YoutubeAccessEvent::AccountCookies { generation },
+                    } = event
+                    else {
+                        return false;
+                    };
+                    assert_eq!(
+                        session.dispatch(&Command::YoutubeAccess {
+                            action: YoutubeAccessAction::AccountCookies {
+                                generation,
+                                cookies: signed_test_cookies(),
+                            },
+                        }),
+                        DispatchResult::Applied {}
+                    );
+                    true
+                })
+            }));
+            wait_for_resolved_open(session, engine, root);
+            let startup = started.elapsed();
+            assert!(lock(&engine.isolated_opens)[0]);
+            assert_ne!(
+                lock(&engine.resolved_opens)[0].0.title.as_deref(),
+                Some("FALLBACK")
+            );
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(12.0);
+                    obs.playback.duration = Some(90.0);
+                    obs.title = Some(String::new());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            (fixture, response, startup)
+        }
+
+        #[test]
+        fn signed_slow_next_preserves_history_and_queue_then_enriches_without_seeking() {
+            let tmp = TestDir::new();
+            const SAVED_TITLE: &str = "Previously saved title";
+            let mut history = crate::history::HistoryStore::open(tmp.path());
+            history.record_source_opened(
+                &PlaylistItem::Url(SIGNED_PAGE.to_owned()),
+                Some(90.0),
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Set(SAVED_TITLE.to_owned()),
+            );
+            history.save().unwrap();
+            let history_path = tmp.path().join(crate::history::HISTORY_FILE_NAME);
+            let disk_title = || {
+                let raw = fs::read_to_string(&history_path).unwrap();
+                okp_core::history::History::load(&raw)
+                    .unwrap()
+                    .files
+                    .get(SIGNED_PAGE)
+                    .and_then(|entry| entry.title.clone())
+            };
+            let engine = Arc::new(FakeState::default());
+            let session = Session::start(
+                Box::new(FakeEngine(Arc::clone(&engine))),
+                SessionHistory::open(tmp.path()),
+                None,
+            );
+            let (_fixture, response, startup) =
+                open_with_slow_signed_next(&session, &engine, tmp.path());
+            eprintln!(
+                "signed direct loopback engine open in {} ms",
+                startup.as_millis()
+            );
+
+            let history_title = || {
+                let QueryResult::History {
+                    result: HistoryQueryResult::WelcomeShelf { entries, .. },
+                } = session.query(&Query::History {
+                    query: HistoryQuery::WelcomeShelf {
+                        limit: 5,
+                        utc_offset_seconds: 0,
+                    },
+                })
+                else {
+                    panic!("expected history shelf");
+                };
+                entries
+                    .into_iter()
+                    .find(|entry| entry.source.location == SIGNED_PAGE)
+                    .unwrap()
+                    .title
+            };
+            let queue_title = || {
+                let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+                    panic!("expected queue");
+                };
+                view.rows
+                    .iter()
+                    .find(|row| Some(row.index) == view.current_index)
+                    .unwrap()
+                    .title
+                    .clone()
+            };
+            let history_fallback = history_title();
+            let queue_fallback = queue_title();
+            assert_eq!(history_fallback, SAVED_TITLE);
+            assert_eq!(queue_fallback, SAVED_TITLE);
+            assert_eq!(disk_title().as_deref(), Some(SAVED_TITLE));
+            assert!(session.snapshot().chapters.is_empty());
+            assert!(
+                startup < Duration::from_millis(1500),
+                "engine open waited for /next"
+            );
+
+            response.recv_timeout(WAIT_LIMIT).unwrap();
+            assert!(wait_for(
+                || session.snapshot().title.as_deref() == Some(SIGNED_NEXT_TITLE)
+            ));
+            assert_eq!(history_title(), SIGNED_NEXT_TITLE);
+            assert_eq!(queue_title(), SIGNED_NEXT_TITLE);
+            assert!(wait_for(
+                || disk_title().as_deref() == Some(SIGNED_NEXT_TITLE)
+            ));
+            assert_eq!(session.snapshot().time_pos, Some(12.0));
+            assert_eq!(lock(&engine.resolved_opens).len(), 1);
+            assert_eq!(lock(&engine.applied_chapters).len(), 1);
+            assert_eq!(session.snapshot().chapters[1].time, 30.0);
+            assert!(
+                !engine
+                    .forwarded()
+                    .iter()
+                    .any(|command| matches!(command, Command::Seek { .. }))
+            );
+            assert!(matches!(
+                session.dispatch(&Command::Chapters {
+                    action: ChaptersAction::Next {}
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(engine.forwarded().iter().any(
+                |command| matches!(command, Command::Seek { seconds, .. } if *seconds == 30.0)
+            ));
+        }
+
+        #[test]
+        fn signed_slow_next_is_dropped_after_switching_to_another_load() {
+            let tmp = TestDir::new();
+            let (session, engine) = fake_session();
+            let (_fixture, response, _) = open_with_slow_signed_next(&session, &engine, tmp.path());
+            assert!(matches!(
+                response.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                session.dispatch(&open("/media/replacement.mkv")),
+                DispatchResult::Accepted { .. }
+            ));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(4.0);
+                    obs.playback.duration = Some(80.0);
+                    obs.title = Some("Replacement".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(wait_for(
+                || session.snapshot().title.as_deref() == Some("Replacement")
+            ));
+            response.recv_timeout(WAIT_LIMIT).unwrap();
+            let snapshot = session.snapshot();
+            assert_eq!(snapshot.title.as_deref(), Some("Replacement"));
+            assert!(snapshot.chapters.is_empty());
+            assert!(lock(&engine.applied_chapters).is_empty());
+            assert_eq!(lock(&engine.resolved_opens).len(), 1);
+            assert_eq!(snapshot.time_pos, Some(4.0));
         }
 
         fn configure_web_access(session: &Session, fake: &str) {

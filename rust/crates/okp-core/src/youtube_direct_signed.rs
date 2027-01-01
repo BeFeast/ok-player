@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -53,8 +53,8 @@ const MAX_CHALLENGES_PER_KIND: usize = 8;
 /// How long a video's public `/next` title and chapters are reused.
 const NEXT_METADATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_NEXT_METADATA_ENTRIES: usize = 64;
-/// How long a resolved stream waits for its title and chapters.
-const NEXT_METADATA_WAIT: Duration = Duration::from_secs(3);
+/// How long the background title and chapter request can run.
+const NEXT_METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long an open Media Information window waits for the video's page.
 const WATCH_PAGE_WAIT: Duration = Duration::from_secs(10);
 
@@ -302,6 +302,7 @@ pub enum DirectSignedOutcome {
         stream: Box<ResolvedUrlStream>,
         probed_tracks: Option<Box<ProbedVodTracks>>,
         rotated_cookies: Vec<WebCookie>,
+        pending_metadata: Option<Box<PendingSignedMetadata>>,
     },
     /// YouTube explicitly refused access (`LOGIN_REQUIRED`). Never fall back to guest.
     LoginRequired(String),
@@ -377,6 +378,7 @@ pub struct DirectSignedPlayer {
     origin: String,
     allow_loopback_urls: bool,
     next_metadata: Arc<NextMetadataCache>,
+    metadata_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for DirectSignedPlayer {
@@ -385,6 +387,7 @@ impl Default for DirectSignedPlayer {
             origin: ORIGIN.to_owned(),
             allow_loopback_urls: false,
             next_metadata: Arc::default(),
+            metadata_notify: None,
         }
     }
 }
@@ -398,7 +401,15 @@ impl DirectSignedPlayer {
             origin,
             allow_loopback_urls: true,
             next_metadata: Arc::default(),
+            metadata_notify: None,
         }
+    }
+
+    /// Wake the consumer when the background metadata request completes.
+    #[must_use]
+    pub fn with_metadata_notify(mut self, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.metadata_notify = Some(notify);
+        self
     }
 
     /// Resolve a standard connected-account YouTube VOD directly via
@@ -500,14 +511,19 @@ impl DirectSignedPlayer {
         // them (#1316); otherwise the cookie-free fetch runs beside the
         // challenge solve and the probe. The reply omits the description, the
         // channel and the counts too (#1407); those never hold the start back.
-        let wait_for_next = parsed.title.is_none() || parsed.chapters.is_empty();
-        let needs_next = wait_for_next
+        let needs_next = parsed.title.is_none()
+            || parsed.chapters.is_empty()
             || parsed.description.is_none()
             || crate::youtube_direct::page_details_from_player_reply(&reply)
                 .channel
                 .is_none();
-        let mut next = if needs_next {
-            NextFetch::start(&self.origin, &video_id, &self.next_metadata)
+        let next = if needs_next {
+            NextFetch::start(
+                &self.origin,
+                &video_id,
+                &self.next_metadata,
+                self.metadata_notify.clone(),
+            )
         } else {
             NextFetch::Unavailable
         };
@@ -585,38 +601,34 @@ impl DirectSignedPlayer {
         }
         match check {
             youtube_access::StreamCheck::Served => {
-                let wait = if wait_for_next {
-                    NEXT_METADATA_WAIT
-                } else {
-                    Duration::ZERO
-                };
-                if let Some(metadata) = next.take(wait) {
-                    if let Some(mut page) = metadata.page {
-                        // The player's own facts win where it has them.
-                        if let Some(known) = stream.youtube.take() {
-                            page.update_details(known);
+                let pending = match next {
+                    NextFetch::Cached(metadata) => {
+                        apply_next_metadata(&mut stream, *metadata);
+                        None
+                    }
+                    NextFetch::Pending(receiver) => match receiver.try_recv() {
+                        Ok(metadata) => {
+                            apply_next_metadata(&mut stream, metadata);
+                            None
                         }
-                        stream.youtube = Some(page);
-                    }
-                    if stream.title.is_none() {
-                        stream.title = metadata.title;
-                    }
-                    if stream.chapters.is_empty() && !metadata.chapters.is_empty() {
-                        stream.chapters = metadata.chapters;
-                    }
-                }
-                if stream.storyboard.is_none() && !stream.chapters.is_empty() {
-                    stream.storyboard = crate::youtube_storyboard::Storyboard::from_player_reply(
-                        original_url,
-                        &reply,
-                        stream.duration,
-                        &stream.chapters,
-                    );
-                }
+                        Err(mpsc::TryRecvError::Empty) => Some(receiver),
+                        Err(mpsc::TryRecvError::Disconnected) => None,
+                    },
+                    NextFetch::Unavailable => None,
+                };
+                fill_chapter_storyboard(&mut stream, &reply);
+                let pending_metadata = pending.map(|receiver| {
+                    Box::new(PendingSignedMetadata {
+                        receiver,
+                        stream: Some(Box::new(stream.clone())),
+                        reply,
+                    })
+                });
                 DirectSignedOutcome::Resolved {
                     stream: Box::new(stream),
                     probed_tracks: probed_tracks.map(Box::new),
                     rotated_cookies,
+                    pending_metadata,
                 }
             }
             youtube_access::StreamCheck::Refused(_) => {
@@ -1368,29 +1380,38 @@ fn parse_hms_timestamp(token: &str) -> Option<f64> {
 /// when this resolve no longer waits for it.
 enum NextFetch {
     Cached(Box<NextMetadata>),
-    Pending(std::sync::mpsc::Receiver<NextMetadata>),
+    Pending(mpsc::Receiver<NextMetadata>),
     Unavailable,
 }
 
 impl NextFetch {
-    fn start(origin: &str, video_id: &str, cache: &Arc<NextMetadataCache>) -> Self {
+    fn start(
+        origin: &str,
+        video_id: &str,
+        cache: &Arc<NextMetadataCache>,
+        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         if let Some(metadata) = cache.get(video_id) {
             crate::open_trace::mark("direct signed metadata reused");
             return Self::Cached(Box::new(metadata));
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(1);
         let origin = origin.to_owned();
         let video_id = video_id.to_owned();
         let cache = Arc::clone(cache);
         let spawned = std::thread::Builder::new()
             .name("okp-yt-next".to_owned())
             .spawn(move || {
-                let Some(metadata) = fetch_next_metadata(&origin, &video_id, NEXT_METADATA_WAIT)
-                else {
-                    return;
-                };
-                cache.store(&video_id, metadata.clone());
-                let _ = tx.send(metadata);
+                if let Some(metadata) =
+                    fetch_next_metadata(&origin, &video_id, NEXT_METADATA_TIMEOUT)
+                {
+                    cache.store(&video_id, metadata.clone());
+                    let _ = tx.send(metadata);
+                }
+                drop(tx);
+                if let Some(notify) = notify {
+                    notify();
+                }
             });
         if spawned.is_ok() {
             Self::Pending(rx)
@@ -1398,20 +1419,51 @@ impl NextFetch {
             Self::Unavailable
         }
     }
+}
 
-    fn take(&mut self, wait: Duration) -> Option<NextMetadata> {
-        match std::mem::replace(self, Self::Unavailable) {
-            Self::Cached(metadata) => Some(*metadata),
-            Self::Pending(rx) => {
-                let metadata = rx.recv_timeout(wait).ok();
-                crate::open_trace::mark(&format!(
-                    "direct signed metadata waited ok={}",
-                    metadata.is_some()
-                ));
-                metadata
-            }
-            Self::Unavailable => None,
+/// A cookie-free metadata enrichment for the one stream returned with this receiver.
+#[derive(Debug)]
+pub struct PendingSignedMetadata {
+    receiver: mpsc::Receiver<NextMetadata>,
+    stream: Option<Box<ResolvedUrlStream>>,
+    reply: Value,
+}
+
+impl PendingSignedMetadata {
+    /// Read the enriched stream once the background request has completed.
+    pub fn try_complete(&mut self) -> Result<Box<ResolvedUrlStream>, mpsc::TryRecvError> {
+        let metadata = self.receiver.try_recv()?;
+        let mut stream = self.stream.take().ok_or(mpsc::TryRecvError::Disconnected)?;
+        apply_next_metadata(&mut stream, metadata);
+        fill_chapter_storyboard(&mut stream, &self.reply);
+        Ok(stream)
+    }
+}
+
+fn apply_next_metadata(stream: &mut ResolvedUrlStream, metadata: NextMetadata) {
+    if let Some(mut page) = metadata.page {
+        // The player's own facts win where it has them.
+        if let Some(known) = stream.youtube.take() {
+            page.update_details(known);
         }
+        stream.youtube = Some(page);
+    }
+    if stream.title.is_none() {
+        stream.title = metadata.title;
+    }
+    if stream.chapters.is_empty() {
+        stream.chapters = metadata.chapters;
+    }
+}
+
+fn fill_chapter_storyboard(stream: &mut ResolvedUrlStream, reply: &Value) {
+    if stream.storyboard.is_none() && !stream.chapters.is_empty() {
+        stream.storyboard = crate::youtube_storyboard::Storyboard::from_player_reply(
+            &stream.original_url,
+            reply,
+            stream.duration,
+            &stream.chapters,
+        );
     }
 }
 
@@ -2156,6 +2208,30 @@ for line in sys.stdin:
             );
         }
 
+        fn finish_next(outcome: DirectSignedOutcome) -> Box<ResolvedUrlStream> {
+            let DirectSignedOutcome::Resolved {
+                stream,
+                pending_metadata,
+                ..
+            } = outcome
+            else {
+                panic!("expected Resolved, got {outcome:?}");
+            };
+            let Some(mut pending) = pending_metadata else {
+                return stream;
+            };
+            let deadline = Instant::now() + NEXT_METADATA_TIMEOUT;
+            loop {
+                match pending.try_complete() {
+                    Ok(stream) => return stream,
+                    Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("metadata unavailable: {error}"),
+                }
+            }
+        }
+
         #[test]
         fn direct_signed_fetches_title_and_chapters_from_next_without_cookies_once_per_video() {
             let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-next");
@@ -2288,11 +2364,14 @@ for line in sys.stdin:
                             }
                         })
                         .to_string();
-                        let _ = write!(
-                            sock,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(2));
+                            let _ = write!(
+                                sock,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                        });
                     } else if target.starts_with("/videoplayback") {
                         let payload = if target.contains("mime=audio") {
                             &audio_payload
@@ -2322,18 +2401,22 @@ for line in sys.stdin:
                     &ResolveControl::new(),
                 )
             };
+            let started = Instant::now();
             let out = resolve("aqz-KE-bpKQ");
-            // Reopening the same video (#1316) resolves a fresh signed stream
-            // but reuses the public title and chapters instead of waiting for
-            // `/next` again. Another video still fetches its own.
+            let startup = started.elapsed();
+            eprintln!("signed direct loopback ready in {} ms", startup.as_millis());
+            assert!(startup < Duration::from_millis(1500), "waited for /next");
+            assert!(
+                matches!(&out, DirectSignedOutcome::Resolved { stream, pending_metadata: Some(_), .. }
+                if stream.title.is_none() && stream.chapters.is_empty())
+            );
+            let stream = finish_next(out);
+            // Another signed stream for the same video reuses the public metadata (#1316).
             let reopened = resolve("aqz-KE-bpKQ");
             let next_after_reopen = next_hits.load(Ordering::Acquire);
-            let other = resolve("LXb3EKWsInQ");
+            let other = finish_next(resolve("LXb3EKWsInQ"));
             stop_server.store(true, Ordering::Release);
             srv.join().unwrap();
-            let DirectSignedOutcome::Resolved { stream, .. } = out else {
-                panic!("expected Resolved, got {out:?}");
-            };
             assert_eq!(stream.title.as_deref(), Some("Real YouTube Title"));
             assert_eq!(stream.chapters.len(), 2);
             assert_eq!(stream.chapters[0].start, 0.0);
@@ -2357,9 +2440,6 @@ for line in sys.stdin:
             }
             assert_eq!(reopened.chapters, stream.chapters);
             assert_eq!(next_after_reopen, 1, "a reopen must not fetch /next again");
-            let DirectSignedOutcome::Resolved { stream: other, .. } = other else {
-                panic!("expected Resolved for another video, got {other:?}");
-            };
             assert_eq!(other.title.as_deref(), Some("Real YouTube Title"));
             assert_eq!(next_hits.load(Ordering::Acquire), 2);
             assert!(
@@ -2500,11 +2580,9 @@ for line in sys.stdin:
                 Some(&ejs_cache),
                 &ResolveControl::new(),
             );
+            let stream = finish_next(out);
             stop_server.store(true, Ordering::Release);
             srv.join().unwrap();
-            let DirectSignedOutcome::Resolved { stream, .. } = out else {
-                panic!("expected Resolved, got {out:?}");
-            };
             assert_eq!(stream.chapters.len(), 3);
             assert!(
                 stream.storyboard.is_some(),

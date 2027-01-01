@@ -1418,6 +1418,28 @@ impl SessionHistory {
             .map(|item| item.title)
     }
 
+    /// Rename the open URL without recording a new open or a progress sample.
+    pub(crate) fn enrich_current_url_title(
+        &mut self,
+        url: &str,
+        title: &str,
+        queue: &mut Coalescer,
+    ) {
+        if let Some(current) = &mut self.current
+            && matches!(&current.source, PlaylistItem::Url(key) if key == url)
+        {
+            current.title = engine_title_update(&current.source, title);
+            if current.loaded
+                && !current.awaiting_play
+                && self
+                    .store
+                    .enrich_url_title(&current.source, title, self.private_session)
+            {
+                self.flush(queue);
+            }
+        }
+    }
+
     /// Look up the actual metadata, never the fallback produced for a card.
     pub(crate) fn saved_youtube_title(&self, url: &str) -> Option<&str> {
         if self.private_session {
