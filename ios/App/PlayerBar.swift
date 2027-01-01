@@ -4,7 +4,7 @@ import SwiftUI
 /// The bar above the tabs: what plays, and the button that leads to the choice of players.
 struct PlayerBar: View {
     @Environment(AppModel.self) private var model
-    /// Not on the first page of Home, which has the choice itself.
+    /// Not in Settings, which has the choice itself.
     var namesPlayer = true
 
     private var playing: (NowPlayingItem, PlayerState)? {
@@ -96,9 +96,9 @@ struct PlayerBar: View {
     }
 
     private var playerButton: some View {
-        Button { model.goHome() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
+        Button { model.openSettings() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .accessibilityHint("Goes to Home, where another one can be chosen")
+            .accessibilityHint("Opens Settings, where another one can be chosen")
             .accessibilityIdentifier("player-button")
     }
 }

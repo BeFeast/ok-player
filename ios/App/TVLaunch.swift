@@ -77,7 +77,7 @@ final class TVLaunch {
         job = Task {
             defer { if attempt == current { cancel() } }
             guard case .key(let key)? = model.secrets.credential(for: tv.id) else {
-                problem = "Pair with \(tv.name) again from Home."
+                problem = "Pair with \(tv.name) again in Settings."
                 return
             }
             @MainActor func connect() async -> PlayerClient? {
@@ -120,7 +120,7 @@ final class TVLaunch {
                 let info = try await client.info().info
                 guard valid(), model.active else { return }
                 guard info.id == tv.id, info.platform == "tvos", info.paired else {
-                    problem = "Pair with \(tv.name) again from Home."
+                    problem = "Pair with \(tv.name) again in Settings."
                     return
                 }
                 guard let item else {
@@ -167,14 +167,14 @@ final class TVLaunch {
         let key = "tvWakeHint." + tv.id
         if UserDefaults.standard.bool(forKey: key) { problem = message; return }
         UserDefaults.standard.set(true, forKey: key)
-        problem = "In Shortcuts, create “OK TV” with Wake Apple TV and Open App on Apple TV → OK Player for \(tv.name). For another name, edit Home."
+        problem = "In Shortcuts, create “OK TV” with Wake Apple TV and Open App on Apple TV → OK Player for \(tv.name). For another name, open Settings in this app."
     }
 
     private func wake(_ tv: RememberedPlayer, _ opening: AutoOpening) async -> Bool {
         let callback = TVShortcut()
         let configured = name(for: tv.id)
         guard let url = callback.url(name: configured) else {
-            setupHint(tv, otherwise: "\(tv.name) is offline. Set a shortcut name in Home.")
+            setupHint(tv, otherwise: "\(tv.name) is offline. Set a shortcut name in Settings.")
             return false
         }
         shortcut = callback

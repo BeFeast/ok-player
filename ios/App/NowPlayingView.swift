@@ -24,7 +24,7 @@ struct NowPlayingView: View {
             if link.phase == .needsPairing {
                 Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton()).padding(.bottom, 12)
             }
-            Button { model.goHome() } label: {
+            Button { model.openSettings() } label: {
                 PlayerLabel().padding(.horizontal, 14).frame(height: 44)
                     .background(Color(.surfaceRaised), in: Capsule()).contentShape(Capsule())
             }

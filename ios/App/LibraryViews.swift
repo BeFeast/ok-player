@@ -67,7 +67,7 @@ struct FolderView: View {
 
     /// A tab of this iPhone is also empty when no library of its kind was chosen.
     private var empty: String {
-        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen on Home." : "Nothing here yet"
+        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen in Settings." : "Nothing here yet"
     }
 
     private var picker: some View {
@@ -98,17 +98,7 @@ private struct ShelfView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let list, !list.items.isEmpty {
-                Text(folder.title).font(.title3.bold()).foregroundStyle(Color(.text)).padding(.horizontal, 16)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(list.items) { item in
-                            ItemButton(item: item) { ShelfCell(item: item, ratio: list.layout == .posters ? ArtworkView.poster : ArtworkView.wide) }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
+            if let list, !list.items.isEmpty { ShelfRow(title: folder.title, items: list.items, isWide: list.layout != .posters) }
         }
         // What was watched changes with every video, so this loads again when one starts or stops.
         .task(id: Key(connections: model.link.connections, title: model.link.state?.item?.title)) {
@@ -123,6 +113,28 @@ private struct ShelfView: View {
     private struct Key: Equatable {
         var connections: Int
         var title: String?
+    }
+}
+
+/// Titles side by side under a heading.
+struct ShelfRow: View {
+    var title: String
+    var items: [BrowseItem]
+    var isWide: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.title3.bold()).foregroundStyle(Color(.text)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(items) { item in
+                        ItemButton(item: item) { ShelfCell(item: item, ratio: isWide ? ArtworkView.wide : ArtworkView.poster) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 

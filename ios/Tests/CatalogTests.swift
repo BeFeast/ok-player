@@ -114,6 +114,15 @@ final class CatalogTests: XCTestCase {
         for value in [nil, "", "http://pictures.example/a.jpg", "/v1/state", "file:///etc/hosts"] { XCTAssertNil(ArtworkSource(value)) }
     }
 
+    func testWhatIsLeft() {
+        XCTAssertEqual(TimeText.left(duration: 7080, progress: 0.38), "1 h 13 min left")
+        XCTAssertEqual(TimeText.left(duration: 7200, progress: 0.5), "1 h left")
+        XCTAssertEqual(TimeText.left(duration: 600, progress: 0.99), "1 min left")
+        for (duration, progress) in [(nil, 0.5), (600, nil), (600, 0), (600, 1), (0, 0.5)] as [(Double?, Double?)] {
+            XCTAssertNil(TimeText.left(duration: duration, progress: progress))
+        }
+    }
+
     func testTimeText() {
         XCTAssertEqual([0, 5, 303, 3729, .nan].map(TimeText.clock), ["0:00", "0:05", "5:03", "1:02:09", "0:00"])
     }
