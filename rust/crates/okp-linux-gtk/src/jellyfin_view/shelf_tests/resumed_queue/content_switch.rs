@@ -391,7 +391,7 @@ fn hidden_films_leave_every_list_at_once_also_without_the_server() {
         player.settle();
 
         // An answer to the old policy is on its way.
-        player.library.fetch_home_movies_fallback();
+        player.library.load_shelves();
         given.borrow_mut().clear();
         let asked = || server.host.lines.lock().unwrap().len();
         let before = asked();

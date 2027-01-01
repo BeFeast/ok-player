@@ -383,14 +383,14 @@ impl Jellyfin {
             me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
-                .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
+                .listed_id(id, |catalogue, id| catalogue.row_to_ask(id).is_ok())
                 .ok_or(Failure::InvalidRequest)?;
             me.still_listed(server, policy, item, &id)?;
             let row = me
                 .remote
                 .catalogue
                 .row(&id)
-                .or_else(|_| me.catalogue.row(&id))?
+                .or_else(|_| me.catalogue.row_to_ask(&id))?
                 .clone();
             // The choice opens it for the window as long as what listed it for the phone.
             let source = me.remote.catalogue.copy(&id).cloned();
@@ -548,7 +548,10 @@ impl Jellyfin {
         self.libraries.issue(&policy);
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
-        self.remote.untold.extend(closed);
+        if !closed.is_empty() {
+            self.remote.untold.extend(closed);
+            self.news.grow(); // the window shows it still
+        }
         if server.stopped() {
             // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
             return Err(RemoteFailure::SignedOut);

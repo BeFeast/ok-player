@@ -791,11 +791,13 @@ impl Visibility {
         let wanted = &wanted;
         let check = &check;
         let left = turn_left();
+        let asks = super::server::wanted();
         let late = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for chunk in pending.chunks(pending.len().div_ceil(WORKERS)) {
                 let (failed, late) = (&failed, &late);
+                let asks = asks.clone();
                 workers.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<(), Failure> {
@@ -811,12 +813,16 @@ impl Visibility {
                                 }
                                 Ok(())
                             };
-                            match left {
+                            let work = || match left {
                                 Some(left) => in_turn(left, || {
                                     let result = work();
                                     late.fetch_or(turn_is_over(), Ordering::AcqRel);
                                     result
                                 }),
+                                None => work(),
+                            };
+                            match asks {
+                                Some(asks) => super::server::while_wanted(asks, work),
                                 None => work(),
                             }
                         })
@@ -855,6 +861,9 @@ impl Visibility {
     }
 
     pub(super) fn retry_absent(&self) {
+        if super::server::is_replay() {
+            return;
+        }
         if let Ok(mut absent) = self.absent.write()
             && let Ok(mut known) = self.membership.write()
         {

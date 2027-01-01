@@ -1,0 +1,650 @@
+//! A film that was added to the server appears in the pages that are open (#1917).
+use super::*;
+
+const NEW: &str = "00000000000000000000000000000955";
+
+fn number(n: usize) -> String {
+    format!("0000000000000000000000000000b{n:03}")
+}
+
+/// A library of films. The server tells what changes in it.
+fn a_library(films: usize) -> Server {
+    let films: Vec<_> = (0..films)
+        .map(|n| film(&number(n), &format!("Film {:03}", n * 10)))
+        .collect();
+    let server = Server::start(films.clone());
+    server.host.deaf.store(false, Ordering::SeqCst);
+    let view = json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder",
+        "CollectionType":"movies","IsFolder":true});
+    *server.host.more_views.lock().unwrap() = vec![view];
+    let mut folders = server.host.folders.lock().unwrap();
+    folders.insert(MOVIES.to_owned(), films);
+    drop(folders);
+    server
+}
+
+impl Server {
+    fn listens(&self, player: &Player) {
+        player.until("the player listens", || {
+            !self.host.peers.lock().unwrap().is_empty()
+        });
+    }
+
+    /// `change` the library, and say so.
+    fn library_changed(&self, event: &str, id: &str, change: impl FnOnce(&mut Vec<Value>)) {
+        {
+            let mut folders = self.host.folders.lock().unwrap();
+            let films = folders.get_mut(MOVIES).unwrap();
+            change(films);
+            // The last one that came is the newest.
+            *self.host.items.lock().unwrap() = films.iter().rev().cloned().collect();
+            films.sort_by_key(|film| film["Name"].as_str().unwrap().to_owned());
+        }
+        let message = json!({"MessageType":"LibraryChanged",
+            "Data":{(event):[id],"CollectionFolders":[MOVIES]}});
+        let mut peers = self.host.peers.lock().unwrap();
+        let peer = peers.last_mut().unwrap();
+        peer.send(tungstenite::Message::text(message.to_string()))
+            .unwrap();
+    }
+}
+
+fn cards(player: &Player) -> Vec<gtk::FlowBoxChild> {
+    let grid = &player.library.grid;
+    (0..)
+        .map_while(|index| grid.child_at_index(index))
+        .collect()
+}
+
+fn names(player: &Player) -> Vec<String> {
+    let model = player.library.model.borrow();
+    let rows = &model.path.last().unwrap().entries;
+    rows.iter().map(|row| entry_title(row).to_owned()).collect()
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_film_comes_between_the_cards_that_are_there() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        let before = cards(&player);
+        assert_eq!(before.len(), 20);
+        let begun = Instant::now();
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
+        player.until("the new film", || names(&player).len() == 21);
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+        player.settle();
+        assert_eq!(names(&player)[16], "Film 155");
+        let mut after = cards(&player);
+        assert_eq!(after.len(), 21);
+        after.remove(16);
+        assert!(after == before, "the other cards were drawn anew");
+        let model = player.library.model.borrow();
+        // From the middle of a library it is the first on Home, not one of the many behind.
+        assert_eq!(model.home_movies[0].id, NEW);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_filter_and_a_chosen_order_hold_when_films_come_and_go() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.model.borrow_mut().sort = LibrarySort::NameDescending;
+        player.library.toolbar.filter.set_text("Film 1");
+        player.until("the filter", || cards(&player).len() == 10);
+        // The server has looked for it as well, and found the same films.
+        player.until("the search", || {
+            let model = player.library.model.borrow();
+            model
+                .found
+                .as_ref()
+                .is_some_and(|found| found.rows.len() == 10)
+        });
+        player.settle();
+        let before = cards(&player);
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
+        player.until("the new film", || names(&player).len() == 21);
+        player.settle();
+        let mut after = cards(&player);
+        assert_eq!(after.len(), 11);
+        after.remove(4); // behind 190, 180, 170 and 160
+        assert!(after == before);
+        assert_eq!(player.library.toolbar.filter.text(), "Film 1");
+
+        let gone = number(19);
+        server.library_changed("ItemsRemoved", &gone, |films| {
+            films.retain(|film| film["Id"] != gone.as_str());
+        });
+        player.until("the film to go", || names(&player).len() == 20);
+        player.settle();
+        let after = cards(&player);
+        assert_eq!(after.len(), 10);
+        assert!(!after.contains(&before[0]) && after.contains(&before[1]));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_cannot_be_patched_is_read_again_behind_its_cards() {
+    on_gtk_thread(|| {
+        let server = a_library(50);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.load_more();
+        player.settle();
+        let before = cards(&player);
+        assert_eq!(before.len(), 50);
+        // The client does not know these rows any more.
+        player.library.model.borrow_mut().path[0].since = Some(u64::MAX);
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 055")));
+        let least = Cell::new(usize::MAX);
+        player.until("the new film", || {
+            least.set(least.get().min(cards(&player).len()));
+            names(&player).len() == 51
+        });
+        assert_eq!(least.get(), 50, "the page was empty meanwhile");
+        player.settle();
+        let mut after = cards(&player);
+        after.remove(6);
+        assert!(after == before, "the other cards were drawn anew");
+        assert_eq!(player.library.model.borrow().path[0].next, None);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_server_that_is_away_takes_nothing_off_home() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        server.change(&number(1), |film| *film = reported(film.clone(), 60.0));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let home = || player.library.model.borrow().home_movies.clone();
+        let before = home();
+        let begun: Vec<_> = before.iter().filter(|film| film.continues).collect();
+        assert_eq!((begun.len(), before.len()), (1, 5));
+        assert_eq!(begun[0].id, number(1), "and not among the new ones too");
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.load_shelves();
+        player.settle();
+        assert!(home() == before);
+    });
+}
+
+/// A folder whose rows the client does not know any more.
+fn unknown(player: &Player) -> Value {
+    player.library.model.borrow_mut().path[0].since = Some(UNKNOWN);
+    json!({"root":MOVIES, "parent":MOVIES})
+}
+
+fn asked(server: &Server, what: &str) -> usize {
+    let lines = server.host.lines.lock().unwrap();
+    lines.iter().filter(|line| line.contains(what)).count()
+}
+
+/// The server names a film before it has its poster.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_poster_that_comes_later_takes_the_place_of_a_frame() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.settle();
+        let id = number(1);
+        let frame = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_static(&[1, 2, 3]),
+            3,
+        );
+        {
+            let mut model = player.library.model.borrow_mut();
+            model.requested_art.insert(id.clone());
+            model.textures.insert(id.clone(), frame.upcast());
+        }
+        let poster = format!("/Items/{id}/Images/Primary");
+        assert_eq!(asked(&server, &poster), 0);
+        server.library_changed("ItemsUpdated", &id, |films| {
+            let film = films.iter_mut().find(|film| film["Id"] == id.as_str());
+            film.unwrap()["ImageTags"] = json!({"Primary":"the poster"});
+        });
+        player.until("the poster", || asked(&server, &poster) > 0);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn home_asks_again_for_the_newest_films_that_did_not_come() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.host.no_newest.store(true, Ordering::SeqCst);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        assert!(player.library.model.borrow().home_movies.is_empty());
+        server.host.no_newest.store(false, Ordering::SeqCst);
+        player.until("the newest films", || {
+            player.library.model.borrow().home_movies.len() == 3
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_was_read_behind_the_page_can_be_read_on() {
+    on_gtk_thread(|| {
+        let server = a_library(50);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        for away in [false, true] {
+            let folder = unknown(&player);
+            server.host.away.store(away, Ordering::SeqCst);
+            player.library.read_behind(&folder);
+            player.library.show_loading(); // as Back does
+            player.settle();
+            assert!(!player.library.status.is_visible(), "Loading… stays");
+            assert!(player.library.more_button.is_sensitive());
+        }
+        // What failed is read again soon, and not from where the rows end.
+        server.host.away.store(false, Ordering::SeqCst);
+        player.until("the rows", || {
+            player.library.model.borrow().path[0].since != Some(UNKNOWN)
+        });
+        player.library.load_more();
+        player.settle();
+        let rows = names(&player);
+        let once: HashSet<_> = rows.iter().collect();
+        assert_eq!((rows.len(), once.len()), (50, 50));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_change_while_a_folder_is_read_has_it_read_once_more() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let folder = unknown(&player);
+        let read = || asked(&server, &format!("parentId={MOVIES}"));
+        let before = read();
+        player.library.read_behind(&folder);
+        player.settle();
+        let once = read() - before;
+        assert!(once > 0);
+        unknown(&player);
+        player.library.read_behind(&folder);
+        player.library.read_behind(&folder);
+        player.settle();
+        assert_eq!(read() - before, 3 * once);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_viewer_does_not_listen_and_sees_afterwards_what_came() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        assert!(crate::playback::switch_private_session(&player.state));
+        player.until("the end of the connection", || {
+            let mut peers = server.host.peers.lock().unwrap();
+            let peer = peers.last_mut().unwrap();
+            let wait = Some(Duration::from_millis(20));
+            peer.get_ref().set_read_timeout(wait).unwrap();
+            // The time that is up is no end.
+            matches!(peer.read(), Err(error) if !matches!(&error, tungstenite::Error::Io(error)
+                if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)))
+        });
+        server.host.peers.lock().unwrap().clear();
+        server
+            .host
+            .items
+            .lock()
+            .unwrap()
+            .insert(0, film(NEW, "Film 155"));
+        assert!(!crate::playback::switch_private_session(&player.state));
+        server.listens(&player);
+        player.until("the new film", || {
+            let model = player.library.model.borrow();
+            model.home_movies.iter().any(|film| film.id == NEW)
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_client_is_listened_to_as_well() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(directory.path());
+        player.library.unusable_client.set(true);
+        player.library.renew_client();
+        player.sign_in(&server);
+        server.listens(&player);
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
+        player.until("the new film", || {
+            let model = player.library.model.borrow();
+            model.home_movies.iter().any(|film| film.id == NEW)
+        });
+    });
+}
+
+/// Nobody knows which library a begun film is in, so none of them is named until it is read again.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_begun_film_of_a_library_that_is_closed_leaves_home_at_once() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| *film = reported(film.clone(), 60.0));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let home = || player.library.model.borrow().home_movies.clone();
+        assert!(home().iter().any(|film| film.continues));
+        server
+            .host
+            .refused
+            .lock()
+            .unwrap()
+            .insert(MOVIES.to_owned());
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert!(home().is_empty(), "{:?}", home().len());
+        server.host.refused.lock().unwrap().clear();
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert!(home().iter().any(|film| film.continues));
+        assert_eq!(home().len(), 3);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_opened_anew_while_it_was_read_again_can_be_read_on() {
+    on_gtk_thread(|| {
+        let server = a_library(90);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.load_more();
+        player.settle();
+        assert_eq!(names(&player).len(), 72);
+        let folder = unknown(&player);
+        player.library.read_behind(&folder);
+        player.library.open_root(MOVIES);
+        player.settle();
+        assert_eq!(names(&player).len(), 36);
+        for rows in [72, 90] {
+            player.library.load_more();
+            player.settle();
+            assert_eq!(names(&player).len(), rows);
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_frame_that_is_ready_too_late_does_not_cover_the_poster() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.settle();
+        let id = number(1);
+        // The player makes a frame of its own first.
+        player.until("the first frame", || {
+            let model = player.library.model.borrow();
+            !model.making_still && model.still_queue.is_empty()
+        });
+        {
+            let mut model = player.library.model.borrow_mut();
+            (model.making_still, model.still_of) = (true, (id.clone(), false));
+        }
+        server.library_changed("ItemsUpdated", &id, |films| {
+            let film = films.iter_mut().find(|film| film["Id"] == id.as_str());
+            film.unwrap()["ImageTags"] = json!({"Primary":"the poster"});
+        });
+        let poster = format!("/Items/{id}/Images/Primary");
+        player.until("the poster", || asked(&server, &poster) > 0);
+        player.settle();
+        let now = |player: &Player| player.library.model.borrow().textures.get(&id).cloned();
+        let before = now(&player);
+        let frame = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_static(&[1, 2, 3]),
+            3,
+        );
+        let frame = glib::base64_encode(&frame.save_to_png_bytes());
+        let reply = json!({"images":{(id.as_str()):frame.as_str()}});
+        player.library.still_done(&reply);
+        assert_eq!(now(&player), before);
+        assert!(!player.library.model.borrow().making_still);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_played_last_is_asked_for_again_when_it_did_not_come() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.host.no_played.store(true, Ordering::SeqCst);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        let before = asked(&server, "DatePlayed");
+        assert!(before > 0);
+        server.host.no_played.store(false, Ordering::SeqCst);
+        player.until("another question", || asked(&server, "DatePlayed") > before);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_viewer_asks_for_no_news() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.settle();
+        player.state.borrow_mut().private_session = true;
+        player.library.live.seen.set(u64::MAX);
+        player.library.news_came();
+        assert!(!player.library.live.asked.get());
+        player.state.borrow_mut().private_session = false;
+        player.library.news_came();
+        assert!(player.library.live.asked.get());
+        player.settle();
+    });
+}
+
+/// The film stands on Home too, and that list is older.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_poster_that_is_gone_from_one_list_is_not_kept() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let mut model = player.library.model.borrow_mut();
+        let before = model.covers();
+        let row = &mut model.path[0].entries[0];
+        let id = row["id"].as_str().unwrap().to_owned();
+        for title in ["/artworkTag", "/video/artworkTag"] {
+            if let Some(tag) = row.pointer_mut(title) {
+                *tag = Value::Null;
+            }
+        }
+        assert_eq!(model.renew_covers(&before), [id]);
+        let now = model.covers();
+        assert!(model.renew_covers(&now).is_empty(), "asked for without end");
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn news_that_waited_until_the_viewer_was_private_are_asked_for_afterwards() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.settle();
+        let live = &player.library.live;
+        live.seen.set(u64::MAX);
+        player.library.news_came();
+        assert!(live.asked.get());
+        player.state.borrow_mut().private_session = true;
+        player.until("its turn", || !live.asked.get());
+        player.settle();
+        assert_eq!(live.seen.get(), u64::MAX, "it was asked for");
+        player.state.borrow_mut().private_session = false;
+        player.library.private_switched(false);
+        player.until("the news", || live.seen.get() != u64::MAX);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_found_goes_at_once_when_the_poll_says_that_other_folders_hide() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.toolbar.filter.set_text("Film 1");
+        let rows = || {
+            let model = player.library.model.borrow();
+            model.found.as_ref().map_or(0, |found| found.rows.len())
+        };
+        player.until("the search", || rows() == 10);
+        player.settle();
+        player.library.model.borrow_mut().hidden_set = 99; // another one than the client has
+        let library = &player.library;
+        library.follow_folders(library.shelf_turn.get(), false);
+        let left = Cell::new(usize::MAX);
+        player.until("the answer", || {
+            let told = library.model.borrow().hidden_set != 99;
+            if told {
+                left.set(rows());
+            }
+            told
+        });
+        assert_eq!(left.get(), 0);
+        player.until("the search again", || rows() == 10);
+    });
+}
+
+/// The first list did not come, and a search showed what it could prove by itself.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_found_goes_at_once_with_the_first_list_of_folders() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.toolbar.filter.set_text("Film 1");
+        let library = &player.library;
+        let rows = || {
+            let model = library.model.borrow();
+            model.found.as_ref().map_or(0, |found| found.rows.len())
+        };
+        player.until("the search", || rows() == 10);
+        player.settle();
+        library.model.borrow_mut().hidden_set = 0;
+        library.follow_folders(library.shelf_turn.get(), false);
+        let left = Cell::new(usize::MAX);
+        player.until("the answer", || {
+            let told = library.model.borrow().hidden_set != 0;
+            if told {
+                left.set(rows());
+            }
+            told
+        });
+        assert_eq!(left.get(), 0);
+        player.until("the search again", || rows() == 10);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_cards_of_an_open_folder_stay_and_keep_the_focus_when_other_folders_hide() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let library = &player.library;
+        let window = gtk::Window::builder()
+            .default_width(1200)
+            .default_height(800)
+            .child(&library.page)
+            .build();
+        window.present();
+        player.settle();
+        for filter in ["", "Film 1"] {
+            library.toolbar.filter.set_text(filter);
+            let found = || {
+                let model = library.model.borrow();
+                model.found.as_ref().map_or(0, |found| found.rows.len())
+            };
+            let wanted = if filter.is_empty() { (20, 0) } else { (10, 10) };
+            player.until("the cards", || (cards(&player).len(), found()) == wanted);
+            player.settle();
+            let before = cards(&player);
+            let button = crate::tests::find_descendant::<gtk::Button>(before[3].upcast_ref());
+            assert!(button.expect("a card is a button").grab_focus());
+            let held = || {
+                let focus = gtk::prelude::GtkWindowExt::focus(&window);
+                focus.is_some_and(|it| it == before[3] || it.is_ancestor(&before[3]))
+            };
+            assert!(held(), "{filter:?}");
+            library.model.borrow_mut().hidden_set = 99; // another one than the client has
+            library.follow_folders(library.shelf_turn.get(), false);
+            player.until("the answer and the search after it", || {
+                assert!(cards(&player) == before, "{filter:?}: a card went");
+                assert!(held(), "{filter:?}: the focus went");
+                library.model.borrow().hidden_set != 99 && found() == wanted.1
+            });
+            player.settle();
+            assert!(cards(&player) == before && held(), "{filter:?}");
+        }
+        window.destroy();
+    });
+}
