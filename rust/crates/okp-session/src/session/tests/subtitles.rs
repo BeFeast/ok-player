@@ -1422,6 +1422,61 @@ fn a_second_subtitle_that_became_the_first_during_a_handoff_is_not_both() {
     );
     assert_eq!(lock(&handle.secondary_subtitles).last(), Some(&None));
     assert_eq!(handle.forwarded().last(), Some(&primary_command(Some(2))));
+    let wanted = lock(&session.shared.state).tracks.wanted_secondary();
+    assert_eq!(
+        wanted, None,
+        "the next choice knows that the place is empty"
+    );
+}
+
+/// The same, and the engine refuses the first one: the second subtitle comes back.
+#[test]
+fn a_second_subtitle_stays_when_it_cannot_become_the_first_during_a_handoff() {
+    use crate::local_handoff::PendingSwitchAction;
+
+    struct Refuses(FakeEngine);
+    impl Engine for Refuses {
+        fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
+            if matches!(command, Command::SelectTrack { .. }) {
+                return Err("no first subtitle".to_owned());
+            }
+            self.0.forward(command, request_id)
+        }
+        fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+            self.0.select_secondary_subtitle(id)
+        }
+        fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
+            self.0.subtitles_and_delay_now()
+        }
+        fn observe(&self) -> Observation {
+            self.0.observe()
+        }
+        fn take_events(&self) -> Vec<EntryEvent> {
+            self.0.take_events()
+        }
+        fn set_listener(&self, listener: Option<ChangeListener>) {
+            self.0.set_listener(listener);
+        }
+    }
+
+    let dir = unique_temp_dir("okp-session-second-stays");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = vec![
+        mpv_sub(1, "en", "subrip", false, None, true),
+        mpv_sub(2, "he", "subrip", false, None, false),
+    ];
+    load_file(&session, &handle, "/media/test.mkv", tracks);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    let action = PendingSwitchAction::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: Some(2),
+        request_id: 9_000,
+    };
+    let engine = Refuses(FakeEngine(Arc::clone(&handle)));
+    let mut state = lock(&session.shared.state);
+    state.replay_switch_actions_and_seeks(&engine, 0.0, vec![action], Vec::new());
+    assert_eq!(*lock(&handle.secondary_subtitles), [Some(2), None, Some(2)]);
+    assert_eq!(state.tracks.wanted_secondary(), Some(2));
 }
 
 /// The same with a choice: the subtitle from before the handoff does not come on again over it.
