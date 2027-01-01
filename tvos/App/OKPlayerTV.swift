@@ -238,31 +238,40 @@ struct LibraryScreen: View {
             if !episodes {
                 VStack(alignment: .leading, spacing: 22) {
                     Text("Libraries · \(session.libraries.count)").font(.headline)
-                    ScrollView {
-                        LazyVStack(spacing: 20) {
-                            ForEach(session.libraries) { library in
-                                Button {
-                                    open([library], from: .library(library.id))
-                                } label: {
-                                    HStack {
-                                        Image(systemName: symbol(library))
-                                            .frame(width: 46)
-                                        Text(library.title).lineLimit(1)
-                                        Spacer()
-                                        if library.id == session.path.first?.id {
-                                            Image(systemName: "checkmark")
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 20) {
+                                ForEach(session.libraries) { library in
+                                    Button {
+                                        open([library], from: .library(library.id))
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: symbol(library))
+                                                .frame(width: 46)
+                                            Text(library.title).lineLimit(1)
+                                            Spacer()
+                                            if library.id == session.path.first?.id {
+                                                Image(systemName: "checkmark")
+                                            }
                                         }
+                                        .font(.callout)
+                                        .padding(.horizontal, 16)
+                                        .frame(maxWidth: .infinity, minHeight: 72)
+                                        .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
                                     }
-                                    .font(.callout)
-                                    .padding(.horizontal, 16)
-                                    .frame(maxWidth: .infinity, minHeight: 72)
-                                    .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
+                                    .buttonStyle(.card)
+                                    .focused($focus, equals: .library(library.id))
+                                    .id(library.id)
                                 }
-                                .buttonStyle(.card)
-                                .focused($focus, equals: .library(library.id))
                             }
+                            .padding(.horizontal, 30).padding(.vertical, 24)
                         }
-                        .padding(.horizontal, 30).padding(.vertical, 24)
+                        // Left needs a live button even when the user scrolled the
+                        // current library off screen before opening a folder.
+                        .onChange(of: session.status != nil, initial: true) { _, loading in
+                            guard loading, left == .loading, let root = session.path.first else { return }
+                            proxy.scrollTo(root.id)
+                        }
                     }
                 }
                 .frame(width: 511)
