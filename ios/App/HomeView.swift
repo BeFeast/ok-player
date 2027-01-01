@@ -275,6 +275,10 @@ private struct TVDestination: View {
                     ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
                 }
             }
+            if !model.link.isOwn, let tv = selected {
+                Toggle("Open automatically", isOn: Binding(get: { launch.memory.isWanted(tv.id) }, set: { launch.memory.want($0, for: tv.id) }))
+                    .accessibilityIdentifier("open-automatically")
+            }
             if let tv = selected {
                 TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
                                                           set: { launch.setName($0, for: tv.id) }))
@@ -285,6 +289,9 @@ private struct TVDestination: View {
             Text("Playback destination")
         } footer: {
             if let tv = selected {
+                if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.memory.isBroken(tv.id) {
+                    Text("The shortcut did not work last time. \(tv.name) opens by itself again after the button has worked once.")
+                }
                 Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
             }
         }

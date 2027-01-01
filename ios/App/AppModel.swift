@@ -17,6 +17,7 @@ final class AppModel {
     let own: OwnLibrary
     let discovery = PlayerDiscovery { BonjourBrowser() }
     let tvLaunch = TVLaunch()
+    let autoOpening = AutoOpening()
     var televisions: [RememberedPlayer] { remembered.filter { $0.platform == "tvos" } }
     var playbackTV: RememberedPlayer? {
         guard link.isOwn, !own.session.privateSession else { return nil }
@@ -107,6 +108,29 @@ final class AppModel {
         own.video.enterForeground()
         discovery.start()
         link.resume()
+        openTV()
+    }
+
+    /// An answer from Shortcuts. It may have started this app anew, and that is no reason to go there again.
+    func receive(_ url: URL) {
+        if active { autoOpening.cancel() } else { autoOpening.leavesForShortcuts() }
+        tvLaunch.receive(url)
+    }
+
+    /// The chosen Apple TV opens without a tap, whatever tab is in front.
+    private func openTV() {
+        guard let tv = link.player else { return }
+        autoOpening.onAttempt = { [weak self] in self?.tvLaunch.memory.attempted(tv.id) }
+        autoOpening.appCameToFront(look: { [weak self] in
+            guard let self else { return .settled }
+            let (own, mask) = WiFi.address
+            return AutoOpening.Facts(phase: self.link.phase, isChosenTV: tv.platform == "tvos" && self.link.player?.id == tv.id, isPrivate: self.own.session.privateSession,
+                                     isAllowed: self.tvLaunch.memory.opensItself(tv.id), isOpening: self.tvLaunch.status != nil,
+                                     isHome: HomeNetwork.holds(self.link.player?.addresses ?? [], own: own, mask: mask)).sight
+        }, open: { [weak self] in
+            guard let self else { return }
+            self.tvLaunch.send(nil, from: .resume, to: tv, model: self)
+        })
     }
 
     func enterBackground() {
@@ -115,6 +139,7 @@ final class AppModel {
         own.video.enterBackground()
         discovery.stop()
         link.suspend()
+        autoOpening.cancel()
     }
 
     /// What the player offers can change while the phone stays connected. The list stays until the answer.
@@ -223,6 +248,7 @@ final class AppModel {
 
     func forget(_ player: RememberedPlayer) {
         if tvLaunch.destination == player.id { tvLaunch.destination = "" }
+        tvLaunch.memory.forget(player.id)
         tvLaunch.cancel()
         if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
