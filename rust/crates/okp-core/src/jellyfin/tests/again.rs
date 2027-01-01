@@ -144,6 +144,30 @@ fn play(client: &mut Jellyfin, selection: Option<Value>) -> String {
     stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
 }
 
+#[test]
+fn direct_play_reuses_the_opening_range_for_decoder_reads() {
+    let host = Host::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = host.client(&dir, false);
+    let location = play(&mut client, None);
+    let opening = host.asked();
+    assert_eq!(
+        opening
+            .iter()
+            .filter(|path| path.starts_with("/Videos/"))
+            .count(),
+        1
+    );
+    let mut stream = DirectStream::open(&location).unwrap();
+    assert_eq!(stream.read_chunk(32).unwrap(), [7; 32]);
+    assert!(stream.seek_to(128 * 1024));
+    assert_eq!(stream.read_chunk(32).unwrap(), [7; 32]);
+    assert!(
+        host.asked().is_empty(),
+        "the decoder should consume the opening HTTP response"
+    );
+}
+
 fn track(kind: TrackKind, id: i64, selected: bool, file: Option<&str>) -> EngineTrack {
     EngineTrack {
         id,
