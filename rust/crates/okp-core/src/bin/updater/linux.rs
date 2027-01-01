@@ -625,6 +625,7 @@ mod lock_tests {
         drop(held);
 
         let lock = install_lock(&directory).unwrap();
+        assert!(lock._alone.is_some());
         // Neither an installer, which asks for the file alone, nor an updater that comes the same
         // way gets in, also when the leftover ends meanwhile.
         for _ in 0..2 {
