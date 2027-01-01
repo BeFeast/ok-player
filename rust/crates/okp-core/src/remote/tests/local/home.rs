@@ -20,7 +20,9 @@ pub(super) fn next_up<'a>(titles: impl Iterator<Item = &'a Value>) -> Vec<Value>
 }
 
 pub(super) fn from_episode(line: &str, titles: &[Value]) -> Vec<Value> {
-    let start = line.split("startItemId=").nth(1).unwrap();
+    let Some(start) = line.split("startItemId=").nth(1) else {
+        return episodes::of_show(line, titles);
+    };
     let at = titles.iter().position(|row| row["Id"] == start[..32]);
     let Some(at) = at else { return Vec::new() };
     let show = &titles[at]["SeriesId"];
@@ -45,7 +47,7 @@ fn came(mut title: Value, day: u32) -> Value {
     title
 }
 
-fn episode(n: u128, show: u128, number: u32, name: &str) -> Value {
+pub(super) fn episode(n: u128, show: u128, number: u32, name: &str) -> Value {
     let mut row = came(row(3, n, name, "Episode"), number);
     row["SeriesId"] = hex(show).into();
     row["SeriesName"] = format!("Show {show}").into();
@@ -138,6 +140,37 @@ fn an_episode_that_was_begun_is_gone_on_with_and_nothing_follows_it_yet() {
     phone.watches(&opened["place"], 600.0, true, false);
     assert_eq!(titles(&phone.browse("jellyfin.continue")), ["Two"]);
     assert!(titles(&phone.browse("jellyfin.next")).is_empty());
+}
+
+#[test]
+fn a_list_of_films_and_episodes_says_which_is_which() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut there = vec![row(1, FILM, "Low Tide", "Movie")];
+    there.extend(show());
+    let server = Server::start(films(), there);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 600.0, true, false);
+    phone.browse("jellyfin.recent");
+    let episode = phone.plays(LATER);
+    phone.watches(&episode["place"], 600.0, true, false);
+
+    let going_on = phone.browse("jellyfin.continue");
+    let mut roles: Vec<_> = going_on["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["title"].as_str(), item["role"].as_str()))
+        .collect();
+    roles.sort();
+    assert_eq!(
+        roles,
+        [
+            (Some("Low Tide"), Some("movie")),
+            (Some("Three"), Some("episode"))
+        ]
+    );
 }
 
 #[test]
@@ -255,17 +288,21 @@ fn a_refused_library_leaves_a_gap_and_the_only_one_says_why() {
 
 /// The page of a film on the phone says what it is about (#2027).
 #[test]
-fn a_title_brings_its_description_and_a_long_one_is_cut() {
+fn a_title_brings_all_of_its_description_up_to_a_limit() {
     let folder = tempfile::tempdir().unwrap();
     let mut there = untouched();
     there[0]["Overview"] = " A ferry and a storm. ".into();
-    there[1]["Overview"] = "ж".repeat(900).into();
+    there[1]["Overview"] = "ж".repeat(5000).into();
     there.push(row(1, 13, "Ebb", "Movie"));
+    let whole = format!("{} The end.", "ж".repeat(3900));
+    there.push(row(1, 14, "Flow", "Movie"));
+    there[3]["Overview"] = whole.clone().into();
     let server = Server::start(films(), there);
     let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
     let list = phone.browse("jellyfin.movies");
     assert_eq!(list["items"][0]["overview"], "A ferry and a storm.");
     let long = list["items"][1]["overview"].as_str().unwrap();
-    assert_eq!((long.chars().count(), long.ends_with('…')), (801, true));
+    assert_eq!((long.chars().count(), long.ends_with('…')), (4001, true));
     assert!(list["items"][2].get("overview").is_none());
+    assert_eq!(list["items"][3]["overview"], whole);
 }

@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
+mod episodes;
 mod home;
 
 /// Rows a phone can still play or show a picture for, newest list first.

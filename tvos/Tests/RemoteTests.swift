@@ -523,6 +523,50 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(session.remoteState(), RemoteHostState())
     }
 
+    /// #2052
+    func testAPhonePressesSkipIntroOnlyWhileThatButtonIsThere() async throws {
+        let session = await makeSession()
+        var changes = 0, presses: [String] = []
+        session.onPlaybackChange = { changes += 1 }
+        _ = await choose(session, "episode")
+        XCTAssertNil(session.remoteState().skipIntro)
+        func button(_ name: String) -> TVSkipIntro { TVSkipIntro { presses.append(name); return true } }
+        let first = button("first"), second = button("second")
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertNotNil(first.id.wholeMatch(of: #/[0-9a-f]{16}/#), "what the core takes for an id")
+
+        changes = 0
+        session.skipIntro = first
+        XCTAssertEqual(changes, 1, "a phone hears of it at once")
+        XCTAssertEqual(session.remoteState().skipIntro, first.id)
+        XCTAssertFalse(session.run(.skipIntro(second.id)))
+        XCTAssertTrue(session.run(.skipIntro(first.id)))
+        XCTAssertEqual(presses, ["first"])
+
+        session.withdraw(skipIntro: second.id)
+        XCTAssertEqual(session.remoteState().skipIntro, first.id, "another player has lost a button")
+        XCTAssertEqual(changes, 1)
+        session.withdraw(skipIntro: first.id)
+        XCTAssertEqual(changes, 2)
+        XCTAssertNil(session.remoteState().skipIntro)
+        XCTAssertFalse(session.run(.skipIntro(first.id)), "a late press moves nothing")
+        session.skipIntro = second
+        XCTAssertFalse(session.run(.skipIntro(first.id)), "it was of another time")
+        XCTAssertEqual(presses, ["first"])
+    }
+
+    func testTheDocumentsOfSkipIntroAndOfTheEpisodesAreThoseOfTheCore() throws {
+        let command = try JSONDecoder().decode(PhoneCommand.self, from: Data(#"{"action":"skip_intro","value":"00ff00ff00ff00ff"}"#.utf8))
+        XCTAssertEqual(command, .skipIntro("00ff00ff00ff00ff"))
+        var state = RemoteHostState()
+        XCTAssertFalse(try XCTUnwrap(RemoteJSON.encode(state)).contains("skip_intro"))
+        state.skipIntro = "00ff00ff00ff00ff"
+        XCTAssertTrue(try XCTUnwrap(RemoteJSON.encode(state)).contains(#""skip_intro":"00ff00ff00ff00ff""#))
+        let features = try XCTUnwrap(RemoteJSON.encode(RemoteFeatures(skipIntro: true, episodes: true)))
+        XCTAssertTrue(features.contains(#""skip_intro":true"#) && features.contains(#""episodes":true"#), features)
+        XCTAssertFalse(RemoteFeatures().skipIntro || RemoteFeatures().episodes)
+    }
+
     func testARefusedOrReplacedChoiceLeavesTheScreenAlone() async throws {
         let session = await makeSession()
         _ = await choose(session, "film")

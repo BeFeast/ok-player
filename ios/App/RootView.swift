@@ -109,12 +109,25 @@ private struct TVBanner: View {
     }
 }
 
-/// What plays and the way to another player sit above the tab bar on every tab.
+/// What plays and the way to another player sit above the tab bar on every tab. The lists end where the panel
+/// begins: an inset around a navigation stack does not reach the lists in it, and their last rows would stay under
+/// the panel.
 private struct TabChrome: ViewModifier {
     var namesPlayer = true
+    @State private var isTyping = false
 
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar(namesPlayer: namesPlayer) }
+        VStack(spacing: 0) {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Between a keyboard and the panel hardly a row would be left of what was found.
+            if !isTyping { PlayerBar(namesPlayer: namesPlayer) }
+        }
+        .background(Color(.canvas).ignoresSafeArea())
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            // With a keyboard of its own the phone shows at most a low bar.
+            isTyping = frame.height > 120 && frame.minY < UIScreen.main.bounds.height
+        }
     }
 }
 

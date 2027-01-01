@@ -1,5 +1,6 @@
 //! What a phone can browse: nodes over the player's Jellyfin session and the
 //! YouTube manager's read-only client. Ids are opaque to the phone.
+use super::episodes::Episode;
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
 use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage, collections_missing};
@@ -18,8 +19,9 @@ use uuid::Uuid;
 /// Titles kept for page headings and for what plays now.
 const MAX_KNOWN: usize = 4096;
 const MAX_QUERY: usize = 200;
-/// Letters of a description. A list has dozens of titles.
-const MAX_OVERVIEW: usize = 800;
+/// Letters of a description. Hardly any is as long, so the page of a film shows all of it. A list has
+/// dozens of titles, and the phone reads no answer without an end.
+const MAX_OVERVIEW: usize = 4000;
 const MAX_CURSORS: usize = 256;
 
 /// Pages of photos that are read for one page of a phone.
@@ -40,6 +42,8 @@ pub(super) enum Node {
         root: Uuid,
         parent: Uuid,
     },
+    /// All episodes of the show that this one is of.
+    Episodes(Uuid),
     Subscriptions,
 }
 
@@ -60,6 +64,10 @@ impl Node {
             _ if text.starts_with("jellyfin.movies.") => {
                 let library = text.strip_prefix("jellyfin.movies.")?;
                 Self::Movies(Some(Uuid::try_parse(library).ok()?))
+            }
+            _ if text.starts_with("jellyfin.episodes.") => {
+                let item = text.strip_prefix("jellyfin.episodes.")?;
+                Self::Episodes(Uuid::try_parse(item).ok()?)
             }
             _ => {
                 let (root, parent) = text.strip_prefix("jellyfin.folder.")?.split_once('.')?;
@@ -193,9 +201,49 @@ impl RemoteCatalogue {
                     .map_or_else(|| "Jellyfin".to_owned(), |known| known.title);
                 self.folder(host, &title, root, parent, cursor)
             }
+            Node::Episodes(item) => self.show_of(host, item, None),
             Node::Subscriptions if !host.features().youtube => Err(stale()),
             Node::Subscriptions => self.subscriptions(host, cursor),
         }
+    }
+
+    /// `account`: whose library it has to be, if that is known.
+    fn show_of(
+        &self,
+        host: &dyn RemoteHost,
+        item: Uuid,
+        account: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let (name, page) = self.jellyfin(host, |client| {
+            let open = client.account().map(|open| open.id);
+            if account.is_some() && account != open.as_deref() {
+                return Err(RemoteFailure::SignedOut); // it changes just now
+            }
+            client.remote_episodes(item)
+        })?;
+        let episodes = page.rows.iter().filter_map(|row| {
+            let mut episode = video(row, true)?;
+            if let Some(season) = row["season"].as_u64() {
+                episode["season"] = season.into();
+            }
+            Some(episode)
+        });
+        let title = name.as_deref().unwrap_or("Episodes");
+        Ok(self.page(title, "videos", episodes.collect(), None))
+    }
+
+    /// The same list as ids with their seasons. Empty for what is no episode.
+    pub(super) fn episodes(
+        &self,
+        host: &dyn RemoteHost,
+        item: Uuid,
+        account: Option<&str>,
+    ) -> Result<Vec<Episode>, ApiError> {
+        let page = self.show_of(host, item, account)?;
+        let items = page["items"].as_array().into_iter().flatten();
+        let episode =
+            |item: &Value| Some((item["id"].as_str()?.to_owned(), item["season"].as_u64()));
+        Ok(items.filter_map(episode).collect())
     }
 
     /// Each row is a folder of its own, so a slow one holds up no other.
@@ -721,6 +769,12 @@ fn video(row: &Value, name_series: bool) -> Option<Value> {
     item.insert("id".into(), jellyfin_video_id(id).into());
     item.insert("type".into(), "video".into());
     item.insert("source".into(), "jellyfin".into());
+    // A list can mix them, and the phone has a tab for each.
+    match row["kind"].as_str() {
+        Some("Episode") => item.insert("role".into(), "episode".into()),
+        Some("Movie") => item.insert("role".into(), "movie".into()),
+        _ => None,
+    };
     item.insert("title".into(), row["title"].as_str()?.into());
     let subtitle = if row["kind"] == "Episode" {
         let number = match (row["season"].as_u64(), row["episode"].as_u64()) {

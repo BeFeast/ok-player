@@ -457,6 +457,9 @@ struct CommandBody {
     action: String,
     #[serde(default)]
     value: Value,
+    /// With `next` and `previous`: the episode that the phone shows.
+    #[serde(default)]
+    from: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -499,15 +502,21 @@ fn request_id(id: &str) -> Result<&str, ApiError> {
 fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, ApiError> {
     let id = request_id(&body.id)?;
     let command = parse_command(&body.action, body.value).ok_or_else(ApiError::bad_request)?;
+    let features = shared.host.features();
+    if features.episodes && matches!(command, Command::Next | Command::Previous) {
+        to_neighbour(shared, phone, id, command, body.from.as_deref())?;
+        return Ok(Reply::Json(200, users::state(shared, phone)));
+    }
     // An app that does not read `capabilities` still offers its slider. It gets
     // the state as it stays, not an error.
-    if shared.host.features().allow(command) && shared.player.begin(phone, id) {
+    if features.allow(command) && shared.player.begin(phone, id) {
         let before = shared.host.state();
         if matches!(command, Command::Stop | Command::Next | Command::Previous) {
             shared.player.settle();
         }
-        // A track of a film that is gone. The reply tells what there is now.
-        if !matches!(command, Command::Track(_)) || can_apply(command, &before) {
+        // A track of a film that is gone, or a button. The reply tells what there is now.
+        let names_something = matches!(command, Command::Track(_) | Command::SkipIntro(_));
+        if !names_something || can_apply(command, &before) {
             shared.host.command(command);
             wait_for(shared.host.as_ref(), command, &before, || shared.stopping());
         }
@@ -539,28 +548,61 @@ fn play(
 ) -> Result<Reply, ApiError> {
     let id = request_id(&body.id)?;
     if shared.player.begin(phone, id) {
-        let chosen = shared
-            .catalogue
-            .choose(host, &body.item)
+        open(shared, host, &body.item, body.start == Start::Resume)
             .inspect_err(|_| shared.player.forget(phone, id))?;
-        let known = shared.catalogue.known(&body.item).unwrap_or_else(|| Known {
-            title: chosen.title.clone(),
-            subtitle: None,
-            artwork: None,
-        });
-        // The shell reports a failure under this id. It is unique, unlike the
-        // phone's, which another phone could repeat.
-        let request = Uuid::new_v4().to_string();
-        let source = host.state().source;
-        shared.player.opening(&request, known, source, shared.now());
-        host.play(PlayRequest {
-            id: request,
-            title: chosen.title,
-            media: chosen.media,
-            resume: body.start == Start::Resume,
-        });
     }
     Ok(Reply::Json(202, users::state(shared, phone)))
+}
+
+fn open(shared: &Shared, host: &dyn RemoteHost, item: &str, resume: bool) -> Result<(), ApiError> {
+    let chosen = shared.catalogue.choose(host, item)?;
+    let known = shared.catalogue.known(item).unwrap_or_else(|| Known {
+        title: chosen.title.clone(),
+        subtitle: None,
+        artwork: None,
+    });
+    // The shell reports a failure under this id. It is unique, unlike the
+    // phone's, which another phone could repeat.
+    let request = Uuid::new_v4().to_string();
+    let source = host.state().source;
+    shared.player.opening(&request, known, source, shared.now());
+    host.play(PlayRequest {
+        id: request,
+        title: chosen.title,
+        media: chosen.media,
+        resume,
+    });
+    Ok(())
+}
+
+/// To the episode before or after the one that plays, as if it had been chosen in the list. Nothing
+/// happens while a phone is told that it cannot, or when it still shows another episode: `from`.
+fn to_neighbour(
+    shared: &Shared,
+    phone: &str,
+    id: &str,
+    command: Command,
+    from: Option<&str>,
+) -> Result<(), ApiError> {
+    let host = users::ForPhone::new(shared, phone)?;
+    let _turn = shared.episodes.turn();
+    if !shared.player.begin(phone, id) {
+        return Ok(());
+    }
+    let state = host.state();
+    let around = shared.episodes.around(&state).unwrap_or_default();
+    let (button, target) = if command == Command::Next {
+        ("next", around.next)
+    } else {
+        ("previous", around.previous)
+    };
+    let allowed = shared.view(&state)["can"][button] == true;
+    if !allowed || from.is_some_and(|from| from != around.current) {
+        return Ok(());
+    }
+    target.map_or(Ok(()), |target| {
+        open(shared, &host, &target, true).inspect_err(|_| shared.player.forget(phone, id))
+    })
 }
 
 fn artwork(shared: &Shared, host: &dyn RemoteHost, id: &str) -> Result<Vec<u8>, ApiError> {

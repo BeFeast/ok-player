@@ -78,7 +78,7 @@ final class FakePlayerTests: XCTestCase {
         await films.loadMore()
         XCTAssertEqual(films.items.count, 24)
         guard case .player(let path)? = ArtworkSource(films.items[0].artwork) else { return XCTFail("no artwork") }
-        let picture = try await link.artwork(path: path)
+        let picture = try await link.artwork(path: path, turns: Turns(1))
         XCTAssertEqual(picture.prefix(3), Data([0xFF, 0xD8, 0xFF]))
 
         let season = try await link.browse(node: "show:0:1").items

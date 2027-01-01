@@ -19,6 +19,7 @@ extension TVSession {
         state.duration = now.duration
         state.canSeek = now.canSeek
         state.tracks = tracks.map(remoteTracks)
+        state.skipIntro = skipIntro?.id
         state.users = (users?.list ?? []).map { user in
             .init(id: user.id, name: user.name, household: user.id == users?.primaryID, current: user.id == users?.current?.id,
                   phones: users?.phones(of: user.id) ?? [])
@@ -37,6 +38,11 @@ extension TVSession {
             note: tracks.note, problem: trackProblem ?? subtitlesOn.problem)
     }
 
+    /// The player of the episode before can say it late, when the next one shows a button of its own.
+    func withdraw(skipIntro id: String) {
+        if skipIntro?.id == id { skipIntro = nil }
+    }
+
     func run(_ command: PhoneCommand) -> Bool {
         switch command {
         case .stop: return stop()
@@ -46,7 +52,11 @@ extension TVSession {
         case .seek(let seconds): return move(to: seconds)
         case .skip(let seconds): return skip(by: seconds)
         case .track(let id): return choose(track: id)
-        // The Siri Remote and the TV own the volume, and there is no window.
+        case .skipIntro(let id):
+            guard let skipIntro, skipIntro.id == id else { return false }
+            return skipIntro.press()
+        // The Siri Remote and the TV own the volume, and there is no window. A step to another episode
+        // comes as a film that was chosen.
         case .next, .previous, .volume, .mute, .fullscreen: return false
         }
     }
@@ -88,6 +98,7 @@ final class TVRemotePlayer: RemotePlayer {
             case .seek: action = "seek"
             case .skip: action = "skip"
             case .track: action = "track"
+            case .skipIntro: action = "skip-intro"
             case .next, .previous, .volume, .mute, .fullscreen: action = "unsupported"
             }
             let before = session.standing.status

@@ -315,8 +315,8 @@ impl OkpRemote {
 /// own, created on the first start), `name`, `platform`, `version`, and
 /// optionally `address` (every IPv4 interface by default) and `port` (if it is
 /// taken the system picks a free one) and `features` (`youtube`, `volume`,
-/// `fullscreen`, each true unless it says false, and `tracks` and `users`, which are false). Nothing listens and nothing is written
-/// until [`okp_remote_start`]. Null when the document is refused.
+/// `fullscreen`, each true unless it says false, and `tracks`, `users`, `skip_intro` and
+/// `episodes`, which are false). Nothing listens and nothing is written until [`okp_remote_start`]. Null when the document is refused.
 ///
 /// # Safety
 /// `config_json` must be null or a valid nul-terminated string.

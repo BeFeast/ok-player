@@ -78,6 +78,14 @@ struct TVReply: Decodable {
     var hiddenSet: UInt64?
 }
 
+/// The button over the opening titles. Another id each time it comes, so that a press from a phone that is
+/// late finds nothing.
+struct TVSkipIntro {
+    let id = String(format: "%016llx", UInt64.random(in: 0...UInt64.max))
+    /// Whether it was still there.
+    let press: @MainActor () -> Bool
+}
+
 /// Only presentation lives here. The production Jellyfin client owns network
 /// access, policy, pairing, navigation grants and response validation.
 @MainActor @Observable
@@ -215,6 +223,10 @@ final class TVSession {
     private(set) var tracks: TVTracks?
     private(set) var subtitlesOn = TVSubtitlesOn() {
         didSet { if subtitlesOn != oldValue { onPlaybackChange?() } }
+    }
+    /// "Skip intro", while it is on the screen.
+    @ObservationIgnored var skipIntro: TVSkipIntro? {
+        didSet { if skipIntro?.id != oldValue?.id { onPlaybackChange?() } }
     }
     /// One sentence for a while after a sound that did not open.
     private(set) var trackProblem: String?

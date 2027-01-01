@@ -120,6 +120,45 @@ fn only_an_apple_tv_has_tracks_and_a_late_choice_changes_nothing() {
     assert_eq!(after.json["tracks"], next.json["tracks"]);
 }
 
+/// The other episodes of a show, and the button over its titles.
+#[test]
+fn an_apple_tv_steps_through_the_seasons_and_skips_the_titles_once() {
+    let mut tv = Player::with(&["--platform", "tvos", "--set", r#"{"opening":0.0}"#]);
+    let mut phone = tv.paired();
+    let mut count = 0;
+    let mut command = |phone: &mut Phone, action: &str, value: Value| {
+        count += 1;
+        let body = json!({"id":count.to_string(),"action":action,"value":value});
+        phone.post("/v1/command", &body).unwrap().json
+    };
+    phone
+        .post("/v1/play", &json!({"id":"a","item":"episode.1.1.7"}))
+        .unwrap();
+    let state = phone.get("/v1/state").unwrap().json;
+    assert_eq!(state["episodes"]["current"], "episode.1.1.7");
+    let node = state["episodes"]["node"].as_str().unwrap();
+    let list = phone.get(&format!("/v1/browse?node={node}")).unwrap().json;
+    assert_eq!(list["items"].as_array().unwrap().len(), 14);
+    assert_eq!(list["items"][7]["season"], 2);
+
+    let next = command(&mut phone, "next", Value::Null);
+    assert_eq!(next["episodes"]["current"], "episode.1.2.1");
+    assert!(
+        next.get("skip_intro").is_none(),
+        "the titles have not begun"
+    );
+    let titles = command(&mut phone, "seek", 10.into());
+    let button = titles["skip_intro"].clone();
+    assert!(button.is_string());
+    let wrong = command(&mut phone, "skip_intro", "00".into());
+    assert_eq!(wrong["skip_intro"], button);
+    let after = command(&mut phone, "skip_intro", button.clone());
+    assert!(after.get("skip_intro").is_none() && after["position"].as_f64() >= Some(45.0));
+    command(&mut phone, "seek", 200.into());
+    let late = command(&mut phone, "skip_intro", button);
+    assert!(late["position"].as_f64() >= Some(200.0), "it has gone");
+}
+
 #[test]
 fn a_restart_keeps_the_certificate_the_id_and_the_phones() {
     let folder = tempfile::tempdir().unwrap();

@@ -1,11 +1,12 @@
 //! The listener: a few plain threads, bounded in number and in time.
 use super::catalogue::RemoteCatalogue;
+use super::episodes::Episodes;
 use super::http::{self, ApiError, ReadError};
 use super::pairing::Pairing;
 use super::player::Player;
 use super::signed::Session;
 use super::tls::Channel;
-use super::{DEFAULT_PORT, RemoteHost, RemoteProfile, api, net};
+use super::{DEFAULT_PORT, HostState, RemoteHost, RemoteProfile, api, net};
 use crate::youtube_browse::YoutubeBrowseClient;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -55,7 +56,8 @@ impl Default for RemoteOptions {
 pub(super) struct Shared {
     pub(super) host: Arc<dyn RemoteHost>,
     pub(super) profile: Arc<RemoteProfile>,
-    pub(super) catalogue: RemoteCatalogue,
+    pub(super) catalogue: Arc<RemoteCatalogue>,
+    pub(super) episodes: Episodes,
     pub(super) player: Player,
     pub(super) joining: super::users::Joining,
     pub(super) session: Session,
@@ -172,8 +174,18 @@ impl Shared {
     }
 
     pub(super) fn state(&self) -> Value {
+        self.view(&self.host.state())
+    }
+
+    /// What a phone sees when the shell says this.
+    pub(super) fn view(&self, state: &HostState) -> Value {
+        let now = self.now();
+        let around = self.host.features().episodes.then(|| {
+            self.episodes.look(&self.host, &self.catalogue, state, now);
+            self.episodes.around(state).unwrap_or_default()
+        });
         self.player
-            .state(&self.host.state(), &self.catalogue, self.now())
+            .state(state, around.as_ref(), &self.catalogue, now)
     }
 
     /// A paired phone asked from this address.
@@ -223,7 +235,8 @@ impl RemoteServer {
         let shared = Arc::new(Shared {
             host,
             profile,
-            catalogue: RemoteCatalogue::new(options.youtube),
+            catalogue: Arc::new(RemoteCatalogue::new(options.youtube)),
+            episodes: Episodes::default(),
             player: Player::default(),
             joining: super::users::Joining::default(),
             session: Session::new(),

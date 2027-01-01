@@ -147,6 +147,17 @@ fn episodes(show: usize, season: usize) -> Vec<Value> {
         .collect()
 }
 
+fn all_episodes(show: usize) -> Option<Vec<Value>> {
+    let seasons = 1..=SHOWS.get(show)?.1;
+    let all = seasons.flat_map(|season| {
+        episodes(show, season).into_iter().map(move |mut episode| {
+            episode["season"] = season.into();
+            episode
+        })
+    });
+    Some(all.collect())
+}
+
 fn folder(id: &str, title: &str, source: &str, role: Option<&str>) -> Value {
     let mut folder = json!({"id":id,"type":"folder","source":source,"title":title});
     if let Some(role) = role {
@@ -254,6 +265,14 @@ pub(super) fn browse(
             }
             ("YouTube".into(), "videos", clips)
         }
+        Some(node) if node.starts_with("episodes:") => {
+            let show = node.trim_start_matches("episodes:").parse().ok();
+            let found =
+                show.and_then(|show: usize| Some((SHOWS.get(show)?.0, all_episodes(show)?)));
+            let (title, items) = found
+                .ok_or_else(|| Refusal::new(404, "not_found", "This show is no longer there."))?;
+            return Ok(json!({"title":title,"layout":"videos","next":null,"items":items}));
+        }
         Some(node) => show(node)
             .ok_or_else(|| Refusal::new(404, "not_found", "This folder is no longer there."))?,
     };
@@ -332,6 +351,8 @@ pub(super) struct Playback {
     fullscreen: bool,
     revision: u64,
     message: Option<&'static str>,
+    /// An Apple TV finds the episodes of every season, and has no queue of films.
+    television: bool,
     answered: HashSet<String>,
     tracks: Tracks,
 }
@@ -348,6 +369,7 @@ impl Default for Playback {
             fullscreen: false,
             revision: 1,
             message: None,
+            television: false,
             answered: HashSet::new(),
             tracks: Tracks::default(),
         }
@@ -402,7 +424,35 @@ impl Tracks {
     }
 }
 
+/// The titles of every episode run from here to there.
+const TITLES: std::ops::Range<f64> = 5.0..45.0;
+
 impl Playback {
+    pub(super) fn of(platform: &str) -> Self {
+        Self {
+            television: platform == "tvos",
+            ..Self::default()
+        }
+    }
+
+    /// The show of the episode that plays, and all its episodes.
+    fn show(&self) -> Option<(usize, Vec<Value>)> {
+        let id = self.item.as_ref()?["id"].as_str()?;
+        let show = id.strip_prefix("episode.")?.split('.').next()?;
+        let show = show.parse().ok()?;
+        Some((show, all_episodes(show)?))
+    }
+
+    /// The id of the button over the titles, while they run.
+    fn skip_intro(&mut self) -> Option<String> {
+        let position = self.position();
+        let (_, episodes) = self.show()?;
+        let current = &self.item.as_ref()?["id"];
+        let number = episodes.iter().position(|item| item["id"] == *current)?;
+        let runs = matches!(self.status, "playing" | "paused") && TITLES.contains(&position);
+        runs.then(|| format!("{:016x}", number + 1))
+    }
+
     fn duration(&self) -> f64 {
         let duration = self.item.as_ref().map(|item| &item["duration"]);
         duration.and_then(Value::as_f64).unwrap_or(0.0)
@@ -444,6 +494,15 @@ impl Playback {
     }
 
     fn neighbour(&self, step: isize) -> Option<Value> {
+        if self.television {
+            if self.status == "opening" {
+                return None;
+            }
+            let (_, episodes) = self.show()?;
+            let current = &self.item.as_ref()?["id"];
+            let index = episodes.iter().position(|item| item["id"] == *current)?;
+            return episodes.get(index.checked_add_signed(step)?).cloned();
+        }
         let (items, index) = queue(self.item.as_ref()?["id"].as_str()?)?;
         items.get(index.checked_add_signed(step)?).cloned()
     }
@@ -466,9 +525,16 @@ impl Playback {
         })
     }
 
-    /// The same with the tracks, as only an Apple TV has them.
-    pub(super) fn state_with_tracks(&mut self) -> Value {
+    /// The same with the tracks, the show and the button over its titles, as only an Apple TV has them.
+    pub(super) fn state_of_television(&mut self) -> Value {
         let mut state = self.state();
+        if let Some((show, _)) = self.show() {
+            let current = self.item.as_ref().map(|item| item["id"].clone());
+            state["episodes"] = json!({"node":format!("episodes:{show}"),"current":current});
+        }
+        if let Some(button) = self.skip_intro() {
+            state["skip_intro"] = button.into();
+        }
         if let Some(film) = self.item.as_ref().and_then(|item| item["id"].as_str()) {
             state["tracks"] = self.tracks.document(film);
         }
@@ -522,13 +588,21 @@ impl Playback {
                     self.tracks.choose(film, id, opening);
                 }
             }
+            "skip_intro" => {
+                let id = value.as_str().ok_or_else(bad)?;
+                if self.skip_intro().as_deref() == Some(id) {
+                    self.go(self.status, TITLES.end);
+                }
+            }
             "stop" => {
                 self.item = None;
                 self.go("idle", 0.0);
             }
             "next" | "previous" => {
                 let step = if action == "next" { 1 } else { -1 };
-                if let Some(item) = self.neighbour(step) {
+                let current = self.item.as_ref().map(|item| item["id"].clone());
+                let same = body["from"].is_null() || Some(&body["from"]) == current.as_ref();
+                if let Some(item) = self.neighbour(step).filter(|_| same || !self.television) {
                     self.open(item, true, opening);
                 }
             }

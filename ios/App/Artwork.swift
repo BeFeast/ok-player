@@ -7,9 +7,7 @@ import UIKit
 @MainActor
 final class ArtworkStore {
     private let cache = NSCache<NSString, UIImage>()
-    private var waiting: [CheckedContinuation<Void, Never>] = []
-    private var running = 0
-    private static let parallel = 6
+    private let turns = Turns(6)
     private static let byteLimit = 8 * 1024 * 1024
 
     init() { cache.countLimit = 300 }
@@ -19,31 +17,20 @@ final class ArtworkStore {
     func load(_ value: String, link: PlayerLink) async -> UIImage? {
         guard let source = ArtworkSource(value), let player = link.player?.id else { return nil }
         if let known = cached(value, player: player) { return known }
-        await enter()
-        defer { leave() }
-        guard !Task.isCancelled, let data = await bytes(source, link: link) else { return nil }
-        let image = await Task.detached { Self.shrink(data) }.value
+        guard let data = await bytes(source, link: link), !Task.isCancelled else { return nil }
+        let image = await turns.take { await Task.detached { Self.shrink(data) }.value }
         if let image { cache.setObject(image, forKey: "\(player) \(value)" as NSString) }
         return image
     }
 
     private func bytes(_ source: ArtworkSource, link: PlayerLink) async -> Data? {
         switch source {
-        case .player(let path): return try? await link.artwork(path: path)
+        case .player(let path): return try? await link.artwork(path: path, turns: turns)
         case .web(let url):
-            guard let (data, response) = try? await URLSession.shared.data(from: url),
+            guard let (data, response) = try? await turns.take({ try await URLSession.shared.data(from: url) }),
                   (response as? HTTPURLResponse)?.statusCode == 200, data.count <= Self.byteLimit else { return nil }
             return data
         }
-    }
-
-    private func enter() async {
-        if running < Self.parallel { running += 1; return }
-        await withCheckedContinuation { waiting.append($0) }
-    }
-
-    private func leave() {
-        if waiting.isEmpty { running -= 1 } else { waiting.removeFirst().resume() }
     }
 
     private nonisolated static func shrink(_ data: Data) -> UIImage? {

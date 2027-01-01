@@ -2305,8 +2305,7 @@ fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly
         youtube: false,
         volume: false,
         fullscreen: false,
-        tracks: false,
-        users: false,
+        ..HostFeatures::default()
     };
     assert_eq!(
         capabilities(&player),
