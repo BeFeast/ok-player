@@ -174,6 +174,7 @@ struct Pending {
     leave: Option<again::Leave>,
     initial: options::Initial,
     verified_scenes: bool,
+    first_range: Option<Vec<u8>>,
     audio: Vec<AudioChoice>,
     source: Original,
     subtitles: Vec<subtitles::Track>,
@@ -512,21 +513,35 @@ pub(super) fn prepare(
     };
     let audio = audio::choices(selected.streams);
     let mut subs = subtitles::tracks(selected.streams);
+    let selected_source = sources
+        .iter()
+        .find(|s| s["Id"] == selected.id)
+        .ok_or(Failure::InvalidReply)?;
     let initial = if let Some(settings) = selection {
-        let source = sources
-            .iter()
-            .find(|s| s["Id"] == selected.id)
-            .ok_or(Failure::NoDirectPlay)?;
-        options::resolve(server, item, source, multiple, settings, &audio)?
+        options::resolve(server, item, selected_source, multiple, settings, &audio)?
     } else {
         options::Initial::default()
     };
     let page = initial.page.as_ref().map(|page| page.index);
     subs.retain(|s| Some(s.index) != page);
-    let probe = server.video(item, selected.id, 0, 0, None)?;
-    let length = content_length(&probe, 0, 0)?;
+    // Ask for the decoder's first range when the server advertises a film-sized
+    // file. Content-Range still determines the actual length. Without a size
+    // hint keep the single-byte probe.
+    let requested = if selected_source["Size"]
+        .as_u64()
+        .is_some_and(|size| size >= BLOCK)
+    {
+        BLOCK
+    } else {
+        1
+    };
+    let probe = server.video(item, selected.id, 0, requested - 1, None)?;
+    let (end, length) = opening_range(&probe, requested)?;
     let validator = probe.headers().get("ETag").cloned();
-    read_body(probe, 1)?;
+    // Finish the response here. An unclaimed handoff can outlive the
+    // page that requested it, so it must not own a live response body.
+    let prefix = read_body(probe, end)?;
+    let first_range = (end > 1).then_some(prefix);
     let mut source = Original {
         grant: Grant::Video,
         server: Arc::downgrade(server),
@@ -544,6 +559,13 @@ pub(super) fn prepare(
         validator,
     };
     let verified_scenes = super::scenes::matches(length, |offset, len| {
+        if offset == 0
+            && let Some(prefix) = first_range
+                .as_deref()
+                .and_then(|bytes| bytes.get(..len as usize))
+        {
+            return Some(prefix.to_vec());
+        }
         let response = source.range(server, offset, offset + len - 1).ok()?;
         read_body(response, len).ok()
     });
@@ -561,10 +583,7 @@ pub(super) fn prepare(
         row,
         multiple,
         length,
-        source: sources
-            .iter()
-            .find(|s| s["Id"] == selected.id)
-            .ok_or(Failure::InvalidReply)?,
+        source: selected_source,
     };
     viewing.open(server, original, &mut reply)?;
     pending().insert(
@@ -572,6 +591,7 @@ pub(super) fn prepare(
         Pending {
             leave: None,
             verified_scenes,
+            first_range,
             source,
             subtitles: subs,
             audio,
@@ -602,6 +622,34 @@ pub(super) fn prepare(
         Some(saved::Pin::new(item, selected.id, title)),
     ));
     Ok(reply)
+}
+
+/// The opening response may be shorter than requested, including at EOF.
+fn opening_range(
+    response: &ureq::http::Response<ureq::Body>,
+    requested: u64,
+) -> Result<(u64, u64), Failure> {
+    let (last, _) = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|range| range.strip_prefix("bytes 0-")?.split_once('/'))
+        .ok_or(Failure::InvalidRange)?;
+    let last = last
+        .parse::<u64>()
+        .ok()
+        .filter(|last| *last < requested)
+        .ok_or(Failure::InvalidRange)?;
+    let length = content_length(response, 0, last)?;
+    let end = last + 1;
+    if response
+        .headers()
+        .get("Content-Length")
+        .is_some_and(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(end))
+    {
+        return Err(Failure::InvalidRange);
+    }
+    Ok((end, length))
 }
 
 pub(super) fn content_length(
@@ -1019,6 +1067,18 @@ impl DirectStream {
             entry.subtitles,
             entry.initial.chosen,
         );
+        let (cache, reader) = match entry.first_range {
+            Some(bytes) => {
+                let next = Some(bytes.len() as u64);
+                (
+                    BlockCache {
+                        blocks: vec![(0, bytes)],
+                    },
+                    PlaybackReader { next, body: None },
+                )
+            }
+            None => (BlockCache::default(), PlaybackReader::default()),
+        };
         Some(Self {
             opening: Some(opening),
             failed: false,
@@ -1027,8 +1087,8 @@ impl DirectStream {
             _clip: clip::ClipLease::register(location, &entry.source),
             source: entry.source,
             offset: 0,
-            cache: BlockCache::default(),
-            reader: PlaybackReader::default(),
+            cache,
+            reader,
             _preview: preview,
             _focus: Some(focus),
             _intro: intro,
