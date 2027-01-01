@@ -19063,7 +19063,21 @@ exit 1
                 session.dispatch(&delay),
                 DispatchResult::Applied {}
             ));
-            finish_handoff_attachment(&session, &handle);
+            // libmpv may report the subtitle attachment on the same tick as
+            // the teardown properties. The only delay available for fallback
+            // then is the one the session kept at commit.
+            handle.publish(
+                |obs| {
+                    obs.tracks
+                        .push(handoff_subtitle(4, Some("/media/handoff.srt")));
+                    obs.playback.duration = None;
+                    obs.playback.time_pos = None;
+                    obs.audio_delay = 0.0;
+                },
+                vec![],
+            );
+            assert!(wait_for(|| replay_query(&session).active_source_state
+                == ReplayCacheSourceState::PlayingCached));
             let first = lock(&handle.forwarded).len();
             handle.publish_for_loads(
                 |obs| {
@@ -19087,6 +19101,11 @@ exit 1
                     .iter()
                     .any(|(cmd, _)| matches!(cmd, Command::Open { .. }))
             }));
+            let recovered_delay = lock(&session.shared.state)
+                .pending_rollback_restore
+                .as_ref()
+                .expect("stream restore state")
+                .audio_delay;
             play_loaded(&handle, 3);
             assert!(wait_for(|| {
                 session.snapshot();
@@ -19094,6 +19113,10 @@ exit 1
                     .iter()
                     .any(|(cmd, _)| cmd == &delay)
             }));
+            assert!(
+                (recovered_delay - 0.4).abs() < 1e-9,
+                "fallback carried {recovered_delay}"
+            );
         }
 
         #[test]
