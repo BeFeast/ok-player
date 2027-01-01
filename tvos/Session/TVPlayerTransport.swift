@@ -10,9 +10,20 @@ protocol TVEngine: AnyObject {
     var seconds: Double { get }
     var length: Double? { get }
     var isMuted: Bool { get set }
+    /// Nothing but a viewer keeps it from playing: the app is in front, the file is sound and not at its end.
+    var canPlay: Bool { get }
+    /// Why it stopped after the last `play`. Nil: it has not, or is not known yet.
+    var stop: TVStop? { get }
     func play()
     func pause()
     func jump(to seconds: Double, within margin: Double) async
+}
+
+enum TVStop {
+    /// Somebody asked for it, like AVKit for a button of the remote.
+    case call
+    /// The system: the app left the screen, or other audio took over.
+    case system
 }
 
 /// What a phone reads and moves. AVKit keeps owning the picture and the Siri Remote, whose buttons go to the engine
@@ -68,7 +79,8 @@ final class TVPlayerTransport: TVTransport {
     /// plays. This plays the half second before its place, without a sound. Whatever the viewer does meanwhile wins.
     func settle() async {
         if !engine.isPaused, !settling { isStill = false }
-        guard isStill, pausedByViewer, !settling, engine.isReady else { return }
+        guard isStill, pausedByViewer, !settling, engine.isReady, engine.canPlay,
+              engine.length.map({ engine.seconds < $0 - 1 }) ?? true else { return }
         settling = true
         defer {
             settling = false
@@ -92,16 +104,28 @@ final class TVPlayerTransport: TVTransport {
         await engine.jump(to: start, within: 0)
         guard isMine() else { return pausedByViewer }
         target = nil
-        // The remote has sought there, or has pressed Play: the film was paused until now.
-        guard engine.isPaused else { viewerPlays(); return false }
+        // Play on the remote: the film was paused until now.
+        guard engine.isPaused else {
+            if engine.canPlay { viewerPlays() } else { engine.pause() }
+            return false
+        }
         guard abs(engine.seconds - start) < 1 else { return true }
         target = place
         defer { if seeks == mine { target = nil } }
         engine.play()
         let end = ContinuousClock.now + .seconds(5)
-        while isMine(), ContinuousClock.now < end, !Task.isCancelled {
-            // The engine played when the remote was pressed, so AVKit has paused it. The viewer saw a paused film.
-            if engine.isPaused { viewerPlays(); return false }
+        // The engine can say that it is paused for a while after `play`.
+        var hasBegun = false
+        while isMine(), ContinuousClock.now < end, !Task.isCancelled, engine.canPlay {
+            if !engine.isPaused { hasBegun = true }
+            if hasBegun, engine.isPaused {
+                // The engine played when the remote was pressed, so AVKit has paused it. The viewer saw a paused
+                // film and wants it to play. Without that reason it stays paused.
+                for _ in 0..<30 where engine.stop == nil && isMine() { await rest() }
+                guard isMine() else { break }
+                if engine.stop == .call, engine.canPlay, !Task.isCancelled { viewerPlays(); return false }
+                break
+            }
             if engine.seconds < start - 1 || (engine.isPlaying && engine.seconds >= place) { break }
             await rest()
         }

@@ -19,6 +19,8 @@ targets:
       - ../tvos/Session/TVChoice.swift
       - ../tvos/Session/TVPlaces.swift
       - ../tvos/Session/TVPlayback.swift
+      - ../tvos/Session/TVPlayerTransport.swift
+      - ../tvos/Session/TVPlayLimit.swift
       - ../tvos/Session/TVSession.swift
       - ../tvos/Session/TVUsers.swift
       - ../tvos/App/Connection.swift

@@ -1,16 +1,63 @@
 import AVFoundation
 import AVKit
 import Observation
+import UIKit
 
-extension AVPlayer: TVEngine {
-    var isReady: Bool { currentItem?.status == .readyToPlay }
-    var isPaused: Bool { timeControlStatus == .paused }
-    var isPlaying: Bool { timeControlStatus == .playing }
-    var seconds: Double { currentTime().seconds }
-    var length: Double? { currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+@MainActor
+private final class PlayerEngine: TVEngine {
+    private let player: AVPlayer
+    private(set) var stop: TVStop?
+    private var observers: [NSObjectProtocol] = []
+    #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
+    private var hearing: [NSKeyValueObservation] = []
+    #endif
+
+    init(_ player: AVPlayer) {
+        self.player = player
+        observers = [NotificationCenter.default.addObserver(
+            forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
+        ) { [weak self] note in
+            let isCall = note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason == .setRateCalled
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.stop = self.player.rate != 0 ? nil : isCall ? .call : .system
+            }
+        }]
+        #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
+        // Every moment that can be heard, also one between two looks.
+        let hear: @Sendable (AVPlayer) -> Void = { player in
+            guard player.timeControlStatus == .playing, !player.isMuted else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { introSample("heard", player) } }
+        }
+        hearing = [player.observe(\.timeControlStatus) { player, _ in hear(player) },
+                   player.observe(\.isMuted) { player, _ in hear(player) }]
+        #endif
+    }
+
+    deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+
+    var isReady: Bool { player.currentItem?.status == .readyToPlay }
+    var isPaused: Bool { player.timeControlStatus == .paused }
+    var isPlaying: Bool { player.timeControlStatus == .playing }
+    var seconds: Double { player.currentTime().seconds }
+    var length: Double? { player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+    var isMuted: Bool {
+        get { player.isMuted }
+        set { player.isMuted = newValue }
+    }
+    var canPlay: Bool {
+        isReady && player.status != .failed && player.currentItem?.error == nil
+            && UIApplication.shared.applicationState == .active
+            && length.map { seconds < $0 - 0.2 } ?? true
+    }
+    func play() {
+        stop = nil
+        player.play()
+    }
+    func pause() { player.pause() }
     func jump(to seconds: Double, within margin: Double) async {
         let margin = CMTime(seconds: margin, preferredTimescale: 600)
-        _ = await seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: margin, toleranceAfter: margin)
+        _ = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: margin, toleranceAfter: margin)
     }
 }
 
@@ -279,7 +326,7 @@ final class VideoRunner {
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
         prepare(player)
-        let transport = TVPlayerTransport(player, from: session.place)
+        let transport = TVPlayerTransport(PlayerEngine(player), from: session.place)
         controller.player = player
         #if os(tvOS)
         listSounds()
@@ -338,7 +385,7 @@ final class VideoRunner {
             let playing = transport.playing
             #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
             if shown && playing { introSample("playing", player) }
-            #if OKP_UPDATE_TEST
+            #if OKP_UPDATE_TEST || OKP_TRACKS_TEST
             if shown && player.timeControlStatus == .paused { introSample("paused", player) }
             #endif
             #endif

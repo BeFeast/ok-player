@@ -18,10 +18,18 @@ final class TrackMenuTests: XCTestCase {
         _ = try Data(contentsOf: XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__case/\(name)")))
     }
 
-    /// The parts of the film that were asked for since it was last opened.
-    private func parts() throws -> Int {
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__parts"))
-        return try JSONDecoder().decode([Int].self, from: Data(contentsOf: url))[0]
+    private struct State: Decodable {
+        /// The parts of the film that were asked for since it was last opened.
+        var parts: Int
+        /// How often the film began to be heard.
+        var heard: Int
+        /// Where it stood when it last said that it is paused, since it was last opened.
+        var paused: Double?
+    }
+
+    private func state() throws -> State {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__state"))
+        return try JSONDecoder().decode(State.self, from: Data(contentsOf: url))
     }
 
     private func plays() throws -> Bool {
@@ -81,13 +89,48 @@ final class TrackMenuTests: XCTestCase {
             XCTAssertFalse(try plays())
             openList("Audio Language", with: sounds[1], paused: true, in: app)
             chooseRow(sounds[(round + 1) % 2], of: sounds, in: app)
-            for _ in 0..<100 where try parts() == 0 { usleep(50_000) }
-            XCTAssertGreaterThan(try parts(), 0)
+            let heard = try state().heard
+            for _ in 0..<100 where try state().parts == 0 { usleep(50_000) }
+            XCTAssertGreaterThan(try state().parts, 0)
             usleep(wait)
             pressRemote(.playPause)
             sleep(3)
             keepPicture("played after \(wait / 1000) ms")
             XCTAssertTrue(try plays(), "Play after \(wait / 1000) ms")
+            XCTAssertGreaterThan(try state().heard, heard)
+        }
+    }
+
+    /// Nobody asked for a sound in the room. Another sound opens the film again, paused.
+    func testAFilmThatOpensPausedTwentyTimesIsNeverHeard() throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_TRACKS_PORT"] else {
+            throw XCTSkip("Run UITests/verify-tracks.py")
+        }
+        self.port = port
+        try begin("twenty")
+        continueAfterFailure = false
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
+        app.launchEnvironment["OKP_INTRO_PORT"] = port
+        app.launch()
+        let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(film.waitForExistence(timeout: 30))
+        for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
+        pressRemote(.playPause)
+        sleep(7)
+        if try plays() { pressRemote(.playPause) }
+        XCTAssertFalse(try plays())
+        let (place, heard) = (try XCTUnwrap(state().paused), try state().heard)
+        XCTAssertGreaterThan(heard, 0, "the test hears the film at all")
+        let sounds = ["English", "Hebrew · Commentary"]
+        for round in 1...20 {
+            openList("Audio Language", with: sounds[1], paused: true, in: app)
+            chooseRow(sounds[round % 2], of: sounds, in: app)
+            for _ in 0..<200 where try state().paused == nil { usleep(50_000) }
+            sleep(3)
+            let now = try state()
+            XCTAssertEqual(now.heard, heard, "round \(round)")
+            XCTAssertEqual(try XCTUnwrap(now.paused), place, accuracy: 0.5, "round \(round)")
+            XCTAssertFalse(try plays(), "round \(round)")
         }
     }
 

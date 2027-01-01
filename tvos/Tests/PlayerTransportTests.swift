@@ -11,13 +11,31 @@ private final class FakeEngine: TVEngine {
     private(set) var drawn: [Double] = []
     /// What happens in the middle of a jump.
     var onJump: (() -> Void)?
+    /// How long it still says that it is paused after `play`.
+    var delay = Duration.zero
+    /// Nothing plays at all.
+    var isBroken = false
+    var canPlay = true
+    private(set) var stop: TVStop?
+
+    /// Not this app's doing, and not that of a button.
+    func stopBySystem() {
+        pause()
+        (stop, canPlay) = (.system, false)
+    }
+    /// The button of the remote.
+    func press() {
+        let wasPaused = isPaused
+        if wasPaused { play() } else { pause() }
+        stop = wasPaused ? nil : .call
+    }
 
     init(at place: Double) { self.place = place }
 
     var isReady = true
     var isMuted = false { didSet { if !isMuted, since != nil { wasHeard = true } } }
-    var isPaused: Bool { since == nil }
-    var isPlaying: Bool { since != nil }
+    var isPaused: Bool { !isPlaying }
+    var isPlaying: Bool { since.map { $0.duration(to: .now) >= delay } ?? false }
     var length: Double? { 5400 }
     var seconds: Double {
         guard let since else { return place }
@@ -25,6 +43,9 @@ private final class FakeEngine: TVEngine {
         return place + Double(gone.seconds) + Double(gone.attoseconds) / 1e18
     }
     func play() {
+        // The word about the pause before can come late too.
+        stop = isBroken || delay > .zero ? .call : nil
+        guard !isBroken else { return }
         if since == nil { since = .now }
         if !isMuted { wasHeard = true }
     }
@@ -84,14 +105,14 @@ final class PlayerTransportTests: XCTestCase {
     func testPlayOnTheRemoteWinsWhileThePictureMoves() async {
         let (engine, transport) = open()
         // AVKit sees a film that plays, so its button pauses.
-        await settle(transport, engine) { engine.pause() }
+        await settle(transport, engine) { engine.press() }
         XCTAssertTrue(transport.playing && engine.wasHeard)
         XCTAssertFalse(transport.pausedByViewer)
         XCTAssertEqual(transport.position, 100, accuracy: 1)
 
         // Before that, it sees a paused one.
         let (early, other) = open()
-        early.onJump = { early.play() }
+        early.onJump = { early.press() }
         await other.settle()
         XCTAssertTrue(other.playing && !early.isMuted && !other.pausedByViewer)
     }
@@ -127,6 +148,64 @@ final class PlayerTransportTests: XCTestCase {
             XCTAssertTrue(transport.paused && !engine.wasHeard)
             XCTAssertEqual(transport.position, skipped, accuracy: 0.5)
         }
+    }
+
+    func testAnEngineThatIsSlowToSaySoIsNoButton() async {
+        let (engine, transport) = open()
+        engine.delay = .milliseconds(150)
+        await transport.settle()
+        XCTAssertTrue(transport.paused && transport.pausedByViewer && !engine.wasHeard)
+        XCTAssertEqual(transport.position, 100, accuracy: 0.3)
+    }
+
+    func testAnEngineThatNeverPlaysLeavesTheFilmPaused() async {
+        let (engine, transport) = open()
+        engine.isBroken = true
+        await transport.settle()
+        XCTAssertTrue(transport.paused && transport.pausedByViewer && !engine.wasHeard && !engine.isMuted)
+    }
+
+    func testAStopByTheSystemIsNoButton() async {
+        // The app leaves the screen, and it is told at once or a little later that it may not play.
+        for isKnown in [true, false] {
+            let (engine, transport) = open()
+            await settle(transport, engine) {
+                engine.stopBySystem()
+                engine.canPlay = !isKnown
+            }
+            XCTAssertTrue(transport.paused && transport.pausedByViewer && !engine.wasHeard)
+        }
+        // Nobody says why.
+        let (engine, transport) = open()
+        await settle(transport, engine) { engine.pause() }
+        XCTAssertTrue(transport.paused && !engine.wasHeard)
+
+        // In the middle of the jump.
+        let (early, other) = open()
+        early.onJump = {
+            early.play()
+            early.canPlay = false
+        }
+        await other.settle()
+        XCTAssertTrue(other.paused && !early.wasHeard)
+    }
+
+    func testTheEndOfTheFileIsNoButton() async {
+        let (engine, transport) = open(at: 5398.8)
+        await settle(transport, engine) {
+            // AVPlayer stops there as if it was asked to.
+            engine.press()
+            engine.put(5400)
+            engine.canPlay = false
+        }
+        XCTAssertTrue(transport.paused && !engine.wasHeard)
+
+        // So near to it nothing is moved: the film would end.
+        let (last, other) = open(at: 5399.5)
+        let drawn = last.drawn.count
+        await other.settle()
+        XCTAssertEqual(last.drawn.count, drawn)
+        XCTAssertEqual(other.position, 5399.5)
     }
 
     func testAFilmThatHasPlayedIsLeftAlone() async {

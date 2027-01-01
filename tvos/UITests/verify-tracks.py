@@ -54,9 +54,11 @@ class Jellyfin(lines.Jellyfin):
             return self.reply({})
         if uri.path == "/__looks":
             return self.reply([sum(event == "playing" for event, _ in events)])
-        if uri.path == "/__parts":
+        if uri.path == "/__state":
             last = max((at for at, (event, _) in enumerate(events) if event == "stream"), default=0)
-            return self.reply([sum(event == "part" for event, _ in events[last:])])
+            stood = [second for event, second in events[last:] if event == "paused"]
+            return self.reply({"parts": sum(event == "part" for event, _ in events[last:]),
+                               "heard": sum(event == "heard" for event, _ in events), "paused": stood[-1] if stood else None})
         sound = parse_qs(uri.query).get("AudioStreamIndex", [None])[0]
         if uri.path.endswith("/master.m3u8"):
             events.append(("stream", sound))
@@ -96,7 +98,7 @@ def main():
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
              "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/TrackMenuTests",
-             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST",
+             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST OKP_TRACKS_TEST",
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=HERE.parent, env=env)
         server.film.stop()
         server.shutdown()
