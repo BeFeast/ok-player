@@ -1048,7 +1048,9 @@ impl Jellyfin {
                             reply["home"] = home;
                         }
                         if ready.hides_others {
-                            reply["hiddenSet"] = visibility.folders().set().into();
+                            let set = visibility.folders().set();
+                            reply["hiddenSet"] = set.into();
+                            self.libraries.lists.told_hidden(set);
                         }
                         if let Some((browse, films)) = ready.movies {
                             let took = match films {
@@ -1248,6 +1250,7 @@ impl Jellyfin {
                         };
                         let set = folders.set();
                         reply["hiddenSet"] = set.into();
+                        self.libraries.lists.told_hidden(set);
                         if self.catalogue.recent_has_gaps(set) {
                             reply["refill"] = true.into();
                         }
@@ -1982,7 +1985,9 @@ impl Jellyfin {
         self.catalogue.forget_folders(&closed, &titles);
         if closed.iter().any(|(root, folder)| root == folder) {
             self.catalogue.doubt_shelves();
-            self.libraries.lists.forget_shelves();
+            if self.libraries.lists.forget_shelves() {
+                self.news.grow();
+            }
         }
         self.remote.catalogue.forget_folders(&closed, &titles);
         if let Some(stream) = &mut self.tv_stream {

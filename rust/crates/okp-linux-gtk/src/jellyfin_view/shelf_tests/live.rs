@@ -513,3 +513,57 @@ fn a_poster_that_is_gone_from_one_list_is_not_kept() {
         assert!(model.renew_covers(&now).is_empty(), "asked for without end");
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn news_that_waited_until_the_viewer_was_private_are_asked_for_afterwards() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.settle();
+        let live = &player.library.live;
+        live.seen.set(u64::MAX);
+        player.library.news_came();
+        assert!(live.asked.get());
+        player.state.borrow_mut().private_session = true;
+        player.until("its turn", || !live.asked.get());
+        player.settle();
+        assert_eq!(live.seen.get(), u64::MAX, "it was asked for");
+        player.state.borrow_mut().private_session = false;
+        player.library.private_switched(false);
+        player.until("the news", || live.seen.get() != u64::MAX);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_found_goes_at_once_when_the_poll_says_that_other_folders_hide() {
+    on_gtk_thread(|| {
+        let server = a_library(20);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.toolbar.filter.set_text("Film 1");
+        let rows = || {
+            let model = player.library.model.borrow();
+            model.found.as_ref().map_or(0, |found| found.rows.len())
+        };
+        player.until("the search", || rows() == 10);
+        player.settle();
+        player.library.model.borrow_mut().hidden_set = 99; // another one than the client has
+        let library = &player.library;
+        library.follow_folders(library.shelf_turn.get(), false);
+        let left = Cell::new(usize::MAX);
+        player.until("the answer", || {
+            let told = library.model.borrow().hidden_set != 99;
+            if told {
+                left.set(rows());
+            }
+            told
+        });
+        assert_eq!(left.get(), 0);
+        player.until("the search again", || rows() == 10);
+    });
+}

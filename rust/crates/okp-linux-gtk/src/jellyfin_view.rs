@@ -3020,7 +3020,14 @@ impl LibrarySurface {
                     me.show_loading();
                     me.render_grid();
                 }
-                if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
+                let before = std::mem::replace(&mut me.model.borrow_mut().hidden_set, set);
+                if before != set {
+                    // What was found can be in a folder that hides now. The first list hides nothing
+                    // that was not checked before.
+                    let found = before != 0 && me.model.borrow_mut().drop_found().is_some();
+                    if found {
+                        me.render_grid();
+                    }
                     me.search_again();
                 }
                 if reply["refill"] == true {
@@ -3521,7 +3528,7 @@ impl LibrarySurface {
         });
     }
 
-    /// Other folders hide now. What was found stays on screen until the answer is there.
+    /// Search for the same text again.
     fn search_again(&self) {
         let turn = self.search_turn.get() + 1;
         let request = {

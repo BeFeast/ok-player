@@ -1186,3 +1186,95 @@ fn a_film_that_went_and_came_back_before_anybody_looked_is_named_anew() {
     shell.news(&mut client);
     assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol"]);
 }
+
+#[test]
+fn a_film_that_is_replaced_under_its_number_in_one_go_is_named_anew() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta"), (3, "Carol")]);
+    let mut client = fake.client();
+    let mut shell = Shell::open(&mut client, 1);
+    fake.world.films.lock().unwrap()[1]["Name"] = "Bertha".into();
+    fake.say("ItemsRemoved", &[2]);
+    fake.say("ItemsAdded", &[2]);
+    grown(&client, 0);
+    shell.news(&mut client);
+    assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol"]);
+}
+
+#[test]
+fn a_begun_film_is_waited_for_although_another_one_came_first() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"resume","browse":true}));
+    good(&mut client, json!({"action":"recent","browse":true}));
+    fake.remove(2);
+    fake.world.resumes.store(0, Ordering::SeqCst);
+    fake.say("ItemsRemoved", &[2]);
+    grown(&client, 0);
+    let before = client.news().number();
+    fake.add(3, "Carol", DISK);
+    fake.say("ItemsAdded", &[3]);
+    grown(&client, before);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(home["continuing"], json!([]), "{home}");
+    let before = client.news().number();
+    fake.add(9, "Berta", DISK);
+    fake.world.resumes.store(9, Ordering::SeqCst);
+    fake.say("ItemsAdded", &[9]);
+    grown(&client, before);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(home["continuing"][0]["id"], hex(9), "{home}");
+}
+
+/// A reading that was given up had the new list of folders already.
+#[test]
+fn folders_that_somebody_else_learned_of_are_told_all_the_same() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.add(5, "Secret", DISK);
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    let known = good(&mut client, json!({"action":"folders"}))["hiddenSet"].clone();
+    assert_ne!(known, 0);
+    fake.world.folders.lock().unwrap().last_mut().unwrap()["Tags"] = json!(["Adult"]);
+    let Session::Ready(server) = &client.session else {
+        panic!("not signed in");
+    };
+    let server = Arc::clone(server);
+    let folders = Arc::clone(server.visibility().unwrap().folders());
+    folders
+        .refresh_in_turn(&server, Duration::from_secs(5))
+        .unwrap();
+    assert_ne!(known, folders.set());
+    fake.world.no_titles.store(true, Ordering::SeqCst);
+    fake.say("ItemsUpdated", &[1]);
+    grown(&client, 0);
+    let reply = good(&mut client, json!({"action":"news"}));
+    assert_eq!(reply["hiddenSet"], folders.set(), "{reply}");
+    assert!(!reply.to_string().contains(&hex(5)), "{reply}");
+}
+
+#[test]
+fn a_library_that_is_closed_takes_its_titles_out_of_searches_and_of_all_films() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    for read in [
+        json!({"action":"search","browse":true,"query":"Anna"}),
+        json!({"action":"movies","browse":true}),
+    ] {
+        let mut client = fake.client();
+        let found = good(&mut client, read.clone());
+        assert!(found.to_string().contains("Anna"), "{found}");
+        good(&mut client, json!({"action":"row","id":hex(1)}));
+        closes(&fake, &mut client);
+        let row = request(&mut client, json!({"action":"row","id":hex(1)}));
+        assert!(row["error"].is_string(), "{read}: {row}");
+        if read["action"] == "movies" {
+            assert!(client.news().number() > 0);
+            let reply = good(&mut client, json!({"action":"news"}));
+            assert_eq!(reply["moviesFrom"], 0, "{reply}");
+        }
+        // Open again, and read again.
+        fake.world.closed.store(false, Ordering::SeqCst);
+        good(&mut client, read);
+        good(&mut client, json!({"action":"row","id":hex(1)}));
+    }
+}

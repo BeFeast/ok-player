@@ -523,8 +523,12 @@ impl Catalogue {
             Shelf::Recent,
             Shelf::NewFilms,
             Shelf::History,
+            Shelf::Search,
+            Shelf::Lookup,
         ];
-        self.doubted.extend(shelves);
+        let movies = self.pages.keys().copied();
+        let movies = movies.filter(|shelf| matches!(shelf, Shelf::Movies(_)));
+        self.doubted.extend(movies.chain(shelves));
     }
 
     /// Recently Added is read, and lists enough that this set does not hide.

@@ -20,6 +20,8 @@ const ORDER_PAGE: usize = 1000;
 const LONGEST: usize = 8192;
 /// So many new rows are put into a list. With more it is read again.
 const MOST: usize = 4 * PAGE_SIZE;
+/// How many times something new is taken for the film that one that was begun became.
+const LOST: u8 = 20;
 const FOLDERS_WAIT: Duration = Duration::from_secs(10);
 
 pub(in crate::jellyfin) type Key = (Uuid, Uuid);
@@ -139,8 +141,8 @@ struct State {
     /// Whether with details, and what is begun on the server.
     begun: Option<(bool, HashSet<Uuid>)>,
     begun_anew: Option<Tape>,
-    /// One of these went, and what came for it was not there yet.
-    begun_lost: bool,
+    /// One of these went, and what comes for it was not there yet. So many more times is it looked for.
+    begun_lost: u8,
     /// Which reading may write here. A later one, and a library that was closed, end the one before.
     turn: u64,
     /// Something is here that no shell was told of.
@@ -148,6 +150,8 @@ struct State {
     gone: HashSet<Uuid>,
     /// Other folders are hidden than the shell knows of.
     hides_others: bool,
+    /// The set of hidden folders that the shell was told of. Zero before the first one.
+    told_set: u64,
     movies: Option<(bool, List)>,
     folders: HashMap<Key, Folder>,
     readings: u64,
@@ -223,11 +227,22 @@ impl Lists {
             .is_some_and(|mut state| std::mem::take(&mut state.owes))
     }
 
-    /// A library was closed. What was read before that can name its titles.
-    pub(in crate::jellyfin) fn forget_shelves(&self) {
+    /// A library was closed. What was read before that can name its titles. True when a shell has to
+    /// read all films again.
+    pub(in crate::jellyfin) fn forget_shelves(&self) -> bool {
+        let Some(mut state) = self.state() else {
+            return false;
+        };
+        (state.home, state.begun_anew) = (None, None);
+        state.turn += 1; // what is being read right now may be from before as well
+        let movies = state.movies.as_mut();
+        movies.is_some_and(|(_, list)| !matches!(list.news.replace(News::Again), Some(News::Again)))
+    }
+
+    /// The shell knows by now which folders are hidden.
+    pub(in crate::jellyfin) fn told_hidden(&self, set: u64) {
         if let Some(mut state) = self.state() {
-            (state.home, state.begun_anew) = (None, None);
-            state.turn += 1; // what is being read right now may be from before as well
+            state.told_set = set;
         }
     }
 
@@ -403,8 +418,14 @@ impl Lists {
             if folders.progress() != hidden_folders::Progress::Ready {
                 return Err(Failure::FoldersUnavailable);
             }
-            if folders.set() != set {
-                let mut state = desk.write()?;
+            // A reading that was given up can have learned of it, and told nobody.
+            let mut state = desk.write()?;
+            let before = if state.told_set == 0 {
+                set
+            } else {
+                state.told_set
+            };
+            if folders.set() != before {
                 (state.hides_others, state.owes) = (true, true);
             }
         }
@@ -442,8 +463,10 @@ impl Lists {
             });
             begun.and_then(|(browse, lost)| {
                 // Until something came after it, and what is begun was read again since.
-                state.begun_lost |= lost;
-                let late = state.begun_lost && !change.added.is_empty();
+                if lost {
+                    state.begun_lost = LOST;
+                }
+                let late = state.begun_lost > 0 && !change.added.is_empty();
                 (lost || late || change.compare).then_some(browse)
             })
         };
@@ -454,10 +477,15 @@ impl Lists {
             });
             let (page, _) = page?;
             let rows = page["items"].as_array().into_iter().flatten();
-            let rows = rows.filter_map(|row| id(row, "id")).collect();
+            let rows: HashSet<_> = rows.filter_map(|row| id(row, "id")).collect();
             let mut state = desk.write()?;
-            state.begun = Some((browse, rows));
-            state.begun_lost &= change.added.is_empty() && !change.compare;
+            let before = state.begun.replace((browse, rows.clone()));
+            let came = before.is_some_and(|(_, before)| !rows.is_subset(&before));
+            if came {
+                state.begun_lost = 0;
+            } else if !change.added.is_empty() || change.compare {
+                state.begun_lost = state.begun_lost.saturating_sub(1); // it was another film
+            }
             (state.begun_anew, state.owes) = (Some(tape), true);
             told = true;
         }

@@ -157,8 +157,23 @@ impl LibrarySurface {
         };
         self.live.asked.set(true);
         let hidings = self.hidings.get();
-        self.send(
+        let me = self.me.borrow().clone();
+        // It can wait behind a slow request, and the viewer can be private by then. The news stay
+        // with the client until they are asked for afterwards.
+        let wanted = move || {
+            let Some(me) = me.upgrade() else { return false };
+            let private = me.state.borrow().private_session;
+            if private {
+                me.live.asked.set(false);
+                if me.live.page_waits.take() {
+                    glib::idle_add_local_once(move || me.load_more());
+                }
+            }
+            !private
+        };
+        self.send_while(
             json!({"action":"news","folders":folders}),
+            wanted,
             move |me, reply| {
                 me.live.asked.set(false);
                 me.live.seen.set(reply["news"].as_u64().unwrap_or(number));

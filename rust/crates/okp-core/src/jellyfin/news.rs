@@ -130,6 +130,8 @@ impl Change {
     fn also(&mut self, mut unread: Self) {
         self.compare |= unread.compare;
         // A title that came back since is not gone, and one that went since is not new.
+        let back = unread.removed.intersection(&self.added);
+        self.updated.extend(back);
         unread.removed.retain(|id| !self.added.contains(id));
         unread.added.retain(|id| !self.removed.contains(id));
         self.added.extend(unread.added);
@@ -160,6 +162,9 @@ impl Change {
         self.added.extend(ids("ItemsAdded"));
         self.updated.extend(ids("ItemsUpdated"));
         self.removed.extend(ids("ItemsRemoved"));
+        // One that went and came back can be another film under the same number.
+        let back = self.removed.intersection(&self.added);
+        self.updated.extend(back);
         for name in ["FoldersAddedTo", "FoldersRemovedFrom", "CollectionFolders"] {
             self.folders.extend(ids(name));
         }
