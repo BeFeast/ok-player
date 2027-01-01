@@ -523,7 +523,9 @@ final class VideoRunner {
                     watch.showLoadingAgain()
                 }
                 #endif
-                let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil, track: at ?? 0)
+                let canReselect = session.opening.picture != nil
+                    && player.timeControlStatus != .waitingToPlayAtSpecifiedRate
+                let (note, again) = watch.look(captions, chosen: chosen, shown: canReselect, track: at ?? 0)
                 if again, let option, item.currentMediaSelection.selectedMediaOption(in: group) == option {
                     if let menu {
                         menu.reselect(option)

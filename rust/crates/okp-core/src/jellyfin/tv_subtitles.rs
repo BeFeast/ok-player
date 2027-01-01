@@ -341,13 +341,9 @@ impl Subtitles {
                     loads.pending_seek_reset = None;
                     loads.late = loads.late.wrapping_add(1);
                 } else if part < prev {
-                    if (prev - part >= 2
-                        && loads.range_ready.contains(&track)
-                        && !loads.part_cache.contains_key(&(track, part)))
-                        || loads.pending_seek_reset.is_some()
-                    {
-                        // Backward jump of >= 2 parts: coalesce one `late` re-selection so
-                        // AVPlayer immediately requests `part`.
+                    // AVPlayer drops an old held part in ~0.15 s on backward seek and requests the
+                    // target directly; no `pending_seek_reset` needed unless `hit_skipped` above.
+                    if loads.pending_seek_reset.is_some() {
                         loads.pending_seek_reset = Some(Instant::now());
                     }
                 } else if (part > prev.saturating_add(FORWARD_SEEK_RESET_PARTS)
