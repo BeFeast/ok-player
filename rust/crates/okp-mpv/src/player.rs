@@ -9030,7 +9030,12 @@ mod tests {
         let url = two_seconds();
         // No hold, release on the first attempt, release on retry, and forced stop
         // after both release attempts fail.
-        for (held, stuck, attempts) in [(false, 0, 0), (true, 0, 1), (true, 1, 2), (true, 2, 2)] {
+        for (held, stuck, attempts, stops) in [
+            (false, 0, 0, 0),
+            (true, 0, 1, 0),
+            (true, 1, 2, 0),
+            (true, 2, 2, 1),
+        ] {
             let case = format!("held {held}, stuck {stuck}");
             let mut mpv =
                 Mpv::new_headless_with_options(&[("ao".to_owned(), "null".to_owned())]).unwrap();
@@ -9059,6 +9064,8 @@ mod tests {
             };
             assert!(reason.is_eof(), "{case}: {reason:?}");
             assert_eq!(pump.let_go_attempts(), attempts, "{case}: release attempts");
+            // A forced stop is reported as EOF too.
+            assert_eq!(pump.held_end_stops(), stops, "{case}: forced stops");
             assert_eq!(mpv.web_end(), okp_core::web_stream::WebEnd::Whole);
             let option = mpv.reader().get_string("options/keep-open").unwrap();
             assert_eq!(option.as_deref(), Some("no"), "{case}");

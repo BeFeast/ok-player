@@ -624,6 +624,8 @@ struct PumpShared {
     keeps_its_end: AtomicUsize,
     #[cfg(test)]
     let_go_attempts: AtomicUsize,
+    #[cfg(test)]
+    held_end_stops: AtomicUsize,
     is_utf_16: Mutex<fn(&Path) -> bool>,
     /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
     ab_loop_writes: AtomicU64,
@@ -738,6 +740,8 @@ impl EventPump {
             keeps_its_end: AtomicUsize::new(0),
             #[cfg(test)]
             let_go_attempts: AtomicUsize::new(0),
+            #[cfg(test)]
+            held_end_stops: AtomicUsize::new(0),
             is_utf_16: Mutex::new(crate::subtitle_charset::is_utf_16),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
@@ -823,6 +827,11 @@ impl EventPump {
     #[cfg(test)]
     pub(crate) fn let_go_attempts(&self) -> usize {
         self.shared.let_go_attempts.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_end_stops(&self) -> usize {
+        self.shared.held_end_stops.load(Ordering::Acquire)
     }
 
     /// No file is stopped at its end while a load is on its way.
@@ -1446,6 +1455,8 @@ fn let_go_at_last(shared: &PumpShared) {
         snapshot.gives_up(at_end, last)
     };
     if stop {
+        #[cfg(test)]
+        shared.held_end_stops.fetch_add(1, Ordering::AcqRel);
         eprintln!("[okp-mpv] a web address kept its end, and was stopped");
         let _ = shared.reader.command(&["stop"]);
     } else if at_end {
