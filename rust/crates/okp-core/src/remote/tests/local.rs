@@ -1319,40 +1319,6 @@ fn a_collection_among_home_videos_leaves_out_a_film_of_a_hidden_folder() {
     assert!(!remote.plays(13) && remote.plays(FILM) && remote.plays(OTHER_FILM));
 }
 
-#[test]
-fn videos_beside_photos_are_found() {
-    let photo = |parent: u128, n: u128| {
-        let mut photo = row(parent, n, "Photo", "Photo");
-        photo["MediaType"] = "Photo".into();
-        photo
-    };
-    let mut album = row(4, 60, "Summer", "PhotoAlbum");
-    album["IsFolder"] = true.into();
-    // More photos than two pages have, before the first video and between the two.
-    let mut titles: Vec<_> = (1000..1080).map(|n| photo(4, n)).collect();
-    titles.extend([album, row(4, GARDEN, "Garden", "Video")]);
-    titles.extend((1100..1180).map(|n| photo(4, n)));
-    titles.extend([
-        row(4, BEACH, "Beach", "Video"),
-        photo(60, 1200),
-        row(60, 43, "Boat", "Video"),
-    ]);
-    let server = Server::start(with_home_videos(), titles);
-    let folder = tempfile::tempdir().unwrap();
-    let (phone, _) = Phone::new(&server, folder.path(), &[1, 4], false);
-    let library = format!("jellyfin.folder.{0}.{0}", hex(4));
-
-    let first = phone.browse(&library);
-    assert_eq!(super::titles(&first), ["Summer", "Garden"]);
-    let next = first["next"].as_str().unwrap();
-    let second = phone.answer(&json!({"browse":{"node":library,"cursor":next}}));
-    assert_eq!(super::titles(&second), ["Beach"]);
-    assert!(second["next"].is_null());
-    let album = phone.browse(first["items"][0]["id"].as_str().unwrap());
-    assert_eq!(super::titles(&album), ["Boat"]);
-    assert!(phone.plays(43)["place"].is_string());
-}
-
 const LATER: &str = "2099-01-01T00:00:00Z";
 
 #[test]
@@ -1477,4 +1443,38 @@ fn an_apple_tv_takes_a_place_only_for_the_file_it_belongs_to() {
     assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 3000.0);
     *server.files.lock().unwrap() = vec![file("extended"), file("third")];
     assert_eq!(tv.goes_on(FILM, 2400.0)["start"], 0.0);
+}
+
+#[test]
+fn videos_beside_photos_are_found() {
+    let photo = |parent: u128, n: u128| {
+        let mut photo = row(parent, n, "Photo", "Photo");
+        photo["MediaType"] = "Photo".into();
+        photo
+    };
+    let mut album = row(4, 60, "Summer", "PhotoAlbum");
+    album["IsFolder"] = true.into();
+    // More photos than two pages have, before the first video and between the two.
+    let mut titles: Vec<_> = (1000..1080).map(|n| photo(4, n)).collect();
+    titles.extend([album, row(4, GARDEN, "Garden", "Video")]);
+    titles.extend((1100..1180).map(|n| photo(4, n)));
+    titles.extend([
+        row(4, BEACH, "Beach", "Video"),
+        photo(60, 1200),
+        row(60, 43, "Boat", "Video"),
+    ]);
+    let server = Server::start(with_home_videos(), titles);
+    let folder = tempfile::tempdir().unwrap();
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 4], false);
+    let library = format!("jellyfin.folder.{0}.{0}", hex(4));
+
+    let first = phone.browse(&library);
+    assert_eq!(super::titles(&first), ["Summer", "Garden"]);
+    let next = first["next"].as_str().unwrap();
+    let second = phone.answer(&json!({"browse":{"node":library,"cursor":next}}));
+    assert_eq!(super::titles(&second), ["Beach"]);
+    assert!(second["next"].is_null());
+    let album = phone.browse(first["items"][0]["id"].as_str().unwrap());
+    assert_eq!(super::titles(&album), ["Boat"]);
+    assert!(phone.plays(43)["place"].is_string());
 }
