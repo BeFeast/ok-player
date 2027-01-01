@@ -2330,6 +2330,7 @@ fn lookup_releases_verified_movies(list: List) {
         "{pending}"
     );
     assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    assert_eq!(pending["foldersLoading"], true, "{pending}");
     let fresh = 0x110;
     // The first film has no answer. A film from another folder can still be shown.
     fake.world.films.lock().unwrap().push(film(fresh, 0x40));

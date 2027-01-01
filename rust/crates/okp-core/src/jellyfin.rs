@@ -469,6 +469,9 @@ fn refusal(error: &Failure) -> Value {
     ) {
         reply["policyRefusal"] = true.into();
     }
+    if matches!(error, Failure::FoldersLoading) {
+        reply["foldersLoading"] = true.into();
+    }
     reply
 }
 

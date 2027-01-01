@@ -472,12 +472,15 @@ struct JellyfinView: View {
                     Text("Jellyfin could not list the folders. Search and Home show individually checked titles.")
                     Button("Try Again", action: library.retryFolders)
                 }
+                if let wait = library.searchNote {
+                    FolderWaitNote(wait: wait, again: library.search)
+                }
                 if library.items.isEmpty {
                     if library.folderStatus == "loading" {
                         ProgressView("Loading Jellyfin folders…").frame(maxWidth: .infinity, minHeight: 148)
                     } else if library.loading {
                         ProgressView("Loading library…").frame(maxWidth: .infinity, minHeight: 148)
-                    } else if library.problem == nil && library.folderStatus == nil {
+                    } else if library.problem == nil && library.folderStatus == nil && library.searchNote == nil {
                         emptyState(home: home, tonight: tonight)
                     }
                 } else if home {

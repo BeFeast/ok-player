@@ -59,6 +59,10 @@ struct MovieCredits: View {
     @State private var showAll = false
     @State private var matches: [FocusMovie.OtherMovie]?
     @State private var failed = false
+    @State private var wait: FolderWait?
+    @State private var attempt = 0
+
+    private struct Ask: Equatable { let actor: Int?, attempt: Int }
 
     var body: some View {
         let trailers = trailer == nil ? [] : page.trailers ?? []
@@ -89,12 +93,13 @@ struct MovieCredits: View {
                     }.padding(.top, 10)
                 }
             }
-        }.task(id: actor) {
+        }.task(id: Ask(actor: actor, attempt: attempt)) {
             guard let actor else { return }
-            let data = await FocusRequest.read(page.key, actor: actor)
+            let data = await FolderWait.read { await FocusRequest.read(page.key, actor: actor) }
             guard !Task.isCancelled else { return }
             matches = data.flatMap { try? JSONDecoder().decode(FocusMovie.self, from: $0) }?.otherMovies
             failed = matches == nil
+            wait = FolderWait.holds(data) ? .stalled : nil
         }
     }
 
@@ -115,6 +120,7 @@ struct MovieCredits: View {
                             Button {
                                 matches = nil
                                 failed = false
+                                wait = nil
                                 actor = actor == index ? nil : index
                             } label: {
                                 MoviePortrait(key: page.key, index: index, person: page.cast[index])
@@ -130,6 +136,12 @@ struct MovieCredits: View {
                         if matches.isEmpty { Text("No other films in this library.") }
                         ForEach(Array(matches.enumerated()), id: \.offset) { _, movie in
                             Text([movie.title, movie.year.map { String($0) }].compactMap { $0 }.joined(separator: " · "))
+                        }
+                    } else if let wait {
+                        FolderWaitNote(wait: wait) {
+                            self.wait = nil
+                            failed = false
+                            attempt += 1
                         }
                     } else if failed { Text("Couldn’t check the library.") }
                     else { ProgressView().controlSize(.small) }

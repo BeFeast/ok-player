@@ -297,7 +297,9 @@ struct LibrarySearch: View {
                         if history.hasMore && !chrome.isPrivate {
                             Button("More history", action: history.loadMore)
                         }
-                        if matches.isEmpty {
+                        if let wait = library.lookupWait {
+                            FolderWaitNote(wait: wait) { look(for: chrome.searchText) }.padding()
+                        } else if matches.isEmpty {
                             Text("No matches").foregroundStyle(.secondary).padding()
                         }
                     }
@@ -341,10 +343,14 @@ struct LibrarySearch: View {
             }
             guard !text.isEmpty, library.user != nil else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            library.searchCatalogue(text) { entries in
-                guard chrome.searching, text == chrome.searchText else { return }
-                results = entries
-            }
+            look(for: text)
+        }
+    }
+
+    private func look(for text: String) {
+        library.searchCatalogue(text) { entries in
+            guard chrome.searching, text == chrome.searchText else { return }
+            results = entries
         }
     }
 

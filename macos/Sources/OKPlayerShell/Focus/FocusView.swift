@@ -20,7 +20,9 @@ struct FocusView: View {
                             .frame(maxWidth: .infinity, minHeight: 76)
                     } else if overlay.failed {
                         VStack(spacing: 10) {
-                            Text(overlay.actor == nil ? "Couldn’t load credits." : "Couldn’t check your library.")
+                            Text(overlay.foldersLoading ? FolderWait.note : overlay.actor == nil
+                                 ? "Couldn’t load credits." : "Couldn’t check your library.")
+                                .multilineTextAlignment(.center)
                             Button("Try Again", action: overlay.retry).buttonStyle(.bordered)
                         }
                         .frame(maxWidth: .infinity, minHeight: 78)

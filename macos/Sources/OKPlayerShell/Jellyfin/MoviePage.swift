@@ -213,8 +213,28 @@ extension JellyfinView {
                         }
                     }.padding(.vertical, 3)
                 }
+            } else if let wait = library.similarWait {
+                Text("More like this in your library").font(.title3.bold())
+                FolderWaitNote(wait: wait) { library.loadSimilar(item) }
             }
         }.onAppear { library.loadSimilar(item) }
+    }
+}
+
+/// In the place of a list that may have more than it shows.
+struct FolderWaitNote: View {
+    let wait: FolderWait
+    let again: () -> Void
+
+    var body: some View {
+        switch wait {
+        case .checking: ProgressView("Checking Jellyfin folders…").controlSize(.small)
+        case .stalled:
+            HStack(spacing: 10) {
+                Text(FolderWait.note).foregroundStyle(.secondary)
+                Button("Try Again", action: again)
+            }
+        }
     }
 }
 

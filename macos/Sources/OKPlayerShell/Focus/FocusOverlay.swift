@@ -79,6 +79,9 @@ final class FocusOverlay {
     private(set) var otherMovies: [FocusMovie.OtherMovie] = []
     private(set) var loading = false
     private(set) var failed = false
+    /// It failed because the core has not checked the folders yet.
+    private(set) var foldersLoading = false
+    @ObservationIgnored var pause: @MainActor (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) }
 
     var isVisible: Bool { panel?.superview != nil }
     var castCount: Int { movie?.cast.count ?? 0 }
@@ -199,6 +202,7 @@ final class FocusOverlay {
         otherMovies = []
         loading = false
         failed = false
+        foldersLoading = false
     }
 
     func retry() {
@@ -210,14 +214,15 @@ final class FocusOverlay {
         clearRequest()
         actorIndex = index
         loading = true
-        work = Task { [weak self] in
+        work = Task { [weak self, pause] in
             guard !Task.isCancelled else { return }
-            let data = await load(index)
+            let data = await FolderWait.read(pause: pause) { await load(index) }
             // A request can still finish after Back, dismissal or a new show.
             guard !Task.isCancelled, let self else { return }
             self.loading = false
             guard let data, let result = try? JSONDecoder().decode(FocusMovie.self, from: data) else {
                 self.failed = true
+                self.foldersLoading = FolderWait.holds(data)
                 return
             }
             if index == nil {

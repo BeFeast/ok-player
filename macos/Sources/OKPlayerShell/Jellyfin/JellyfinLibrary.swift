@@ -120,6 +120,8 @@ struct JellyfinReply: Decodable {
     /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
     var hiddenSet: Int?
     var refill: Bool?
+    /// Some of what was asked for is not checked yet, and is missing here.
+    var foldersLoading: Bool?
     var searchItems: [JellyfinTitle]?
     var images: [String: Data]?
     var details: MovieDetails?
@@ -354,6 +356,8 @@ final class JellyfinLibrary {
             failedPlay = nil
             details = nil
             similar = []
+            similarWait = nil
+            similarRequest += 1
             keepsPage = false
             if selectedTitle == nil {
                 trail = []
@@ -375,11 +379,19 @@ final class JellyfinLibrary {
     private var offered: [JellyfinTitle] = []
     private var trail: [JellyfinTitle] = []
 
+    private(set) var similarWait: FolderWait?
+    @ObservationIgnored private var similarRequest = 0
+
     func loadSimilar(_ item: JellyfinTitle) {
         guard !previewing, selection == item, similar.isEmpty, !applyingVisibility, user != nil else { return }
-        send(["action": "similar", "id": item.id]) { [weak self, current = revision, epoch = account] reply in
+        similarRequest += 1
+        sendPastFolders(["action": "similar", "id": item.id], while: { [weak self, request = similarRequest] in
+            request == self?.similarRequest
+        }) { [weak self, current = revision, epoch = account, request = similarRequest] reply, wait in
             guard let self, epoch == account, selection == item else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard request == similarRequest else { return }
+            similarWait = wait
             guard current <= revision, let items = reply.items else { return }
             offered += items.filter { !self.offered.contains($0) }
             similar = items
@@ -2058,12 +2070,10 @@ final class JellyfinLibrary {
         problem = nil
         searchTerm = query.trimmingCharacters(in: .whitespacesAndNewlines)
         loading = false
+        searchWait = nil
         if !searchTerm.isEmpty {
             results = []
-            fetch(["action": "search", "query": searchTerm]) { library, reply in
-                library.results = reply.items ?? []
-                library.prefetch(library.items.prefix(6))
-            }
+            findTitles()
         } else if shelf == .home {
             results = continuing + recent
             if homeReady { revisitHome() } else { loadHome() }
@@ -2071,6 +2081,50 @@ final class JellyfinLibrary {
             results = shelf == .movies && cachedFilter == gridFilter ? movieList : []
             if indexed || (hasMovieRows && shelf == .movies) { project() }
             if !indexed { loadMovies() }
+        }
+    }
+
+    /// The search has more to come than it lists. Nil when the list is whole, or when the page says it already.
+    var searchNote: FolderWait? {
+        guard !searchTerm.isEmpty, folderStatus != "later", !(items.isEmpty && (loading || folderStatus != nil))
+        else { return nil }
+        return searchWait
+    }
+    private var searchWait: FolderWait?
+
+    private func findTitles() {
+        loading = true
+        sendPastFolders(["action": "search", "query": searchTerm, "browse": true],
+                        while: { [weak self, current = browsing] in current == self?.browsing }) {
+            [weak self, current = browsing, epoch = account] reply, wait in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current == browsing else { return }
+            searchWait = wait
+            let rows = reply.items ?? []
+            loading = wait == .checking && rows.isEmpty
+            if wait == nil {
+                if failed(reply) { return }
+                guard reply.items != nil else { problem = "Could not read this collection."; return }
+            }
+            results = rows
+            prefetch(items.prefix(6))
+        }
+    }
+
+    /// `send`, and the same again while the core waits for its folders. Every answer is given on: it can
+    /// already have a part. `wait` is nil when it is whole.
+    private func sendPastFolders(_ request: [String: Any], pauses: [TimeInterval] = FolderWait.pauses,
+                                 while wanted: @escaping () -> Bool,
+                                 then: @escaping (_ reply: JellyfinReply, _ wait: FolderWait?) -> Void) {
+        send(request) { [weak self, epoch = account] reply in
+            let waits = reply.foldersLoading == true && reply.expired != true
+            then(reply, waits ? (pauses.isEmpty ? .stalled : .checking) : nil)
+            guard waits, let pause = pauses.first, let self, epoch == account, wanted() else { return }
+            later(pause) { [weak self] in
+                guard let self, epoch == account, wanted() else { return }
+                sendPastFolders(request, pauses: Array(pauses.dropFirst()), while: wanted, then: then)
+            }
         }
     }
 
@@ -2207,6 +2261,7 @@ final class JellyfinLibrary {
             hiddenSet = set
             if let home = reply.home { applyHome(home) }
             refreshViewingHistory()
+            if similarWait != nil, let selectedTitle { loadSimilar(selectedTitle) }
             cachedFilter = nil // the movies as they were
             if onMovieShelf && !indexed && !fetchingMovies {
                 loadMovies()
@@ -2229,6 +2284,7 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             guard current == browsing, !loading, let items = reply.items else { return }
+            if reply.foldersLoading != true { searchWait = nil } else if searchWait == nil { searchWait = .stalled }
             results = items
         }
     }
@@ -2789,6 +2845,7 @@ extension JellyfinLibrary {
         lookupRequest += 1
         viewingHistory = []
         lookupResults = []
+        lookupWait = nil
         armed = nil
         lastSample = nil
         checking = []
@@ -3209,15 +3266,22 @@ extension JellyfinLibrary {
         }
     }
 
+    private(set) var lookupWait: FolderWait?
+
+    /// `completion` is called again when more of the folders are known.
     func searchCatalogue(_ query: String, completion: @escaping ([JellyfinTitle]) -> Void) {
         lookupRequest += 1
         lookupResults = []
+        lookupWait = nil
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard user != nil, !applyingVisibility, !previewing, !term.isEmpty else { completion([]); return }
-        send(["action": "lookup", "query": term]) { [weak self, epoch = account, current = lookupRequest] reply in
+        sendPastFolders(["action": "lookup", "query": term],
+                        while: { [weak self, current = lookupRequest] in current == self?.lookupRequest }) {
+            [weak self, epoch = account, current = lookupRequest] reply, wait in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; completion([]); return }
             guard current == lookupRequest else { return }
+            lookupWait = wait
             lookupResults = reply.items ?? []
             completion(lookupResults)
         }
@@ -3380,8 +3444,9 @@ extension JellyfinLibrary {
               ended.status == .ended, ended.endReason == .eof,
               let episodeSource, ended.source?.location == episodeSource.stream else { return }
         episodeRequest += 1
-        send(["action": "following", "id": episodeSource.item.id]) {
-            [weak self, epoch = account, current = episodeRequest] reply in
+        sendPastFolders(["action": "following", "id": episodeSource.item.id], pauses: FolderWait.episodePauses,
+                        while: { [weak self, current = episodeRequest] in current == self?.episodeRequest }) {
+            [weak self, epoch = account, current = episodeRequest] reply, _ in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             guard current == episodeRequest, !privateSession, !nextIsChosen,
