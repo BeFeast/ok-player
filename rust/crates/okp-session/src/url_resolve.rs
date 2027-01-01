@@ -2109,7 +2109,7 @@ impl SessionUrlResolver {
         let _ = thread::Builder::new()
             .name("okp-url-preview".to_owned())
             .spawn(move || {
-                if let Some(title) = youtube_access::preview_title(&video_id) {
+                if let Some(title) = public_title(&video_id) {
                     publish_update(&updates, UrlOpenUpdate::Title(title), &notify);
                 }
             });
@@ -3724,6 +3724,24 @@ thread_local! {
     /// The failure lines this thread logged, for tests.
     static LOGGED_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// The title that YouTube shows for the video.
+#[cfg(not(test))]
+fn public_title(video_id: &str) -> Option<String> {
+    youtube_access::preview_title(video_id)
+}
+
+/// No test of this crate asks the real YouTube, whatever address it opens: the request ends here,
+/// without an answer.
+#[cfg(test)]
+fn public_title(video_id: &str) -> Option<String> {
+    TITLES_ASKED.lock().unwrap().push(video_id.to_owned());
+    None
+}
+
+/// The videos whose title the tests of this process would have asked YouTube for.
+#[cfg(test)]
+pub(crate) static TITLES_ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn store_standby_if_allowed(
     key: &url_resolver::StandbyKey,
