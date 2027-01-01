@@ -347,9 +347,13 @@ impl StatusState {
     }
 
     pub(crate) fn is_url_open(&self, request_id: u64) -> bool {
+        self.url_open_request_id() == Some(request_id)
+    }
+
+    pub(crate) fn url_open_request_id(&self) -> Option<u64> {
         self.url_open
             .as_ref()
-            .is_some_and(|open| open.step.progress.request_id == request_id)
+            .map(|open| open.step.progress.request_id)
     }
 
     pub(crate) fn url_open_step(&self) -> Option<UrlOpenStep> {

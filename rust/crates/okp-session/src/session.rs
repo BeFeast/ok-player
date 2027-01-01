@@ -332,6 +332,7 @@ struct State {
     /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
     legacy_replay_on_failure: bool,
+    legacy_replay_loading: Option<(u64, LegacyOpenFailure)>,
     /// An automatic replacement gets no further attempts on this open.
     stream_recovery_used: bool,
     /// The pump can clear time-pos and duration before delivering EndFile.
@@ -526,8 +527,22 @@ struct PinnedOpenReplayCandidate {
     disarm_replay_cache: bool,
 }
 
+struct LegacyOpenFailure {
+    diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
+    message: String,
+}
+
+impl From<okp_core::playback_failure::PlaybackFailureDiagnostic> for LegacyOpenFailure {
+    fn from(diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic) -> Self {
+        Self {
+            message: diagnostic.message.clone(),
+            diagnostic,
+        }
+    }
+}
+
 struct PendingOpenReplayVerify {
-    failure: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
+    failure: Option<LegacyOpenFailure>,
     url: String,
     format_selector: Option<String>,
     resume_from: Option<f64>,
@@ -1094,6 +1109,7 @@ impl Session {
                 local_handoff_attempted: false,
                 pending_stream_retry: None,
                 legacy_replay_on_failure: false,
+                legacy_replay_loading: None,
                 stream_recovery_used: false,
                 last_vod_position: None,
                 guest_start: None,
@@ -5244,6 +5260,7 @@ impl State {
 
     fn clear_resolved_url(&mut self) {
         self.clear_all_async_replay_work();
+        self.legacy_replay_loading = None;
         self.explicit_audio_off = false;
         self.replay_active_candidate = None;
         self.cached_playback_state = None;
@@ -5460,8 +5477,10 @@ impl State {
         if let Err(error) = &completion.outcome
             && self.try_legacy_open_after_failure(
                 engine,
-                &completion,
-                url_resolver::diagnose_resolve_error(error),
+                &completion.original_url,
+                completion.request_id,
+                completion.resume_from,
+                url_resolver::diagnose_resolve_error(error).into(),
             )
         {
             return;
@@ -5590,11 +5609,21 @@ impl State {
                             okp_core::playback_failure::PlaybackFailureDiagnostic::application(
                                 message,
                             );
-                        self.fail_resolved_open(
-                            &completion.original_url,
-                            completion.request_id,
-                            &diagnostic,
-                        );
+                        if policy_isolated
+                            || !self.try_legacy_open_after_failure(
+                                engine,
+                                &completion.original_url,
+                                completion.request_id,
+                                completion.resume_from,
+                                diagnostic.clone().into(),
+                            )
+                        {
+                            self.fail_resolved_open(
+                                &completion.original_url,
+                                completion.request_id,
+                                &diagnostic,
+                            );
+                        }
                     }
                 }
             }
@@ -5732,10 +5761,11 @@ impl State {
     fn try_legacy_open_after_failure(
         &mut self,
         engine: &dyn Engine,
-        completion: &crate::url_resolve::ResolveCompletion,
-        diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
+        location: &str,
+        request_id: u64,
+        resume_from: Option<f64>,
+        failure: LegacyOpenFailure,
     ) -> bool {
-        let location = &completion.original_url;
         if !std::mem::take(&mut self.legacy_replay_on_failure)
             || self.is_replay_policy_isolated(Some(location))
             || !self.history_records(location)
@@ -5746,14 +5776,19 @@ impl State {
         let Some(candidate) = self.replay_cache.pin_legacy_replay(location) else {
             return false;
         };
+        // Retire the failed engine entry before waiting for the verifier.
+        self.replaced_load = self.replaced_load.max(self.seen_load).max(self.load);
+        self.load = None;
+        self.resolved_engine_url = None;
+        self.youtube_handoff = None;
         self.verify_open_replay(
             engine,
             PinnedOpenReplayCandidate {
                 selector: candidate.format_selector.clone(),
                 candidate,
-                location: location.clone(),
-                resume_from: completion.resume_from,
-                req_id: completion.request_id,
+                location: location.to_owned(),
+                resume_from,
+                req_id: request_id,
                 audio_track: None,
                 subtitle_track: None,
                 is_playlist_preload: false,
@@ -5761,7 +5796,7 @@ impl State {
             },
             false,
             false,
-            Some(diagnostic),
+            Some(failure),
         );
         true
     }
@@ -5771,6 +5806,21 @@ impl State {
         original_url: &str,
         request_id: u64,
         diagnostic: &okp_core::playback_failure::PlaybackFailureDiagnostic,
+    ) {
+        self.fail_resolved_open_with_message(
+            original_url,
+            request_id,
+            diagnostic,
+            &diagnostic.message,
+        );
+    }
+
+    fn fail_resolved_open_with_message(
+        &mut self,
+        original_url: &str,
+        request_id: u64,
+        diagnostic: &okp_core::playback_failure::PlaybackFailureDiagnostic,
+        message: &str,
     ) {
         let place = self.place_of_failure();
         self.clear_resolved_url();
@@ -5783,11 +5833,11 @@ impl State {
         self.status.failed(&source, diagnostic);
         self.machine.apply_event(PlayerEvent::Error(PlayerError {
             kind: PlayerErrorKind::LoadFailed,
-            message: diagnostic.message.clone(),
+            message: message.to_owned(),
         }));
         self.queue.push(Event::Error {
             kind: ErrorKind::LoadFailed,
-            message: diagnostic.message.clone(),
+            message: message.to_owned(),
             request_id: Some(request_id),
         });
         self.machine
@@ -6014,7 +6064,7 @@ impl State {
         open: PinnedOpenReplayCandidate,
         paused: bool,
         is_private: bool,
-        failure: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
+        failure: Option<LegacyOpenFailure>,
     ) {
         let PinnedOpenReplayCandidate {
             candidate,
@@ -6211,6 +6261,8 @@ impl State {
                         match loaded {
                             Ok(entry) => {
                                 self.load = entry;
+                                self.legacy_replay_loading =
+                                    verify.failure.map(|failure| (verify.request_id, failure));
                                 self.replay_engine_path = Some(verified.acquired.path);
                                 self.replay_cache_pin = Some(verified.acquired.pin);
                                 self.replay_active_candidate = Some(ActiveCachedReplay {
@@ -6278,8 +6330,13 @@ impl State {
         verify: PendingOpenReplayVerify,
     ) {
         let location = verify.url;
-        if let Some(diagnostic) = verify.failure {
-            self.fail_resolved_open(&location, verify.request_id, &diagnostic);
+        if let Some(failure) = verify.failure {
+            self.fail_resolved_open_with_message(
+                &location,
+                verify.request_id,
+                &failure.diagnostic,
+                &failure.message,
+            );
             return;
         }
         let is_private = verify.is_private || self.history.is_private() || self.playlist.is_guest();
@@ -10522,6 +10579,7 @@ impl State {
 
     fn accept_loaded(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.legacy_replay_on_failure = false;
+        self.legacy_replay_loading = None;
         self.url_resolver.current_file_loaded();
         self.pending_guest_resume = None;
         self.machine.apply_event(PlayerEvent::Loaded {
@@ -10848,6 +10906,7 @@ impl State {
                 {
                     return false;
                 }
+                self.legacy_replay_on_failure = false;
                 if let Some(guest) = &mut self.guest_start {
                     // The first request may succeed even when the immediately
                     // following range is refused. Keep the entry silent only
@@ -10930,6 +10989,21 @@ impl State {
                 let end_failure = self.end_failure.take();
                 engine.started_again();
                 self.round.opened();
+                if (error.is_some() || reason == EndFileReason::Eof)
+                    && let Some((request_id, failure)) = self.legacy_replay_loading.take()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                {
+                    self.replay_cache_pin = None;
+                    self.replay_engine_path = None;
+                    self.fail_resolved_open_with_message(
+                        &url,
+                        request_id,
+                        &failure.diagnostic,
+                        &failure.message,
+                    );
+                    return false;
+                }
                 if let Some(exit) =
                     self.partial_replay_exit(reason == EndFileReason::Eof, error.is_some())
                 {
@@ -10990,6 +11064,31 @@ impl State {
                     )
                 {
                     return false;
+                }
+                if self.legacy_replay_on_failure
+                    && let Some(message) = error.as_ref()
+                    && let Some(request_id) = self.status.url_open_request_id()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                {
+                    let diagnostic = status::diagnose_end(reason, &diagnostic_messages)
+                        .unwrap_or_else(|| {
+                            okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                                message.clone(),
+                            )
+                        });
+                    if self.try_legacy_open_after_failure(
+                        engine,
+                        &url,
+                        request_id,
+                        self.place_of_failure(),
+                        LegacyOpenFailure {
+                            diagnostic,
+                            message: message.clone(),
+                        },
+                    ) {
+                        return false;
+                    }
                 }
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
@@ -11296,7 +11395,14 @@ impl State {
         failed: bool,
         path: Option<&str>,
     ) -> bool {
-        if self.url_resolver.is_resolving() {
+        if self.url_resolver.is_resolving()
+            || self
+                .pending_open_replay_verify
+                .as_ref()
+                .is_some_and(|verify| verify.failure.is_some())
+            || (self.end_failed && self.load.is_none())
+            || self.is_replaced_load(entry)
+        {
             return false;
         }
         let core = self.machine.machine();
@@ -16417,13 +16523,11 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         }
 
         #[cfg(unix)]
-        fn open_legacy_youtube_copy(language: &str) {
+        fn seed_legacy_youtube_copy(cache_dir: &Path) -> PathBuf {
             use okp_core::media_download::{DownloadJobId, DownloadedMedia};
             use okp_core::replay_cache::ReplayCache;
             use okp_core::replay_handoff::{CachedMediaMetadata, compute_content_fingerprint};
 
-            let root = TestDir::new();
-            let cache_dir = root.path().join("cache");
             let url = "https://www.youtube.com/watch?v=fixture0001";
             let cache = ReplayCache::open(cache_dir.join("replay-cache"), 1024 * 1024).unwrap();
             let staging = cache
@@ -16472,8 +16576,15 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 verify_pinned_candidate(&pinned, &AtomicBool::new(false)),
                 ReplayIntegrityVerdict::Verified
             ));
-            drop(pinned);
-            drop(cache);
+            pinned.path.clone()
+        }
+
+        #[cfg(unix)]
+        fn open_legacy_youtube_copy(language: &str) {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "https://www.youtube.com/watch?v=fixture0001";
+            seed_legacy_youtube_copy(&cache_dir);
             let (engine, _) = make_fake_engine();
             let session = Session::start_with_cache(
                 engine,
@@ -16510,6 +16621,208 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 tool.with_extension("attempted").exists(),
                 !language.is_empty()
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_stream_failure_replays_after_second_403() {
+            legacy_stream_failure("HTTP error 403 Forbidden", true, false, false);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_stream_failure_replays_after_connection_drop() {
+            legacy_stream_failure("Connection reset by peer", false, false, false);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_stream_failure_keeps_original_error_if_copy_is_corrupt() {
+            legacy_stream_failure("Connection reset by peer", false, true, false);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_stream_failure_does_not_replay_after_file_loaded() {
+            legacy_stream_failure("Connection reset by peer", false, false, true);
+        }
+
+        #[cfg(unix)]
+        fn legacy_stream_failure(message: &str, retry: bool, corrupt: bool, loaded: bool) {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let cached = seed_legacy_youtube_copy(&cache_dir);
+            if corrupt {
+                let modified = fs::metadata(&cached).unwrap().modified().unwrap();
+                let mut bytes = fs::read(&cached).unwrap();
+                bytes[4] = 0;
+                fs::write(&cached, bytes).unwrap();
+                // Keep the index's file revision so corruption is found by the
+                // verifier after the candidate has been pinned.
+                fs::File::options()
+                    .write(true)
+                    .open(&cached)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(SettingsStore::open_at(root.path().join("settings.json"))),
+                Some(cache_dir),
+            );
+            let tool = root.path().join("fake-yt-dlp");
+            let stream = "http://127.0.0.1:9009/stream.mp4";
+            okp_test_fixtures::write_executable(
+                &tool,
+                format!(
+                    r#"#!/bin/sh
+printf '%s' '{{"title":"Fixture","duration":120,"url":"{stream}"}}'
+"#
+                ),
+            );
+            use_yt_dlp(&session, Some(&tool));
+            assert_eq!(
+                session.dispatch(&Command::AudioSettings {
+                    action: AudioSettingsAction::SetLanguage {
+                        language: "jpn".into(),
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+            let url = "https://www.youtube.com/watch?v=fixture0001";
+            {
+                // This fixture tests playback. Supply the opening title and
+                // disable poster fetching so both preview paths stay offline.
+                let mut state = lock(&session.shared.state);
+                state.playlist.set_url_title(url.into(), "Fixture".into());
+                state.url_posters = crate::url_poster::SessionUrlPosters::new(None);
+            }
+            let Command::Open { source, .. } = open_url_cmd(url) else {
+                unreachable!();
+            };
+            let DispatchResult::Accepted { request_id } = session.dispatch(&Command::Open {
+                source,
+                resume_from: Some(12.0),
+                audio_track: None,
+                subtitle_track: None,
+            }) else {
+                panic!("open rejected");
+            };
+            assert!(wait_for(|| lock(&handle.resolved_opens).len() == 1));
+            let next = root.path().join("next.mp4");
+            fs::write(&next, b"queued").unwrap();
+            assert_eq!(
+                session.dispatch(&Command::Playlist {
+                    action: PlaylistAction::Queue {
+                        sources: vec![MediaSource::local(&next)],
+                        mode: QueueMode::Append,
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+            if loaded {
+                play_loaded(&handle, 1);
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            }
+
+            let diagnostic_messages = vec![message.to_owned()];
+            let reason = EndFileReason::Error(-13);
+            let failure = || MpvEvent::EndFile {
+                reason,
+                diagnostic_messages: diagnostic_messages.clone(),
+                path: Some(stream.to_owned()),
+                last_duration: None,
+            };
+            if retry {
+                lock(&session.shared.state)
+                    .playlist
+                    .set_url_title(url.into(), "Fixture".into());
+                handle.publish_for_loads(|_| {}, vec![(failure(), Some(1))]);
+                assert!(wait_for(|| lock(&handle.resolved_opens).len() == 2));
+                assert_eq!(session.snapshot().status, Status::Opening);
+            }
+            session.drain_events();
+            let load = if retry { 2 } else { 1 };
+            if corrupt {
+                // Hold reconciliation through both reports so verification cannot finish
+                // between observing the first failure and checking the waiting state.
+                let engine = session.shared.engine.as_ref();
+                let observation = engine.observe();
+                let mut state = lock(&session.shared.state);
+                for _ in 0..2 {
+                    state.reconcile_event(
+                        engine,
+                        EntryEvent {
+                            event: failure(),
+                            playlist_entry_id: Some(load),
+                        },
+                        &observation,
+                    );
+                    assert_eq!(state.machine.machine().status(), PlaybackStatus::Opening);
+                    assert!(!state.end_failed);
+                }
+                state.notify_signal.notify();
+            } else {
+                handle.publish_for_loads(|_| {}, vec![(failure(), Some(load))]);
+            }
+
+            if !corrupt && !loaded {
+                assert!(
+                    wait_for(|| {
+                        lock(&handle.forwarded).iter().any(|(command, _)| {
+                            matches!(command, Command::Open { source, resume_from, .. }
+                            if source == &MediaSource::local(&cached) && *resume_from == Some(12.0))
+                        })
+                    }),
+                    "legacy copy was never opened at the requested position"
+                );
+                play_loaded(&handle, load + 1);
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+                let events = session.drain_events();
+                assert!(!statuses_of(&events).contains(&Status::Ended));
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    Event::Error {
+                        kind: ErrorKind::LoadFailed,
+                        ..
+                    }
+                )));
+            } else {
+                assert!(wait_for(|| session.snapshot().status == Status::Ended));
+                let errors = session
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::Error {
+                            kind: ErrorKind::LoadFailed,
+                            message,
+                            request_id,
+                        } => Some((message, request_id)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    errors,
+                    vec![(
+                        endfile_error(reason, &diagnostic_messages).unwrap(),
+                        corrupt.then_some(request_id),
+                    )],
+                );
+                assert!(forwarded_open_after(&handle, 0).is_none());
+            }
+            let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+                panic!("expected playlist");
+            };
+            assert_eq!(playlist.current_index, Some(0));
+            let locations = playlist
+                .items
+                .iter()
+                .map(|item| item.source.location.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(locations, [url, next.to_str().unwrap()]);
         }
 
         fn replay_query(session: &Session) -> ReplayCacheView {
