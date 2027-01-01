@@ -31,7 +31,7 @@ struct TrackPicker: View {
             HStack(spacing: 8) {
                 if list.pending == nil { Image(systemName: icon) } else { ProgressView().controlSize(.small) }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.caption2).foregroundStyle(Color(.textMuted))
+                    Text(title).font(.caption2).foregroundStyle(Color(.textMuted)).lineLimit(1).minimumScaleFactor(0.7)
                     Text(list.current ?? "None").font(.subheadline.weight(.medium)).lineLimit(1)
                 }
                 Spacer(minLength: 0)
