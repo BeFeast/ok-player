@@ -37,7 +37,6 @@ pub(super) struct Remote {
     /// Lives as long as nothing is hidden or refused that an answer may have named. A new content
     /// policy puts another [`Remote`] in this place.
     answers: Arc<()>,
-    missing_folders: bool,
 }
 
 impl Remote {
@@ -200,14 +199,6 @@ impl Jellyfin {
                 // Without a film library, films anywhere are better than none.
                 None => known.first().copied(),
             };
-            let folders = policy.folders();
-            if me.remote.missing_folders && folders.needs_proof() {
-                folders.retry_in_turn(server)?;
-            }
-            me.remote.missing_folders = folders.needs_proof();
-            if me.remote.missing_folders {
-                return Err(Failure::FoldersUnavailable);
-            }
             let page = movies(server, policy, within, offset, true, me.viewing.private);
             let (page, _) = match within {
                 Some(root) => {

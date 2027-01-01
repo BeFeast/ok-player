@@ -75,8 +75,11 @@ class Session(
     var path by mutableStateOf(emptyList<Item>()); private set
     var entries by mutableStateOf(emptyList<Item>()); private set
     var nextOffset by mutableStateOf<Int?>(null); private set
+    var focusedRow: String? = null
+    var rereadFocus by mutableStateOf<String?>(null); private set
     /** Whether the page on screen is what the server listed. */
     private var loaded = false
+    private var loadedOffset = 0
     /** A repeated choice must not replace the original page with its loading screen. */
     private var returnPage: Page? = null
     /** The core may reject a later request without repeating the original refusal. */
@@ -85,7 +88,6 @@ class Session(
     private var visible by mutableStateOf(true)
     private var hiddenSet: Long? = null
     private var folderPoll: Job? = null
-    private var nextFolderPoll: Long? = null
     var address by mutableStateOf("")
     var allowHttp by mutableStateOf(false)
 
@@ -198,7 +200,10 @@ class Session(
         path = emptyList()
         entries = emptyList()
         nextOffset = null
+        focusedRow = null
+        rereadFocus = null
         loaded = false
+        loadedOffset = 0
         returnPage = null
         refused.clear()
         policy += 1
@@ -251,23 +256,18 @@ class Session(
 
     /** Before the first page, only an actively running scan can hold up browsing. */
     private suspend fun waitForFolders(current: Int): Boolean {
-        suspend fun canContinue(): Boolean {
-            snapshotFlow { visible || current != epoch }.first { it }
-            return current == epoch
-        }
-
-        while (canContinue()) {
+        while (current == epoch) {
             val reply = send(action("folders"))
-            if (!canContinue()) return false
+            if (current != epoch) return false
             if (reply.error != null) return accept(reply, current)
             when (reply.folders) {
                 "ready" -> return true
                 "loading" -> delay(FOLDER_POLL_MS)
                 "later" -> {
-                    nextFolderPoll = retryDelay(reply) ?: return accept(Reply.unreadable, current)
+                    val wait = retryDelay(reply) ?: return accept(Reply.unreadable, current)
                     hiddenSet = reply.hiddenSet
                     folderStatus = "Some Jellyfin folders are still being checked."
-                    followFolders()
+                    followFolders(wait)
                     return true
                 }
                 else -> return accept(Reply.unreadable, current)
@@ -281,39 +281,34 @@ class Session(
     private fun stopFolderPolling() {
         folderPoll?.cancel()
         folderPoll = null
-        nextFolderPoll = null
         folderStatus = null
     }
 
-    private fun followFolders() {
-        val wait = nextFolderPoll ?: return
-        if (!visible || folderPoll?.isActive == true) return
+    /** The process also serves phones while the activity is away. */
+    private fun followFolders(wait: Long) {
         folderPoll = scope.launch {
             var after = wait
             while (true) {
                 delay(after)
-                snapshotFlow { presentation == null }.first { it }
+                snapshotFlow { !visible || presentation == null }.first { it }
                 val reply = send(action("folders"))
                 ensureActive()
                 if (reply.folders == "ready" || reply.expired) {
                     folderStatus = null
                     val set = reply.hiddenSet
                     if (set != null && set != hiddenSet) {
-                        // If the app leaves before this is applied, check again on return.
-                        nextFolderPoll = 0
-                        snapshotFlow { status == null && presentation == null }.first { it }
+                        // Only the activity's re-read needs the activity to be on screen.
+                        snapshotFlow { visible && status == null && presentation == null }.first { it }
                         load(path, 0, reread = true)
                         ensureActive()
                         hiddenSet = set
                     }
-                    nextFolderPoll = null
                     return@launch
                 }
                 after = when (reply.folders) {
                     "loading" -> FOLDER_POLL_MS
                     else -> retryDelay(reply) ?: wait.coerceAtLeast(FOLDER_POLL_MS)
                 }
-                nextFolderPoll = after
             }
         }
     }
@@ -322,7 +317,13 @@ class Session(
         load(destination, offset)
     }
 
-    private class Page(val path: List<Item>, val entries: List<Item>, val next: Int?, val loaded: Boolean)
+    private class Page(
+        val path: List<Item>,
+        val entries: List<Item>,
+        val next: Int?,
+        val loaded: Boolean,
+        val offset: Int,
+    )
 
     /** Returns whether nothing else was asked for in the meantime. */
     private suspend fun load(destination: List<Item>, offset: Int, reread: Boolean = false): Boolean {
@@ -332,23 +333,40 @@ class Session(
         val asked = policy
         val folder = ClosedFolder(root.id, parent.id)
         val alreadyClosed = folder in refused
-        val previous = returnPage?.takeIf { destination == path } ?: Page(path, entries, nextOffset, loaded)
+        val previous = returnPage?.takeIf { destination == path }
+            ?: Page(path, entries, nextOffset, loaded, loadedOffset)
         val previousError = error
         val current = if (reread) epoch else begin("Loading ${parent.title}…")
         if (!reread) {
+            rereadFocus = null
             returnPage = previous
             path = destination
             if (offset == 0) entries = emptyList()
             nextOffset = null
             loaded = false
         }
-        val reply = send(
+        suspend fun read(at: Int) = send(
             action(
-                "children", "root" to root.id, "parent" to parent.id, "offset" to offset,
+                "children", "root" to root.id, "parent" to parent.id, "offset" to at,
                 "music" to (root.collection?.lowercase() == "music"),
             ),
         )
+        var at = offset
+        var reply = read(at)
         if (reread) {
+            // Follow the old page range even when filtering changes how many rows fit into it.
+            val rows = mutableListOf<Item>()
+            while (current == epoch && reply.error == null) {
+                val page = reply.entries ?: break
+                rows += page
+                val next = reply.nextOffset
+                if (at >= previous.offset || next == null || next <= at) {
+                    reply = reply.copy(entries = rows)
+                    break
+                }
+                at = next
+                reply = read(at)
+            }
             // A normal load owns navigation. A re-read also leaves keyed rows in place for focus.
             if (presentation != null) {
                 snapshotFlow { presentation == null || current != epoch }.first { it }
@@ -359,6 +377,7 @@ class Session(
                 entries = emptyList()
                 nextOffset = null
                 loaded = false
+                loadedOffset = 0
             }
         }
         if (asked == policy && reply.accessDenied && !reply.expired && reply.error != null) {
@@ -380,10 +399,34 @@ class Session(
         }
         if (reread && !previous.loaded && error == previousError) error = null
         for (item in page + parent) refused.remove(ClosedFolder(root.id, item.id))
+        if (reread) {
+            rereadFocus = focusedRow?.let { restoredFocus(previous.entries, page, it) }
+        }
         entries = if (offset == 0) page.distinctBy(Item::id) else (entries + page).distinctBy(Item::id)
         nextOffset = reply.nextOffset
         loaded = true
+        loadedOffset = at
         return true
+    }
+
+    fun clearRereadFocus() {
+        rereadFocus = null
+    }
+
+    /** Use the nearest surviving old row, preferring the following row at the same distance. */
+    private fun restoredFocus(before: List<Item>, after: List<Item>, focused: String): String? {
+        val position = before.indexOfFirst { it.id == focused }
+        if (position == -1) return null
+        if (after.isEmpty()) return ""
+        val remaining = after.mapTo(hashSetOf(), Item::id)
+        if (focused in remaining) return focused
+        for (distance in 1 until before.size) {
+            val following = before.getOrNull(position + distance)?.id
+            if (following != null && following in remaining) return following
+            val preceding = before.getOrNull(position - distance)?.id
+            if (preceding != null && preceding in remaining) return preceding
+        }
+        return after[position.coerceAtMost(after.lastIndex)].id
     }
 
     /**
@@ -399,6 +442,7 @@ class Session(
             entries = page.entries.filter { !it.folder || !gone(it) }
             nextOffset = page.next
             loaded = page.loaded
+            loadedOffset = page.offset
             return true
         }
         entries = emptyList()
@@ -553,8 +597,6 @@ class Session(
      * that never showed a picture was not opened yet, and does not come back by itself. */
     fun leave() {
         visible = false
-        folderPoll?.cancel()
-        folderPoll = null
         val film = presentation ?: return
         if (phase == Phase.FAILED || phase == Phase.AWAY) return
         if (!film.seen) return closeVideo(film)
@@ -573,7 +615,6 @@ class Session(
     /** The app is on the screen again: the film opens where it was, paused unless a phone asked. */
     fun comeBack() {
         visible = true
-        followFolders()
         val film = presentation ?: return
         if (phase != Phase.AWAY) return
         phase = Phase.LOADING

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -275,26 +276,42 @@ private fun LibraryScreen(app: TvApp) {
     // Where the focus goes once the folder has loaded: an id, or the first row for "".
     var target by remember { mutableStateOf<String?>("") }
     val focus = remember { FocusRequester() }
+    val libraryFocus = remember { FocusRequester() }
+    val listState = key(here) { rememberLazyListState() }
+    val reread = session.rereadFocus
+    val wantedRow = reread ?: target
     fun open(path: List<Item>, focusOn: String? = "") {
         target = focusOn
         app.scope.launch { session.open(path) }
     }
     val back = { open(session.path.dropLast(1), here) }
     BackHandler(session.path.size > 1) { back() }
-    LaunchedEffect(session.entries, session.status, target) {
-        if (target == null || session.status != null || session.entries.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(session.entries, session.status, wantedRow) {
+        if (wantedRow == null || session.status != null) return@LaunchedEffect
+        if (session.entries.isEmpty() && reread == null) return@LaunchedEffect
+        if (reread != null && session.entries.isNotEmpty()) {
+            val index = session.entries.indexOfFirst { it.id == reread }
+            if (index >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.key == reread }) {
+                listState.scrollToItem(index)
+            }
+        }
         // The rows exist only after the next frame.
         withFrameNanos {}
         withFrameNanos {}
-        runCatching { focus.requestFocus() }
+        if (session.entries.isEmpty()) runCatching { libraryFocus.requestFocus() }
+        else runCatching { focus.requestFocus() }
+        if (reread != null) session.clearRereadFocus()
         target = null
     }
     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
         LazyColumn(Modifier.width(260.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(session.libraries, Item::id) { library ->
-                Line(session.path.firstOrNull()?.id == library.id, onClick = { open(listOf(library)) }) {
-                    Label(library.title, LocalContentColor.current)
-                }
+                val selected = session.path.firstOrNull()?.id == library.id
+                Line(
+                    selected,
+                    modifier = if (selected) Modifier.focusRequester(libraryFocus) else Modifier,
+                    onClick = { open(listOf(library)) },
+                ) { Label(library.title, LocalContentColor.current) }
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -316,12 +333,16 @@ private fun LibraryScreen(app: TvApp) {
             key(here) {
                 LazyColumn(
                     Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp), state = listState,
                 ) {
-                    val wanted = session.entries.indexOfFirst { it.id == target }.coerceAtLeast(0)
+                    val wanted = session.entries.indexOfFirst { it.id == wantedRow }.coerceAtLeast(0)
                     itemsIndexed(session.entries, { _, item -> item.id }) { index, item ->
                         Line(
-                            modifier = if (index == wanted) Modifier.focusRequester(focus) else Modifier,
+                            modifier = (if (index == wanted) Modifier.focusRequester(focus) else Modifier)
+                                .onFocusChanged {
+                                    if (it.isFocused) session.focusedRow = item.id
+                                    else if (session.focusedRow == item.id) session.focusedRow = null
+                                },
                             onClick = { if (item.folder) open(session.path + item) else session.play(item) },
                         ) { Entry(item) }
                     }

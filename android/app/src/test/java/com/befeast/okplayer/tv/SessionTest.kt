@@ -178,6 +178,50 @@ class SessionTest {
     }
 
     @Test
+    fun recoveryKeepsTheLoadedRowsAndFocusOnTheSameRowOfPageTwo() = runTest {
+        val (core, rows) = pagedRecovery(backgroundScope)
+        val session = core.session
+        session.pair()
+        session.open(session.path, 36)
+        session.focusedRow = rows[37].id
+
+        advanceTimeBy(2_000)
+        runCurrent()
+
+        assertEquals(listOf("movies 0", "movies 36", "movies 0", "movies 36"), core.asked())
+        assertEquals(rows, session.entries)
+        assertEquals(rows[37].id, session.rereadFocus)
+    }
+
+    @Test
+    fun recoveryMovesFocusToTheFollowingRowWhenTheFocusedRowIsHidden() = runTest {
+        val (core, rows) = pagedRecovery(backgroundScope, hidden = 38)
+        val session = core.session
+        session.pair()
+        session.open(session.path, 36)
+        session.focusedRow = rows[37].id
+
+        advanceTimeBy(2_000)
+        runCurrent()
+
+        assertEquals(rows[38].id, session.rereadFocus)
+        assertEquals(rows - rows[37], session.entries)
+    }
+
+    private fun pagedRecovery(scope: CoroutineScope, hidden: Int? = null): Pair<FakeCore, List<Item>> {
+        val core = FakeCore(scope)
+        val rows = (1..44).map { Item("folder-$it", "Folder $it", "Folder", folder = true) }
+        var scans = 0
+        core.replies["folders"] = { Reply.parse(if (scans++ == 0) later else ready) }
+        core.replies["children"] = { request ->
+            val start = request.getInt("offset")
+            val page = rows.drop(start).take(36).filterNot { scans > 1 && it.id == "folder-$hidden" }
+            Reply(entries = page, nextOffset = if (start == 0) 36 else null)
+        }
+        return core to rows
+    }
+
+    @Test
     fun recoveryWaitsForNavigationAndRefreshesTheNewFolder() = runTest {
         val core = twoLibraries(backgroundScope) { _, _ -> Reply(entries = listOf(FakeCore.EPISODE)) }
         var discovery = later
@@ -211,26 +255,24 @@ class SessionTest {
     }
 
     @Test
-    fun leavingOrSigningOutStopsFolderPolling() = runTest {
-        for (signOut in listOf(false, true)) {
-            val core = FakeCore(backgroundScope)
-            core.replies["folders"] = { Reply.parse(later) }
-            val signIn = launch { core.session.pair() }
-            runCurrent()
-            if (signOut) core.session.signOut() else core.session.leave()
-            advanceTimeBy(10_000)
-            runCurrent()
+    fun theFolderCheckContinuesWhileClosedAndThePageRefreshesOnReturn() = runTest {
+        val core = FakeCore(backgroundScope)
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        core.session.pair()
+        core.session.leave()
 
-            assertEquals(1, core.actions.count { it == "folders" })
-            assertTrue(signIn.isCompleted)
-            assertEquals(listOf("movies 0"), core.asked())
-            if (signOut) {
-                assertNull(core.session.user)
-                assertTrue(core.session.entries.isEmpty())
-            } else {
-                assertEquals(listOf(FakeCore.FILM), core.session.entries)
-            }
-        }
+        discovery = ready
+        core.replies["children"] = { Reply(entries = listOf(FakeCore.EPISODE)) }
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+
+        core.session.comeBack()
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
     }
 
     @Test

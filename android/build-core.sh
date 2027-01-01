@@ -23,7 +23,15 @@ for abi in "$@"; do
   cargo rustc --locked --manifest-path ../rust/Cargo.toml --target "$target" \
     --release -p okp-ffi "${features[@]}" --lib --crate-type staticlib
   products="$CARGO_TARGET_DIR/$target/release"
-  header="$(ls -t "$products"/build/okp-ffi-*/out/okp_core.h | sed -n 1p)"
+  # Cargo uses either a flat or nested directory for build script output.
+  shopt -s nullglob
+  headers=("$products"/build/okp-ffi-*/out/okp_core.h "$products"/build/okp-ffi/*/out/okp_core.h)
+  shopt -u nullglob
+  if (( ${#headers[@]} == 0 )); then
+    echo "Could not find the generated okp_core.h for $abi" >&2
+    exit 1
+  fi
+  header="$(ls -t -- "${headers[@]}" | sed -n 1p)"
   mkdir -p "app/src/main/jniLibs/$abi"
   library="app/src/main/jniLibs/$abi/libokplayer.so"
   "$tools/$clang" -shared -fPIC -O2 -Wall -Wextra -Werror -s -Wl,--gc-sections,--no-undefined \

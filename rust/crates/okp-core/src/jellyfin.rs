@@ -2101,7 +2101,7 @@ fn movies(
     }
     // Preserve the server total so the UI can disclose a truncated collection.
     let count = count.min(end.saturating_sub(offset));
-    visibility.prepare(server, &rows[..count as usize])?;
+    visibility.prepare_shelf(server, &rows[..count as usize])?;
     let mut items = Vec::new();
     let mut identities = std::collections::HashMap::new();
     for row in rows

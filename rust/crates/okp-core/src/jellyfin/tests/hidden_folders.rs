@@ -1236,8 +1236,16 @@ fn failed_folder_read_still_allows_proven_short_shelves_and_search() {
     assert_eq!(settled(&mut client)["folders"], "later");
     let all = shelf(&mut client, "movies");
     assert!(all["missing"].is_string(), "{all}");
-    assert!(matches!(client.remote_movies(None, 0),
-        Err(remote::RemoteFailure::Unavailable(why)) if Some(why) == all["missing"].as_str()));
+    {
+        let mut films = fake.world.films.lock().unwrap();
+        let letter = films
+            .iter_mut()
+            .find(|row| row["Id"] == hex(LETTER_FILM))
+            .unwrap();
+        letter["AncestorFailure"] = 500.into();
+    }
+    let proven = client.remote_movies(None, 0).unwrap();
+    assert_eq!(ids(&Value::Array(proven.rows)), [OPEN_FILM]);
     for action in ["resume", "recent"] {
         let rows = shelf(&mut client, action);
         assert!(ids(&rows["items"]).contains(&OPEN_FILM), "{rows}");
@@ -1255,6 +1263,8 @@ fn failed_folder_read_still_allows_proven_short_shelves_and_search() {
     assert!(rows.iter().any(|row| row["id"] == hex(OPEN_FILM)));
     assert!(!rows.iter().any(|row| row["id"] == hex(HIDDEN_FILM)));
     fake.lists(List::Answers);
+    request(&mut client, json!({"action":"folders","retry":true}));
+    assert_eq!(settled(&mut client)["folders"], "ready");
     let checked = client.remote_movies(None, 0).unwrap();
     assert_eq!(ids(&Value::Array(checked.rows)), THE_REST);
     assert_eq!(fake.asked(FOLDERS), 2);

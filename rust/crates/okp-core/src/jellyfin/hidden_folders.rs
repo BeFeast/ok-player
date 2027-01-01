@@ -190,25 +190,6 @@ impl HiddenFolders {
         Some(serde_json::json!({"Id":item,"ParentId":parent}))
     }
 
-    /// The phone retries by requesting the same page. Finish the check in that
-    /// request's bounded turn so a successful retry can return the page itself.
-    pub(super) fn retry_in_turn(self: &Arc<Self>, server: &Arc<Server>) -> Result<(), Failure> {
-        {
-            let mut state = self.state();
-            if state.asks || state.failures == 0 || state.set != 0 {
-                return Ok(());
-            }
-            state.asks = true;
-        }
-        let asking = Asking(Some(Arc::clone(self)));
-        match read(server, self) {
-            Ok(hidden) => asking.learned(server, hidden),
-            Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-            Err(_) => {}
-        }
-        Ok(())
-    }
-
     /// Wait up to `timeout` for an in-flight folder request to settle, without starting another.
     pub(super) fn wait_in_flight(&self, server: &Server, timeout: Duration) {
         if timeout.is_zero() {
