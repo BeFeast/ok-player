@@ -191,6 +191,7 @@ impl Player {
         };
         let listener = TcpListener::bind((options.bind, options.port))?;
         let address = listener.local_addr()?;
+        let playback = Playback::of(&options.platform);
         let world = World {
             settings: options.settings,
             id: options.id.unwrap_or(kept.id),
@@ -206,7 +207,7 @@ impl Player {
             session: Uuid::new_v4().simple().to_string(),
             seen: HashMap::new(),
             started: Instant::now(),
-            playback: Playback::of(&options.platform),
+            playback,
             connections: 0,
             emit: Arc::new(emit),
         };
