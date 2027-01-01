@@ -142,6 +142,7 @@ pub(crate) struct YoutubeView {
     filters: gtk::Box,
     search: gtk::Entry,
     banner: gtk::Box,
+    shelf_slot: gtk::Revealer,
     shelf_box: gtk::Box,
     shelf: RefCell<shelf::Shelf>,
     feed: gtk::Box,
@@ -202,7 +203,11 @@ impl YoutubeView {
         shelf_box.add_css_class("yt-shelf");
         shelf_box.set_visible(false);
         let content = column(0);
-        content.append(&shelf_box);
+        let shelf_slot = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .child(&shelf_box)
+            .build();
+        content.append(&shelf_slot);
         content.append(&feed);
         let scroller = scroll(&content);
         scroller.set_focusable(true);
@@ -259,6 +264,7 @@ impl YoutubeView {
             filters,
             search,
             banner,
+            shelf_slot,
             shelf_box,
             shelf: RefCell::default(),
             feed,
