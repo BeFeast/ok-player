@@ -1144,6 +1144,14 @@ impl Server {
             Failure::Denied => Failure::AccountClosed,
             other => other,
         })?;
+        if response.status() != 206
+            || response
+                .headers()
+                .get("Content-Encoding")
+                .is_some_and(|v| v != "identity")
+        {
+            return Err(Failure::InvalidRange);
+        }
         if matches!(route, MediaRoute::Sidecar(_))
             && (response
                 .headers()
@@ -1153,14 +1161,6 @@ impl Server {
                 || !response.headers().contains_key("ETag"))
         {
             return Err(Failure::InvalidReply);
-        }
-        if response.status() != 206
-            || response
-                .headers()
-                .get("Content-Encoding")
-                .is_some_and(|v| v != "identity")
-        {
-            return Err(Failure::InvalidRange);
         }
         Ok(response)
     }

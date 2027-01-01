@@ -592,6 +592,22 @@ int main(void) {
         result = subprocess.run(argv, capture_output=True, text=True, check=True)
         self.assertIsNone(json.loads(result.stdout))
 
+    def test_the_number_of_this_build_with_other_source_is_not_offered_or_installed(self):
+        release = self.release()
+        for action, extra in (("check", ()), ("install", (release["sha256"], str(os.getppid())))):
+            argv = self.command(action, *extra)
+            argv[3], argv[4] = str(NEW_BUILD), "2" * 40
+            # The input stays open, as a player holds it: closing it would end the install first.
+            with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as helper:
+                self.assertNotEqual(helper.wait(timeout=30), 0)
+                offered, refusal = helper.stdout.read(), helper.stderr.read()
+            self.assertEqual(offered, "")
+            # The player knows this case by these words and shows no failed check.
+            self.assertEqual(refusal.strip().splitlines()[-1],
+                             "The release has this build number but a different source revision.")
+        self.assertEqual(self.target.readlink(), self.previous)
+
     def test_invalid_package_stops_before_restart(self):
         release = self.release(bad_package=True)
         status, phase, error = self.apply(release)

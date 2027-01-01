@@ -165,7 +165,8 @@ pub(crate) struct CommandContext {
     pub private_session: bool,
     pub ab_loop_active: bool,
     pub geometry: VideoGeometry,
-    /// Nothing is open, and Play starts the YouTube video the last launch was closed in.
+    /// Nothing is open, and Play starts the YouTube video the last launch was closed in. Or it went
+    /// on by itself after an update and is being looked up, and Pause takes that back.
     pub page_waits: bool,
 }
 

@@ -278,9 +278,7 @@ impl Feed {
         release.validate(platform, channel, &self.fingerprint())?;
         let available = platform.build(&release.build.to_string())?;
         if available == running && release.source != source {
-            return Err(
-                "The release has this build number but a different source revision.".into(),
-            );
+            return Err(SAME_NUMBER.into());
         }
         Ok((available > running).then_some(release))
     }
@@ -309,6 +307,10 @@ impl Feed {
         Ok(path)
     }
 }
+
+/// The channel is at the number of the running build, with other source code. Nothing of it may
+/// be installed over this build. The check itself worked, so a shell can say so calmly.
+pub const SAME_NUMBER: &str = "The release has this build number but a different source revision.";
 
 pub fn matches_payload(release: &Release, path: &Path) -> Result<bool> {
     let file = File::open(path).map_err(|error| error.to_string())?;

@@ -145,6 +145,7 @@ pub(crate) fn handle_mpris_command(
     status_toast: &StatusToast,
     command: MprisCommand,
 ) {
+    state.borrow_mut().play_on = None;
     match command {
         MprisCommand::Raise => window.present(),
         MprisCommand::Quit => window.close(),
@@ -224,6 +225,10 @@ pub(crate) fn route_mpris_open_uri(state: &Rc<RefCell<PlayerState>>, uri: String
 }
 
 pub(crate) fn set_playback_paused(state: &Rc<RefCell<PlayerState>>, paused: bool) {
+    state.borrow_mut().play_on = None;
+    if paused && crate::queue_resume::pause_play_on_page(state) {
+        return;
+    }
     // The engine is idle then and says nothing of a pause, and the desktop shows one.
     if crate::playback::is_failed_song(&state.borrow()) {
         if !paused {

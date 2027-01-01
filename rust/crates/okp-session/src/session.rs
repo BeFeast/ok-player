@@ -339,6 +339,9 @@ struct State {
     last_vod_position: Option<f64>,
     /// Only the speculative public guest path may hold a new load silently.
     guest_start: Option<GuestStart>,
+    /// The engine pause flag before an opening command temporarily changed it.
+    /// Restore it if a different load takes over before this one is accepted.
+    pause_before_opening_override: Option<bool>,
     /// In-memory only. A re-resolve must not replay a refused signed URL.
     youtube_handoff: Option<YoutubeHandoff>,
     /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
@@ -694,6 +697,14 @@ impl Session {
     #[doc(hidden)]
     pub fn new_with_loopback_okpyt(config: &SessionConfig) -> Result<Self, String> {
         Self::new_inner(config, true)
+    }
+
+    #[cfg(feature = "loopback-fixtures")]
+    #[doc(hidden)]
+    pub fn disable_url_previews_for_tests(&self) {
+        let mut state = lock(&self.shared.state);
+        state.url_resolver.disable_title_lookup_for_tests();
+        state.url_posters = crate::url_poster::SessionUrlPosters::new(None);
     }
 
     fn new_inner(config: &SessionConfig, allow_loopback_okpyt: bool) -> Result<Self, String> {
@@ -1082,6 +1093,7 @@ impl Session {
                 stream_recovery_used: false,
                 last_vod_position: None,
                 guest_start: None,
+                pause_before_opening_override: None,
                 youtube_handoff: None,
                 last_seek_at: None,
                 round: RepeatRound::default(),
@@ -1487,7 +1499,14 @@ impl Session {
         ) {
             state.relaunch.forget_play_asked();
         }
+        let taken_back = matches!(
+            command,
+            Command::SetPaused { paused: true } | Command::TogglePause {}
+        )
+        .then(|| state.pause_before_it_plays(engine))
+        .flatten();
         let result = match command.route() {
+            _ if taken_back.is_some() => taken_back.unwrap_or(DispatchResult::NoOp {}),
             _ if page.is_some() => {
                 let place = page.unwrap_or_default();
                 let whole = matches!(command, Command::SetPaused { .. } | Command::TogglePause {});
@@ -3933,7 +3952,8 @@ impl State {
             private_session: self.history.is_private(),
             ab_loop_active: self.ab_loop.is_active(),
             geometry: self.video_transform,
-            page_waits: self.page_to_play(&Command::TogglePause {}).is_some(),
+            page_waits: self.page_to_play(&Command::TogglePause {}).is_some()
+                || self.pauses_before_it_plays(),
         }
     }
 
@@ -8747,6 +8767,10 @@ impl State {
             let given = self.history.will_give(&source.to_item(), hand_picked);
             engine.expect_subtitles(Some(given));
         }
+        let guest_held = matches!(
+            self.guest_start,
+            Some(GuestStart::Loading | GuestStart::Checking(_))
+        );
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
@@ -8754,6 +8778,7 @@ impl State {
             let isolated_po_tokens = &self.isolated_po_token_video_ids;
             let audio_device_hold = &mut self.audio_device_hold;
             let audio_seek = &mut self.audio_seek;
+            let pause_before_override = &mut self.pause_before_opening_override;
             let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
@@ -9048,6 +9073,23 @@ impl State {
                 };
                 if let Some(held) = hold {
                     let _ = engine.set_audio_device_hold(held);
+                }
+                if matches!(resolved, PlayerCommand::Open(_) | PlayerCommand::Close)
+                    && let Some(paused) = *pause_before_override
+                {
+                    engine.set_opening_pause(paused, 0)?;
+                    *pause_before_override = None;
+                }
+                if let PlayerCommand::SetPaused(paused) = *resolved
+                    && prior_status == PlaybackStatus::Opening
+                    && !switching_in_flight
+                {
+                    // The guest read-ahead check owns the engine flag until release.
+                    if !guest_held {
+                        let previous = engine.set_opening_pause(paused, request_id)?;
+                        pause_before_override.get_or_insert(previous);
+                    }
+                    return Ok(());
                 }
                 let result = forward(resolved, request_id);
                 if matches!(resolved, PlayerCommand::Seek(_)) && result.is_ok() {
@@ -10396,6 +10438,7 @@ impl State {
     }
 
     fn accept_loaded(&mut self, engine: &dyn Engine, observation: &Observation) {
+        self.pause_before_opening_override = None;
         self.url_resolver.current_file_loaded();
         self.pending_guest_resume = None;
         self.machine.apply_event(PlayerEvent::Loaded {
@@ -10535,9 +10578,10 @@ impl State {
                 return false;
             }
         }
+        let keep_paused = self.machine.machine().opening_paused() == Some(true);
         if !self.guest_start.as_mut().is_some_and(|start| {
             start.ready(now, observation.playback.paused, || {
-                engine.release_guest_start().is_ok()
+                !keep_paused && engine.release_guest_start().is_ok()
             })
         }) {
             return false;
@@ -11799,6 +11843,7 @@ mod tests {
         /// Each audio device hold the session applied, with how many commands
         /// had been forwarded before it.
         device_holds: Mutex<Vec<(bool, usize)>>,
+        report_pause_commands: AtomicBool,
         /// What the session said about holding the end of the file, and its seeks to the start.
         end_holds: Mutex<Vec<bool>>,
         restarts: AtomicUsize,
@@ -11906,6 +11951,11 @@ mod tests {
             lock(&self.0.forwarded).push((command.clone(), request_id));
             if let Some(message) = refused {
                 return Err(message);
+            }
+            if self.0.report_pause_commands.load(Ordering::SeqCst)
+                && let Command::SetPaused { paused } = command
+            {
+                lock(&self.0.observation).playback.paused = *paused;
             }
             // libmpv reports its mute flag back, as the pump observes it.
             if let Command::SetMute { muted } = command {
@@ -12513,6 +12563,154 @@ mod tests {
             engine.forwarded(),
             vec![open("/media/a.mkv"), Command::SetPaused { paused: true }]
         );
+    }
+
+    #[test]
+    fn opening_pause_then_play_uses_the_last_press() {
+        let (session, engine) = fake_session();
+        engine.report_pause_commands.store(true, Ordering::SeqCst);
+        let play = Command::SetPaused { paused: false };
+        session.dispatch(&open("/media/a.mkv"));
+        assert!(matches!(
+            session.dispatch(&play),
+            DispatchResult::Rejected { .. }
+        ));
+        assert!(matches!(
+            session.dispatch(&Command::TogglePause {}),
+            DispatchResult::Rejected { .. }
+        ));
+        let DispatchResult::Accepted { request_id } =
+            session.dispatch(&Command::SetPaused { paused: true })
+        else {
+            panic!("opening Pause was rejected");
+        };
+        engine.publish(
+            |_| {},
+            vec![MpvEvent::CommandReply {
+                request_id,
+                error: 0,
+            }],
+        );
+        assert!(wait_for(|| {
+            lock(&session.shared.state)
+                .machine
+                .machine()
+                .pause_request()
+                .is_none()
+        }));
+        assert!(matches!(
+            session.dispatch(&play),
+            DispatchResult::Accepted { .. }
+        ));
+        engine.publish(|_| {}, vec![file_loaded()]);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    }
+
+    #[test]
+    fn opening_pause_does_not_follow_a_failed_or_replaced_film() {
+        for failed in [false, true] {
+            for baseline_paused in [false, true] {
+                let (session, engine) = fake_session();
+                engine.report_pause_commands.store(true, Ordering::SeqCst);
+                session.dispatch(&open("/media/previous.mkv"));
+                engine.publish(
+                    |obs| obs.playback.paused = baseline_paused,
+                    vec![file_loaded()],
+                );
+                let expected = if baseline_paused {
+                    Status::Paused
+                } else {
+                    Status::Playing
+                };
+                assert!(wait_for(|| session.snapshot().status == expected));
+                session.dispatch(&open("/media/a.mkv"));
+                session.dispatch(&Command::SetPaused { paused: true });
+                if failed {
+                    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-1))]);
+                    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+                }
+                session.dispatch(&open("/media/b.mkv"));
+                assert!(matches!(
+                    session.dispatch(&Command::SetPaused { paused: false }),
+                    DispatchResult::Rejected { .. }
+                ));
+                engine.publish(|_| {}, vec![file_loaded()]);
+                assert!(wait_for(|| session.snapshot().status == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn opening_pause_survives_the_guest_start_check() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/guest.mp4");
+        let (session, engine) = fake_session();
+        engine.report_pause_commands.store(true, Ordering::SeqCst);
+        session.dispatch(&Command::Open {
+            source: MediaSource::url(url),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        });
+        // Model the resolved public guest load, with a held read-ahead window.
+        lock(&session.shared.state).guest_start = Some(GuestStart::Loading);
+        session.dispatch(&Command::SetPaused { paused: true });
+        // Send the first media byte over loopback before the fake engine reports the load.
+        use std::io::{Read as _, Write as _};
+        let mut client =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(&[0]).unwrap();
+        client.read_exact(&mut [0]).unwrap();
+        engine.publish(|obs| obs.playback.paused = true, vec![file_loaded()]);
+        assert!(wait_for(|| matches!(
+            session.snapshot().status,
+            Status::Paused | Status::Playing
+        )));
+        assert_eq!(session.snapshot().status, Status::Paused);
+        assert!(
+            !engine
+                .forwarded()
+                .contains(&Command::SetPaused { paused: false })
+        );
+    }
+
+    #[test]
+    fn pause_during_opening_reaches_the_engine_and_play_works_after_load() {
+        let (session, engine) = fake_session();
+        let opening = open("/media/next.mkv");
+        assert!(matches!(
+            session.dispatch(&opening),
+            DispatchResult::Accepted { .. }
+        ));
+        let pause = Command::SetPaused { paused: true };
+        assert!(matches!(
+            session.dispatch(&pause),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(session.snapshot().status, Status::Opening);
+        assert_eq!(engine.forwarded(), vec![opening, pause]);
+
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(10.0);
+                observation.playback.paused = true;
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Paused));
+        let play = Command::SetPaused { paused: false };
+        assert!(matches!(
+            session.dispatch(&play),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(engine.forwarded().last(), Some(&play));
     }
 
     #[test]
@@ -14493,6 +14691,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
 
         mod clip_export;
         mod media_information;
+        mod play_on_page;
         mod playlist;
         mod seek_preview_storyboard;
         mod youtube_captions;

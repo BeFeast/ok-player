@@ -147,7 +147,17 @@ impl World {
         if query("sortBy").as_deref() == Some("DateCreated") {
             films.reverse();
         } else {
-            films.sort_by_key(|film| film["Name"].as_str().unwrap().to_owned());
+            // A film can have another name to be sorted by, and its row does not tell of that.
+            films.sort_by_key(|film| {
+                let name = film["SortName"].as_str().or(film["Name"].as_str());
+                name.unwrap().to_owned()
+            });
+        }
+        if query("enableImages").as_deref() == Some("false") {
+            for film in &mut films {
+                let film = film.as_object_mut().unwrap();
+                film.retain(|name, _| !matches!(name.as_str(), "ImageTags" | "BackdropImageTags"));
+            }
         }
         if let Some(ids) = query("ids") {
             films.retain(|film| ids.contains(film["Id"].as_str().unwrap()));
@@ -593,6 +603,82 @@ fn what_came_while_the_connection_was_lost_is_there_afterwards() {
     assert_eq!(shell.titles(), ["Anna", "Berta"]);
 }
 
+/// The connection is lost while `change` happens, and comes back.
+fn while_away(fake: &Fake, client: &Jellyfin, change: impl FnOnce(&mut Vec<Value>)) {
+    let connections = fake.world.peers.lock().unwrap().len();
+    change(&mut fake.world.films.lock().unwrap());
+    client.news().network_changed();
+    fake.connected(connections + 1);
+}
+
+#[test]
+fn a_film_that_was_renamed_while_the_connection_was_lost_is_named_anew() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta"), (3, "Carol"), (4, "Dora")]);
+    fake.world.films.lock().unwrap()[2]["ImageTags"] = json!({"Primary":"old"});
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"recent","browse":true}));
+    good(&mut client, json!({"action":"movies","browse":true}));
+    let mut shell = Shell::open(&mut client, 1);
+    let before = shell.rows.clone();
+    while_away(&fake, &client, |films| {
+        films[1]["Name"] = "Bertha".into();
+        films[2]["ImageTags"] = json!({"Primary":"new"});
+    });
+    grown(&client, 0);
+    let (reply, patched) = shell.news(&mut client);
+    assert!(patched, "{reply}");
+    assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol", "Dora"]);
+    assert_eq!(films(&mut client), ["Anna", "Bertha", "Carol", "Dora"]);
+    let cover = |rows: &[Value]| rows[2]["video"]["artworkTag"].clone();
+    assert!(cover(&before).is_string());
+    assert_ne!(
+        cover(&shell.rows),
+        cover(&before),
+        "the cover is the old one"
+    );
+    // The others stay as they are, and no list begins anew.
+    assert!(reply["moviesFrom"].is_null(), "{reply}");
+    assert_eq!(reply["folders"][0]["removed"], json!([hex(2), hex(3)]));
+    assert_eq!((&shell.rows[0], &shell.rows[3]), (&before[0], &before[3]));
+}
+
+#[test]
+fn no_title_is_read_again_when_nothing_changed_while_the_connection_was_lost() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta"), (3, "Carol")]);
+    for film in fake.world.films.lock().unwrap().iter_mut() {
+        film["ImageTags"] = json!({"Primary":"cover","Thumb":"wide","Logo":"none of ours"});
+        film["BackdropImageTags"] = json!(["first", "second"]);
+    }
+    let mut client = fake.client();
+    good(&mut client, json!({"action":"movies","browse":true}));
+    let mut shell = Shell::open(&mut client, 1);
+    let asked_with = |ids: &str| {
+        let log = fake.world.log.lock().unwrap();
+        log.iter().filter(|path| path.contains(ids)).count()
+    };
+    let orders = || asked_with("limit=1000");
+    // Once as it was read, and once after a change was put in.
+    for (name, expected) in [(None, 0), (Some("Bertha"), 1)] {
+        if let Some(name) = name {
+            let (number, asked) = (client.news().number(), orders());
+            while_away(&fake, &client, |films| films[1]["Name"] = name.into());
+            grown(&client, number);
+            shell.news(&mut client);
+            assert_eq!(shell.titles(), ["Anna", "Bertha", "Carol"]);
+            assert_eq!(orders(), asked + 2, "the order of each list once");
+        }
+        let (number, asked) = (client.news().number(), orders());
+        let read = asked_with("&ids=") + asked_with("?ids=");
+        while_away(&fake, &client, |_| {});
+        until("both orders", || orders() == asked + 2);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(orders(), asked + 2);
+        assert_eq!(asked_with("&ids=") + asked_with("?ids="), read);
+        assert_eq!(client.news().number(), number, "nothing is told");
+        assert_eq!(number, expected);
+    }
+}
+
 #[test]
 fn a_folder_that_a_shell_did_not_name_keeps_its_news() {
     let fake = Fake::new(&[(1, "Anna")]);
@@ -987,7 +1073,7 @@ fn a_page_after_a_folder_was_forgotten_gives_no_row_twice() {
     let mut client = fake.client();
     let mut shell = Shell::open(&mut client, 2);
     // The order is another one, so the shell is to read it again, and that fails.
-    fake.world.films.lock().unwrap()[3]["Name"] = "Film 70 b".into();
+    fake.world.films.lock().unwrap()[3]["SortName"] = "Film 70 b".into();
     fake.say("ItemsAdded", &[0x999]);
     grown(&client, 0);
     let (_, patched) = shell.news(&mut client);
