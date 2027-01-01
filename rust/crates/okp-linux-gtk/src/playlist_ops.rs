@@ -1745,7 +1745,7 @@ pub(crate) fn url_load_file_options(
             ("cache-pause-initial", "no".to_owned()),
             ("cache-on-disk", "no".to_owned()),
         ]);
-        options.extend(okp_core::jellyfin::load_options(url, lane_start));
+        options.extend(okp_core::jellyfin::cached_load_options(url, lane_start));
     }
     options
 }

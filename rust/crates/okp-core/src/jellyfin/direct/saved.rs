@@ -764,8 +764,8 @@ pub fn hold_added_rows<'a>(locations: impl Iterator<Item = &'a str>) {
 }
 
 /// Whether the row opens with a sound that was chosen on the page of the film, and with subtitles. What
-/// was picked in the film before it does not go before that. Not for a choice that the server has not
-/// told the addresses of: the row does not open with it (#1836).
+/// was picked in the film before it does not go before that. An unresolved choice only counts
+/// once the pre-load retry or a policy refresh has resolved it.
 pub fn names_tracks(location: &str) -> (bool, bool) {
     let map = registry();
     let chosen = map.get(location).and_then(|entry| entry.chosen.as_ref());
@@ -788,26 +788,69 @@ pub fn row_tracks(location: &str) -> Option<RowTracks> {
     map.get(location)?.selection().cloned().map(RowTracks)
 }
 
-/// Choose them once more for the address that the row has now. Asks the server. When that says nothing
-/// or refuses the film, they are chosen with the next policy that allows it.
+/// Choose them once more for the address that the row has now. Asks the server.
+/// The selection stays pending if it cannot be resolved yet.
 pub fn choose_row_tracks(location: &str, tracks: &RowTracks) -> bool {
-    let chosen = ticket(location)
-        .filter(|entry| entry.state == State::Ready)
-        .and_then(|entry| {
-            let (server, pin) = (entry.server.upgrade()?, &entry.pin);
-            options::chosen(&server, pin.item, &pin.edition, &tracks.0).ok()
-        });
-    let mut map = registry();
-    let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
+    let before = {
+        let mut map = registry();
+        let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
+            return false;
+        };
+        entry.wanted = Some(tracks.0.clone());
+        entry.clone()
+    };
+    !before.held
+        && before.state == State::Ready
+        && resolve_row_tracks(location, before, &tracks.0, false, || false)
+}
+
+pub fn needs_track_retry(location: &str) -> bool {
+    ticket(location).is_some_and(|entry| entry.wanted.is_some())
+}
+
+pub(super) fn retry_row_tracks(location: &str, cancelled: impl Fn() -> bool) {
+    let Some(before) = ticket(location) else {
+        return;
+    };
+    if let Some(selection) = before.wanted.clone() {
+        resolve_row_tracks(location, before, &selection, true, cancelled);
+    }
+}
+
+fn resolve_row_tracks(
+    location: &str,
+    before: Ticket,
+    selection: &options::Selection,
+    recheck: bool,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    let Some(server) = before.server.upgrade() else {
         return false;
     };
-    let Some((initial, audio)) = chosen else {
-        entry.wanted = Some(tracks.0.clone());
+    let pin = &before.pin;
+    if cancelled() || (recheck && !matches!(visible_row_fresh(&server, pin.item), Ok(Some(_)))) {
+        return false;
+    }
+    if cancelled() {
+        return false;
+    }
+    let Ok((initial, audio)) = options::chosen(&server, pin.item, &pin.edition, selection) else {
+        return false;
+    };
+    let mut map = registry();
+    let Some(entry) = map.get_mut(location).filter(|entry| {
+        !cancelled()
+            && !entry.held
+            && entry.policies == before.policies
+            && entry.wanted.as_ref() == Some(selection)
+            && entry.lives()
+            && !hidden_since(entry)
+    }) else {
         return false;
     };
     entry.wanted = None;
     entry.chosen = Some(Chosen {
-        selection: tracks.0.clone(),
+        selection: selection.clone(),
         initial: Arc::new(initial),
         audio,
     });

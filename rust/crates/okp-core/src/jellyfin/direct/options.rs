@@ -6,7 +6,7 @@ use crate::jellyfin::subtitle_loader::SubtitleFile;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::jellyfin) struct Selection {
     revision: String,

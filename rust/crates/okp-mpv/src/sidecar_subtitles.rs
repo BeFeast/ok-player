@@ -39,9 +39,9 @@ pub(crate) fn register(
 }
 
 /// mpv holds the film until its hook continues, so that happens on every way out, a panic included.
-struct Held<'a>(&'a RawReader, u64);
+pub(crate) struct Held(pub(crate) RawReader, pub(crate) u64);
 
-impl Drop for Held<'_> {
+impl Drop for Held {
     fn drop(&mut self) {
         unsafe { ffi::mpv_hook_continue(self.0.handle().as_ptr(), self.1) };
     }
@@ -54,7 +54,7 @@ pub(crate) fn handle_hook(
     record: &LayoutRecord,
 ) {
     if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
-        let _held = Held(reader, hook.id);
+        let _held = Held(*reader, hook.id);
         let subtitles = event.reply_userdata & SUBTITLES != 0 && auto_load_subtitles;
         let audio = event.reply_userdata & AUDIO != 0;
         let offered = if subtitles || audio {
