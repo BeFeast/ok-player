@@ -11,4 +11,4 @@ if [ ! -c /dev/fuse ]; then
   export APPIMAGE_EXTRACT_AND_RUN=1
 fi
 export OKP_MANAGED_APPIMAGE=1 OKP_SKIP_UPDATE_CHECK=1
-exec flock --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
+exec flock --close --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"

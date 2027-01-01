@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real signed updater and atomic AppImage pointer on Linux."""
+import fcntl
 import hashlib
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -351,6 +352,43 @@ int main(void) {
         self.assertFalse(record.exists())
         self.assertIn("Download OK Player again", (self.work / "said-notify-send").read_text())
         self.assertFalse((self.work / "said-gdbus").exists())
+
+    def hold_lock(self, program, mode=fcntl.LOCK_SH):
+        """A process of its own that has the lock, the way the first launchers let it be inherited."""
+        path = self.work / program
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cc", "-x", "c", "-", "-o", path], input=b"#include <unistd.h>\nint main(void) { pause(); }\n",
+                       check=True, capture_output=True)
+        with (self.work / ".appimage.lock").open("a") as lock:
+            fcntl.flock(lock, mode)
+            holder = subprocess.Popen([path], pass_fds=[lock.fileno()])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        return holder
+
+    def test_what_an_earlier_player_left_behind_does_not_stop_an_update(self):
+        runtime = self.hold_lock(f"builds/{OLD_BUILD}/OK-Player-runtime.AppImage")
+        browser = self.hold_lock("browser")
+        status, phase, error = self.apply(self.release())
+        self.assertEqual((status, phase), (0, "ready\n"), error)
+        self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
+        self.assertIsNone(runtime.poll())  # it is left alone
+        self.assertIsNone(browser.poll())
+
+    def test_a_second_open_player_or_installer_stops_an_update_and_says_what_to_close(self):
+        for holders in ((("leftover", fcntl.LOCK_SH), ("tools/flock", fcntl.LOCK_SH)),
+                        (("installer", fcntl.LOCK_EX),)):
+            with self.subTest(holders=holders):
+                release = self.release()
+                open_now = [self.hold_lock(*holder) for holder in holders]
+                status, phase, error = self.apply(release)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(phase, "ready\n")
+                self.assertIn("Another OK Player is still open or being installed. Close it", error)
+                self.assertEqual(self.target.readlink(), self.previous)
+                for process in open_now:
+                    process.kill()
+                    process.wait()
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()

@@ -417,6 +417,7 @@ fn plain(reason: &str, otherwise: &str) -> String {
         "This build is already current",
         "The channel changed. Check for updates again",
         "OK Player did not quit in time",
+        "Another OK Player is still open",
     ];
     if said.iter().any(|start| last.starts_with(start)) {
         last.to_owned()
