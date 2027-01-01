@@ -1871,7 +1871,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        button.okp-jump-ahead {
+        button.okp-jump-ahead,
+        button.okp-skip-intro {
             min-height: 0;
             padding: 11px 18px;
             border-radius: 10px;
@@ -1883,7 +1884,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        button.okp-jump-ahead:hover {
+        button.okp-skip-intro {
+            padding: 11px 16px;
+            border-radius: 12px;
+        }
+
+        button.okp-jump-ahead:hover,
+        button.okp-skip-intro:hover {
             background: rgba(48, 48, 54, 0.92);
         }
 

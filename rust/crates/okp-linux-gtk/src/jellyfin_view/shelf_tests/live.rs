@@ -648,3 +648,141 @@ fn the_cards_of_an_open_folder_stay_and_keep_the_focus_when_other_folders_hide()
         window.destroy();
     });
 }
+
+/// The queue was made when the song was chosen. The list that it is from can change as it likes.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn songs_that_come_and_go_above_the_playing_one_leave_the_queue_as_it_was() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let song = |mut row: Value| {
+            row["Type"] = "Audio".into();
+            row["MediaType"] = "Audio".into();
+            row
+        };
+        {
+            let mut folders = server.host.folders.lock().unwrap();
+            let rows = folders.get_mut(MOVIES).unwrap();
+            *rows = rows.drain(..).map(song).collect();
+            *server.host.items.lock().unwrap() = rows.clone();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let player = start_player(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        let second = player.library.model.borrow().path[0].entries[1].clone();
+        player.library.play_song(&second);
+        let queue = || {
+            let state = player.state.borrow();
+            let list = state.playlist.list();
+            let title = |item| state.playlist.entry_title(item).unwrap_or_default();
+            let rows: Vec<_> = list.items().iter().map(title).collect();
+            (rows, state.current_url.clone())
+        };
+        player.until("the songs are queued", || queue().0.len() == 3);
+        player.settle();
+        let before = queue();
+        assert_eq!(before.0, ["Film 000", "Film 010", "Film 020"]);
+        assert!(before.1.is_some());
+
+        server.library_changed("ItemsAdded", NEW, |rows| {
+            rows.push(song(film(NEW, "Film 005")));
+        });
+        player.until("the new song is in the list", || names(&player).len() == 4);
+        player.settle();
+        assert!(queue() == before, "a song came above the playing one");
+        server.library_changed("ItemsRemoved", &number(0), |rows| {
+            rows.retain(|row| row["Id"] != number(0));
+        });
+        player.until("the first song is gone", || names(&player).len() == 3);
+        player.settle();
+        assert!(queue() == before, "a song above the playing one went");
+
+        let third = player.state.borrow().playlist.list().items()[2].clone();
+        go_to_next_row(&player);
+        let PlaylistItem::Url(third) = third else {
+            panic!("a song of the server has an address");
+        };
+        player.until("the third song is next", || {
+            queue().1.as_ref() == Some(&third)
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_could_not_be_read_again_is_asked_for_until_it_follows_the_server_again() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        let before = cards(&player);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.read_behind(&unknown(&player));
+        player.settle();
+        let since = || player.library.model.borrow().path[0].since;
+        assert_eq!(since(), Some(UNKNOWN));
+        assert!(cards(&player) == before, "the films stay");
+        server.host.away.store(false, Ordering::SeqCst);
+        player.until("it is read by itself", || since() != Some(UNKNOWN));
+        player.settle();
+        let add = |rows: &mut Vec<Value>| rows.push(film(NEW, "Film 055"));
+        server.library_changed("ItemsAdded", NEW, add);
+        player.until("the next film", || names(&player).len() == 6);
+    });
+}
+
+/// The server says that a folder hides now, and does not answer the search that follows.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_the_news_hide_leaves_an_open_search_that_cannot_be_asked_again() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        let beach = format!("{:032x}", 0x72);
+        let folder = json!({"Id":beach,"Name":"Beach","Type":"Folder","IsFolder":true});
+        *server.host.all_folders.lock().unwrap() = vec![folder];
+        {
+            let mut folders = server.host.folders.lock().unwrap();
+            let rows = folders.get_mut(MOVIES).unwrap();
+            rows[1]["ParentId"] = beach.clone().into();
+            *server.host.items.lock().unwrap() = rows.clone();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.library.open_root(MOVIES);
+        player.settle();
+        player.library.toolbar.filter.set_text("Film");
+        let found = || {
+            let model = player.library.model.borrow();
+            let found = model.found.as_ref();
+            found.map_or_else(HashSet::new, |found| found.ids())
+        };
+        player.until("the search", || found().len() == 5);
+        player.settle();
+        assert!(found().contains(&number(1)));
+        let set = || player.library.model.borrow().hidden_set;
+        let before = set();
+        server.host.no_search.store(true, Ordering::SeqCst);
+        server.host.all_folders.lock().unwrap()[0]["Tags"] = json!(["Adult"]);
+        server.library_changed("ItemsUpdated", &number(1), |_| {});
+        let left = Cell::new(true);
+        player.until("another folder hides", || {
+            let told = set() != before;
+            if told {
+                left.set(found().contains(&number(1)));
+            }
+            told
+        });
+        assert!(!left.get(), "it goes before the search is asked again");
+        player.settle();
+        assert!(
+            !found().contains(&number(1)),
+            "a failed search brought it back"
+        );
+    });
+}

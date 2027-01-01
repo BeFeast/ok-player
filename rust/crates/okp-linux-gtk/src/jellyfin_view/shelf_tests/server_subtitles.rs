@@ -717,6 +717,10 @@ fn breaks_off_and_goes_on(
     };
     assert!((40.0..70.0).contains(&played), "{what}: {played}");
     gone.store(false, Ordering::SeqCst);
+    // The clock hardly moves from here on: however late the window looks, it sees where the film began.
+    let slowly = [("speed".to_owned(), "0.01".to_owned())];
+    let engine = |set: &dyn Fn(&Mpv)| set(player.state.borrow().mpv.as_ref().unwrap());
+    engine(&|mpv| mpv.apply_options(&slowly).unwrap());
     if song {
         player.return_to_film();
         player.settle();
@@ -729,6 +733,7 @@ fn breaks_off_and_goes_on(
             && load() == Playing
             && place(player).is_some_and(|at| at > played - 1.5)
     });
+    engine(&|mpv| assert!(mpv.observed_speed() < 0.02, "{what}: too fast"));
     let at = place(player).unwrap();
     assert!((at - played).abs() < 3.0, "{what}: {at}, not {played}");
     has(player, Some("rus"), second, what);
