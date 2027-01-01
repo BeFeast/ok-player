@@ -312,6 +312,7 @@ private fun LibraryScreen(app: TvApp) {
                     else "No visible items here.",
                 )
             }
+            session.folderStatus?.let { Label(it, Palette.textMuted) }
             key(here) {
                 LazyColumn(
                     Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp),

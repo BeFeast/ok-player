@@ -3,9 +3,13 @@ package com.befeast.okplayer.tv
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -58,11 +62,12 @@ class Session(
     private val formats: suspend () -> JSONObject,
     private val send: suspend (JSONObject) -> Reply,
 ) {
-    private var epoch = 0
+    private var epoch by mutableStateOf(0)
     private var started = false
     var user by mutableStateOf<String?>(null); private set
     var code by mutableStateOf<String?>(null); private set
     var status by mutableStateOf<String?>(null); private set
+    var folderStatus by mutableStateOf<String?>(null); private set
     var error by mutableStateOf<String?>(null); private set
     var warning by mutableStateOf<String?>(null); private set
     var saved by mutableStateOf(false); private set
@@ -77,6 +82,10 @@ class Session(
     /** The core may reject a later request without repeating the original refusal. */
     private val refused = mutableMapOf<ClosedFolder, String>()
     private var policy = 0
+    private var visible by mutableStateOf(true)
+    private var hiddenSet: Long? = null
+    private var folderPoll: Job? = null
+    private var nextFolderPoll: Long? = null
     var address by mutableStateOf("")
     var allowHttp by mutableStateOf(false)
 
@@ -119,6 +128,7 @@ class Session(
     val disconnected get() = saved && user == null && status == null
 
     suspend fun retry() {
+        stopFolderPolling()
         val current = begin("Reconnecting…")
         send(action("disconnect"))
         if (current != epoch) return
@@ -130,6 +140,7 @@ class Session(
 
     /** Quick Connect: show a code and ask until somebody approved it. */
     suspend fun pair() {
+        stopFolderPolling()
         val current = begin("Requesting a code…")
         var reply = send(action("connect", "server" to address.trim(), "allow_lan_http" to allowHttp))
         repeat(36) {
@@ -181,6 +192,8 @@ class Session(
     }
 
     private fun clearLibrary() {
+        stopFolderPolling()
+        hiddenSet = null
         libraries = emptyList()
         path = emptyList()
         entries = emptyList()
@@ -236,27 +249,73 @@ class Session(
         open(listOf(root))
     }
 
-    /** The core owns discovery and its backoff. Keep the first page pending until it has a list. */
+    /** Before the first page, only an actively running scan can hold up browsing. */
     private suspend fun waitForFolders(current: Int): Boolean {
-        while (current == epoch) {
+        suspend fun canContinue(): Boolean {
+            snapshotFlow { visible || current != epoch }.first { it }
+            return current == epoch
+        }
+
+        while (canContinue()) {
             val reply = send(action("folders"))
-            if (current != epoch) return false
+            if (!canContinue()) return false
             if (reply.error != null) return accept(reply, current)
             when (reply.folders) {
                 "ready" -> return true
-                "loading" -> {
-                    status = "Checking Jellyfin folders…"
-                    delay(250)
-                }
+                "loading" -> delay(FOLDER_POLL_MS)
                 "later" -> {
-                    val seconds = reply.again?.takeIf { it > 0 } ?: return accept(Reply.unreadable, current)
-                    status = "Waiting to retry Jellyfin folder checks…"
-                    delay(seconds * 1_000L)
+                    nextFolderPoll = retryDelay(reply) ?: return accept(Reply.unreadable, current)
+                    hiddenSet = reply.hiddenSet
+                    folderStatus = "Some Jellyfin folders are still being checked."
+                    followFolders()
+                    return true
                 }
                 else -> return accept(Reply.unreadable, current)
             }
         }
         return false
+    }
+
+    private fun retryDelay(reply: Reply): Long? = reply.again?.takeIf { it > 0 }?.times(1_000L)
+
+    private fun stopFolderPolling() {
+        folderPoll?.cancel()
+        folderPoll = null
+        nextFolderPoll = null
+        folderStatus = null
+    }
+
+    private fun followFolders() {
+        val wait = nextFolderPoll ?: return
+        if (!visible || folderPoll?.isActive == true) return
+        folderPoll = scope.launch {
+            var after = wait
+            while (true) {
+                delay(after)
+                snapshotFlow { presentation == null }.first { it }
+                val reply = send(action("folders"))
+                ensureActive()
+                if (reply.folders == "ready" || reply.expired) {
+                    folderStatus = null
+                    val set = reply.hiddenSet
+                    if (set != null && set != hiddenSet) {
+                        // If the app leaves before this is applied, check again on return.
+                        nextFolderPoll = 0
+                        snapshotFlow { status == null && presentation == null }.first { it }
+                        load(path, 0, reread = true)
+                        ensureActive()
+                        hiddenSet = set
+                    }
+                    nextFolderPoll = null
+                    return@launch
+                }
+                after = when (reply.folders) {
+                    "loading" -> FOLDER_POLL_MS
+                    else -> retryDelay(reply) ?: wait.coerceAtLeast(FOLDER_POLL_MS)
+                }
+                nextFolderPoll = after
+            }
+        }
     }
 
     suspend fun open(destination: List<Item>, offset: Int = 0) {
@@ -266,7 +325,7 @@ class Session(
     private class Page(val path: List<Item>, val entries: List<Item>, val next: Int?, val loaded: Boolean)
 
     /** Returns whether nothing else was asked for in the meantime. */
-    private suspend fun load(destination: List<Item>, offset: Int): Boolean {
+    private suspend fun load(destination: List<Item>, offset: Int, reread: Boolean = false): Boolean {
         val root = destination.firstOrNull() ?: return false
         val parent = destination.last()
         if (root !in libraries || !parent.folder) return false
@@ -274,18 +333,34 @@ class Session(
         val folder = ClosedFolder(root.id, parent.id)
         val alreadyClosed = folder in refused
         val previous = returnPage?.takeIf { destination == path } ?: Page(path, entries, nextOffset, loaded)
-        returnPage = previous
-        val current = begin("Loading ${parent.title}…")
-        path = destination
-        if (offset == 0) entries = emptyList()
-        nextOffset = null
-        loaded = false
+        val previousError = error
+        val current = if (reread) epoch else begin("Loading ${parent.title}…")
+        if (!reread) {
+            returnPage = previous
+            path = destination
+            if (offset == 0) entries = emptyList()
+            nextOffset = null
+            loaded = false
+        }
         val reply = send(
             action(
                 "children", "root" to root.id, "parent" to parent.id, "offset" to offset,
                 "music" to (root.collection?.lowercase() == "music"),
             ),
         )
+        if (reread) {
+            // A normal load owns navigation. A re-read also leaves keyed rows in place for focus.
+            if (presentation != null) {
+                snapshotFlow { presentation == null || current != epoch }.first { it }
+            }
+            currentCoroutineContext().ensureActive()
+            if (current != epoch) return false
+            if (reply.error != null || reply.entries == null) {
+                entries = emptyList()
+                nextOffset = null
+                loaded = false
+            }
+        }
         if (asked == policy && reply.accessDenied && !reply.expired && reply.error != null) {
             for (closed in reply.closed + folder) refused[closed] = reply.error
         }
@@ -303,8 +378,9 @@ class Session(
             error = "Jellyfin did not return the folder contents."
             return true
         }
+        if (reread && !previous.loaded && error == previousError) error = null
         for (item in page + parent) refused.remove(ClosedFolder(root.id, item.id))
-        entries = (entries + page).distinctBy(Item::id)
+        entries = if (offset == 0) page.distinctBy(Item::id) else (entries + page).distinctBy(Item::id)
         nextOffset = reply.nextOffset
         loaded = true
         return true
@@ -476,6 +552,9 @@ class Session(
     /** The app leaves the screen. The decoder and the server's conversion go back at once. A film
      * that never showed a picture was not opened yet, and does not come back by itself. */
     fun leave() {
+        visible = false
+        folderPoll?.cancel()
+        folderPoll = null
         val film = presentation ?: return
         if (phase == Phase.FAILED || phase == Phase.AWAY) return
         if (!film.seen) return closeVideo(film)
@@ -493,6 +572,8 @@ class Session(
 
     /** The app is on the screen again: the film opens where it was, paused unless a phone asked. */
     fun comeBack() {
+        visible = true
+        followFolders()
         val film = presentation ?: return
         if (phase != Phase.AWAY) return
         phase = Phase.LOADING
@@ -537,6 +618,7 @@ class Session(
         private fun mayKeep(address: String) =
             !address.startsWith("http://", ignoreCase = true) || address.startsWith("http://127.0.0.1:")
 
+        private const val FOLDER_POLL_MS = 250L
         const val RETURN_MS = 15_000L
         const val SIGN_IN = "Sign in to Jellyfin on the TV."
         const val REPLACED = "Something else was chosen on the TV."

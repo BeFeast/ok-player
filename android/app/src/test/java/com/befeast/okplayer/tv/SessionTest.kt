@@ -1,5 +1,6 @@
 package com.befeast.okplayer.tv
 
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -115,55 +116,222 @@ class SessionTest {
         assertNull(core.session.status)
     }
 
+    private val later = """{"folders":"later","again":2,"hiddenSet":0}"""
+    private val ready = """{"folders":"ready","hiddenSet":1}"""
+
     @Test
-    fun folderDiscoveryRetriesAfterTheCoreBackoffAndRecoversWithoutRefresh() = runTest {
-        val core = FakeCore(this)
-        val replies = ArrayDeque(listOf(
-            """{"folders":"later","again":2,"hiddenSet":0}""",
-            """{"folders":"loading","hiddenSet":0}""",
-            """{"folders":"ready","hiddenSet":1}""",
-        ))
-        core.replies["folders"] = { Reply.parse(replies.removeFirst()) }
+    fun endlessBackoffStillOpensTheFilteredLibrary() = runTest {
+        val core = FakeCore(backgroundScope)
+        core.replies["folders"] = { Reply.parse(later) }
         val signIn = launch { core.session.pair() }
         runCurrent()
-        assertEquals(1, core.actions.count { it == "folders" })
-        assertNotNull(core.session.status)
-        assertFalse("children" in core.actions)
 
+        assertTrue(signIn.isCompleted)
+        assertEquals(listOf("movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNull(core.session.status)
         advanceTimeBy(1_999)
         runCurrent()
         assertEquals(1, core.actions.count { it == "folders" })
-
         advanceTimeBy(1)
         runCurrent()
         assertEquals(2, core.actions.count { it == "folders" })
-        assertNotNull(core.session.status)
-        assertFalse("children" in core.actions)
-
-        advanceTimeBy(250)
+        advanceTimeBy(4_000)
         runCurrent()
-        signIn.join()
-        assertEquals(3, core.actions.count { it == "folders" })
-        assertEquals(1, core.actions.count { it == "visibility" })
+        assertEquals(4, core.actions.count { it == "folders" })
+        assertEquals(listOf("movies 0"), core.asked())
         assertEquals(listOf(FakeCore.FILM), core.session.entries)
-        assertNull(core.session.status)
         assertNull(core.session.error)
     }
 
     @Test
-    fun signingOutDuringFolderDiscoveryStopsThePendingLibraryLoad() = runTest {
-        val core = FakeCore(this)
-        core.replies["folders"] = { Reply.parse("""{"folders":"later","again":2,"hiddenSet":0}""") }
-        val signIn = launch { core.session.pair() }
+    fun recoveryWithANewHiddenSetReadsTheOpenPageFromTheStartOnce() = runTest {
+        val core = FakeCore(backgroundScope)
+        val replies = ArrayDeque(listOf(later, """{"folders":"loading","hiddenSet":0}""", ready))
+        core.replies["folders"] = { Reply.parse(replies.removeFirst()) }
+        var checked = false
+        core.replies["children"] = {
+            if (checked) Reply(entries = listOf(FakeCore.EPISODE))
+            else Reply(entries = listOf(FakeCore.FILM), nextOffset = 36)
+        }
+        launch { core.session.pair() }
         runCurrent()
-        core.session.signOut()
-        advanceUntilIdle()
-        signIn.join()
+        assertEquals(listOf("movies 0"), core.asked())
+        core.session.open(core.session.path, 36)
 
-        assertEquals(listOf("connect", "visibility", "credential", "folders", "logout"), core.actions)
-        assertNull(core.session.user)
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+        assertEquals(listOf("movies 0", "movies 36"), core.asked())
+        checked = true
+        advanceTimeBy(250)
+        runCurrent()
+        advanceTimeBy(10_000)
+        runCurrent()
+
+        assertEquals(listOf("movies 0", "movies 36", "movies 0"), core.asked())
+        assertEquals(3, core.actions.count { it == "folders" })
+        assertEquals(listOf(FakeCore.MOVIES), core.session.path)
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
+        assertNull(core.session.nextOffset)
+        assertNull(core.session.error)
+    }
+
+    @Test
+    fun recoveryWaitsForNavigationAndRefreshesTheNewFolder() = runTest {
+        val core = twoLibraries(backgroundScope) { _, _ -> Reply(entries = listOf(FakeCore.EPISODE)) }
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        launch { core.session.pair() }
+        runCurrent()
+
+        val release = CompletableDeferred<Unit>()
+        core.beforeReply = {
+            if (it.optString("parent") == shows.id && core.asked().count { it == "shows 0" } == 1) {
+                release.await()
+            }
+        }
+        val navigation = launch { core.session.open(listOf(shows)) }
+        runCurrent()
+        assertFalse(navigation.isCompleted)
+        discovery = ready
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(listOf("movies 0", "shows 0"), core.asked())
+        assertNotNull(core.session.status)
+        release.complete(Unit)
+        runCurrent()
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+
+        assertEquals(listOf("movies 0", "shows 0", "shows 0"), core.asked())
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
         assertNull(core.session.status)
-        assertTrue(core.session.entries.isEmpty())
+    }
+
+    @Test
+    fun leavingOrSigningOutStopsFolderPolling() = runTest {
+        for (signOut in listOf(false, true)) {
+            val core = FakeCore(backgroundScope)
+            core.replies["folders"] = { Reply.parse(later) }
+            val signIn = launch { core.session.pair() }
+            runCurrent()
+            if (signOut) core.session.signOut() else core.session.leave()
+            advanceTimeBy(10_000)
+            runCurrent()
+
+            assertEquals(1, core.actions.count { it == "folders" })
+            assertTrue(signIn.isCompleted)
+            assertEquals(listOf("movies 0"), core.asked())
+            if (signOut) {
+                assertNull(core.session.user)
+                assertTrue(core.session.entries.isEmpty())
+            } else {
+                assertEquals(listOf(FakeCore.FILM), core.session.entries)
+            }
+        }
+    }
+
+    @Test
+    fun switchingAccountsCancelsAnInFlightFolderPoll() = runTest {
+        val core = FakeCore(backgroundScope)
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        launch { core.session.pair() }
+        runCurrent()
+
+        val oldPoll = CompletableDeferred<Unit>()
+        core.beforeReply = {
+            if (it.optString("action") == "folders" && core.actions.count { it == "folders" } == 2) {
+                oldPoll.await()
+            }
+        }
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+
+        core.replies["connect"] = { Reply(user = "Bea") }
+        discovery = ready
+        core.session.pair()
+        oldPoll.complete(Unit)
+        advanceTimeBy(10_000)
+        runCurrent()
+
+        assertEquals("Bea", core.session.user)
+        assertEquals(3, core.actions.count { it == "folders" })
+        assertEquals(listOf("movies 0", "movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+    }
+
+    @Test
+    fun pollingWaitsForPlaybackAndDoesNotReloadAnUnchangedHiddenSet() = runTest {
+        val core = FakeCore(backgroundScope)
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        launch { core.session.pair() }
+        runCurrent()
+        core.session.play(FakeCore.FILM)
+        val film = core.session.presentation!!
+        assertNotNull(core.session.stream(film))
+        core.session.showing(film)
+
+        discovery = """{"folders":"ready","hiddenSet":0}"""
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertSame(film, core.session.presentation)
+        assertEquals(1, core.actions.count { it == "folders" })
+        assertEquals(listOf("movies 0"), core.asked())
+
+        core.session.closeVideo(film)
+        Snapshot.sendApplyNotifications()
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+        assertEquals(listOf("movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+    }
+
+    @Test
+    fun anUncheckedFolderShowsAnErrorAndCanBeRetried() = runTest {
+        val core = FakeCore(backgroundScope)
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        val unchecked = "Jellyfin could not list the folders. Try again to load all movies."
+        core.replies["children"] = { Reply(error = unchecked) }
+        launch { core.session.pair() }
+        runCurrent()
+
+        assertEquals(unchecked, core.session.error)
+        assertNull(core.session.status)
+        discovery = ready
+        core.replies["children"] = { Reply(entries = listOf(FakeCore.FILM)) }
+        core.session.refresh()
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNull(core.session.error)
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(2, core.actions.count { it == "folders" })
+    }
+
+    @Test
+    fun recoveryClearsAnUncheckedFolderErrorAfterReadingThePage() = runTest {
+        val core = FakeCore(backgroundScope)
+        var discovery = later
+        core.replies["folders"] = { Reply.parse(discovery) }
+        core.replies["children"] = { Reply(error = "Jellyfin could not list the folders.") }
+        launch { core.session.pair() }
+        runCurrent()
+        assertNotNull(core.session.error)
+
+        discovery = ready
+        core.replies["children"] = { Reply(entries = listOf(FakeCore.FILM)) }
+        advanceTimeBy(2_000)
+        runCurrent()
+
+        assertEquals(listOf("movies 0", "movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNull(core.session.error)
     }
 
     @Test

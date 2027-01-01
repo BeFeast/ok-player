@@ -747,6 +747,16 @@ fn tv_folder_status_retries_after_503_and_then_opens_a_filtered_library() {
     assert_eq!(folders(&mut client)["folders"], "later");
     assert_eq!(fake.asked(FOLDERS), 1);
 
+    let children =
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let page = request(&mut client, children.clone());
+    assert!(page["error"].is_null(), "{page}");
+    let entries = ids(&page["entries"]);
+    assert!(entries.contains(&OPEN_FILM), "{page}");
+    assert!(!entries.contains(&HIDDEN_FILM), "{page}");
+    assert_eq!(folders(&mut client)["folders"], "later");
+    assert_eq!(fake.asked(FOLDERS), 1);
+
     time_passes(&client);
     assert_eq!(folders(&mut client)["folders"], "loading");
     fake.lists(List::Answers);
@@ -755,10 +765,7 @@ fn tv_folder_status_retries_after_503_and_then_opens_a_filtered_library() {
     assert_eq!(ready["hiddenSet"], 1);
     assert_eq!(fake.asked(FOLDERS), 2);
 
-    let page = request(
-        &mut client,
-        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
-    );
+    let page = request(&mut client, children);
     let entries = ids(&page["entries"]);
     assert!(entries.contains(&OPEN_FILM), "{page}");
     assert!(!entries.contains(&HIDDEN_FILM), "{page}");
