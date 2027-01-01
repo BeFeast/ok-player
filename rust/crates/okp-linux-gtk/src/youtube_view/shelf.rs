@@ -226,6 +226,12 @@ impl YoutubeView {
         }
         {
             let shelf = &mut *self.shelf.borrow_mut();
+            // Those that were voted away before have no place any more, also when the service did not
+            // answer since. Undo counts from what is to be seen.
+            let votes = &shelf.votes;
+            shelf
+                .suggestions
+                .retain(|it| it.id == id || !votes.of(&it.id).is_some_and(Vote::hides));
             let place = shelf.suggestions.iter().position(|it| it.id == id);
             match place {
                 Some(place) if vote.hides() => {
@@ -1041,7 +1047,8 @@ mod tests {
                 .downcast::<gtk::ScrolledWindow>()
                 .unwrap()
                 .hadjustment();
-            along.set_value(200.);
+            // Not at its end: there the last card has to follow until the next one comes.
+            along.set_value(60.);
             settle_main_loop(3);
             let (before, height) = (cards(), strip.height());
             page.press(0, "Yes");
@@ -1053,7 +1060,7 @@ mod tests {
             settle_main_loop(40);
             let after = cards();
             assert_eq!(after[..2], [before[0].clone(), before[2].clone()]);
-            assert_eq!(along.value(), 200., "the strip stays where it was");
+            assert_eq!(along.value(), 60., "the strip stays where it was");
             assert_eq!(strip.height(), height, "and so does the feed below");
             let widths: Vec<_> = after.iter().map(WidgetExt::width).collect();
             assert!(widths.iter().all(|it| *it == widths[0]), "{widths:?}");
@@ -1094,6 +1101,26 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn undo_returns_a_card_to_its_place_when_the_service_was_away_for_a_while() {
+        on_gtk_thread(|| {
+            let there = answers(FOUR);
+            let page = Page::with(service(&there));
+            let first = ["First lesson", "Second lesson", "Third lesson"];
+            assert_eq!(page.titles(&first), first);
+            page.press(0, "No");
+            assert_eq!(page.titles(&first[1..]), first[1..]);
+            page.press(0, "No");
+            let next = ["Third lesson", "Fourth lesson"];
+            assert_eq!(page.titles(&next), next, "the service has answered");
+            page.toast.action.emit_clicked();
+            let back = ["Second lesson", "Third lesson", "Fourth lesson"];
+            assert_eq!(page.titles(&back), back);
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
     fn the_shelf_is_there_when_the_page_opens() {
         on_gtk_thread(|| {
             let there = answers(THREE);
@@ -1114,7 +1141,11 @@ mod tests {
             assert!(page.view().shelf_slot.height() >= height, "at once");
             assert_eq!(page.titles(&both), both);
             settle_main_loop(40);
-            assert_eq!(there.asked.lock().unwrap().len(), 1, "one question is enough");
+            assert_eq!(
+                there.asked.lock().unwrap().len(),
+                1,
+                "one question is enough"
+            );
             page.window.close();
         });
     }
