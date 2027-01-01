@@ -366,6 +366,14 @@ fn library_film(id: &str, continues: bool) -> crate::jellyfin_view::HomeMovieIte
         cover: None,
         backdrop: false,
         continues,
+        recent_kind: None,
+    }
+}
+
+fn new_episode(id: &str) -> crate::jellyfin_view::HomeMovieItem {
+    crate::jellyfin_view::HomeMovieItem {
+        recent_kind: Some(crate::jellyfin_view::HomeRecentKind::Episode),
+        ..library_film(id, false)
     }
 }
 
@@ -397,16 +405,15 @@ fn home_names_each_shelf_once_and_shows_no_empty_one() {
             .filter(|label| label == "Library")
             .count()
         };
-        let show = |films: &[(&str, bool)]| {
-            let films = films.iter().map(|(id, begun)| library_film(id, *begun));
+        let show = |films: &[crate::jellyfin_view::HomeMovieItem]| {
             home.surface
-                .set_home_movies(films.collect(), Default::default());
+                .set_home_movies(films.to_vec(), Default::default());
             settle_main_loop(20);
             shelves(&home)
         };
         let own = show(&[]);
         assert!(!own.is_empty());
-        for title in ["Continue from Jellyfin", "Recently added"] {
+        for title in ["Continue from Jellyfin", "Recently added", "New episodes"] {
             assert!(!own.iter().any(|shown| shown == title), "{own:?}");
         }
         let with = |titles: &[&str]| {
@@ -415,12 +422,27 @@ fn home_names_each_shelf_once_and_shows_no_empty_one() {
             all.sort();
             all
         };
+        let (begun, added) = (library_film("a", true), library_film("b", false));
+        let episode = new_episode("c");
         for (films, titles) in [
-            (vec![("a", true)], vec!["Continue from Jellyfin"]),
-            (vec![("b", false)], vec!["Recently added"]),
+            (vec![begun.clone()], vec!["Continue from Jellyfin"]),
+            (vec![added.clone()], vec!["Recently added"]),
+            (vec![episode.clone()], vec!["New episodes"]),
             (
-                vec![("a", true), ("b", false)],
+                vec![begun.clone(), episode.clone()],
+                vec!["Continue from Jellyfin", "New episodes"],
+            ),
+            (
+                vec![added.clone(), episode.clone()],
+                vec!["Recently added", "New episodes"],
+            ),
+            (
+                vec![begun.clone(), added.clone()],
                 vec!["Continue from Jellyfin", "Recently added"],
+            ),
+            (
+                vec![begun, added, episode],
+                vec!["Continue from Jellyfin", "Recently added", "New episodes"],
             ),
         ] {
             let mut shown = show(&films);
@@ -432,7 +454,7 @@ fn home_names_each_shelf_once_and_shows_no_empty_one() {
                 shown.len(),
                 "two shelves with one name: {shown:?}"
             );
-            assert_eq!(ways(), 1, "one way to all films");
+            assert_eq!(ways(), 1, "one way to the library");
         }
     });
 }

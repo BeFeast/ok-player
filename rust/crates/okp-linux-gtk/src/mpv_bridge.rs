@@ -2182,7 +2182,26 @@ pub(crate) fn connect_state_poll(
     // Edges libmpv does not announce through its update callback (#1277).
     let mut redraw_edges = VideoRedrawEdges::default();
     let mut playback_poster_cache = PlaybackPosterCache::default();
-    let shown_open_serial = Cell::new(state.borrow().player_open_serial);
+    let shown_open_serial = Rc::new(Cell::new(state.borrow().player_open_serial));
+    let disk_poll = {
+        let state_ref = Rc::downgrade(&state);
+        let empty_surface = empty_surface.clone();
+        let shown_open_serial = Rc::clone(&shown_open_serial);
+        let status_toast = status_toast.clone();
+        crate::playlist_ops::wake_for_playlist_disk(
+            &glib::MainContext::default(),
+            &state,
+            move |outcome| {
+                if let Some(message) = outcome.toast {
+                    status_toast.show(message);
+                }
+                if let Some(state) = state_ref.upgrade() {
+                    bring_player_forward(&state, &empty_surface, &shown_open_serial);
+                }
+            },
+        )
+    };
+    window.connect_destroy(move |_| disk_poll.abort());
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -2351,7 +2370,7 @@ pub(crate) fn connect_state_poll(
         };
         compact_mode.update(has_media, playback, &media_title);
         let mut docked_chapter = String::new();
-        let mut docked_poster: Option<String> = None;
+        let docked_poster;
         {
             let state_ref = state.borrow();
             controls
@@ -2390,7 +2409,7 @@ pub(crate) fn connect_state_poll(
                 docked_chapter.clone_from(&meta_display);
             }
 
-            let poster = playback_poster_cache.resolve(
+            docked_poster = playback_poster_cache.resolve(
                 has_media,
                 state_ref.source_generation,
                 thumbnails::posters_finished(),
@@ -2412,25 +2431,15 @@ pub(crate) fn connect_state_poll(
                     }
                 },
             );
-            docked_poster.clone_from(&poster);
-            let shown = poster
-                .clone()
-                .map(|path| (path, playback_poster_cache.modified));
-            if *controls.media_thumb_path.borrow() != shown {
-                *controls.media_thumb_path.borrow_mut() = shown;
-                if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
-                    controls.media_thumb_picture.set_filename(Some(path));
-                    controls.media_thumb_picture.set_visible(true);
-                    controls
-                        .media_thumb_overlay
-                        .set_visible(!controls.osc_bar.has_css_class("is-narrow"));
-                } else {
-                    controls
-                        .media_thumb_picture
-                        .set_filename(Option::<&Path>::None);
-                    controls.media_thumb_picture.set_visible(false);
-                    controls.media_thumb_overlay.set_visible(false);
-                }
+            let texture = playback_poster_cache.texture.as_ref();
+            if controls.media_thumb_picture.paintable().as_ref()
+                != texture.map(|texture| texture.upcast_ref())
+            {
+                controls.media_thumb_picture.set_paintable(texture);
+                controls.media_thumb_picture.set_visible(texture.is_some());
+                controls
+                    .media_thumb_overlay
+                    .set_visible(texture.is_some() && !controls.osc_bar.has_css_class("is-narrow"));
             }
         }
         if has_media {
@@ -2457,6 +2466,9 @@ pub(crate) fn connect_state_poll(
             subtitle_position_snapshot.set(None);
         }
         let song = music_owns.then(|| empty_surface.music.chip()).flatten();
+        if poster_changed {
+            state.borrow_mut().now_playing.invalidate_link_poster();
+        }
         now_playing::refresh(&state, has_media, song.as_ref(), docked_poster.as_deref());
         {
             let state = state.borrow();
@@ -2490,9 +2502,10 @@ pub(crate) fn connect_state_poll(
                     .unwrap_or(0.0),
                 paused: playback.is_some_and(|playback| playback.paused),
                 audio: false,
-                poster: docked_poster.as_deref(),
-                poster_modified: playback_poster_cache.modified,
-                texture: None,
+                texture: playback_poster_cache
+                    .texture
+                    .as_ref()
+                    .map(|texture| (texture, playback_poster_cache.texture_key.as_str())),
                 sleeve: None,
                 tooltip: "Return to video",
             }
@@ -2700,23 +2713,24 @@ pub(crate) fn connect_state_poll(
 /// what is known (#1663).
 struct PlaybackPosterCache {
     key: Option<(u64, u64)>,
+    /// The active file's poster and the decoded artwork shown in the docked bar.
     poster: Option<String>,
-    /// When the file at `poster` was written.
-    modified: Option<std::time::SystemTime>,
+    texture: Option<gdk::Texture>,
+    texture_key: String,
     questions: DiskQuestions<HistoryItem, FoundPoster>,
     /// The number of the last question. An answer to an earlier one shows nothing.
     asked: u64,
 }
 
-/// A poster and when it was written.
-type FoundPoster = Option<(String, Option<std::time::SystemTime>)>;
+/// The desktop needs a URI; GTK needs the decoded artwork.
+type FoundPoster = Option<(String, Option<gdk::Texture>)>;
 
 impl Default for PlaybackPosterCache {
     fn default() -> Self {
         Self::new(|item| {
             let poster = thumbnails::lookup_cached_poster(item)?;
-            let modified = thumbnails::poster_modified(Path::new(&poster));
-            Some((poster, modified))
+            let texture = gdk::Texture::from_filename(&poster).ok();
+            Some((poster, texture))
         })
     }
 }
@@ -2726,7 +2740,8 @@ impl PlaybackPosterCache {
         Self {
             key: None,
             poster: None,
-            modified: None,
+            texture: None,
+            texture_key: String::new(),
             questions: DiskQuestions::new(find),
             asked: 0,
         }
@@ -2746,7 +2761,8 @@ impl PlaybackPosterCache {
     {
         if !has_media {
             self.key = None;
-            (self.poster, self.modified) = (None, None);
+            self.questions.retain(|_| false);
+            (self.poster, self.texture) = (None, None);
             return None;
         }
         let next_key = (source_generation, posters_finished);
@@ -2758,7 +2774,7 @@ impl PlaybackPosterCache {
                     .key
                     .is_none_or(|(source, _)| source != source_generation)
             {
-                (self.poster, self.modified) = (None, None);
+                (self.poster, self.texture) = (None, None);
             }
             self.key = Some(next_key);
             self.asked += 1;
@@ -2773,8 +2789,9 @@ impl PlaybackPosterCache {
         }
         for (question, found) in self.questions.take() {
             if question == self.asked.to_string() {
-                (self.poster, self.modified) =
-                    found.map_or((None, None), |(poster, modified)| (Some(poster), modified));
+                (self.poster, self.texture) =
+                    found.map_or((None, None), |(poster, texture)| (Some(poster), texture));
+                self.texture_key = format!("playback:{question}");
             }
         }
         self.poster.clone()
@@ -4039,7 +4056,12 @@ mod native_engine_start_tests {
     fn a_poster_replaced_during_playback_is_a_new_picture_for_the_bar() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("poster.jpg");
-        fs::write(&path, b"dim frame").unwrap();
+        let write_frame = |shade| {
+            image::RgbImage::from_pixel(2, 2, image::Rgb([shade; 3]))
+                .save(&path)
+                .unwrap();
+        };
+        write_frame(10);
         let mut cache = PlaybackPosterCache::default();
         let row = || {
             let mut item = film()?;
@@ -4049,13 +4071,12 @@ mod native_engine_start_tests {
         let mut shown = |changed| {
             cache.resolve(true, 1, 0, changed, row);
             answered(&cache);
-            (cache.resolve(true, 1, 0, false, row), cache.modified)
+            (cache.resolve(true, 1, 0, false, row), cache.texture.clone())
         };
         let before = shown(false);
         assert_eq!(before.0.as_deref(), path.to_str());
-        let file = fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
-            .unwrap();
+        assert!(before.1.is_some(), "GTK receives decoded artwork");
+        write_frame(200);
         let after = shown(true);
         assert_eq!(before.0, after.0);
         assert_ne!(before, after);

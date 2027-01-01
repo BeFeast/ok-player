@@ -1669,6 +1669,11 @@ impl SessionPlaylist {
         self.ask_disk(job, file, patience);
     }
 
+    /// Wake the shell when a single-file disk check has an answer for [`Self::poll`].
+    pub fn set_disk_waker(&self, wake: Notify) {
+        self.checks.set_waker(wake);
+    }
+
     fn ask_disk(&self, job: u64, file: PathBuf, patience: Duration) {
         let about = scan::Check::Remembered(Arc::clone(&self.fs), job, file.clone());
         self.checks.ask([(job.to_string(), Some(file), about)]);
@@ -2591,8 +2596,10 @@ impl SessionPlaylist {
         ended: Option<&PlaylistItem>,
         visible: Option<&Playlist>,
     ) -> Vec<Background> {
+        // Rearm the disk wakeup before taking its results out of the inbox. A worker that
+        // finished while the previous wakeup was pending has already put its result there.
+        self.checks.take();
         let finished = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
-        self.checks.take(); // they are in the inbox
         let mut steps = Vec::new();
         for Finished { job, outcome } in finished {
             // A job superseded by a newer open is no longer the active one.

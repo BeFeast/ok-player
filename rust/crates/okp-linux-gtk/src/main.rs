@@ -417,6 +417,8 @@ struct PlayerState {
     /// Up Next: the session playlist, which also lists a local file's folder (#870) and reads
     /// a chooser or drop open's folders (#1031) off the UI thread (#895).
     playlist: SessionPlaylist,
+    /// The window's wakeup also follows clicks after the active lane replaces the playlist.
+    playlist_disk_waker: Option<okp_session::playlist::Notify>,
     /// A film of a server that repeats in its open stream.
     round: okp_session::repeat_round::RepeatRound,
     /// The page of this source generation has ended while it repeats, and begins again or not.
@@ -487,9 +489,9 @@ struct PlayerState {
     next_launch_directives: Option<LaunchDirectives>,
     pending_preferences: Option<(PlaylistItem, history::PlaybackPreferences)>,
     thumbnail_request_key: Option<String>,
-    /// Where the pictures of the file that plays are kept, and since which open it is that file.
-    /// Its disk is asked for the name of the place, so it is known only later.
-    pictures_folder: Option<(u64, PathBuf)>,
+    chapter_thumbnail_request: u64,
+    /// Chapter pictures for the current open, with cache paths reported by the disk worker.
+    chapter_thumbnails: HashMap<usize, (Option<PathBuf>, gdk::Texture)>,
     /// The pictures of local files for the media panel of the desktop.
     local_art: local_art::LocalArt,
     storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
@@ -1178,8 +1180,6 @@ struct Controls {
     media_info_box: gtk::Box,
     media_thumb_overlay: gtk::Overlay,
     media_thumb_picture: gtk::Picture,
-    /// The poster in the docked bar, and when its file was written.
-    media_thumb_path: RefCell<Option<(String, Option<std::time::SystemTime>)>>,
     media_title_label: gtk::Label,
     media_meta_label: gtk::Label,
     panel_divider: gtk::Box,

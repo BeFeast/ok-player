@@ -244,6 +244,7 @@ fn recording(source: Original, title: &str) -> Pending {
     Pending {
         leave: None,
         verified_scenes: false,
+        first_range: None,
         source,
         subtitles: Vec::new(),
         audio: Vec::new(),

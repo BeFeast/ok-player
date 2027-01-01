@@ -731,6 +731,28 @@ pub(crate) fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
+/// Run the playlist poll on the window thread as soon as a disk check answers.
+pub(crate) fn wake_for_playlist_disk(
+    context: &glib::MainContext,
+    state: &Rc<RefCell<PlayerState>>,
+    handled: impl Fn(PlaylistPoll) + 'static,
+) -> glib::JoinHandle<()> {
+    let (wake, answers) = async_channel::bounded(1);
+    state.borrow_mut().playlist_disk_waker = Some(Arc::new(move || {
+        // One pending wakeup is enough to drain all available answers.
+        let _ = wake.try_send(());
+    }));
+    let state = Rc::downgrade(state);
+    context.spawn_local(async move {
+        while answers.recv().await.is_ok() {
+            let Some(state) = state.upgrade() else {
+                break;
+            };
+            handled(poll_playlist(&state));
+        }
+    })
+}
+
 /// Fold finished reads into Up Next and play what they, or an end of file, call for: the
 /// session playlist decides, the shell loads. Returns whether an open was played, and the toast
 /// to show when a chooser or drop open found nothing playable.
@@ -2887,6 +2909,7 @@ pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
     }
     state.storyboard = None;
     state.storyboard_frames.clear();
+    state.chapter_thumbnails.clear();
     state.storyboard_fetch_started = false;
     state.storyboard_timeline = None;
 }
