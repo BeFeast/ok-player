@@ -30,12 +30,23 @@ final class TrackPickerTests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
     }
 
-    func testBothListsShowAndChangeWhatTheTVHasOn() throws {
+    /// Pairs, unless an earlier test did, and opens the controls of a film.
+    private func openFilm() throws {
         guard let player = ProcessInfo.processInfo.environment["OKP_TRACKS_PLAYER"] else {
             throw XCTSkip("Run UITests/verify-tracks.py")
         }
         continueAfterFailure = false
         app.launch()
+        if !app.buttons["home-play"].waitForExistence(timeout: 5) { pair(with: player) }
+        app.tabBars.buttons["Movies"].tap()
+        see(row("Northbound"), "the films of the TV")
+        row("Northbound").tap()
+        see(app.buttons["page-play"], "the page of the film")
+        app.buttons["page-play"].tap()
+        if !app.buttons["audio"].waitForExistence(timeout: 5) { app.buttons["mini-bar"].tap() }
+    }
+
+    private func pair(with player: String) {
         see(app.buttons["start-player"], "Home leads to the players")
         app.buttons["start-player"].tap()
         see(app.buttons["this-iphone"], "Settings")
@@ -50,11 +61,48 @@ final class TrackPickerTests: XCTestCase {
         code.typeText("KTWZBX")
         // Pairing ends on Home.
         see(app.buttons["home-play"], "what the TV has to go on with")
-        app.tabBars.buttons["Movies"].tap()
-        see(row("Northbound"), "the films of the TV")
-        row("Northbound").tap()
+    }
+
+    private func seconds(_ element: XCUIElement) -> Int {
+        (element.value as? String ?? "").split(separator: ":").reduce(0) { $0 * 60 + (Int($1) ?? 0) }
+    }
+
+    func testAFingerBelowThePictureSeeksOnceAndCanGoBack() throws {
+        try openFilm()
+        let position = app.descendants(matching: .any)["position"].firstMatch, back = app.buttons["seek-back"]
+        see(position, "the position")
+        // Seeking waits until the film is open.
+        sleep(6)
+        let before = seconds(position)
+        let start = position.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 120, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.3)
+        see(back, "the way back")
+        keep("after a seek")
+        let after = seconds(position)
+        XCTAssertGreaterThan(after, before + 60)
+        sleep(3)
+        XCTAssertLessThan(abs(seconds(position) - after), 10, "the player is where the finger left it")
+        back.tap()
+        sleep(2)
+        XCTAssertLessThan(abs(seconds(position) - before), 30, "back where it was")
+        XCTAssertFalse(back.exists)
+
+        // Up first, so slowly that the same way sideways is only seconds.
+        let slow = seconds(position)
+        let high = start.withOffset(CGVector(dx: 10, dy: -170))
+        start.press(forDuration: 0.05, thenDragTo: high, withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertLessThan(abs(seconds(position) - slow), 120)
+        XCTAssertTrue(app.buttons["audio"].exists, "a drag up does not close the controls")
+
+        // A drag down still closes the sheet.
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 400)), withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(app.buttons["mini-bar"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["audio"].exists)
+    }
+
+    func testBothListsShowAndChangeWhatTheTVHasOn() throws {
+        try openFilm()
         let audio = app.buttons["audio"], subtitles = app.buttons["subtitles"]
-        if !audio.waitForExistence(timeout: 5) { app.buttons["mini-bar"].tap() }
         see(audio, "the list of the sounds")
         wait(audio, says: "Russian · Dubbed")
         wait(subtitles, says: "Off")

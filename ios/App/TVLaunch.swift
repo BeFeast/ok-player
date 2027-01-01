@@ -125,6 +125,11 @@ final class TVLaunch {
                     problem = "Pair with \(tv.name) again in Settings."
                     return
                 }
+                // The film plays as the one who has chosen it. A player with one account plays it as before.
+                if model.link.isOwn, info.capabilities?.contains("users") == true, let user = model.own.users.current {
+                    status = "Opening the library of \(user.name) on \(tv.name)…"
+                    try await UserVisit.open(user.id, on: client, valid: { valid() && model.active }) { await model.own.session.approve($0) }
+                }
                 guard let item else {
                     status = "Waiting for the library on \(tv.name)…"
                     do {
@@ -156,6 +161,8 @@ final class TVLaunch {
                 switch error {
                 case TVSelection.Failure.busy: problem = "\(tv.name) already has a video open. Close it first."
                 case TVSelection.Failure.playerError: problem = "Dismiss the playback error on \(tv.name) first."
+                case UserVisit.Failure.refused: problem = "Jellyfin did not let \(tv.name) in as \(model.ownUser ?? "you"). Check Quick Connect on the server."
+                case UserVisit.Failure.silent: problem = "\(tv.name) did not open the library of \(model.ownUser ?? "this user"). Try again."
                 case TVSelection.Failure.missing:
                     problem = "The TV search did not return this video. Open the film or episode in the library on \(tv.name)."
                 case let fault as PlayerFault where fault.code == "unavailable": problem = fault.message

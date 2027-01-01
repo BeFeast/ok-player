@@ -20,6 +20,7 @@ targets:
       - ../tvos/Session/TVPlaces.swift
       - ../tvos/Session/TVPlayback.swift
       - ../tvos/Session/TVSession.swift
+      - ../tvos/Session/TVUsers.swift
       - ../tvos/App/Connection.swift
       - ../tvos/App/VideoRunner.swift
       # The form of a report and its way through the core are those of the Mac.
@@ -34,7 +35,7 @@ targets:
         TARGETED_DEVICE_FAMILY: 1
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: 0.5.0
-        CURRENT_PROJECT_VERSION: 13
+        CURRENT_PROJECT_VERSION: 14
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: App/OwnBridge.h

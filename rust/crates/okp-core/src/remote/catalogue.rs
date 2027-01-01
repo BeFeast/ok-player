@@ -170,7 +170,7 @@ impl RemoteCatalogue {
                 let (film, page) = self.jellyfin(host, Jellyfin::remote_suggested)?;
                 let title = film.map_or_else(
                     || "Suggested".to_owned(),
-                    |film| format!("More like {film}"),
+                    |film| format!("Because you watched {film}"),
                 );
                 Ok(self.videos(&title, "posters", page))
             }

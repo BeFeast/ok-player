@@ -73,6 +73,8 @@ final class SubtitleTests: XCTestCase {
         let film = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
         see(film, "the film")
         film.tap()
+        see(app.buttons["page-play"], "the page of the film")
+        app.buttons["page-play"].tap()
 
         see(button, "the player offers the subtitles")
         choose("English")

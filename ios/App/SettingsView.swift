@@ -10,7 +10,9 @@ struct SettingsView: View {
         List {
             runningSection
             if !model.missing.isEmpty { missingSection }
+            if model.offeredUser != nil { Section { OfferedUser() }.listRowBackground(Color(.surface)) }
             ownSection
+            if !model.own.users.list.isEmpty { usersSection }
             if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {
                 TVDestination()
             }
@@ -56,6 +58,33 @@ struct SettingsView: View {
             if session.user != nil {
                 Text("In a Private Session, what you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
             }
+        }
+        .listRowBackground(Color(.surface))
+    }
+
+    private var usersSection: some View {
+        let users = model.own.users
+        return Section {
+            ForEach(users.list) { user in
+                let isOn = users.current?.id == user.id
+                Button { model.use(user) } label: {
+                    HStack(spacing: 14) {
+                        UserMark(name: user.name).frame(width: 32)
+                        Text(user.name).foregroundStyle(Color(isOn ? .link : .text)).fontWeight(isOn ? .semibold : .regular)
+                        Spacer()
+                        if isOn { Image(systemName: "checkmark").foregroundStyle(Color(.link)).accessibilityLabel("In use") }
+                    }
+                    .frame(minHeight: 40)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("user-\(user.name)")
+            }
+            Button { model.addUser() } label: { Label("Add User", systemImage: "person.badge.plus") }
+                .accessibilityIdentifier("add-user")
+        } header: {
+            Text("Jellyfin users on this iPhone")
+        } footer: {
+            Text("Each has libraries and places in films of their own.")
         }
         .listRowBackground(Color(.surface))
     }
@@ -229,10 +258,7 @@ private struct TVDestination: View {
                     .accessibilityIdentifier("open-automatically")
             }
             if let tv = selected {
-                TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
-                                                          set: { launch.setName($0, for: tv.id) }))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                // With a service the viewer needs no shortcut.
                 if let opener = launch.openers.opener(for: tv.id) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -247,6 +273,11 @@ private struct TVDestination: View {
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("remove-opener")
                     }
+                } else {
+                    TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
+                                                              set: { launch.setName($0, for: tv.id) }))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
                 }
             }
         } header: {
@@ -258,7 +289,11 @@ private struct TVDestination: View {
                          ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
                          : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
                 }
-                Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+                if launch.openers.opener(for: tv.id) == nil {
+                    Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+                } else {
+                    Text("The TV uses its own library and resume position.")
+                }
             }
         }
         .listRowBackground(Color(.surface))

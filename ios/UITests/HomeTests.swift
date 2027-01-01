@@ -105,6 +105,14 @@ final class HomeTests: XCTestCase {
         openMovies()
         assertFilms("Last Local", not: "Northbound")
 
+        // A tap on a cover begins nothing. It shows what the film is.
+        item("Last Local").tap()
+        see(app.buttons["page-play"], "the page of the film")
+        XCTAssertEqual(app.staticTexts["page-title"].label, "Last Local")
+        see(app.buttons["page-beginning"], "it was begun, so there are two ways")
+        app.buttons["page-close"].tap()
+        XCTAssertFalse(app.buttons["mini-bar"].exists, "nothing plays")
+
         // A library without a tab stays on Home.
         goHome()
         for _ in 1...3 where !item("Home Videos").isHittable { app.swipeUp() }

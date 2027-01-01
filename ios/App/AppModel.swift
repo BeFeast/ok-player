@@ -6,9 +6,18 @@ import UIKit
 /// Ties the player link, discovery and the library's top level together for the screens.
 @MainActor @Observable
 final class AppModel {
-    enum Sheet: String, Identifiable {
+    enum Sheet: Identifiable, Equatable {
         case nowPlaying, feedback
-        var id: String { rawValue }
+        /// A film or an episode, before it plays.
+        case title(BrowseItem)
+
+        var id: String {
+            switch self {
+            case .nowPlaying: "nowPlaying"
+            case .feedback: "feedback"
+            case .title(let item): "title " + item.id
+            }
+        }
     }
     enum Tab: Hashable { case home, movies, shows, youtube, search }
 
@@ -32,6 +41,13 @@ final class AppModel {
     let root: PagedList
     /// The rows of Home.
     let home: HomeShelves
+    /// The accounts of the chosen player that this phone may use. Nil for one without a choice.
+    private(set) var playerUsers: PlayerUsers?
+    /// An account is being opened or added.
+    private(set) var userJob: Task<Void, Never>?
+    var userProblem: String?
+    private struct Lists: Equatable { var player: String?; var user: String? }
+    @ObservationIgnored private var listsOf: Lists?
     private(set) var remembered: [RememberedPlayer]
     /// Remembered players that answered although Bonjour does not show them, for example over an overlay network.
     private(set) var answering: Set<String> = []
@@ -175,6 +191,7 @@ final class AppModel {
 
     /// Nothing of another player, another account or other libraries stays on the screen.
     private func clearLists() {
+        if case .title = sheet { sheet = nil }
         root.clear()
         home.clear()
     }
@@ -269,6 +286,96 @@ final class AppModel {
         Task { await own.session.start() }
     }
 
+    /// Who watches on this phone.
+    var ownUser: String? { own.users.current?.name ?? own.session.user }
+    /// Whose lists are on the screen, on this phone or on a player that has several accounts.
+    var listUser: String? {
+        link.isOwn ? ownUser : playerUsers?.users.first { $0.id == link.state?.user }?.name
+    }
+    /// The account of the household, for a phone that does not have it yet.
+    var offeredUser: PlayerUser? { playerUsers?.offered(known: own.users.list.map(\.id)) }
+
+    /// Another account is open on the player, or another player is chosen. The lists of the one before go.
+    func readPlayerUsers() async {
+        guard link.phase == .connected, link.sharesAccounts else {
+            if link.isOwn || link.phase == .noPlayer { (playerUsers, listsOf) = (nil, nil) }
+            return
+        }
+        let (player, user) = (link.player?.id, link.state?.user)
+        if let listsOf, listsOf != Lists(player: player, user: user) { clearLists() }
+        listsOf = Lists(player: player, user: user)
+        let users = try? await link.accounts { try await $0.users() }
+        guard link.player?.id == player else { return }
+        playerUsers = users
+        await reloadRoot()
+        await reloadHome()
+    }
+
+    /// Changes the account on the player. One of this phone that it does not have comes along.
+    func usePlayerUser(_ id: String) {
+        guard userJob == nil, let player = link.player?.id else { return }
+        userJob = Task {
+            defer { userJob = nil }
+            do {
+                // Only the one who is open on this phone can let the player in.
+                if playerUsers?.users.contains(where: { $0.id == id }) != true, own.users.currentID != id { await own.session.use(id) }
+                try await link.accounts { calls in
+                    try await UserVisit.open(id, on: calls, valid: { link.player?.id == player }) { await own.session.approve($0) }
+                }
+                goHome()
+            } catch {
+                guard !(error is CancellationError), link.player?.id == player else { return }
+                switch error {
+                case RemoteProblem.unavailable(let why), RemoteProblem.other(let why): userProblem = why
+                case UserVisit.Failure.refused: userProblem = "Jellyfin did not let \(chosenName) in. Check Quick Connect on the server."
+                default: userProblem = "\(chosenName) did not change the user. Try again."
+                }
+            }
+        }
+    }
+
+    /// This phone signs in as the household of the player, which approves the code. Nobody types one.
+    func takeOffer(_ user: PlayerUser) {
+        guard userJob == nil, let server = playerUsers?.server else { return }
+        let session = own.session
+        userJob = Task {
+            defer { userJob = nil }
+            await session.addUser()
+            session.address = server
+            let pairing = Task { await session.pair() }
+            let end = ContinuousClock.now + .seconds(25)
+            while session.code == nil, session.error == nil, .now < end { try? await Task.sleep(for: .milliseconds(100)) }
+            if let code = session.code {
+                do { try await link.accounts { try await $0.approve(code: code) } } catch {
+                    userProblem = (error as? RemoteProblem)?.detail ?? "\(chosenName) could not approve the sign-in."
+                    await session.signOut()
+                }
+            }
+            await pairing.value
+            guard session.user != nil else {
+                if userProblem == nil { userProblem = session.error ?? "Could not sign in as \(user.name)." }
+                await session.cancelAdding()
+                return
+            }
+            // Its libraries are chosen next, on Home.
+            if !session.isOpen { useThisPhone() }
+        }
+    }
+
+    /// Somebody else watches on this phone. Their films, their places and their libraries come at once.
+    func use(_ user: TVUser) {
+        tvLaunch.cancel()
+        if !link.isOwn { useThisPhone() } else { goHome() }
+        Task { await own.session.use(user.id) }
+    }
+
+    /// The form for one more sign-in stands on Home.
+    func addUser() {
+        tvLaunch.cancel()
+        if !link.isOwn { useThisPhone() } else { goHome() }
+        Task { await own.session.addUser() }
+    }
+
     /// Other libraries may be shown now, or none. What is on the screen is from before that.
     func ownLibraryChanged() {
         guard link.isOwn else { return }
@@ -309,8 +416,22 @@ final class AppModel {
 
     // MARK: Playing
 
+    /// Where a film plays. Nil: on this phone.
+    var playPlace: String? { link.isOwn ? playbackTV?.name : link.player?.name }
+    func playLabel(isBegun: Bool) -> String {
+        let verb = isBegun ? "Resume" : "Play"
+        return playPlace.map { "\(verb) on \($0)" } ?? verb
+    }
+
+    /// A tap on a title in a list.
+    func open(_ item: BrowseItem) {
+        if item.hasPage { sheet = .title(item) } else { play(item) }
+    }
+
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
         tvLaunch.cancel()
+        // The banner about the TV, and a film on this phone, are under its page.
+        if case .title = sheet { sheet = nil }
         if let tv = playbackTV {
             tvLaunch.send(item, from: start, to: tv, model: self)
             return

@@ -35,6 +35,7 @@ CI builds neither this app nor the Apple TV app.
 
 - The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait.
 - **Home** has the rows of the player that is chosen: Continue Watching, Next Episode, Recently Added and films like the last one that was watched, then every library without a tab. The core makes them (`jellyfin/remote/home.rs`), `HomeShelves` loads them, and `HomeRows` only draws them: the title that was begun last stands large with its Play button, and the rows follow. An empty row is left out, and one that did not load says why. An older player has Continue Watching only. Without a player or a sign-in Home leads to it with one tap.
+- **The page of a film** comes with a tap on its cover: what it is about, Play or Resume, and From the beginning. Only the large card of Home and a web video play at once.
 - **Settings**, behind the gear on Home, has the players in the network and their pairing, this phone with its libraries, its server and the Private Session, and where its films play. Without a player it says what to open and where to turn remotes on, and the list fills by itself. An address is typed only as the last way, at the end of the list. The line above the tabs names what is chosen and leads there.
 - **Send Feedback** is in the corner of every list and in Settings. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
@@ -43,6 +44,7 @@ CI builds neither this app nor the Apple TV app.
 `project.yml` compiles the session, the connection and the playback loop of the Apple TV app from `tvos/`, and `tvos/Tests` covers them, `PhoneTests.swift` for what only a phone does. The lists do not come from that session. The core answers the pages of `docs/remote-protocol.md` inside the app (`okp_jellyfin_library`), so the screens are those of any other player (`OwnCalls`, `PlayerCalls`).
 
 - **Sign-in.** Quick Connect. The grant is in the Keychain of this phone only, and AVPlayer sees nothing but a loopback address.
+- **Users.** Several people can sign in, each with a grant, libraries and places of their own (`TVUsers`). Home names the one who is in use and changes over with one tap. Nobody is signed out on the server by that. The name is the server's. The sign-in from before this version becomes the first user.
 - **Libraries.** After the sign-in the viewer chooses which libraries this phone shows. Until then the app lists, searches and draws nothing. A library that comes to the server later stays hidden until it is chosen. Libraries for adults are never offered.
 - **Places.** The core keeps them on the phone, outside its backup, and Jellyfin is not told. The later of the two places counts. A Private Session neither reads nor writes one, and the lock screen then says only "OK Player".
 - **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.
@@ -79,6 +81,7 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 - A search that fails, is not allowed or finds nothing gives way to a new one (`Discovery.swift`), and a player that was closed while the app was away leaves the list.
 - Of the addresses a player reports, only private and overlay IPv4 ones are remembered. Typed ones stay as they are.
 - Volume and full screen are shown only if the player lists them in `capabilities`. A player that sends no list keeps both.
+- **Seeking** on Now Playing: a finger anywhere from the picture down to the buttons moves the film sideways, and the higher it goes, the slower. The player gets one `seek`, when the finger is gone, and **Back to** returns for 30 seconds. The gesture is `App/SeekArea.swift`, its arithmetic `SeekPad`. Another way to seek replaces that one view and keeps `SeekDraft`.
 - **Audio** and **Subtitles** on Now Playing are there only for a player with `tracks` in `capabilities`. They show what the player has on. A tap sends the id of the row and marks nothing by itself.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
 - Keys and tokens are in the Keychain of this phone only; players and addresses are in UserDefaults.

@@ -338,6 +338,12 @@ final class TVSession {
     /// Everybody who has signed in, on a device that knows several.
     var users: TVUsers? { store as? TVUsers }
 
+    /// Another device shows this code, and the one who is signed in here lets it in.
+    func approve(_ code: String) async -> Bool {
+        guard user != nil else { return false }
+        return await send(["action": "approve", "code": code]).error == nil
+    }
+
     /// Somebody else goes on here, who has signed in before. Nobody is signed out.
     func use(_ id: String) async {
         guard let users, users.isAdding || users.currentID != id || (user == nil && status == nil),

@@ -168,6 +168,19 @@ public enum TimeText {
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
     }
 
+    /// How long a title is: 1 h 58 min.
+    public static func length(_ seconds: Double?) -> String? {
+        guard let seconds, seconds.isFinite, seconds >= 60 else { return nil }
+        let minutes = Int((min(seconds, 359_999) / 60).rounded())
+        return minutes < 60 ? "\(minutes) min" : minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
+    }
+
+    /// Where a title was left: Stopped at 45:12 · 1 h 13 min left. Nil when nobody knows.
+    public static func stopped(duration: Double?, progress: Double?) -> String? {
+        guard let duration, let progress, let left = left(duration: duration, progress: progress) else { return nil }
+        return "Stopped at \(clock(duration * progress)) · \(left)"
+    }
+
     /// What is left of a title that was begun: 1 h 13 min left. Nil when nobody knows.
     public static func left(duration: Double?, progress: Double?) -> String? {
         guard let duration, duration.isFinite, duration > 0, let progress, progress > 0, progress < 1 else { return nil }

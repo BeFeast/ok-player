@@ -28,7 +28,7 @@ public struct OwnPlayer {
 }
 
 /// The calls of the protocol against one endpoint of one player.
-public struct PlayerClient: PlayerCalls {
+public struct PlayerClient: PlayerCalls, UserCalls {
     static let jsonLimit = 4 * 1024 * 1024
     static let artworkLimit = 8 * 1024 * 1024
     /// In a fixed order: a repeated command is then the same to the byte.
@@ -109,6 +109,17 @@ public struct PlayerClient: PlayerCalls {
         try await retryingLostReply { try await post("/v1/play", request, timeout: 15) }
     }
 
+    // Accounts. Their replies name people and a server, so they are asked for inside TLS only, as the player wants it.
+
+    public func users() async throws -> PlayerUsers { try await get("/v1/users", timeout: 8) }
+    public func approve(code: String) async throws { try await tell("/v1/users/approve", ["code": code], timeout: 20) }
+    public func join() async throws -> String {
+        struct Shown: Decodable { var code: String }
+        return try await (post("/v1/users/join", [String: String](), timeout: 20) as Shown).code
+    }
+    public func finishJoin() async throws { try await tell("/v1/users/join/finish", [:], timeout: 20) }
+    public func use(_ user: String) async throws { try await tell("/v1/users/use", ["user": user]) }
+
     // Pairing. The bodies of step 1 go into the exchange byte for byte, so they are returned as they were sent and received.
 
     func startPairing(clientID: String, clientName: String) async throws -> (request: Data, response: Data, fingerprint: Fingerprint) {
@@ -140,8 +151,8 @@ public struct PlayerClient: PlayerCalls {
     /// Removes this phone from the player's list.
     public func unpair() async throws { try await tell("/v1/unpair", [String: String]()) }
 
-    private func tell(_ path: String, _ body: [String: String]) async throws {
-        _ = try await send(HTTPRequest(method: "POST", target: path, body: try Self.encoder.encode(body)), timeout: 5)
+    private func tell(_ path: String, _ body: [String: String], timeout: TimeInterval = 5) async throws {
+        _ = try await send(HTTPRequest(method: "POST", target: path, body: try Self.encoder.encode(body)), timeout: timeout)
     }
 
     /// The body carries an id the player remembers, so sending it again is safe.

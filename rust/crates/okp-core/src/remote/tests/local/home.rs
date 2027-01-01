@@ -197,7 +197,7 @@ fn films_like_the_last_one_are_suggested_and_a_seen_one_is_not() {
     phone.browse("jellyfin.movies");
     finishes(&phone, FILM);
     let like = phone.browse("jellyfin.suggested");
-    assert_eq!(like["title"], "More like Low Tide");
+    assert_eq!(like["title"], "Because you watched Low Tide");
     assert_eq!(
         titles(&like),
         ["High Tide", "Ebb"],

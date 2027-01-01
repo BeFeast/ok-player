@@ -166,9 +166,11 @@ public struct PlayerState: Decodable, Equatable, Sendable {
     public var message: String?
     /// Nil from a player that does not name them.
     public var tracks: PlayerTracks?
+    /// The account whose lists this phone gets now, on a player that has several.
+    public var user: String?
 
     enum CodingKeys: String, CodingKey {
-        case status, item, position, duration, volume, muted, fullscreen, can, message, tracks
+        case status, item, position, duration, volume, muted, fullscreen, can, message, tracks, user
     }
 
     public init(status: PlaybackStatus, item: NowPlayingItem? = nil, position: Double = 0, duration: Double? = nil,
@@ -197,6 +199,7 @@ public struct PlayerState: Decodable, Equatable, Sendable {
         fullscreen = try box.decodeIfPresent(Bool.self, forKey: .fullscreen) ?? false
         can = try box.decodeIfPresent(Allowed.self, forKey: .can) ?? Allowed()
         message = try box.decodeIfPresent(String.self, forKey: .message)
+        user = try box.decodeIfPresent(String.self, forKey: .user)
         // Lists that this app cannot read leave the other controls as they are.
         tracks = try? box.decodeIfPresent(PlayerTracks.self, forKey: .tracks)
     }
@@ -214,14 +217,16 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
     public var duration: Double?
     public var progress: Double?
     public var artwork: String?
+    /// What it is about. Nil from an older player.
+    public var overview: String?
 
     enum CodingKeys: String, CodingKey {
         case kind = "type"
-        case id, title, subtitle, source, role, duration, progress, artwork
+        case id, title, subtitle, source, role, duration, progress, artwork, overview
     }
 
     public init(id: String, kind: Kind, title: String, subtitle: String? = nil, source: String? = nil, role: String? = nil,
-                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil) {
+                duration: Double? = nil, progress: Double? = nil, artwork: String? = nil, overview: String? = nil) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -231,7 +236,13 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         self.duration = duration
         self.progress = progress
         self.artwork = artwork
+        self.overview = overview
     }
+
+    /// A tap shows what it is first. A tap by accident must not turn a TV on.
+    public var hasPage: Bool { kind == .video && source != "youtube" }
+    /// There is a place to go on from.
+    public var isBegun: Bool { (progress ?? 0) > 0 }
 
     public init(from decoder: Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
@@ -248,6 +259,7 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
         duration = try box.decodeIfPresent(Double.self, forKey: .duration)
         progress = try box.decodeIfPresent(Double.self, forKey: .progress).map { min(max($0, 0), 1) }
         artwork = try box.decodeIfPresent(String.self, forKey: .artwork)
+        overview = try box.decodeIfPresent(String.self, forKey: .overview)
     }
 }
 

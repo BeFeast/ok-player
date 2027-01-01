@@ -43,16 +43,27 @@ struct RootView: View {
             switch sheet {
             case .nowPlaying: NowPlayingView()
             case .feedback: FeedbackView(screen: model.feedbackScreen)
+            case .title(let item): TitlePage(item: item)
             }
         }
         .task(id: model.link.connections) {
             guard model.link.connections > 0 else { return }
             await model.root.reload()
         }
+        .task(id: Accounts(connections: model.link.connections, user: model.link.state?.user)) { await model.readPlayerUsers() }
+        .alert("Jellyfin user", isPresented: Binding(get: { model.userProblem != nil }, set: { if !$0 { model.userProblem = nil } })) {
+            Button("OK") { model.userProblem = nil }
+        } message: { Text(model.userProblem ?? "") }
         .onChange(of: model.own.session.policies) { model.ownLibraryChanged() }
         .onChange(of: model.own.session.isOpen) { model.ownLibraryChanged() }
         .modifier(OwnVideoFailure(video: model.own.video))
         .onChange(of: hasYouTube) { _, has in if !has, model.tab == .youtube { model.tab = .movies } }
+    }
+
+    /// Somebody else watches on the player from now on, or it goes back to the household after a film.
+    private struct Accounts: Equatable {
+        var connections: Int
+        var user: String?
     }
 
     private var hasYouTube: Bool { model.tabs.contains { $0.kind == .youtube } }

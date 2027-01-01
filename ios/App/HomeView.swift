@@ -23,6 +23,9 @@ struct HomeView: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if let name = model.listUser {
+                        ToolbarItem(placement: .topBarLeading) { UserMenu(name: name) }
+                    }
                     FeedbackButton()
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Settings", systemImage: "gearshape") { model.openSettings() }
@@ -88,6 +91,10 @@ struct HomeView: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if model.offeredUser != nil {
+                        OfferedUser().buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 4)
+                            .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous)).padding(.horizontal, 16)
+                    }
                     rows
                     OtherLibraries()
                 }
@@ -129,6 +136,86 @@ struct HomeView: View {
     }
 }
 
+/// Whose library this is, always in sight on Home, and one tap from everybody else.
+private struct UserMenu: View {
+    @Environment(AppModel.self) private var model
+    var name: String
+
+    /// On this phone its own users. On an Apple TV those it may open there, and those it can bring along.
+    private var choices: [(id: String, name: String, isOn: Bool)] {
+        let own = model.own.users.list
+        guard !model.link.isOwn else { return own.map { ($0.id, $0.name, $0.id == model.own.users.current?.id) } }
+        let there = model.playerUsers?.users ?? []
+        return there.map { ($0.id, $0.name, $0.id == model.link.state?.user) }
+            + own.filter { user in !there.contains { $0.id == user.id } }.map { ($0.id, $0.name, false) }
+    }
+
+    var body: some View {
+        Menu {
+            Section(model.link.isOwn ? "Jellyfin user" : "Jellyfin user on \(model.chosenName)") {
+                ForEach(choices, id: \.id) { user in
+                    Button {
+                        guard !user.isOn else { return }
+                        if !model.link.isOwn { model.usePlayerUser(user.id) }
+                        else if let own = model.own.users.list.first(where: { $0.id == user.id }) { model.use(own) }
+                    } label: {
+                        if user.isOn { Label(user.name, systemImage: "checkmark") } else { Text(user.name) }
+                    }
+                }
+            }
+            if model.link.isOwn { Button("Add User", systemImage: "person.badge.plus") { model.addUser() } }
+        } label: {
+            HStack(spacing: 6) {
+                UserMark(name: name)
+                Text(name).font(.subheadline.weight(.semibold)).lineLimit(1).frame(maxWidth: 130)
+                if model.userJob == nil {
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .fixedSize()
+        }
+        .disabled(model.userJob != nil)
+        .accessibilityLabel("Jellyfin user: \(name)")
+        .accessibilityIdentifier("user-menu")
+    }
+}
+
+/// The household of the Apple TV has an account that this phone can have too.
+struct OfferedUser: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let user = model.offeredUser {
+            Button { model.takeOffer(user) } label: {
+                HStack(spacing: 12) {
+                    UserMark(name: user.name)
+                    Text("Watch as \(user.name) on this iPhone too").fontWeight(.medium).foregroundStyle(Color(.text)).multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    if model.userJob != nil { ProgressView() } else { Image(systemName: "plus").foregroundStyle(Color(.link)).accessibilityHidden(true) }
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .disabled(model.userJob != nil)
+            .accessibilityIdentifier("offered-user")
+        }
+    }
+}
+
+/// The first letter of a name in a circle.
+struct UserMark: View {
+    var name: String
+
+    var body: some View {
+        Text(name.prefix(1).uppercased()).font(.footnote.bold()).foregroundStyle(Color(.onAccent))
+            .frame(width: 28, height: 28)
+            .background(Color(.accent), in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
 /// The rows as they look. It gets everything it shows, so another design can take its place.
 private struct HomeRows: View {
     var arrangement: HomeShelves.Arrangement
@@ -136,9 +223,11 @@ private struct HomeRows: View {
     var tryAgain: () -> Void
 
     var body: some View {
-        if let lead = arrangement.lead { LeadCard(item: lead, heading: arrangement.heading, isBegun: arrangement.role == .resume) }
+        if let lead = arrangement.lead { LeadCard(item: lead, heading: [.resume, .next].contains(arrangement.role) ? arrangement.heading : "Start here",
+                                                isBegun: arrangement.role == .resume) }
         ForEach(arrangement.rows) { shelf in
-            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters)
+            ShelfRow(title: shelf.title, items: shelf.items, isWide: shelf.layout != .posters,
+                     all: [.resume, .recent].contains(shelf.role) ? BrowseItem(id: shelf.id, kind: .folder, title: shelf.title) : nil)
                 .accessibilityIdentifier("home-\(shelf.role.rawValue)")
         }
         ForEach(gaps) { gap in
@@ -160,13 +249,25 @@ private struct LeadCard: View {
     var isBegun: Bool
 
     private var action: String {
-        let verb = isBegun ? "Resume" : "Play"
-        guard let name = model.link.isOwn ? model.playbackTV?.name : model.link.player?.name else { return verb }
-        return "\(verb) on \(name)"
+        if let now { return now.status == .playing ? "Pause" : "Play" }
+        return model.playLabel(isBegun: isBegun)
+    }
+
+    /// What plays, if it is this title. The button then stops and goes on, and begins nothing anew.
+    private var now: PlayerState? {
+        guard model.link.hasItem, let state = model.link.state, state.item?.title == item.title,
+              state.status == .playing || state.status == .paused else { return nil }
+        return state
+    }
+
+    private func press() {
+        if let now { model.link.send(now.status == .playing ? .pause : .play) } else { model.play(item) }
     }
 
     var body: some View {
-        ArtworkView(value: item.artwork, ratio: 0.88, radius: 26)
+        Button { model.open(item) } label: { ArtworkView(value: item.artwork, ratio: 0.88, radius: 26) }
+            .buttonStyle(.plain)
+            .accessibilityLabel("About \(item.title)")
             .overlay(alignment: .bottom) { words }
             .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, 16)
@@ -179,17 +280,17 @@ private struct LeadCard: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(heading).font(.subheadline.weight(.semibold)).opacity(0.85)
+            Text(now == nil ? heading : "On \(model.playPlace ?? "this iPhone") now").font(.subheadline.weight(.semibold)).opacity(0.85)
             Text(item.title).font(.largeTitle.bold()).lineLimit(2).minimumScaleFactor(0.6)
             if let subtitle = item.subtitle { Text(subtitle).font(.subheadline).lineLimit(1).opacity(0.85) }
             if let progress = item.progress, progress > 0 {
                 ProgressView(value: progress).tint(Color(.accent)).padding(.top, 6).accessibilityHidden(true)
             }
-            if let left = TimeText.left(duration: item.duration, progress: item.progress) {
+            if let left = TimeText.stopped(duration: item.duration, progress: item.progress) {
                 Text(left).font(.subheadline).monospacedDigit().opacity(0.85)
             }
-            Button { model.play(item) } label: {
-                Label(action, systemImage: "play.fill").lineLimit(1).frame(maxWidth: .infinity)
+            Button(action: press) {
+                Label(action, systemImage: now?.status == .playing ? "pause.fill" : "play.fill").lineLimit(1).frame(maxWidth: .infinity)
             }
             .buttonStyle(FilledButton())
             .padding(.top, 8)

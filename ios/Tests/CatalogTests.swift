@@ -159,11 +159,31 @@ final class CatalogTests: XCTestCase {
 
     func testWhatIsLeft() {
         XCTAssertEqual(TimeText.left(duration: 7080, progress: 0.38), "1 h 13 min left")
+        XCTAssertEqual(TimeText.stopped(duration: 7080, progress: 2712.0 / 7080), "Stopped at 45:12 · 1 h 13 min left")
+        XCTAssertNil(TimeText.stopped(duration: nil, progress: 0.5))
         XCTAssertEqual(TimeText.left(duration: 7200, progress: 0.5), "1 h left")
         XCTAssertEqual(TimeText.left(duration: 600, progress: 0.99), "1 min left")
         for (duration, progress) in [(nil, 0.5), (600, nil), (600, 0), (600, 1), (0, 0.5)] as [(Double?, Double?)] {
             XCTAssertNil(TimeText.left(duration: duration, progress: progress))
         }
+    }
+
+    func testAFilmHasAPageAndAWebVideoPlaysAtOnce() throws {
+        func item(_ more: String) throws -> BrowseItem {
+            try JSONDecoder().decode(BrowseItem.self, from: Data(#"{"id":"a","title":"A","type":"video"\#(more)}"#.utf8))
+        }
+        let film = try item(#","source":"jellyfin","overview":"A ferry.","progress":0.4"#)
+        XCTAssertEqual(film.overview, "A ferry.")
+        XCTAssertTrue(film.hasPage && film.isBegun)
+        let older = try item(#","source":"jellyfin""#)
+        XCTAssertNil(older.overview)
+        XCTAssertTrue(older.hasPage && !older.isBegun)
+        XCTAssertFalse(try item(#","source":"youtube""#).hasPage)
+        XCTAssertFalse(BrowseItem(id: "f", kind: .folder, title: "F").hasPage)
+    }
+
+    func testLength() {
+        XCTAssertEqual([7080, 7200, 2640, 30, nil].map(TimeText.length), ["1 h 58 min", "2 h", "44 min", nil, nil])
     }
 
     func testTimeText() {
