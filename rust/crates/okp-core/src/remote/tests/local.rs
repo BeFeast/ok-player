@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 
+mod home;
+
 const FILM: u128 = 11;
 const OTHER_FILM: u128 = 12;
 const EPISODE: u128 = 31;
@@ -150,8 +152,21 @@ impl Server {
             let named = |title: &&Value| ids.contains(title["Id"].as_str().unwrap());
             return list(titles.iter().filter(named).cloned().collect());
         }
+        if line.contains("/Shows/NextUp") {
+            return list(home::next_up(titles.iter().filter(within)));
+        }
+        if let Some(item) = line.split("/Items/").nth(1)
+            && line.contains("/Similar")
+        {
+            let other = |title: &&Value| title["Type"] == "Movie" && title["Id"] != item[..32];
+            return list(titles.iter().filter(other).cloned().collect());
+        }
+        if line.contains("/Episodes") {
+            return list(home::from_episode(line, titles));
+        }
         if line.contains("/Items?") {
-            let rows: Vec<_> = titles.iter().filter(within).cloned().collect();
+            let mut rows: Vec<_> = titles.iter().filter(within).cloned().collect();
+            home::sort(line, &mut rows);
             let number = |key: &str| {
                 let value = line.split(&format!("{key}=")).nth(1)?;
                 value.split(['&', ' ']).next()?.parse::<usize>().ok()

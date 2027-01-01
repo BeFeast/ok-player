@@ -17,6 +17,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
+mod home;
+
 /// Rows a phone can still play or show a picture for, newest list first.
 const OFFERED: usize = 2048;
 /// Rows handed over to the window's own catalogue for playback.
