@@ -12,7 +12,7 @@ use ureq::http::HeaderValue;
 use uuid::Uuid;
 
 pub(super) mod again;
-mod audio;
+pub(super) mod audio;
 mod held;
 mod music;
 pub(super) mod options;
@@ -109,15 +109,11 @@ impl Original {
             self.grant.route(),
             offset..=last,
             // A weak tag can indicate a change but is invalid in If-Range.
-            self.validator
-                .as_ref()
-                .filter(|tag| tag.as_bytes().starts_with(b"\"") && tag.as_bytes().ends_with(b"\"")),
+            self.validator.as_ref().filter(|tag| strong_etag(tag)),
             budget,
         )?;
         if content_length(&reply, offset, last)? != self.length
-            || reply.headers().get("Content-Length").is_some_and(|v| {
-                v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(last + 1 - offset)
-            })
+            || !valid_body_length(&reply, last + 1 - offset)
         {
             return Err(Failure::InvalidRange);
         }
@@ -657,16 +653,39 @@ pub(super) fn content_length(
     first: u64,
     last: u64,
 ) -> Result<u64, Failure> {
-    let raw = response
+    let (span, length) = content_range(response)?;
+    let expected = format!("bytes {first}-{last}");
+    if span != expected || length <= last {
+        return Err(Failure::InvalidRange);
+    }
+    Ok(length)
+}
+
+fn content_range(response: &ureq::http::Response<ureq::Body>) -> Result<(&str, u64), Failure> {
+    let (span, total) = response
         .headers()
         .get("Content-Range")
         .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once('/'))
         .ok_or(Failure::InvalidRange)?;
-    let prefix = format!("bytes {first}-{last}/");
-    raw.strip_prefix(&prefix)
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > last && *n <= i64::MAX as u64)
-        .ok_or(Failure::InvalidRange)
+    let total = total
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or(Failure::InvalidRange)?;
+    Ok((span, total))
+}
+
+fn valid_body_length(response: &ureq::http::Response<ureq::Body>, expected: u64) -> bool {
+    response
+        .headers()
+        .get("Content-Length")
+        .is_none_or(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) == Some(expected))
+}
+
+fn strong_etag(tag: &HeaderValue) -> bool {
+    let bytes = tag.as_bytes();
+    bytes.len() >= 2 && bytes.starts_with(b"\"") && bytes.ends_with(b"\"")
 }
 
 pub(super) fn read_body(
@@ -723,7 +742,7 @@ impl PlaybackReader {
         if let Some((end, body)) = self.body.take()
             && sequential
         {
-            match self.chunk(body, offset, end) {
+            match self.chunk(body, offset, end, source.length) {
                 Ok(bytes) => return Ok(bytes),
                 // A long pause can let the origin close the body, and a
                 // stall ends at the idle limit. Restart once at the first
@@ -740,11 +759,7 @@ impl PlaybackReader {
             RangeBudget::Standard
         };
         let reply = source.read_range(server, offset, end - 1, budget)?;
-        // A tiny file fits into the initial probe, including any tail index.
-        if source.length <= BLOCK && offset == 0 {
-            return read_body(reply, end - offset);
-        }
-        self.chunk(reply.into_body().into_reader(), offset, end)
+        self.chunk(reply.into_body().into_reader(), offset, end, source.length)
     }
 
     fn chunk(
@@ -752,7 +767,12 @@ impl PlaybackReader {
         mut body: ureq::BodyReader<'static>,
         offset: u64,
         end: u64,
+        length: u64,
     ) -> Result<Vec<u8>, Failure> {
+        // A small file fits into the initial range, including any tail index.
+        if length <= BLOCK && offset == 0 {
+            return read_part(&mut body, end, true);
+        }
         let size = STREAM_CHUNK.min(end - offset);
         let bytes = read_part(&mut body, size, offset + size == end)?;
         self.next = Some(offset + size);
@@ -1000,7 +1020,7 @@ impl DirectStream {
 
     pub fn open(location: &str) -> Option<Self> {
         if location.ends_with("/audio.m4a") {
-            return Some(Self::audio_only(audio::open(location)?));
+            return audio::open(location).ok();
         }
         if let Some(source) = still::take(location) {
             return Some(Self::audio_only(source));
