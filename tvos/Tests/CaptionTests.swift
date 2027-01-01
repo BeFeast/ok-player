@@ -17,6 +17,46 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
     }
 
+    func testSlowSubtitlesLeaveThePictureClearAndStillArrive() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(8)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(120)).note)
+        let arrived = TVCaptions(tracks: 1, late: 1)
+        XCTAssertTrue(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(121)).again)
+        XCTAssertFalse(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(122)).again)
+    }
+
+    func testALateFailureIsToldOnceAcrossAutomaticRetries() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        let failure = TVCaptions(tracks: 1, failed: true)
+        _ = watch.look(pending, chosen: true, shown: true, at: start)
+        XCTAssertEqual(watch.look(failure, chosen: true, shown: true, at: start + .seconds(300)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(308)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(309)).note)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(310)).note)
+        _ = watch.look(pending, chosen: false, shown: true, at: start + .seconds(311))
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(312)).note, TVCaptionWatch.loading)
+    }
+
+    func testTheMenuKeepsTheStatusAfterTheNoteAndANewTrackGetsItsOwnTime() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 2, loading: true)
+        _ = watch.look(pending, chosen: true, shown: true, track: 0, at: start)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, track: 0, at: start + .seconds(9)).note)
+        var rows = TVCaptionRows(names: ["A", "B"], chosen: "A", loading: true)
+        XCTAssertEqual(rows.trouble, TVCaptionWatch.loading)
+        rows.chosen = nil
+        XCTAssertNil(rows.trouble)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, track: 1, at: start + .seconds(10)).note,
+                       TVCaptionWatch.loading)
+    }
+
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
         XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)

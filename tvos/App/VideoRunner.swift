@@ -65,6 +65,7 @@ private final class CaptionMenu {
     /// The place of the track that the viewer chose, or none for Off. Nil: the device decides.
     private var wanted: Int??
     private var marked: Int??
+    private var loadingTrack: Int?
     private var changes: NSObjectProtocol?
     #endif
 
@@ -99,6 +100,15 @@ private final class CaptionMenu {
     deinit { changes.map(NotificationCenter.default.removeObserver) }
     #endif
 
+    func showLoading(on track: Int?) {
+        #if os(tvOS)
+        guard track != loadingTrack else { return }
+        loadingTrack = track
+        marked = nil
+        look()
+        #endif
+    }
+
     /// AVKit chooses by the settings of the device just after a video has opened, also over a choice
     /// of the viewer. That one comes back at once, but not before the picture: AVPlayer would begin
     /// again some segments earlier, and with a slow encoder the picture comes seconds later.
@@ -114,7 +124,9 @@ private final class CaptionMenu {
         marked = .some(chosen)
         var rows = [row("Off", nil, isOn: chosen == nil)]
         for (at, option) in group.options.enumerated() where !Self.isForced(option) {
-            rows.append(row(names[at], at, isOn: at == chosen))
+            let loading = at == chosen && at == loadingTrack
+            let title = loading ? names[at] + " · Loading…" : names[at]
+            rows.append(row(title, at, isOn: at == chosen))
         }
         let image = UIImage(systemName: "captions.bubble")
         controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
@@ -181,6 +193,7 @@ final class VideoRunner {
         guard captionRows != nil else { return }
         asked = choice
         if case .track(let name) = choice { captionRows?.chosen = name } else { captionRows?.chosen = nil }
+        captionRows?.loading = false
         captionRows?.failed = false
         captionRows?.silent = false
     }
@@ -344,8 +357,9 @@ final class VideoRunner {
                 let isForced = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) ?? false
                 let at = on.flatMap { !isForced || memory.isAskedFor(names[$0]) ? $0 : nil }
                 let chosen = at != nil
+                menu?.showLoading(on: captions.loading ? at : nil)
                 if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
-                let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
+                let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil, track: at ?? 0)
                 if again, let option {
                     item.select(nil, in: group)
                     item.select(option, in: group)
@@ -356,7 +370,7 @@ final class VideoRunner {
                 if asked == nil, session.opening.picture != nil {
                     // Also a track with only the foreign lines, and the check mark is on it when the system shows it.
                     let rows = names.isEmpty ? nil : TVCaptionRows(names: names, chosen: on.map { names[$0] },
-                                                                   failed: captions.failed, silent: captions.silent ?? false,
+                                                                   loading: captions.loading, failed: captions.failed, silent: captions.silent ?? false,
                                                                    pictures: captions.pictures)
                     if captionRows != rows { captionRows = rows }
                 }
