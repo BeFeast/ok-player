@@ -406,6 +406,22 @@ can hold videos, such as home videos, is a folder with the role `library` and it
 Collections are listed only while the player hides nothing, adult content included, because a
 collection can name a title of any library and folder. A phone lists a folder whose role it does not know by its title.
 
+`node=home` is the phone's first screen: folders in the order of their rows, each read with
+a request of its own.
+
+| Role | What its folder lists |
+|---|---|
+| `continue` | as above |
+| `next` | one episode for each show, the one after the last that was watched |
+| `recent` | the newest films, and the newest episode of each show with the cover of the show |
+| `suggested` | films like the last one that was watched; the `title` of the page names it |
+
+They cover the same libraries as `continue`. An empty list means that there is nothing, and the
+phone leaves the row out. A Private Session of a phone that lists for itself leaves all but
+`recent` empty. The top level does not name them, so a phone that does not know them shows what it
+always did. A player from before these rows answers `home` with an error, and the phone then
+reads `continue` from the top level.
+
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following

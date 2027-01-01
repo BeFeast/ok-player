@@ -77,6 +77,13 @@ pub(super) fn add_date(projected: &mut Value, row: &Value) {
     }
 }
 
+/// A title with a place on this device, as a row of a catalogue.
+pub(super) struct Marked {
+    pub(super) item: Uuid,
+    pub(super) show: Option<Uuid>,
+    pub(super) row: Value,
+}
+
 impl Viewing {
     /// Only playback actually observed under this policy can continue through a folder refresh.
     pub(super) fn is_playing(&self, item: Uuid) -> bool {
@@ -388,6 +395,22 @@ impl Viewing {
         }
     }
 
+    /// Every title that has a place here, also one that was seen to its end.
+    pub(super) fn seen_here(&self) -> HashSet<Uuid> {
+        let pages = self.pages();
+        let ids = pages.map(|pages| pages.missing(&HashSet::new()));
+        ids.into_iter().flatten().collect()
+    }
+
+    /// Titles that were watched here, the last one first.
+    pub(super) fn watched_here(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+    ) -> Result<Vec<Marked>, Failure> {
+        self.marked_here(server, visibility, &HashSet::new(), |_| true)
+    }
+
     /// Titles that were begun here and that `listed` does not have, as rows of a catalogue. The
     /// server hears of no place that is kept here, so it does not list them to go on with.
     pub(super) fn begun_here(
@@ -396,6 +419,18 @@ impl Viewing {
         visibility: &Visibility,
         listed: &HashSet<Uuid>,
     ) -> Result<Vec<Value>, Failure> {
+        let begun = |mark: &store::Mark| !mark.finished && mark.position > 0.0;
+        let titles = self.marked_here(server, visibility, listed, begun)?;
+        Ok(titles.into_iter().map(|title| title.row).collect())
+    }
+
+    fn marked_here(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+        listed: &HashSet<Uuid>,
+        wanted: impl Fn(&store::Mark) -> bool,
+    ) -> Result<Vec<Marked>, Failure> {
         let Some(pages) = self.pages() else {
             return Ok(Vec::new());
         };
@@ -403,7 +438,7 @@ impl Viewing {
             .missing(listed)
             .into_iter()
             .filter_map(|id| pages.latest(id))
-            .filter(|mark| !mark.finished && mark.position > 0.0 && pages.kept(mark.when))
+            .filter(|mark| wanted(mark) && pages.kept(mark.when))
             .collect();
         begun.sort_by_key(|mark| std::cmp::Reverse(mark.when));
         begun.truncate(PAGE);
@@ -426,15 +461,20 @@ impl Viewing {
         )?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         visibility.prepare_shelf(server, rows.iter().take(PAGE))?;
-        let begun: HashSet<_> = begun.iter().map(|mark| mark.item).collect();
-        Ok(rows
+        let mut titles: Vec<_> = begun
             .iter()
-            .take(PAGE)
-            .filter_map(|row| {
-                let id = uuid(row, "Id").filter(|id| begun.contains(id))?;
-                pages.project(row, visibility, id)
+            .filter_map(|mark| {
+                // The server answers in an order of its own.
+                let item = mark.item;
+                let listed = |row: &&Value| uuid(row, "Id") == Some(item);
+                let title = rows.iter().take(PAGE).find(listed)?;
+                let row = pages.project(title, visibility, item)?;
+                let show = uuid(title, "SeriesId");
+                Some(Marked { item, show, row })
             })
-            .collect())
+            .collect();
+        titles.sort_by_key(|title| std::cmp::Reverse(title.row["lastPlayed"].as_u64()));
+        Ok(titles)
     }
 
     /// Whether the content policy got through and named where the places are.
