@@ -244,6 +244,7 @@ final class AppModel {
     // MARK: Playing
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        tvLaunch.cancel()
         if let tv = playbackTV {
             tvLaunch.send(item, from: start, to: tv, model: self)
             return
