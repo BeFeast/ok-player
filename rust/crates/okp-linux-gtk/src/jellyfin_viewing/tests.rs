@@ -16,7 +16,7 @@ const WAIT: Duration = Duration::from_secs(60);
 /// A Jellyfin server on the loopback that answers by route and writes down every request.
 struct Server {
     url: String,
-    lines: Arc<Mutex<Vec<String>>>,
+    heard: Arc<Mutex<Vec<Heard>>>,
     /// It cannot say anything about a film for a while.
     away: Arc<AtomicBool>,
     /// One `/Ancestors` check fails before the server answers again.
@@ -27,23 +27,88 @@ struct Server {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// One connection, for a test that fails: who asked for what, and what became of the answer. The
+/// times count from the start of the server.
+struct Heard {
+    /// The port and the `DeviceId` of the client. Every sign-in of a player has its own.
+    from: String,
+    line: String,
+    /// How long the request had been here before the server took it. A client that gave up at a
+    /// limit of its own waited at least that long.
+    waited: Duration,
+    taken: Duration,
+    answered: Option<Duration>,
+    ended: Duration,
+    /// The client had closed the connection before the answer began.
+    left: bool,
+    /// Why the client did not get the whole answer.
+    lost: Option<std::io::Error>,
+}
+
+impl std::fmt::Display for Heard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { from, line, .. } = self;
+        write!(f, "{line:?} of {from}: waited {:?}, ", self.waited)?;
+        write!(f, "taken at {:?}, ", self.taken)?;
+        match self.answered {
+            Some(at) => write!(f, "answer began at {at:?}, ")?,
+            None => write!(f, "no answer began, ")?,
+        }
+        write!(f, "ended at {:?}", self.ended)?;
+        let Some(error) = &self.lost else {
+            return Ok(());
+        };
+        let when = match (self.left, self.answered) {
+            (true, _) => "before the answer began",
+            (false, Some(_)) => "while it was answered",
+            (false, None) => "before it had asked",
+        };
+        write!(f, ". LOST: the client closed it {when} ({error})")
+    }
+}
+
+/// What the kernel knows of a connection: since when it has been waiting to be read, and whether the
+/// other side has closed it.
+fn tcp_info(stream: &TcpStream) -> (Duration, bool) {
+    use std::os::fd::AsRawFd;
+    const CLOSE: u8 = 7;
+    const CLOSE_WAIT: u8 = 8;
+    // SAFETY: plain numbers, and the kernel writes no more than `size` bytes of them.
+    let (info, known) = unsafe {
+        let mut info: libc::tcp_info = std::mem::zeroed();
+        let mut size = size_of_val(&info) as libc::socklen_t;
+        let known = libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &mut size,
+        );
+        (info, known == 0)
+    };
+    assert!(known, "no TCP_INFO: {}", std::io::Error::last_os_error());
+    let waited = Duration::from_millis(info.tcpi_last_data_recv.into());
+    (waited, matches!(info.tcpi_state, CLOSE | CLOSE_WAIT))
+}
+
 impl Server {
     fn start() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/jf/", listener.local_addr().unwrap());
-        let lines = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let away = Arc::new(AtomicBool::new(false));
         let ancestors_away_once = Arc::new(AtomicBool::new(false));
         let gone = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
+            let (heard, stop) = (Arc::clone(&heard), Arc::clone(&stop));
             let (away, ancestors_away_once, gone) = (
                 Arc::clone(&away),
                 Arc::clone(&ancestors_away_once),
                 Arc::clone(&gone),
             );
+            let since = Instant::now();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -51,7 +116,21 @@ impl Server {
                             stream.set_nonblocking(false).unwrap();
                             let (away, gone) =
                                 (away.load(Ordering::SeqCst), gone.load(Ordering::SeqCst));
-                            answer(&stream, &lines, away, &ancestors_away_once, gone);
+                            heard.lock().unwrap().push(Heard {
+                                from: stream.peer_addr().map_or(0, |it| it.port()).to_string(),
+                                line: String::new(),
+                                waited: Duration::ZERO,
+                                taken: since.elapsed(),
+                                answered: None,
+                                ended: Duration::ZERO,
+                                left: false,
+                                lost: None,
+                            });
+                            let done =
+                                answer(&stream, &heard, since, away, &ancestors_away_once, gone);
+                            let mut heard = heard.lock().unwrap();
+                            let last = heard.last_mut().unwrap();
+                            (last.ended, last.lost) = (since.elapsed(), done.err());
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -63,7 +142,7 @@ impl Server {
         };
         Self {
             url,
-            lines,
+            heard,
             away,
             ancestors_away_once,
             gone,
@@ -73,7 +152,8 @@ impl Server {
     }
 
     fn requests(&self) -> Vec<String> {
-        self.lines.lock().unwrap().clone()
+        let heard = self.heard.lock().unwrap();
+        heard.iter().map(|it| it.line.clone()).collect()
     }
 }
 
@@ -83,24 +163,40 @@ impl Drop for Server {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // A client may hang up as the last thing it does. Anything it still asked for afterwards it did
+        // without that answer, so the test proves nothing.
+        let heard = std::mem::take(&mut *self.heard.lock().unwrap());
+        let told: String = heard.iter().map(|it| format!("\n  {it}")).collect();
+        let lost = heard.iter().rev().skip(1).any(|it| it.lost.is_some());
+        if std::thread::panicking() {
+            eprintln!("what the test server heard:{told}");
+        } else if lost {
+            panic!("a client did not get its answer:{told}");
+        }
     }
+}
+
+/// Of the connection that is being answered.
+fn note(heard: &Mutex<Vec<Heard>>, what: impl FnOnce(&mut Heard)) {
+    what(heard.lock().unwrap().last_mut().unwrap());
 }
 
 fn answer(
     mut stream: &TcpStream,
-    lines: &Mutex<Vec<String>>,
+    heard: &Mutex<Vec<Heard>>,
+    since: Instant,
     away: bool,
     ancestors_away_once: &AtomicBool,
     gone: bool,
-) {
-    stream.set_read_timeout(Some(WAIT)).unwrap();
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(WAIT))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
+    reader.read_line(&mut line)?;
     let mut length = 0;
     loop {
         let mut header = String::new();
-        reader.read_line(&mut header).unwrap();
+        reader.read_line(&mut header)?;
         let header = header.trim_end();
         if header.is_empty() {
             break;
@@ -110,11 +206,16 @@ fn answer(
         {
             length = value.trim().parse().unwrap();
         }
+        if let Some((_, device)) = header.split_once("DeviceId=\"") {
+            let device = device.split('"').next().unwrap_or_default();
+            note(heard, |it| it.from = format!("{} ({device})", it.from));
+        }
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
+    reader.read_exact(&mut body)?;
     let line = line.trim_end().to_owned();
-    lines.lock().unwrap().push(line.clone());
+    let (waited, _) = tcp_info(stream);
+    note(heard, |it| (it.line, it.waited) = (line.clone(), waited));
     let path = line.split(' ').nth(1).unwrap_or("");
     let route = path.split('?').next().unwrap_or("");
     let (status, headers, body): (u16, String, Vec<u8>) = if route.ends_with("/Videos/")
@@ -158,13 +259,58 @@ fn answer(
         };
         (200, String::new(), json.to_string().into_bytes())
     };
+    let (_, left) = tcp_info(stream);
+    note(heard, |it| {
+        (it.answered, it.left) = (Some(since.elapsed()), left)
+    });
     write!(
         stream,
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Content-Type: application/json\r\nConnection: close\r\n\r\n",
         body.len()
-    )
-    .unwrap();
-    stream.write_all(&body).unwrap();
+    )?;
+    stream.write_all(&body)
+}
+
+#[test]
+fn a_lost_answer_is_told_with_who_and_when() {
+    let server = Server::start();
+    let address = server.url.split('/').nth(2).unwrap().to_owned();
+    let ask = |mut stream: &TcpStream, path: &str| {
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nAuthorization: DeviceId=\"{path}\"\r\n\r\n"
+        )
+        .unwrap();
+    };
+    // The server answers one after the other, so the second waits for the first, and gives up.
+    let first = TcpStream::connect(&address).unwrap();
+    let second = TcpStream::connect(&address).unwrap();
+    ask(&second, "/impatient");
+    let port = second.local_addr().unwrap().port();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(second);
+    ask(&first, "/first");
+    // It goes on, and the next one gets an answer.
+    let mut third = TcpStream::connect(&address).unwrap();
+    ask(&third, "/third");
+    let mut reply = String::new();
+    third.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    {
+        let heard = server.heard.lock().unwrap();
+        assert!(
+            heard[1].waited >= Duration::from_millis(300),
+            "{}",
+            heard[1]
+        );
+        assert!(heard[0].lost.is_none() && heard[1].lost.is_some());
+    }
+    let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(server)));
+    let told = *end.unwrap_err().downcast::<String>().unwrap();
+    let asked = format!("\"GET /impatient HTTP/1.1\" of {port} (/impatient): waited ");
+    assert!(told.contains(&asked), "{told}");
+    let closed = "LOST: the client closed it before the answer began";
+    assert_eq!(told.matches(closed).count(), 1, "{told}");
 }
 
 /// One start of the player: its own client, queue and main loop, the history in `folder`.
