@@ -57,6 +57,17 @@ final class CaptionTests: XCTestCase {
                        TVCaptionWatch.loading)
     }
 
+    func testAskingAgainGivesTheSameTrackAnotherEightSeconds() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let pending = TVCaptions(tracks: 1, loading: true)
+        _ = watch.look(pending, chosen: true, shown: true, at: start)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(10)).note)
+        watch.showLoadingAgain()
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(11)).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(19)).note)
+    }
+
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
         XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)

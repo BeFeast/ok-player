@@ -51,6 +51,28 @@ private final class PlayerTransport: TVTransport {
     }
 }
 
+#if os(tvOS)
+/// AVKit reports selections and the transport bar, but not a dismissal of
+/// just its subtitle menu. Keep the native menu and refresh on user interaction.
+@MainActor
+private final class CaptionInteraction: NSObject, AVPlayerViewControllerDelegate {
+    var requested = false
+    private var sawHiddenBar = false
+
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              didSelect option: AVMediaSelectionOption?, in group: AVMediaSelectionGroup) {
+        if option?.mediaType == .subtitle { requested = true }
+    }
+
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willTransitionToVisibilityOfTransportBar visible: Bool,
+                              with coordinator: AVPlayerViewControllerAnimationCoordinator) {
+        if !visible { sawHiddenBar = true }
+        if visible && sawHiddenBar { requested = true }
+    }
+}
+#endif
+
 /// The subtitles of a video that has two of one language: every track by the name of the core.
 /// It stands in for the menu of AVKit, which leaves the second one out.
 @MainActor
@@ -138,6 +160,7 @@ private final class CaptionMenu {
         UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
             guard let self else { return }
             wanted = .some(at)
+            (controller.delegate as? CaptionInteraction)?.requested = true
             keep(at.map { self.names[$0] }.map(TVSubtitleChoice.track) ?? .off)
             look()
         }
@@ -323,6 +346,11 @@ final class VideoRunner {
         for option in group.options { names.append(await Self.name(of: option)) }
         guard !Task.isCancelled else { return }
         var kept = session.subtitles(of: request)
+        #if os(tvOS)
+        let interaction = CaptionInteraction()
+        controller.delegate = interaction
+        defer { if controller.delegate === interaction { controller.delegate = nil } }
+        #endif
         let menu = CaptionMenu(item, group, names, on: controller, kept: kept,
                                isShown: { [session] in session.opening.picture != nil },
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
@@ -359,6 +387,12 @@ final class VideoRunner {
                 let chosen = at != nil
                 menu?.showLoading(on: captions.loading ? at : nil)
                 if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
+                #if os(tvOS)
+                if interaction.requested {
+                    interaction.requested = false
+                    watch.showLoadingAgain()
+                }
+                #endif
                 let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil, track: at ?? 0)
                 if again, let option {
                     item.select(nil, in: group)
