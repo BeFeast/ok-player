@@ -127,11 +127,6 @@ final class HomeTests: XCTestCase {
         see(app.staticTexts["Continue watching"], "what an older player has to go on with")
         XCTAssertFalse(item("The Answer").exists, "it belongs to this iPhone")
         XCTAssertFalse(item("Home Videos").exists, "a library of this iPhone")
-        // The next start has it at once. A sign-in over http is not kept, so this is asked of a player.
-        sleep(2)
-        app.terminate()
-        app.launch()
-        XCTAssertTrue(app.buttons["home-play"].waitForExistence(timeout: 2), "the saved Home")
         openMovies()
         assertFilms("Northbound", not: "Last Local")
 
@@ -146,5 +141,13 @@ final class HomeTests: XCTestCase {
             openMovies()
             assertFilms("Northbound", not: "Last Local")
         }
+
+        // The next start has Home at once. A sign-in over http is not kept, so this is asked of the player, and last.
+        goHome()
+        see(app.buttons["home-play"], "Home of the player")
+        sleep(2)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["home-play"].waitForExistence(timeout: 2), "the saved Home")
     }
 }
