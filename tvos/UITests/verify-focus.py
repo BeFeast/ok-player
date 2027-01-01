@@ -38,7 +38,7 @@ IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number
 
 SEASON = uuid.UUID(int=uuid.UUID(IDS[0]).int + 0x1000).hex
 EPISODE_SEVEN = uuid.UUID(int=1007).hex
-GRID_TESTS = ["One", "Nine", "Ten", "Eleven", "TwentyFive", "Movies", "Return"]
+GRID_TESTS = ["One", "Nine", "Ten", "Eleven", "TwentyFive", "Movies", "Details", "Return"]
 
 
 def grid_rows(count, episodes):
@@ -137,6 +137,7 @@ def main():
         server.film, server.fixture = None, (remote.fake.movie(120), {}, b"", b"")
         if GRID:
             server.size = 10
+            server.text_delay = 0
             server.film = remote.Server("ffmpeg", Path(folder), "h264", 0)
         server.fixture[0].update(ParentId=remote.fake.hover.STORAGE,
                                  UserData={"ItemId": remote.MOVIE, "PlaybackPositionTicks": 0, "Played": False})

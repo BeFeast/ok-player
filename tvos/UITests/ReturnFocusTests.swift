@@ -273,12 +273,25 @@ extension ReturnFocusTests {
         assertFocus("Film 009", "single movie in last row")
     }
 
-    func testGridReturn() throws {
+    private func reachSeven() throws {
         try season(10)
         press(.down)
         assertFocus("Episode 004", "second row")
         press(.down)
         assertFocus("Episode 007", "third row")
+    }
+
+    func testGridDetails() throws {
+        try reachSeven()
+        press(.select)
+        assertFocus("Play", "the episode details")
+        press(.menu)
+        assertFocus("Episode 007", "return from episode details")
+        XCTAssertTrue(button("Episode 007").isHittable)
+    }
+
+    func testGridReturn() throws {
+        try reachSeven()
         press(.playPause)
         let until = Date().addingTimeInterval(10)
         while Date() < until && focused.hasPrefix("Episode 007") { usleep(150_000) }
