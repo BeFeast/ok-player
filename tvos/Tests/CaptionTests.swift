@@ -17,6 +17,32 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
     }
 
+    func testSlowSubtitlesLeaveThePictureClearAndStillArrive() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(8)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(120)).note)
+        let arrived = TVCaptions(tracks: 1, late: 1)
+        XCTAssertTrue(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(121)).again)
+        XCTAssertFalse(watch.look(arrived, chosen: true, shown: true, at: start + .seconds(122)).again)
+    }
+
+    func testALateFailureIsToldOnceAcrossAutomaticRetries() {
+        let start = ContinuousClock.now
+        var watch = TVCaptionWatch()
+        let pending = TVCaptions(tracks: 1, loading: true)
+        let failure = TVCaptions(tracks: 1, failed: true)
+        _ = watch.look(pending, chosen: true, shown: true, at: start)
+        XCTAssertEqual(watch.look(failure, chosen: true, shown: true, at: start + .seconds(300)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(308)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(309)).note)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(310)).note)
+        _ = watch.look(pending, chosen: false, shown: true, at: start + .seconds(311))
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(312)).note, TVCaptionWatch.loading)
+    }
+
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
         XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)
