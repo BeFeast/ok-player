@@ -381,14 +381,16 @@ int main(void) {
             with self.subTest(holders=holders):
                 release = self.release()
                 open_now = [self.hold_lock(*holder) for holder in holders]
-                status, phase, error = self.apply(release)
+                try:
+                    status, phase, error = self.apply(release)
+                finally:
+                    for process in open_now:
+                        process.kill()
+                        process.wait()
                 self.assertNotEqual(status, 0)
                 self.assertEqual(phase, "ready\n")
                 self.assertIn("Another OK Player is still open or being installed. Close it", error)
                 self.assertEqual(self.target.readlink(), self.previous)
-                for process in open_now:
-                    process.kill()
-                    process.wait()
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()
