@@ -33,6 +33,10 @@ struct Host {
 
 impl Host {
     fn start() -> Self {
+        Self::with_video_disconnect(None)
+    }
+
+    fn with_video_disconnect(disconnected: Option<std::sync::mpsc::Sender<()>>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let host = Self {
@@ -55,6 +59,7 @@ impl Host {
                 }
                 let (log, hidden, slow) = (log.clone(), hidden.clone(), slow.clone());
                 let closed = closed.load(Ordering::SeqCst);
+                let disconnected = disconnected.clone();
                 // An open film that nobody reads on holds its answer up, and only its own.
                 thread::spawn(move || {
                     let request = read_request(&stream);
@@ -101,12 +106,23 @@ impl Host {
                         body
                     };
                     // The reader may be gone by now.
-                    let _ = write!(
+                    let written = write!(
                         stream,
                         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
                         body.len()
                     )
                     .and_then(|()| stream.write_all(&body));
+                    if let Some(disconnected) = disconnected
+                        && status == 206
+                        && written.is_ok()
+                    {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        if stream.read(&mut [0]).ok() == Some(0) {
+                            let _ = disconnected.send(());
+                        }
+                    }
                 });
             }
         });
@@ -142,6 +158,20 @@ fn play(client: &mut Jellyfin, selection: Option<Value>) -> String {
     let reply = request(client, ask);
     let stream = reply["stream"].as_str();
     stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
+}
+
+#[test]
+fn preparing_a_film_releases_the_opening_response_before_the_decoder_claims_it() {
+    let (disconnected, closed) = std::sync::mpsc::channel();
+    let host = Host::with_video_disconnect(Some(disconnected));
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = host.client(&dir, false);
+    let location = play(&mut client, None);
+    assert!(awaits_opening(&location));
+    closed
+        .recv_timeout(Duration::from_secs(3))
+        .expect("an unclaimed handoff must not hold the opening HTTP response");
+    assert!(awaits_opening(&location));
 }
 
 #[test]

@@ -174,7 +174,7 @@ struct Pending {
     leave: Option<again::Leave>,
     initial: options::Initial,
     verified_scenes: bool,
-    first_range: Option<(Vec<u8>, PlaybackReader)>,
+    first_range: Option<Vec<u8>>,
     audio: Vec<AudioChoice>,
     source: Original,
     subtitles: Vec<subtitles::Track>,
@@ -538,14 +538,10 @@ pub(super) fn prepare(
     let probe = server.video(item, selected.id, 0, requested - 1, None)?;
     let (end, length) = opening_range(&probe, requested)?;
     let validator = probe.headers().get("ETag").cloned();
-    let first_range = if end == 1 {
-        read_body(probe, 1)?;
-        None
-    } else {
-        let mut reader = PlaybackReader::default();
-        let bytes = reader.chunk(probe.into_body().into_reader(), 0, end)?;
-        Some((bytes, reader))
-    };
+    // Finish the response here. An unclaimed handoff can outlive the
+    // page that requested it, so it must not own a live response body.
+    let prefix = read_body(probe, end)?;
+    let first_range = (end > 1).then_some(prefix);
     let mut source = Original {
         grant: Grant::Video,
         server: Arc::downgrade(server),
@@ -563,6 +559,13 @@ pub(super) fn prepare(
         validator,
     };
     let verified_scenes = super::scenes::matches(length, |offset, len| {
+        if offset == 0
+            && let Some(prefix) = first_range
+                .as_deref()
+                .and_then(|bytes| bytes.get(..len as usize))
+        {
+            return Some(prefix.to_vec());
+        }
         let response = source.range(server, offset, offset + len - 1).ok()?;
         read_body(response, len).ok()
     });
@@ -1065,12 +1068,15 @@ impl DirectStream {
             entry.initial.chosen,
         );
         let (cache, reader) = match entry.first_range {
-            Some((bytes, reader)) => (
-                BlockCache {
-                    blocks: vec![(0, bytes)],
-                },
-                reader,
-            ),
+            Some(bytes) => {
+                let next = Some(bytes.len() as u64);
+                (
+                    BlockCache {
+                        blocks: vec![(0, bytes)],
+                    },
+                    PlaybackReader { next, body: None },
+                )
+            }
             None => (BlockCache::default(), PlaybackReader::default()),
         };
         Some(Self {
