@@ -8,6 +8,7 @@ DEVICE is the id of a Simulator from `xcrun simctl list devices tvOS`. Run
 arguments go to xcodebuild, like `-derivedDataPath .build-xcode`. No window opens.
 
 Set OKP_FOCUS_FOLDERS=unavailable to exercise individual ancestor checks after a failed scan.
+Set OKP_FOCUS_GRID=1 for season and movie grids, including real playback with ffmpeg.
 Set OKP_FOCUS_LONG=1 to run only the offscreen active library regression with 20 libraries.
 The Shows library has 120 shows in pages of 36, each with three seasons, except:
 2 is empty, 3 opens after three seconds, 4 has 72 seasons whose second page takes three
@@ -20,6 +21,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
+import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
@@ -29,8 +31,27 @@ SPEC = importlib.util.spec_from_file_location("remote", TVOS / "verify-remote.py
 remote = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(remote)
 SHOWS = remote.fake.SHOWS
+GRID = os.getenv("OKP_FOCUS_GRID") == "1"
 LONG = os.getenv("OKP_FOCUS_LONG") == "1"
 IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number in range(1, 121)]
+
+
+SEASON = uuid.UUID(int=uuid.UUID(IDS[0]).int + 0x1000).hex
+EPISODE_SEVEN = uuid.UUID(int=1007).hex
+GRID_TESTS = ["One", "Nine", "Ten", "Eleven", "TwentyFive", "Movies", "Return"]
+
+
+def grid_rows(count, episodes):
+    parent = SEASON if episodes else remote.fake.hover.STORAGE
+    for n in range(1, count + 1):
+        item = uuid.UUID(int=(1000 if episodes else 2000) + n).hex
+        row = dict(remote.fake.movie(120), Id=item, ParentId=parent,
+                   Name=f"Episode {n:03}" if episodes else f"Film {n:03}",
+                   UserData={"ItemId": item, "Played": False, "PlaybackPositionTicks": 0})
+        if episodes:
+            row.update(Type="Episode", SeasonId=SEASON, SeriesId=IDS[0], SeriesName="Show 001",
+                       ParentIndexNumber=1, IndexNumber=n)
+        yield row
 
 
 class Jellyfin(remote.Jellyfin):
@@ -62,6 +83,22 @@ class Jellyfin(remote.Jellyfin):
             self.reply_folders(uri, hover.folder_row(hover.STORAGE, "movies", hover.DISKS), hidden)
             return
         path = uri.path.replace("-", "").lower()
+        if GRID:
+            if path.startswith("/__size/"):
+                self.server.size = int(path.split("/")[-1])
+                return self.reply({})
+            if path == "/items" and parent == SEASON:
+                return self.rows(*grid_rows(self.server.size, True))
+            if path == "/items" and parent == hover.FOLDER and "startIndex" in params:
+                return self.rows(*grid_rows(9, False))
+            if EPISODE_SEVEN in path:
+                if path.endswith("/ancestors"):
+                    return self.reply([{"Id": SEASON, "Type": "Season"}, {"Id": IDS[0], "Type": "Series"},
+                                       {"Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"}])
+                if path.startswith("/videos/") or path.endswith("/playbackinfo") or path.endswith("/userdata"):
+                    self.path = self.path.replace(str(uuid.UUID(EPISODE_SEVEN)), EPISODE_SEVEN)
+                    self.path = self.path.replace(EPISODE_SEVEN, remote.MOVIE)
+                    return super().do_GET()
         if self.child in path and "/ancestors" in path:
             return self.reply([hidden, {"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder",
                                         "CollectionType": "movies"}])
@@ -96,8 +133,11 @@ class Jellyfin(remote.Jellyfin):
 def main():
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.film, server.fixture = None, (remote.fake.movie(120), {}, b"", b"")
+        if GRID:
+            server.size = 10
+            server.film = remote.Server("ffmpeg", Path(folder), "h264", 0)
         server.fixture[0].update(ParentId=remote.fake.hover.STORAGE,
                                  UserData={"ItemId": remote.MOVIE, "PlaybackPositionTicks": 0, "Played": False})
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
@@ -108,11 +148,20 @@ def main():
         if LONG:
             env["TEST_RUNNER_OKP_FOCUS_LONG"] = "1"
             target += "/testAViewerWhoGoesElsewhereWhileAPageLoadsKeepsTheFocus"
+        targets = [f"-only-testing:{target}"]
+        if not LONG:
+            cases = [f"{target}/testGrid{case}" for case in GRID_TESTS]
+            if GRID:
+                targets = [f"-only-testing:{case}" for case in cases]
+            else:
+                targets.extend(f"-skip-testing:{case}" for case in cases)
         result = subprocess.run(
             ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
-             "-destination", f"id={sys.argv[1]}", f"-only-testing:{target}",
+             "-destination", f"id={sys.argv[1]}", *targets,
              "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env)
         server.shutdown()
+        if server.film:
+            server.film.stop()
     if Jellyfin.leaked:
         sys.exit("An image was requested for a child of a hidden folder")
     return result.returncode

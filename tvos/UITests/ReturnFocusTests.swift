@@ -223,3 +223,70 @@ final class ReturnFocusTests: XCTestCase {
         assertFocus("Last Local", "the video has closed")
     }
 }
+
+extension ReturnFocusTests {
+    private func season(_ count: Int) throws {
+        let port = try XCTUnwrap(ProcessInfo.processInfo.environment["OKP_FOCUS_PORT"])
+        let size = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/__size/\(count)"))
+        let ready = expectation(description: "season prepared")
+        URLSession.shared.dataTask(with: size) { _, response, _ in
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            ready.fulfill()
+        }.resume()
+        wait(for: [ready], timeout: 5)
+        enterShows()
+        open("Show 001")
+        assertFocus("Season 001", "in the show")
+        press(.select)
+        assertFocus("Episode 001", "in the season")
+    }
+
+    private func episode(_ n: Int) -> String { String(format: "Episode %03d", n) }
+
+    private func reach(_ count: Int) throws {
+        try season(count)
+        for n in stride(from: 4, through: count, by: 3) {
+            press(.down)
+            assertFocus(episode(n), "first column of row \(n / 3 + 1)")
+        }
+        for _ in 0..<((count - 1) % 3) { press(.right) }
+        assertFocus(episode(count), "last episode of \(count)")
+        XCTAssertTrue(button(episode(count)).isHittable)
+    }
+
+    func testGridOne() throws { try reach(1) }
+    func testGridNine() throws { try reach(9) }
+    func testGridTen() throws { try reach(10) }
+    func testGridEleven() throws { try reach(11) }
+    func testGridTwentyFive() throws { try reach(25) }
+
+    func testGridMovies() {
+        press(.up)
+        assertFocus("Movies", "movie library")
+        press(.select)
+        XCTAssertTrue(button("Film 001").waitForExistence(timeout: 10))
+        press(.right)
+        assertFocus("Film 001", "first movie")
+        press(.down)
+        assertFocus("Film 005", "second row")
+        press(.down)
+        assertFocus("Film 009", "single movie in last row")
+    }
+
+    func testGridReturn() throws {
+        try season(10)
+        press(.down)
+        assertFocus("Episode 004", "second row")
+        press(.down)
+        assertFocus("Episode 007", "third row")
+        press(.playPause)
+        let until = Date().addingTimeInterval(10)
+        while Date() < until && focused.hasPrefix("Episode 007") { usleep(150_000) }
+        XCTAssertFalse(focused.hasPrefix("Episode 007"))
+        sleep(5)
+        XCTAssertFalse(button("Back to Library").exists, "playback failed")
+        press(.menu)
+        assertFocus("Episode 007", "return to the playing episode")
+        XCTAssertTrue(button("Episode 007").isHittable)
+    }
+}
