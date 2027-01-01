@@ -345,6 +345,8 @@ enum Action {
         enabled: bool,
     },
     Observe(viewing::Sample),
+    /// The app is in front again: what the server did not hear is told again.
+    SharePlaces,
     /// The private session that the policy was asked for in is over, and the policy goes on: the
     /// places are kept again, as after `visibility`. Nothing that is open or queued ends.
     KeepViewing {
@@ -1216,9 +1218,12 @@ impl Jellyfin {
                         if keeps {
                             // The loopback address is another one each time and ends with it.
                             let key = format!("okptv://{}", Uuid::new_v4().simple());
-                            // No server is told of this place, whatever the viewer has agreed to
-                            // for Direct Play.
-                            let mut kept = json!({"stream":key, "canReport":false});
+                            // Of a place on a phone no server is told, whatever the viewer has
+                            // agreed to for Direct Play.
+                            if !iphone {
+                                self.viewing.share_waiting(server)?;
+                            }
+                            let mut kept = json!({"stream":key, "canReport":!iphone});
                             let original = viewing::Original {
                                 item,
                                 row: &row,
@@ -1530,6 +1535,10 @@ impl Jellyfin {
                     }
                     Action::Consent { enabled } => {
                         return self.viewing.configure_sync(enabled, ask);
+                    }
+                    Action::SharePlaces => {
+                        self.viewing.share_waiting(server)?;
+                        return Ok(json!({}));
                     }
                     Action::Observe(sample) => {
                         // A shell cannot tell a song from a film that was unavailable before.

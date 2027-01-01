@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 mod home;
+mod shares;
 
 const FILM: u128 = 11;
 const OTHER_FILM: u128 = 12;
@@ -24,6 +25,8 @@ struct Server {
     refused: Arc<Mutex<Vec<String>>>,
     /// The questions it is too busy for.
     busy: Arc<Mutex<Vec<String>>>,
+    /// The questions whose answers are lost on the way.
+    silent: Arc<Mutex<Vec<String>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -56,6 +59,7 @@ impl Server {
             files: Arc::new(Mutex::new(vec![file("file")])),
             refused: Arc::default(),
             busy: Arc::default(),
+            silent: Arc::default(),
         };
         let image_delay = server.image_delay.clone();
         let image_peak = server.image_peak.clone();
@@ -66,6 +70,7 @@ impl Server {
         let files = Arc::clone(&server.files);
         let refused = Arc::clone(&server.refused);
         let busy = Arc::clone(&server.busy);
+        let silent = Arc::clone(&server.silent);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -84,7 +89,8 @@ impl Server {
                         break;
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                let mut sent = vec![0; length];
+                reader.read_exact(&mut sent).unwrap();
                 asked.lock().unwrap().push(line.trim().to_owned());
                 if line.contains("/Images/") && image_delay.load(Ordering::Relaxed) == u64::MAX {
                     let _ = write!(
@@ -123,6 +129,14 @@ impl Server {
                     let list = list.lock().unwrap();
                     list.iter().any(|id| line.contains(id.as_str()))
                 };
+                let reply = if line.starts_with("POST ") && !among(&refused) && !among(&busy) {
+                    shares::write(&line, &sent, &mut titles.lock().unwrap()).unwrap_or(reply)
+                } else {
+                    reply
+                };
+                if among(&silent) {
+                    continue; // it has done what it was asked, and the answer is lost
+                }
                 let (status, body) = if among(&refused) {
                     ("401 Unauthorized", not_permitted())
                 } else if among(&busy) {

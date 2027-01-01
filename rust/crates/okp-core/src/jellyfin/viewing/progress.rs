@@ -1,6 +1,7 @@
 //! Arm reporting only for a fresh, single-original Direct Play. A sample
 //! supplies playback facts and a one-use stream reference, never a target
-//! user, item or edition. There is no replay queue for stale network writes.
+//! user, item or edition. There is no replay queue for stale network writes; what an Apple TV
+//! says again is in [`super::share`].
 use super::{
     Failure, ReportCancellation, Server, Viewing,
     kept::{Arrival, CopyProof, Playback, Sample},
@@ -34,7 +35,7 @@ pub(in crate::jellyfin) struct Own {
     pub(in crate::jellyfin) named: bool,
 }
 
-fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
+pub(super) fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
     let data = server.get(&format!("/UserItems/{}/UserData", item.simple()), &[])?;
     if uuid(&data, "ItemId") != Some(item)
         || !data["PlaybackPositionTicks"].is_u64()
@@ -184,7 +185,7 @@ impl Viewing {
             && (reply["canReport"].is_null() || reply["canReport"] == true)
             && !multiple
             && ticks.is_some()
-            && source["Size"].as_u64() == Some(length)
+            && (lists_its_own || source["Size"].as_u64() == Some(length))
         {
             match stamp(server, item) {
                 Ok(data) => Some(data),
@@ -245,7 +246,14 @@ impl Viewing {
                     |mark: &Mark| mark.when < raw_date && !file.was_among_others(&mark.revision);
                 let named = named && last.is_none_or(|mark| mark.when < raw_date);
                 main = if named || alone && last.is_none_or(older) {
-                    row["position"].as_f64().unwrap_or(0.0)
+                    match &baseline {
+                        // Asked just now, and the row can be from a list of before.
+                        Some(data) if !named && data["played"] == true => 0.0,
+                        Some(data) if !named => {
+                            data["position"].as_u64().unwrap_or(0) as f64 / 10_000_000.0
+                        }
+                        _ => row["position"].as_f64().unwrap_or(0.0),
+                    }
                 } else {
                     let here = last.filter(|mark| !mark.finished && file.has(&mark.revision));
                     here.map_or(0.0, |mark| mark.position)
@@ -269,6 +277,8 @@ impl Viewing {
                 guard: PreviewGuard::new((main > 0.0).then_some(main)),
                 main,
                 last_save: None,
+                saved_at: 0,
+                at_pauses: lists_its_own,
                 was_playing: false,
                 observed_playing: false,
                 saved_row: reply["stream"]
@@ -281,6 +291,9 @@ impl Viewing {
                 // Cleared while the server was asked. It begins without that place.
                 playback.starts_over(Some(profile.read_at()));
                 reply["resumeAt"] = 0.0.into();
+            }
+            if playback.at_pauses {
+                kept.begins_to_share(&mut playback);
             }
             kept.active.push(playback);
             // Keep an existing reader until the new handoff is actually consumed.
@@ -409,6 +422,9 @@ impl Viewing {
         sample: &Sample,
         reply: &mut Value,
     ) -> Result<(), Failure> {
+        if playback.at_pauses {
+            return self.share(server, playback, sample.finished, reply);
+        }
         let reports = &self.places.reports;
         if playback.report_generation == reports.generation()
             && let Some(reported) = playback.report(server, sample, reports)?
