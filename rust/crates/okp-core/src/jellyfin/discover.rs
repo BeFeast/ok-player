@@ -1096,6 +1096,9 @@ impl Catalogue {
     pub(super) fn allows_artwork(&self, id: &str) -> bool {
         if self.artwork_row(id).is_some_and(|row| {
             row["posterHidden"] == true
+                || row["coverSource"]
+                    .as_str()
+                    .is_some_and(|source| self.folders.hides(source))
                 || row["coverGeneration"]
                     .as_u64()
                     .is_some_and(|n| n != self.folders.set())

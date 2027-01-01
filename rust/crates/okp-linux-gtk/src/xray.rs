@@ -339,6 +339,7 @@ impl XRayOverlay {
                     if loaded_credits.replace(true) {
                         return;
                     }
+                    clear_box(&credits_target);
                     let loading = gtk::Label::new(Some("Checking library…"));
                     loading.add_css_class("okp-xray-actor-role");
                     loading.set_xalign(0.0);
@@ -346,12 +347,28 @@ impl XRayOverlay {
                     let loc = loc_for_click.clone();
                     let (tx, rx) = std::sync::mpsc::channel::<Option<Value>>();
                     std::thread::spawn(move || {
-                        let _ = tx.send(okp_core::jellyfin::focus(&loc, Some(idx)));
+                        let mut reply = okp_core::jellyfin::focus(&loc, Some(idx));
+                        for delay in [250, 500, 1000] {
+                            if !reply.as_ref().is_some_and(|v| v["foldersLoading"] == true) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(delay));
+                            reply = okp_core::jellyfin::focus(&loc, Some(idx));
+                        }
+                        let _ = tx.send(reply);
                     });
                     let target = credits_target.clone();
+                    let loaded_credits = loaded_credits.clone();
                     glib::timeout_add_local(Duration::from_millis(30), move || {
                         match rx.try_recv() {
                             Ok(reply) => {
+                                if reply.as_ref().is_some_and(|v| v["foldersLoading"] == true) {
+                                    loading.set_label(
+                                        "Jellyfin folders are still loading. Reopen to try again.",
+                                    );
+                                    loaded_credits.set(false);
+                                    return glib::ControlFlow::Break;
+                                }
                                 clear_box(&target);
                                 let movies = reply
                                     .as_ref()

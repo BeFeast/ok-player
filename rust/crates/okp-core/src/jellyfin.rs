@@ -1775,8 +1775,13 @@ impl Jellyfin {
                     }
                     Action::Similar { id } => {
                         self.catalogue.title(&id)?;
-                        let found = similar(server, visibility, &id, self.viewing.private)?;
-                        return self.catalogue.relate(&id, found, &self.viewing);
+                        return match similar(server, visibility, &id, self.viewing.private) {
+                            Ok(found) => self.catalogue.relate(&id, found, &self.viewing),
+                            Err(Failure::FoldersLoading) => {
+                                Ok(json!({"items":[],"foldersLoading":true}))
+                            }
+                            Err(error) => Err(error),
+                        };
                     }
                     Action::Row { id } => {
                         let mut page = json!({"items":[self.catalogue.row(&id)?]});
@@ -2101,12 +2106,14 @@ fn title(
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
         [row] => {
-            let title = allowed(server, visibility, item, row)?;
+            if focus::id(row) != Some(item) {
+                return Err(Failure::InvalidReply);
+            }
             let folders = visibility.folders();
             if !viewing.is_playing(item) {
                 if folders.waiting() || folders.hides_some() {
                     visibility.prepare_found(server, rows)?;
-                    if !visibility.permits_found(row) {
+                    if !visibility.release_found(row)? {
                         return Err(Failure::Hidden);
                     }
                 }
@@ -2117,7 +2124,7 @@ fn title(
                     return Err(Failure::Hidden);
                 }
             }
-            Ok(title)
+            allowed(server, visibility, item, row)
         }
         _ => Err(Failure::InvalidReply),
     }
@@ -2220,6 +2227,7 @@ fn catalogue_of(
         "/Items"
     };
     let mut items = Vec::new();
+    let mut incomplete = false;
     let mut identities = std::collections::HashMap::new();
     // What a folder hides stays on the shelf, and is listed again when the folder does not hide it.
     let mut shown = 0;
@@ -2234,18 +2242,32 @@ fn catalogue_of(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if visibility.folders().needs_proof() {
-            visibility.prove_short(server, listed)?;
-        } else if query.is_some() {
+        let verify_found = query.is_some() && visibility.folders().waiting();
+        if query.is_some() {
             visibility.prepare_found(server, listed)?;
+        } else if visibility.folders().needs_proof() {
+            visibility.prove_short(server, listed)?;
         } else {
             visibility.prepare(server, listed)?;
         }
-        let permitted = |row: &&Value| match query {
-            Some(_) => visibility.permits_found(row),
-            None => visibility.permits(row),
-        };
-        for row in listed.iter().filter(permitted) {
+        for row in listed {
+            let permitted = if verify_found {
+                match visibility.release_found(row) {
+                    Ok(permitted) => permitted,
+                    Err(Failure::FoldersLoading) => {
+                        incomplete = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else if query.is_some() {
+                visibility.permits_found(row)
+            } else {
+                visibility.permits(row)
+            };
+            if !permitted {
+                continue;
+            }
             if shown == PAGE_SIZE {
                 break;
             }
@@ -2276,7 +2298,14 @@ fn catalogue_of(
             break;
         }
     }
-    Ok((json!({"items":items}), identities))
+    if incomplete && items.is_empty() {
+        return Err(Failure::FoldersLoading);
+    }
+    let mut reply = json!({"items":items});
+    if incomplete {
+        reply["foldersLoading"] = true.into();
+    }
+    Ok((reply, identities))
 }
 
 type Listed = (
@@ -2535,11 +2564,15 @@ fn similar(
         ],
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-    let rows = &rows[..rows.len().min(16)];
-    visibility.prepare_shelf(server, rows)?;
-    Ok(rows
+    let rows: Vec<_> = rows
         .iter()
-        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
+        .take(16)
+        .filter(|row| row["Type"] == "Movie" && focus::id(row) != Some(item))
+        .cloned()
+        .collect();
+    Ok(visibility
+        .release_shelf(server, &rows)?
+        .into_iter()
         .filter_map(|row| discover::project_with_identity(row, true, visibility))
         .collect())
 }

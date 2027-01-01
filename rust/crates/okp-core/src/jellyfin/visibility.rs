@@ -752,6 +752,79 @@ impl Visibility {
         )
     }
 
+    /// Release a row after checking its ancestry. Keep the individual proof
+    /// so that later catalogue and artwork filters reach the same decision.
+    pub(super) fn release_found(&self, row: &Value) -> Result<bool, Failure> {
+        if !self.permits_child(row) || self.restricted() && self.physical.is_empty() {
+            return Ok(false);
+        }
+        let item = id(row)?;
+        let set = self.folders.set();
+        let waiting = self.folders.waiting();
+        let checked = self.cached_ancestry(item, row, set);
+        if waiting && checked.is_none() {
+            return Err(Failure::FoldersLoading);
+        }
+        if self.ancestry_unchecked(item) {
+            return Err(if waiting {
+                Failure::FoldersLoading
+            } else {
+                Failure::AncestryRefused
+            });
+        }
+        if !self.permits_found(row) || waiting && checked != Some(true) {
+            return Ok(false);
+        }
+        self.folders.place(row);
+        if waiting {
+            self.folders.prove(item);
+        }
+        if self.folders.hides_row(row) || self.folders.hides(&item.simple().to_string()) {
+            if self.folders.waiting() {
+                return Err(Failure::FoldersLoading);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// An on-demand list can check individual rows while the shared scan is
+    /// incomplete. If the list has already failed, keep individually verified
+    /// titles even when some ancestry checks still have no verdict.
+    pub(super) fn release_shelf<'a>(
+        &self,
+        server: &Server,
+        rows: &'a [Value],
+    ) -> Result<Vec<&'a Value>, Failure> {
+        if self.folders.waiting() {
+            let fallback = self.folders.needs_proof();
+            match self.prepare_found(server, rows) {
+                Ok(()) => {}
+                Err(Failure::Unavailable | Failure::RateLimited) if fallback => {}
+                Err(error) => return Err(error),
+            }
+            let mut open = Vec::new();
+            let mut incomplete = false;
+            for row in rows {
+                match self.release_found(row) {
+                    Ok(true) => open.push(row),
+                    Ok(false) => {}
+                    Err(Failure::FoldersLoading) if fallback => incomplete = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if incomplete && open.is_empty() {
+                return Err(Failure::FoldersLoading);
+            }
+            return Ok(open);
+        }
+        self.prepare(server, rows)?;
+        Ok(rows
+            .iter()
+            .filter(|row| self.permits(row) && !self.folders.hides_row(row))
+            .collect())
+    }
+
     /// Whether a row of a search may be shown: it is itself allowed, and so is every folder above it.
     pub(super) fn permits_found(&self, row: &Value) -> bool {
         self.permits(row)

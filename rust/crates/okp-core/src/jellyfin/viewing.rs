@@ -672,9 +672,13 @@ impl Viewing {
         {
             return Ok(json!({"items":[]}));
         }
-        visibility.prepare_shelf(server, [next])?;
-        if !visibility.permits(next) {
-            return Ok(json!({"items":[]}));
+        match visibility.release_shelf(server, std::slice::from_ref(next)) {
+            Ok(open) if open.is_empty() => return Ok(json!({"items":[]})),
+            Ok(_) => {}
+            Err(Failure::FoldersLoading) => {
+                return Ok(json!({"items":[],"foldersLoading":true}));
+            }
+            Err(error) => return Err(error),
         }
         let mut projected =
             discover::project(next, true, visibility).ok_or(Failure::InvalidReply)?;
