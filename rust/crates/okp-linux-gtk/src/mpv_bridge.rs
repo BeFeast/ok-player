@@ -2221,6 +2221,7 @@ pub(crate) fn connect_state_poll(
         });
         bring_player_forward(&state, &empty_surface, &shown_open_serial);
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
+        crate::nfo_title::refresh_direct_web_title(&mut state.borrow_mut());
         if let Some(message) = poll_url_resolution(&state) {
             status_toast.show(&message);
         }

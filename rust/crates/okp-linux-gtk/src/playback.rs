@@ -1171,6 +1171,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         state.server_subtitles.stop(); // at once: nothing more is asked for or written
     }
     if state.private_session != enabled {
+        if !enabled {
+            state.direct_web_title = None;
+        }
         state
             .remote
             .private_switched(enabled, state.source_generation);
