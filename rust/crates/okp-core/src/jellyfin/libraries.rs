@@ -470,7 +470,10 @@ enum SetCheck {
 }
 
 impl SetCheck {
-    fn member_cover(row: &Value, id: Uuid, generation: u64) -> Option<Value> {
+    fn member_cover(policy: &Visibility, row: &Value, id: Uuid, generation: u64) -> Option<Value> {
+        if !policy.permits_poster(row) {
+            return None;
+        }
         let mut cover = json!({});
         super::posters::project_artwork(row, &mut cover);
         let tag = cover["artworkTag"].as_str()?;
@@ -595,7 +598,7 @@ fn visible_set(
                 continue;
             }
             let cover = needs_cover
-                .then(|| SetCheck::member_cover(member, child, generation))
+                .then(|| SetCheck::member_cover(visibility, member, child, generation))
                 .flatten();
             if visible && cover.is_none() {
                 continue;
@@ -1667,5 +1670,49 @@ impl Libraries {
             false => json!({"root":root.simple().to_string(), "parent":parent.simple().to_string(),
                 "removed":removed, "added":added, "nextOffset":next}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::tests::serve_with_hook;
+
+    #[test]
+    fn visible_collection_skips_adult_movie_artwork_when_posters_are_filtered() {
+        let (url, calls) = serve_with_hook(vec![(200, br#"{"Items":[]}"#.to_vec(), "")], |_| {});
+        let server = Server::new(&url).unwrap();
+        let policy = Visibility::load(&server, false, Vec::new(), None, false).unwrap();
+        calls.join().unwrap();
+
+        let adult = Uuid::from_u128(1);
+        let ordinary = Uuid::from_u128(2);
+        let members = [
+            (
+                adult,
+                json!({"Id":adult,"Type":"Movie","Tags":["Adult"],"ImageTags":{"Primary":"adult"}}),
+            ),
+            (
+                ordinary,
+                json!({"Id":ordinary,"Type":"Movie","ImageTags":{"Primary":"ordinary"}}),
+            ),
+        ];
+        // These members have already been accepted for display. Exercise only the
+        // poster policy so hiding adult titles cannot mask a cover regression.
+        let collection = |members: &[(Uuid, Value)]| {
+            let cover = members
+                .iter()
+                .find_map(|(id, row)| SetCheck::member_cover(&policy, row, *id, 0));
+            let mut node = json!({"artwork":false});
+            SetCheck::Visible(cover).cover(&mut node);
+            (node["artwork"].clone(), node["coverSource"].clone())
+        };
+        assert_eq!(
+            (collection(&members), collection(&members[..1])),
+            (
+                (json!(true), json!(ordinary.simple().to_string())),
+                (json!(false), Value::Null),
+            ),
+        );
     }
 }
