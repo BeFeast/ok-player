@@ -123,8 +123,14 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     player.open(FILM);
     let bright = || canvas_pixel(&window, &root).is_some_and(|pixel| pixel > 0xaaaaaa);
     let toast = crate::StatusToast::new();
-    player.until("a bright frame is presented", || {
+    // What the window does all the time. The picture can come after the film has loaded, and then only this
+    // looks for it.
+    let polls = || {
         crate::drain_mpv_events(&state, &toast);
+        cover.follow(&state.borrow());
+    };
+    player.until("a bright frame is presented", || {
+        polls();
         bright()
     });
     if paused {
@@ -160,8 +166,14 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
         cover.widget().is_visible(),
         "the withdrawn frame is still visible"
     );
+    // And none of the pictures that are drawn from now on has it.
+    let blank = Cell::new(0);
     player.until("the canvas is blank", || {
-        canvas_pixel(&window, &root).is_some_and(|pixel| pixel < 0x101010)
+        polls();
+        let pixel = canvas_pixel(&window, &root);
+        assert!(pixel.is_none_or(|pixel| pixel < 0x101010), "{pixel:x?}");
+        blank.set(blank.get() + usize::from(pixel.is_some()));
+        blank.get() > 20
     });
     if silent {
         player.until("the server receives logout without answering", || {
@@ -181,7 +193,8 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     fs::write(&song, wav(10)).unwrap();
     crate::playlist_ops::load_media_path(&state, song);
     player.until("audio playback starts", || {
-        crate::drain_mpv_events(&state, &toast);
+        polls();
+        assert!(!bright(), "the song shows the film");
         let state = state.borrow();
         state.presented_generation == Some(state.source_generation)
     });
@@ -195,7 +208,7 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     crate::playlist_ops::load_media_path(&state, next.clone());
     assert_eq!(state.borrow().current_file.as_ref(), Some(&next));
     player.until("a replacement movie becomes visible", || {
-        crate::drain_mpv_events(&state, &toast);
+        polls();
         bright()
     });
     player.settle();
