@@ -84,6 +84,10 @@ final class TVSession {
     private var source = TVGrantSource.none
     private var epoch = 0
     private var signOuts = 0
+    @ObservationIgnored private var viewerChose = false
+
+    /// A deliberate action takes precedence over the one-shot launch request.
+    func cancelUpdateRestore() { viewerChose = true }
     private var privateLibraries: [String] = []
     private(set) var started = false
     private(set) var user: String?

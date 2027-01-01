@@ -95,6 +95,39 @@ final class UpdateRetryTests: XCTestCase {
         XCTAssertEqual(lookups, 1)
     }
 
+    func testOpeningDetailsDuringRetryWins() async {
+        await launch()
+        session.retryPause = .milliseconds(100)
+        let task = Task { await restore() }
+        for _ in 0..<200 where lookups == 0 { await Task.yield() }
+        try? await Task.sleep(for: .milliseconds(10))
+        session.cancelUpdateRestore()
+        await task.value
+        XCTAssertEqual(lookups, 1)
+        XCTAssertNil(session.presentation)
+    }
+
+    func testOpeningDetailsDuringLookupWins() async {
+        await launch()
+        first = { [unowned self] in
+            session.cancelUpdateRestore()
+            return TVReply(items: [TVRow(id: "old", title: "First", kind: "Movie")])
+        }
+        await restore()
+        XCTAssertEqual(lookups, 1)
+        XCTAssertNil(session.presentation)
+    }
+
+    func testFocusAloneAllowsRestore() async {
+        await launch()
+        first = { [unowned self] in
+            session.didFocusEntry("other")
+            return TVReply(items: [TVRow(id: "old", title: "First", kind: "Movie")])
+        }
+        await restore()
+        XCTAssertEqual(session.presentation?.start, 77)
+    }
+
     func testRefusedTitleIsNeverRetried() async {
         await launch()
         first = { TVReply(error: "Not listed", policyRefusal: true) }
