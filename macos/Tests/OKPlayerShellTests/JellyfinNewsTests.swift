@@ -378,5 +378,49 @@ final class JellyfinNewsTests: XCTestCase {
         try answer("news", reply)
         XCTAssertEqual(library.recent.map(\.id), ["new", "ant"])
         XCTAssertEqual(library.items.map(\.id), ["new", "ant"])
+        XCTAssertTrue(library.newEpisodes.isEmpty, "no rail without episodes")
+    }
+
+    private func episode(_ id: String) -> JellyfinTitle {
+        JellyfinTitle(id: id, title: id, kind: "Episode", series: "Old series", overview: nil, year: nil, season: 3,
+                      episode: 1, duration: 60, position: 0, progress: 0, artwork: false)
+    }
+
+    func testANewEpisodeOfAnOldSeriesHasARailOfItsOwn() throws {
+        home = JellyfinHome(continuing: [film("begun")], recent: [film("ant")], films: [film("ant")])
+        try connect()
+        XCTAssertTrue(library.newEpisodes.isEmpty)
+        look(2)
+        var reply = JellyfinReply(home: JellyfinHome(continuing: [film("begun")],
+                                                     recent: [episode("s3e1"), film("ant"), episode("other")],
+                                                     films: [film("ant")]))
+        reply.news = 2
+        try answer("news", reply)
+        XCTAssertEqual(library.newEpisodes.map(\.id), ["s3e1", "other"], "in the order of the core")
+        XCTAssertEqual(library.recent.map(\.id), ["ant"])
+        library.selection = episode("s3e1")
+        XCTAssertEqual(library.selection?.id, "s3e1", "its card opens")
+        library.selection = nil
+
+        // Its folder is hidden now, and the core does not list it any more.
+        look(3)
+        reply = JellyfinReply(home: JellyfinHome(continuing: [film("begun")], recent: [film("ant"), episode("other")],
+                                                 films: [film("ant")]))
+        reply.news = 3
+        reply.hiddenSet = 5
+        try answer("news", reply)
+        XCTAssertEqual(library.newEpisodes.map(\.id), ["other"])
+        library.selection = episode("s3e1")
+        XCTAssertNil(library.selection, "an old menu does not open it")
+        library.signOut()
+        XCTAssertTrue(library.newEpisodes.isEmpty)
+    }
+
+    /// A core that does not tell films apart: the one rail has all, and nothing is there twice.
+    func testWithoutFilmsOfTheirOwnEverythingStaysInOneRail() throws {
+        home = JellyfinHome(continuing: [], recent: [film("ant"), episode("s3e1")])
+        try connect()
+        XCTAssertEqual(library.recent.map(\.id), ["ant", "s3e1"])
+        XCTAssertTrue(library.newEpisodes.isEmpty)
     }
 }

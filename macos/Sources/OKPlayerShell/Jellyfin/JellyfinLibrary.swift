@@ -86,6 +86,8 @@ struct JellyfinHome: Decodable {
     var films: [JellyfinTitle]? = nil
     /// What is shown as added last: films, where the core has told them apart.
     var added: [JellyfinTitle] { films ?? recent }
+    /// The rest of what was added last. None while `added` still has it.
+    var episodes: [JellyfinTitle] { films == nil ? [] : recent.filter { $0.kind != "Movie" } }
 }
 
 /// A folder that a refusal has closed, under the library that listed it.
@@ -615,6 +617,8 @@ final class JellyfinLibrary {
     private(set) var backdrops: [String: NSImage] = [:]
     private(set) var continuing: [JellyfinTitle] = []
     private(set) var recent: [JellyfinTitle] = []
+    private(set) var newEpisodes: [JellyfinTitle] = []
+    private var homeTitles: [JellyfinTitle] { continuing + recent + newEpisodes }
     private(set) var genres: [String] = []
     private(set) var years: [Int] = []
     private(set) var year: Int?
@@ -2248,7 +2252,7 @@ final class JellyfinLibrary {
                 library.prefetch(library.items.prefix(6))
             }
         } else if shelf == .home {
-            results = continuing + recent
+            results = homeTitles
             if homeReady { revisitHome() } else { loadHome() }
         } else {
             results = shelf == .movies && cachedFilter == gridFilter ? movieList : []
@@ -2297,6 +2301,7 @@ final class JellyfinLibrary {
     private func applyHome(_ home: JellyfinHome) {
         continuing = home.continuing
         recent = home.added
+        newEpisodes = home.episodes
         if !failedHomePosters.isEmpty { failedHomePosters.formIntersection(recent.map(\.id)) }
         if let edit = continueRemoval, continuing.contains(where: {
             $0.dismissalKey == edit.key && ($0.dismissalDate ?? 0) > edit.date
@@ -2304,7 +2309,7 @@ final class JellyfinLibrary {
             continueRemoval = nil
         }
         guard shelf == .home, searchTerm.isEmpty else { return }
-        results = continuing + recent
+        results = homeTitles
         if let hero = results.first { loadBackdrop(hero) }
         prefetch(results.prefix(6))
     }
@@ -3028,6 +3033,7 @@ final class JellyfinLibrary {
         homeReady = false
         continuing = []
         recent = []
+        newEpisodes = []
         page = nil
         keep = nil
         previous = []
