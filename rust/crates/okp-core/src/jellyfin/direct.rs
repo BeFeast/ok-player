@@ -698,7 +698,7 @@ impl PlaybackReader {
                 // A long pause can let the origin close the body, and a
                 // stall ends at the idle limit. Restart once at the first
                 // byte not yet delivered.
-                Err(Failure::Unavailable) if offset != 0 => {}
+                Err(Failure::Unavailable) => {}
                 Err(reason) => return Err(reason),
             }
         }

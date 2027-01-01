@@ -4,7 +4,7 @@
 use super::super::server::Failure;
 use super::{
     BLOCK, DirectStream, Grant, MediaRoute, Original, PREFIX, PlaybackReader, Server,
-    content_range, strong_etag, valid_body_length,
+    content_range, valid_body_length,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -201,7 +201,6 @@ pub(in crate::jellyfin) fn open(uri: &str) -> Result<DirectStream, Failure> {
     let validator = reply
         .headers()
         .get("ETag")
-        .filter(|tag| strong_etag(tag))
         .ok_or(Failure::InvalidReply)?
         .clone();
     if !audio.active() || account.stopped() {

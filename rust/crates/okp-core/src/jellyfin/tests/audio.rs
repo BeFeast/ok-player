@@ -84,11 +84,6 @@ fn mismatched_translation_responses_cannot_replace_playing_video() {
         (
             206,
             32,
-            "Content-Range: bytes 0-31/32\r\nContent-Type: audio/mp4\r\nETag: W/\"track\"\r\n",
-        ),
-        (
-            206,
-            32,
             "Content-Range: bytes 0-31/2000000000\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n",
         ),
     ] {
@@ -175,4 +170,112 @@ fn later_translation_ranges_must_keep_the_initial_strong_etag_and_length() {
         assert_eq!(requests[5].range, "bytes=1048576-1048576");
         assert_eq!(requests[5].validator, "\"track\"");
     }
+}
+
+#[test]
+fn weak_translation_etag_is_checked_without_sending_it_in_if_range() {
+    const MIB: usize = 1 << 20;
+    const FIRST: &str = "Content-Range: bytes 0-1048575/1048577\r\nContent-Type: audio/mp4\r\nETag: W/\"track\"\r\n";
+    const SAME: &str = "Content-Range: bytes 1048576-1048576/1048577\r\nContent-Type: audio/mp4\r\nETag: W/\"track\"\r\n";
+    const CHANGED: &str = "Content-Range: bytes 1048576-1048576/1048577\r\nContent-Type: audio/mp4\r\nETag: W/\"changed\"\r\n";
+    for (headers, valid) in [(SAME, true), (CHANGED, false)] {
+        let mut data = replies();
+        data.extend([(206, vec![7; MIB], FIRST), (206, vec![9], headers)]);
+        let (address, calls) = serve_with_headers(data);
+        let (_client, _video, track) = play(&address);
+        let mut audio = direct::audio::open(&track.uri).expect("weak ETag should open");
+        assert_eq!(audio.size(), (MIB + 1) as i64);
+        let mut received = 0;
+        while received < MIB {
+            let bytes = audio.read_chunk(MIB - received).unwrap();
+            assert!(!bytes.is_empty() && bytes.iter().all(|&byte| byte == 7));
+            received += bytes.len();
+        }
+        let last = audio.read_chunk(1);
+        if valid {
+            assert_eq!(last.unwrap(), [9]);
+        } else {
+            assert!(last.is_err());
+        }
+        let requests = calls.join().unwrap();
+        let [first, second] = &requests[4..] else {
+            panic!("expected two sidecar requests");
+        };
+        assert_eq!(first.range, "bytes=0-1048575");
+        assert_eq!(second.range, "bytes=1048576-1048576");
+        assert!(second.validator.is_empty());
+    }
+}
+
+#[test]
+fn translation_drop_before_first_chunk_retries_once_from_zero() {
+    assert_translation_resumes_after_drop(
+        0,
+        AUDIO_READ,
+        AUDIO_READ,
+        "bytes=0-31",
+        (0..32).collect(),
+    );
+}
+
+#[test]
+fn translation_drop_after_first_chunk_resumes_at_first_undelivered_byte() {
+    const CHUNK: usize = 128 * 1024;
+    // Files that fit in the initial range are read in one chunk. Use a
+    // larger file to exercise a drop after a decoder chunk was delivered.
+    const FIRST: &str =
+        "Content-Range: bytes 0-1048575/1048577\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
+    const RETRY: &str = "Content-Range: bytes 131072-1048576/1048577\r\nContent-Type: audio/mp4\r\nETag: \"track\"\r\n";
+    let expected = (0..1_048_577)
+        .map(|i| ((i / 4096 + i % 4096) % 251) as u8)
+        .collect();
+    assert_translation_resumes_after_drop(CHUNK, FIRST, RETRY, "bytes=131072-1048576", expected);
+}
+
+fn assert_translation_resumes_after_drop(
+    resume_at: usize,
+    first_headers: &'static str,
+    retry_headers: &'static str,
+    retry_range: &str,
+    expected: Vec<u8>,
+) {
+    let first_len = expected.len().min(1 << 20);
+    let mut data = replies();
+    data.extend([
+        (206, expected[..first_len].to_vec(), first_headers),
+        (206, expected[resume_at..].to_vec(), retry_headers),
+    ]);
+    let mut response = 0;
+    let (address, calls) = serve_with_writer(
+        data,
+        |_| {},
+        move |stream, body| {
+            response += 1;
+            let bytes = if response == 5 {
+                &body[..resume_at + 13]
+            } else {
+                body
+            };
+            stream.write_all(bytes).unwrap();
+        },
+    );
+    let (_client, _video, track) = play(&address);
+    let mut audio = direct::audio::open(&track.uri).unwrap();
+    let mut received = Vec::new();
+    loop {
+        let bytes = audio.read_chunk(128 * 1024).expect("sidecar should retry");
+        if bytes.is_empty() {
+            break;
+        }
+        received.extend_from_slice(bytes);
+        assert!(received.len() <= expected.len());
+    }
+    assert!(received == expected, "sidecar bytes changed after retry");
+    let requests = calls.join().unwrap();
+    let [first, retry] = &requests[4..] else {
+        panic!("expected the initial sidecar request and one retry");
+    };
+    assert_eq!(first.range, "bytes=0-1048575");
+    assert_eq!(retry.range, retry_range);
+    assert_eq!(retry.validator, "\"track\"");
 }
