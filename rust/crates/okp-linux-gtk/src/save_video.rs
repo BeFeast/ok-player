@@ -96,7 +96,7 @@ fn prepare_input(
     let private_at_start = player.private_session;
     let current_title = (current_history_source(player)
         == Some(PlaylistItem::Url(original_url.clone())))
-    .then(|| current_media_title(player));
+    .then(|| crate::nfo_title::current_export_title(player));
     let history_title = player
         .history
         .search("")
@@ -702,6 +702,69 @@ mod tests {
         assert!(!joinable(&mut player), "the save has the place");
         player.save_video.save.dismiss_picker(job_id, None);
         assert!(joinable(&mut player), "a dismissed chooser gives it up");
+    }
+
+    #[test]
+    fn signed_export_uses_saved_title_or_video_id_until_metadata_arrives() {
+        const PAGE: &str = "https://www.youtube.com/watch?v=fixture1953";
+        let root = tempfile::tempdir().unwrap();
+        let tool = root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexit 1\n");
+        for (saved, resolved, expected) in [
+            (None, None, "fixture1953"),
+            (Some("Previously saved"), None, "Previously saved"),
+            (Some("Previously saved"), Some("YouTube"), "YouTube"),
+        ] {
+            let history_dir = tempfile::tempdir().unwrap();
+            let mut player = PlayerState {
+                current_url: Some(PAGE.to_owned()),
+                media_load_state: network_media::MediaLoadState::Playing,
+                engine_title_is_display_only: true,
+                resolved_url_title: resolved.map(str::to_owned),
+                history: history::HistoryStore::open_test(history_dir.path().join("history.json")),
+                ..PlayerState::default()
+            };
+            player
+                .url_resolver
+                .configure(
+                    okp_core::url_resolver::UrlResolverMode::Executable,
+                    Some(tool.to_str().unwrap().to_owned()),
+                    None,
+                )
+                .unwrap();
+            if let Some(title) = saved {
+                crate::playlist_ops::record_progress_sample(
+                    &mut player,
+                    &PlaylistItem::Url(PAGE.to_owned()),
+                    &okp_mpv::PlaybackState {
+                        duration: Some(60.0),
+                        time_pos: Some(10.0),
+                        ..Default::default()
+                    },
+                    history::PlaybackPreferences::default(),
+                    false,
+                    okp_core::nfo_metadata::HistoryTitleUpdate::Set(title.to_owned()),
+                );
+            }
+
+            let result = prepare_save(&mut player, PAGE.to_owned(), None);
+            let SaveVideoActionResult::Prepared {
+                title,
+                suggested_filename,
+                ..
+            } = result
+            else {
+                panic!("expected save picker, got {result:?}");
+            };
+            assert_eq!(title, expected);
+            assert!(suggested_filename.starts_with(expected));
+            assert_eq!(
+                crate::clip_export::clip_export_source(&player)
+                    .title
+                    .as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

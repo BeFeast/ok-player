@@ -90,7 +90,7 @@ pub(crate) fn clip_export_source(state: &PlayerState) -> ClipExportSource {
         loaded: state.media_load_state == network_media::MediaLoadState::Playing,
         duration: playback.as_ref().and_then(|playback| playback.duration),
         position: playback.as_ref().and_then(|playback| playback.time_pos),
-        title: has_media.then(|| current_media_title(state)),
+        title: has_media.then(|| crate::nfo_title::current_export_title(state)),
         ..ClipExportSource::default()
     }
 }

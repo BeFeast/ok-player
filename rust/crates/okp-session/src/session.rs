@@ -108,7 +108,10 @@ use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueSt
 use crate::text_direction::{Choice, TextDirection};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
-use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
+use crate::url_resolve::{
+    SessionUrlResolver, SignedMetadataLoad, SignedMetadataStatus, SignedOpenMetadata,
+    StreamRecovery, UrlOpenUpdate,
+};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 use okp_core::youtube_stream::{GuestStart, premature_vod_end};
@@ -244,6 +247,9 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
+    pending_signed_metadata: Option<SignedOpenMetadata>,
+    private_switches: u64,
+    engine_title_is_display_only: bool,
     resolved_youtube: Option<YoutubeVideo>,
     resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
@@ -1033,6 +1039,9 @@ impl Session {
                 told_captions: Vec::new(),
                 resolved_engine_url: None,
                 resolved_title: None,
+                pending_signed_metadata: None,
+                private_switches: 0,
+                engine_title_is_display_only: false,
                 resolved_youtube: None,
                 resolved_web_page: None,
                 resolved_resume_from: None,
@@ -1568,8 +1577,11 @@ impl Session {
                     }
                     _ => state.history_action(action),
                 };
-                state.page_starts_over(engine, place);
                 let private = state.history.is_private();
+                if was_private != private {
+                    state.private_switches = state.private_switches.wrapping_add(1);
+                }
+                state.page_starts_over(engine, place);
                 if was_private && !private {
                     state.restore_after_private(engine);
                     if let Some(playlist) = state.changed_playlist() {
@@ -3572,6 +3584,7 @@ impl State {
         self.reconcile_observation(engine, &observation);
         self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
+        self.poll_signed_metadata(engine);
         self.poll_relaunch(engine);
         self.poll_link_dispatcher(engine);
         self.poll_replay_cache(engine, &observation);
@@ -3597,6 +3610,7 @@ impl State {
                 .or_else(|| {
                     observation.title.take().filter(|title| {
                         self.replay_engine_path.is_none()
+                            && !self.engine_title_is_display_only
                             && is_loaded(self.machine.machine().status())
                             && is_video_title(title)
                     })
@@ -4510,11 +4524,25 @@ impl State {
 
     /// What the player really reads: a finished replay download is a local file,
     /// a resolved page has its own stream addresses.
+    fn signed_export_title(&self, url: &str) -> Option<String> {
+        self.engine_title_is_display_only
+            .then(|| {
+                self.resolved_title
+                    .clone()
+                    .or_else(|| self.history.saved_youtube_title(url).map(str::to_owned))
+                    .or_else(|| okp_core::youtube_access::youtube_video_id(url))
+            })
+            .flatten()
+    }
+
     fn clip_export_source(&self, snapshot: &SessionSnapshot) -> ClipExportSource {
         let mut source = ClipExportSource::from_snapshot(snapshot);
         let Some(url) = source.url.as_deref() else {
             return source;
         };
+        if let Some(title) = self.signed_export_title(url) {
+            source.title = Some(title);
+        }
         // A partial copy is a video without its sound and without its end: not a
         // file to cut a clip from. Its page is not a stream to cut from either.
         if self.playing_partial().is_some() {
@@ -5222,6 +5250,8 @@ impl State {
         self.resolved_engine_url = None;
         self.clip_stream = None;
         self.resolved_title = None;
+        self.pending_signed_metadata = None;
+        self.engine_title_is_display_only = false;
         self.resolved_youtube = None;
         self.resolved_web_page = None;
         self.resolved_resume_from = None;
@@ -5431,7 +5461,7 @@ impl State {
             return;
         }
         match completion.outcome {
-            Ok(resolved) => {
+            Ok(ref resolved) => {
                 if let Some(title) = &resolved.title {
                     self.status.url_title(title.clone());
                 }
@@ -5478,8 +5508,7 @@ impl State {
                     || resolved.is_live
                     || completion.signed_in;
                 if !policy_isolated {
-                    self.page_details
-                        .record(&completion.original_url, &resolved);
+                    self.page_details.record(&completion.original_url, resolved);
                 }
                 let engine_private = stream_private
                     || self.webview_cookies_isolated
@@ -5496,7 +5525,7 @@ impl State {
                     && !self.stream_recovery_used
                     && self.url_resolver.checking_guest_start();
                 match engine.start_resolved_url(
-                    &resolved,
+                    resolved,
                     completion.resume_from,
                     engine_private,
                     probed_tracks,
@@ -5512,8 +5541,10 @@ impl State {
                             refused: false,
                             preparing: false,
                         });
+                        self.engine_title_is_display_only =
+                            resolved.display_only_title(&target).is_some();
                         self.resolved_engine_url = Some(target);
-                        self.clip_stream = Some(ClipStream::resolved(&resolved));
+                        self.clip_stream = Some(ClipStream::resolved(resolved));
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
                         if resolved.is_live {
@@ -5526,6 +5557,8 @@ impl State {
                             chapters: resolved.chapters.clone(),
                             authenticated_or_isolated: policy_isolated,
                         });
+                        self.pending_signed_metadata =
+                            completion.bind_signed_metadata(self.signed_metadata_load());
                         if policy_isolated {
                             self.replay_cache.disarm_generation(self.source_generation);
                         }
@@ -5593,6 +5626,61 @@ impl State {
                     &diagnostic,
                 );
             }
+        }
+    }
+
+    fn signed_metadata_load(&self) -> SignedMetadataLoad {
+        SignedMetadataLoad {
+            source_generation: self.source_generation,
+            engine_entry: self.load,
+            private_switches: self.private_switches,
+            private: self.history.is_private() || self.playlist.is_guest(),
+        }
+    }
+
+    fn poll_signed_metadata(&mut self, engine: &dyn Engine) {
+        let load = self.signed_metadata_load();
+        let status = self.machine.machine().status();
+        let readiness = if self.end_failed {
+            SignedMetadataStatus::Discard
+        } else if status == PlaybackStatus::Opening {
+            SignedMetadataStatus::Opening
+        } else if is_loaded(status) {
+            SignedMetadataStatus::Loaded
+        } else {
+            SignedMetadataStatus::Discard
+        };
+        let Some(metadata) =
+            SignedOpenMetadata::poll(&mut self.pending_signed_metadata, load, readiness)
+        else {
+            return;
+        };
+        if let Some(title) = metadata.title {
+            self.history
+                .enrich_current_url_title(&metadata.original_url, &title, &mut self.queue);
+            self.playlist
+                .set_url_title(metadata.original_url.clone(), title.clone());
+            self.resolved_title = Some(title);
+        }
+        self.resolved_youtube = metadata.youtube;
+        if metadata.storyboard.is_some()
+            && !self.history.is_private()
+            && !self.playlist.is_guest()
+            && !self.chapter_frames.has_plan()
+        {
+            self.chapter_frames.reset(metadata.storyboard);
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        }
+        if !metadata.chapters.is_empty() && self.machine.machine().snapshot().chapters.is_empty() {
+            if status.is_active() {
+                engine.apply_resolved_chapters(&metadata.chapters);
+            }
+            if let Some(meta) = &mut self.active_resolved_meta {
+                meta.chapters.clone_from(&metadata.chapters);
+            }
+            self.kept_chapters = Some(metadata.chapters);
+            self.machine
+                .apply_event(PlayerEvent::Chapters(self.kept_chapter_infos()));
         }
     }
 
@@ -5715,6 +5803,7 @@ impl State {
     /// closing. Returns the karaoke job that still has to tell its service.
     fn quit(&mut self, engine: &dyn Engine) -> Option<crate::karaoke::KaraokeFarewell> {
         self.relaunch.cancel();
+        self.pending_signed_metadata = None;
         self.url_resolver.cancel();
         self.url_resolver.prefetch_queue(None);
         self.link_dispatcher.cancel();
@@ -5807,8 +5896,8 @@ impl State {
                 let is_live = is_current && self.resolved_is_live;
                 let current_title = is_current
                     .then(|| {
-                        self.resolved_title
-                            .clone()
+                        self.signed_export_title(&original_url)
+                            .or_else(|| self.resolved_title.clone())
                             .or_else(|| self.queue.published().title.clone())
                     })
                     .flatten();
@@ -11446,6 +11535,10 @@ impl State {
                 if loaded {
                     observed_title
                         .or_else(|| self.resolved_title.clone())
+                        .or_else(|| {
+                            self.engine_title_is_display_only
+                                .then(|| "YouTube".to_owned())
+                        })
                         .or_else(opening_title)
                 } else {
                     self.resolved_title
@@ -13960,6 +14053,7 @@ mod tests {
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc;
 
         struct TestDir(PathBuf);
 
@@ -14038,6 +14132,410 @@ mod tests {
                 audio_track: None,
                 subtitle_track: None,
             }
+        }
+
+        use crate::url_resolve::SignedNextReply;
+
+        const SIGNED_PAGE: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        const SIGNED_NEXT_TITLE: &str = "Fixture late title";
+        const SAVED_TITLE: &str = "Previously saved title";
+
+        fn signed_session(root: &Path) -> (Session, Arc<FakeState>) {
+            let mut history = crate::history::HistoryStore::open(root);
+            history.record_source_opened(
+                &PlaylistItem::Url(SIGNED_PAGE.to_owned()),
+                Some(90.0),
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Set(SAVED_TITLE.to_owned()),
+            );
+            history.save().unwrap();
+            let engine = Arc::new(FakeState::default());
+            let session = Session::start(
+                Box::new(FakeEngine(Arc::clone(&engine))),
+                SessionHistory::open(root),
+                None,
+            );
+            (session, engine)
+        }
+
+        fn signed_disk_title(root: &Path) -> Option<String> {
+            let raw = fs::read_to_string(root.join(crate::history::HISTORY_FILE_NAME)).unwrap();
+            okp_core::history::History::load(&raw)
+                .unwrap()
+                .files
+                .get(SIGNED_PAGE)
+                .and_then(|entry| entry.title.clone())
+        }
+
+        fn poll_after_next(session: &Session, response: mpsc::Receiver<()>) {
+            response.recv_timeout(WAIT_LIMIT).unwrap();
+            // The worker signals that the reply is ready, before the session consumes it.
+            session.next_wake();
+        }
+
+        fn open_with_slow_signed_next(
+            session: &Session,
+            engine: &FakeState,
+            root: &Path,
+            reply: SignedNextReply,
+        ) -> (
+            crate::url_resolve::SignedLoopback,
+            mpsc::Receiver<()>,
+            Duration,
+        ) {
+            use crate::url_resolve::{signed_loopback, signed_test_cookies};
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+
+            let (completed, response) = mpsc::channel();
+            let signal = Arc::clone(&session.shared.signal);
+            let fixture = signed_loopback(
+                &mut lock(&session.shared.state).url_resolver,
+                root,
+                Some((Duration::from_secs(2), reply)),
+                Arc::new(move || {
+                    signal.notify();
+                    let _ = completed.send(());
+                }),
+            );
+            engine.report_loads.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(SIGNED_PAGE)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| {
+                session.drain_events().into_iter().any(|event| {
+                    let Event::YoutubeAccess {
+                        event: YoutubeAccessEvent::AccountCookies { generation },
+                    } = event
+                    else {
+                        return false;
+                    };
+                    assert_eq!(
+                        session.dispatch(&Command::YoutubeAccess {
+                            action: YoutubeAccessAction::AccountCookies {
+                                generation,
+                                cookies: signed_test_cookies(),
+                            },
+                        }),
+                        DispatchResult::Applied {}
+                    );
+                    true
+                })
+            }));
+            wait_for_resolved_open(session, engine, root);
+            let startup = started.elapsed();
+            assert!(lock(&engine.isolated_opens)[0]);
+            assert_ne!(
+                lock(&engine.resolved_opens)[0].0.title.as_deref(),
+                Some("FALLBACK")
+            );
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(12.0);
+                    obs.playback.duration = Some(90.0);
+                    obs.title = Some("YouTube".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            (fixture, response, startup)
+        }
+
+        #[test]
+        fn signed_export_uses_saved_title_or_video_id_until_metadata_arrives() {
+            for has_saved_title in [false, true] {
+                let tmp = TestDir::new();
+                let (session, engine) = signed_session(tmp.path());
+                if !has_saved_title {
+                    assert!(matches!(
+                        session.dispatch(&Command::History {
+                            action: HistoryAction::Clear {}
+                        }),
+                        DispatchResult::History { .. }
+                    ));
+                }
+                let (_fixture, response, _) = open_with_slow_signed_next(
+                    &session,
+                    &engine,
+                    tmp.path(),
+                    SignedNextReply::Title(SIGNED_NEXT_TITLE),
+                );
+                let assert_titles = |expected: &str| {
+                    let snapshot = session.snapshot();
+                    assert_eq!(
+                        lock(&session.shared.state)
+                            .clip_export_source(&snapshot)
+                            .title
+                            .as_deref(),
+                        Some(expected),
+                    );
+                    let prepared = session.dispatch(&Command::SaveVideo {
+                        action: SaveVideoAction::Prepare {
+                            source_url: None,
+                            title: None,
+                        },
+                    });
+                    let DispatchResult::SaveVideo {
+                        result:
+                            SaveVideoActionResult::Prepared {
+                                job_id,
+                                title,
+                                suggested_filename,
+                                ..
+                            },
+                    } = prepared
+                    else {
+                        panic!("expected save picker, got {prepared:?}");
+                    };
+                    assert_eq!(title, expected);
+                    assert!(suggested_filename.starts_with(expected));
+                    session.dispatch(&Command::SaveVideo {
+                        action: SaveVideoAction::DismissPicker {
+                            job_id,
+                            error: None,
+                        },
+                    });
+                };
+                assert_titles(if has_saved_title {
+                    SAVED_TITLE
+                } else {
+                    "aqz-KE-bpKQ"
+                });
+                poll_after_next(&session, response);
+                assert!(wait_for(
+                    || session.snapshot().title.as_deref() == Some(SIGNED_NEXT_TITLE)
+                ));
+                assert_titles(SIGNED_NEXT_TITLE);
+            }
+        }
+
+        #[test]
+        fn signed_slow_next_preserves_history_and_queue_then_enriches_without_seeking() {
+            let tmp = TestDir::new();
+            let (session, engine) = signed_session(tmp.path());
+            let (_fixture, response, startup) = open_with_slow_signed_next(
+                &session,
+                &engine,
+                tmp.path(),
+                SignedNextReply::Title(SIGNED_NEXT_TITLE),
+            );
+            let disk_title = || signed_disk_title(tmp.path());
+            eprintln!(
+                "signed direct loopback engine open in {} ms",
+                startup.as_millis()
+            );
+
+            let history_title = || {
+                let QueryResult::History {
+                    result: HistoryQueryResult::WelcomeShelf { entries, .. },
+                } = session.query(&Query::History {
+                    query: HistoryQuery::WelcomeShelf {
+                        limit: 5,
+                        utc_offset_seconds: 0,
+                    },
+                })
+                else {
+                    panic!("expected history shelf");
+                };
+                entries
+                    .into_iter()
+                    .find(|entry| entry.source.location == SIGNED_PAGE)
+                    .unwrap()
+                    .title
+            };
+            let queue_title = || {
+                let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+                    panic!("expected queue");
+                };
+                view.rows
+                    .iter()
+                    .find(|row| Some(row.index) == view.current_index)
+                    .unwrap()
+                    .title
+                    .clone()
+            };
+            let history_fallback = history_title();
+            let queue_fallback = queue_title();
+            assert_eq!(history_fallback, SAVED_TITLE);
+            assert_eq!(queue_fallback, SAVED_TITLE);
+            assert_eq!(disk_title().as_deref(), Some(SAVED_TITLE));
+            assert!(session.snapshot().chapters.is_empty());
+            assert!(
+                startup < Duration::from_millis(1500),
+                "engine open waited for /next"
+            );
+
+            response.recv_timeout(WAIT_LIMIT).unwrap();
+            assert!(wait_for(
+                || session.snapshot().title.as_deref() == Some(SIGNED_NEXT_TITLE)
+            ));
+            assert_eq!(history_title(), SIGNED_NEXT_TITLE);
+            assert_eq!(queue_title(), SIGNED_NEXT_TITLE);
+            assert!(wait_for(
+                || disk_title().as_deref() == Some(SIGNED_NEXT_TITLE)
+            ));
+            assert_eq!(session.snapshot().time_pos, Some(12.0));
+            assert_eq!(lock(&engine.resolved_opens).len(), 1);
+            assert_eq!(lock(&engine.applied_chapters).len(), 1);
+            assert_eq!(session.snapshot().chapters[1].time, 30.0);
+            assert!(
+                !engine
+                    .forwarded()
+                    .iter()
+                    .any(|command| matches!(command, Command::Seek { .. }))
+            );
+            assert!(matches!(
+                session.dispatch(&Command::Chapters {
+                    action: ChaptersAction::Next {}
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(engine.forwarded().iter().any(
+                |command| matches!(command, Command::Seek { seconds, .. } if *seconds == 30.0)
+            ));
+        }
+
+        #[test]
+        fn signed_slow_next_is_dropped_after_switching_to_another_load() {
+            let tmp = TestDir::new();
+            let (session, engine) = fake_session();
+            let (_fixture, response, _) = open_with_slow_signed_next(
+                &session,
+                &engine,
+                tmp.path(),
+                SignedNextReply::Title(SIGNED_NEXT_TITLE),
+            );
+            assert!(matches!(
+                response.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                session.dispatch(&open("/media/replacement.mkv")),
+                DispatchResult::Accepted { .. }
+            ));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(4.0);
+                    obs.playback.duration = Some(80.0);
+                    obs.title = Some("Replacement".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(wait_for(
+                || session.snapshot().title.as_deref() == Some("Replacement")
+            ));
+            poll_after_next(&session, response);
+            let snapshot = session.snapshot();
+            assert_eq!(snapshot.title.as_deref(), Some("Replacement"));
+            assert!(snapshot.chapters.is_empty());
+            assert!(lock(&engine.applied_chapters).is_empty());
+            assert_eq!(lock(&engine.resolved_opens).len(), 1);
+            assert_eq!(snapshot.time_pos, Some(4.0));
+        }
+
+        #[test]
+        fn signed_slow_next_is_dropped_when_private_starts_or_ends_before_reply() {
+            for end_private in [false, true] {
+                let tmp = TestDir::new();
+                let (session, engine) = signed_session(tmp.path());
+                let (_fixture, response, _) = open_with_slow_signed_next(
+                    &session,
+                    &engine,
+                    tmp.path(),
+                    SignedNextReply::Title(SIGNED_NEXT_TITLE),
+                );
+                for enabled in [true, false]
+                    .into_iter()
+                    .take(if end_private { 2 } else { 1 })
+                {
+                    assert!(matches!(
+                        session.dispatch(&Command::History {
+                            action: HistoryAction::SetPrivate { enabled },
+                        }),
+                        DispatchResult::History { .. }
+                    ));
+                }
+                assert!(matches!(
+                    response.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                poll_after_next(&session, response);
+                let snapshot = session.snapshot();
+                assert_ne!(snapshot.title.as_deref(), Some(SIGNED_NEXT_TITLE));
+                assert!(snapshot.chapters.is_empty());
+                assert!(lock(&engine.applied_chapters).is_empty());
+                assert_eq!(signed_disk_title(tmp.path()).as_deref(), Some(SAVED_TITLE));
+            }
+        }
+
+        #[test]
+        fn signed_slow_next_can_finish_after_session_quits() {
+            let tmp = TestDir::new();
+            let (session, engine) = signed_session(tmp.path());
+            let (_fixture, response, _) = open_with_slow_signed_next(
+                &session,
+                &engine,
+                tmp.path(),
+                SignedNextReply::Title(SIGNED_NEXT_TITLE),
+            );
+            assert!(matches!(
+                response.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            drop(session);
+            // Quitting does not join the metadata request or record its title.
+            assert!(matches!(
+                response.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            response.recv_timeout(WAIT_LIMIT).unwrap();
+            assert!(lock(&engine.applied_chapters).is_empty());
+            assert_eq!(signed_disk_title(tmp.path()).as_deref(), Some(SAVED_TITLE));
+        }
+
+        #[test]
+        fn signed_slow_next_error_or_missing_title_preserves_saved_title() {
+            for reply in [SignedNextReply::Error, SignedNextReply::MissingTitle] {
+                let tmp = TestDir::new();
+                let (session, engine) = signed_session(tmp.path());
+                let (_fixture, response, _) =
+                    open_with_slow_signed_next(&session, &engine, tmp.path(), reply);
+                poll_after_next(&session, response);
+                let snapshot = session.snapshot();
+                assert_eq!(snapshot.status, Status::Playing);
+                assert_eq!(snapshot.title.as_deref(), Some(SAVED_TITLE));
+                assert_eq!(signed_disk_title(tmp.path()).as_deref(), Some(SAVED_TITLE));
+                assert_eq!(lock(&engine.resolved_opens).len(), 1);
+            }
+        }
+
+        #[test]
+        fn signed_slow_next_preserves_a_video_really_titled_youtube() {
+            let tmp = TestDir::new();
+            let (session, engine) = signed_session(tmp.path());
+            let (_fixture, response, _) = open_with_slow_signed_next(
+                &session,
+                &engine,
+                tmp.path(),
+                SignedNextReply::Title("YouTube"),
+            );
+            assert_eq!(session.snapshot().title.as_deref(), Some(SAVED_TITLE));
+            poll_after_next(&session, response);
+            assert_eq!(session.snapshot().title.as_deref(), Some("YouTube"));
+            assert!(wait_for(
+                || signed_disk_title(tmp.path()).as_deref() == Some("YouTube")
+            ));
         }
 
         fn configure_web_access(session: &Session, fake: &str) {

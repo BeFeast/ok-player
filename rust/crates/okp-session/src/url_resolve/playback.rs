@@ -865,6 +865,7 @@ printf '%s\n' '{{"title":"Initial","duration":1800,"url":"http://127.0.0.1:9/ini
                 request_id: 1,
                 outcome: Ok(stream.clone()),
                 signed_in: false,
+                signed_metadata: None,
                 probed_tracks: None,
             };
             let target = playback.load(&mpv, &resolver, &mut completion).unwrap();

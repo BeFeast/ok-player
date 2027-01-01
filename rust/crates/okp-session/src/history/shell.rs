@@ -311,6 +311,12 @@ impl ShellHistory {
         followed
     }
 
+    /// Update the current URL's title after enrichment without recording another open.
+    pub fn enrich_current_url_title(&mut self, url: &str, title: &str) {
+        self.history
+            .enrich_current_url_title(url, title, &mut self.queue);
+    }
+
     /// The tracks that History has for the open media, which has loaded with `tracks`. None when it
     /// did not know it.
     #[must_use]

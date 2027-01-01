@@ -43,7 +43,9 @@ use okp_core::youtube_access::{
     PoTokenCache, RecoveryOutcome, SessionPoToken, SignInOffer, StreamCheck, WebCookie,
 };
 use okp_core::youtube_direct::GuestPlayer;
-use okp_core::youtube_direct_signed::{DirectSignedOutcome, DirectSignedPlayer, SignedPlayerCache};
+use okp_core::youtube_direct_signed::{
+    DirectSignedOutcome, DirectSignedPlayer, PendingSignedMetadata, SignedPlayerCache,
+};
 mod playback;
 pub(crate) use playback::StreamRecovery;
 pub use playback::{ResolvedPlayback, VodEnd};
@@ -95,10 +97,18 @@ pub struct ResolveCompletion {
     pub outcome: Result<ResolvedUrlStream, UrlResolveError>,
     /// Account media cannot share byte ranges with guest playback.
     pub(crate) signed_in: bool,
+    signed_metadata: Option<Box<PendingSignedMetadata>>,
     pub(crate) probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 }
 
 impl ResolveCompletion {
+    /// Bind the late reply to the load that accepted this resolved stream.
+    pub fn bind_signed_metadata(&mut self, load: SignedMetadataLoad) -> Option<SignedOpenMetadata> {
+        self.signed_metadata
+            .take()
+            .map(|pending| SignedOpenMetadata { load, pending })
+    }
+
     /// Play the AV1 track in the place of the H.264 one. False without one.
     pub fn choose_av1(&mut self) -> bool {
         let chosen = self
@@ -109,6 +119,62 @@ impl ResolveCompletion {
             self.probed_tracks = None; // the first bytes are of the other track
         }
         chosen
+    }
+}
+
+/// Identity of the engine load and the privacy boundary under which it opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SignedMetadataLoad {
+    pub source_generation: u64,
+    pub engine_entry: Option<i64>,
+    pub private_switches: u64,
+    pub private: bool,
+}
+
+/// The consumer has to wait for FileLoaded so chapters target the new media.
+pub enum SignedMetadataStatus {
+    Opening,
+    Loaded,
+    Discard,
+}
+
+pub struct SignedOpenMetadata {
+    load: SignedMetadataLoad,
+    pending: Box<PendingSignedMetadata>,
+}
+
+impl SignedOpenMetadata {
+    /// Deliver once, only for this load and before the next privacy boundary.
+    pub fn poll(
+        slot: &mut Option<Self>,
+        load: SignedMetadataLoad,
+        status: SignedMetadataStatus,
+    ) -> Option<Box<ResolvedUrlStream>> {
+        let mut work = slot.take()?;
+        if work.load != load || load.private {
+            return None;
+        }
+        match status {
+            SignedMetadataStatus::Discard => None,
+            SignedMetadataStatus::Opening => {
+                *slot = Some(work);
+                None
+            }
+            SignedMetadataStatus::Loaded => match work.pending.try_complete() {
+                Ok(mut stream) => {
+                    stream.title = stream
+                        .title
+                        .take()
+                        .filter(|title| youtube_access::is_video_title(title));
+                    Some(stream)
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    *slot = Some(work);
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            },
+        }
     }
 }
 
@@ -206,6 +272,7 @@ struct WorkerResult {
     finished: Instant,
     job: Job,
     outcome: RecoveryOutcome,
+    signed_metadata: Option<Box<PendingSignedMetadata>>,
     /// The stream came from [`ResolvedStreamCache`]; no `yt-dlp` ran.
     from_cache: bool,
 }
@@ -465,7 +532,7 @@ impl SessionUrlResolver {
             inbox: Arc::new(Mutex::new(None)),
             updates: Arc::default(),
             current_step: Arc::default(),
-            notify,
+            notify: Arc::clone(&notify),
             ready: None,
             pending: None,
             awaiting_tools: None,
@@ -501,7 +568,9 @@ impl SessionUrlResolver {
             public_ejs_broker: None,
             account_ejs_broker: None,
             ejs_failed_until: HashMap::new(),
-            direct_signed_player: Arc::default(),
+            direct_signed_player: Arc::new(
+                DirectSignedPlayer::default().with_metadata_notify(notify),
+            ),
             signed_player_cache: Arc::default(),
         }
     }
@@ -509,6 +578,28 @@ impl SessionUrlResolver {
     #[cfg(test)]
     pub(crate) fn set_direct_signed_player_for_test(&mut self, player: Arc<DirectSignedPlayer>) {
         self.direct_signed_player = player;
+    }
+
+    /// Feed a signed completion and control when its parsed /next reply arrives.
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn queue_signed_open_fixture(
+        &mut self,
+        request_id: u64,
+        stream: ResolvedUrlStream,
+        player_reply: serde_json::Value,
+    ) -> impl FnOnce(serde_json::Value) + use<> {
+        let (pending, finish) = PendingSignedMetadata::fixture(stream.clone(), player_reply);
+        self.ready = Some(ResolveCompletion {
+            generation: self.generation,
+            original_url: stream.original_url.clone(),
+            resume_from: None,
+            request_id,
+            outcome: Ok(stream),
+            signed_in: true,
+            signed_metadata: Some(Box::new(pending)),
+            probed_tracks: None,
+        });
+        finish
     }
 
     /// Update the resolver mode, executable override, and/or bounded timeout.
@@ -1714,6 +1805,7 @@ impl SessionUrlResolver {
             request_id: waiting.request_id,
             outcome: Err(error),
             signed_in: false,
+            signed_metadata: None,
             probed_tracks: None,
         })
     }
@@ -2361,6 +2453,7 @@ impl SessionUrlResolver {
                     );
                     publish_update(&updates, UrlOpenUpdate::Step(step), &notify);
                 };
+                let mut signed_metadata = None;
                 let outcome = 'resolve: {
                     if let Some(updates) = prefetched {
                         for update in updates {
@@ -2402,7 +2495,9 @@ impl SessionUrlResolver {
                                 stream,
                                 probed_tracks,
                                 rotated_cookies,
+                                pending_metadata,
                             } => {
+                                signed_metadata = pending_metadata;
                                 okp_core::open_trace::mark("direct signed ready");
                                 break 'resolve RecoveryOutcome {
                                     result: Ok(*stream),
@@ -2471,6 +2566,7 @@ impl SessionUrlResolver {
                         finished: Instant::now(),
                         job: worker_job,
                         outcome,
+                        signed_metadata,
                         from_cache: false,
                     },
                 );
@@ -2661,6 +2757,7 @@ impl SessionUrlResolver {
             finished,
             mut job,
             mut outcome,
+            signed_metadata,
             from_cache,
         } = result;
         if let Some((carried_gen, carried_req_id, resume_from)) = self.carried_request
@@ -2724,11 +2821,11 @@ impl SessionUrlResolver {
         if self.guest_started {
             // The guest stream is already playing. Keep the extractor's full
             // result for metadata, or stay on the direct stream on error.
-            self.guest_fallback = outcome
-                .result
-                .as_ref()
-                .ok()
-                .map(|stream| completion(generation, &job, Ok(stream.clone())));
+            self.guest_fallback = outcome.result.as_ref().ok().map(|stream| {
+                let mut fallback = completion(generation, &job, Ok(stream.clone()));
+                fallback.signed_metadata = signed_metadata;
+                fallback
+            });
             self.guest_metadata = outcome.result.ok();
             return earlier_guest;
         }
@@ -2773,12 +2870,9 @@ impl SessionUrlResolver {
                     .then(|| outcome.probed_tracks.take())
                     .flatten()
                     .filter(|tracks| !signed_in || tracks.is_isolated());
-                let finished_completion = self.finish_extractor(completion_with_probe(
-                    generation,
-                    &job,
-                    other,
-                    probed_tracks,
-                ));
+                let mut result = completion_with_probe(generation, &job, other, probed_tracks);
+                result.signed_metadata = signed_metadata;
+                let finished_completion = self.finish_extractor(result);
                 if !signed_in
                     && finished_completion
                         .as_ref()
@@ -2904,6 +2998,7 @@ impl SessionUrlResolver {
             request_id,
             outcome: Ok(stream),
             signed_in: false,
+            signed_metadata: None,
             probed_tracks: None,
         });
     }
@@ -3697,6 +3792,7 @@ fn completion_with_probe(
         request_id: job.request_id,
         outcome,
         signed_in: job.tried.contains(&AccessStep::SignedIn),
+        signed_metadata: None,
         probed_tracks,
     }
 }
@@ -3845,6 +3941,9 @@ impl Drop for SessionUrlResolver {
 fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
     okp_core::url_start::url_identity(left) == okp_core::url_start::url_identity(right)
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::{SignedLoopback, SignedNextReply, signed_loopback, signed_test_cookies};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -6819,7 +6918,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
     }
 
     #[cfg(unix)]
-    fn signed_test_cookies() -> Vec<WebCookie> {
+    pub(crate) fn signed_test_cookies() -> Vec<WebCookie> {
         vec![
             WebCookie {
                 name: "LOGIN_INFO".to_owned(),
@@ -6872,19 +6971,53 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
     }
 
     #[cfg(unix)]
-    #[test]
-    fn direct_signed_session_caches_player_skips_yt_dlp_and_isolates_cache() {
+    pub(crate) struct SignedLoopback {
+        stop: Arc<AtomicBool>,
+        server: Option<thread::JoinHandle<()>>,
+        iframe_hits: Arc<std::sync::atomic::AtomicUsize>,
+        js_hits: Arc<std::sync::atomic::AtomicUsize>,
+        calls_log: PathBuf,
+        executable: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for SignedLoopback {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(server) = self.server.take() {
+                let result = server.join();
+                if !thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    pub(crate) enum SignedNextReply {
+        Title(&'static str),
+        MissingTitle,
+        Error,
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signed_loopback(
+        resolver: &mut SessionUrlResolver,
+        root: &Path,
+        late_reply: Option<(Duration, SignedNextReply)>,
+        metadata_notify: Notify,
+    ) -> SignedLoopback {
         use std::io::{ErrorKind, Write};
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
-        let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sess-ok");
-        let cache_dir = root.path().join("cache");
-        let calls_log = root.path().join("ytdlp.calls");
+        let cache_dir = root.join("cache");
+        let calls_log = root.join("ytdlp.calls");
         let lib_js = "const lib = { helper: (x) => x };\n";
         let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
         let (yt_tool, deno_tool, exe, _) =
-            setup_managed_ejs_fixture(root.path(), lib_js, core_js, None, None, false);
+            setup_managed_ejs_fixture(root, lib_js, core_js, None, None, false);
         write_logging_yt_dlp_stub(&exe, &calls_log);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6932,9 +7065,10 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                 } else if target.starts_with("/youtubei/v1/player") {
                     let req: serde_json::Value = serde_json::from_str(&req_body).unwrap();
                     let vid = req["videoId"].as_str().unwrap();
+                    let title = late_reply.is_none().then(|| format!("Direct-{vid}"));
                     let body = serde_json::json!({
                         "playabilityStatus": { "status": "OK" },
-                        "videoDetails": { "videoId": vid, "title": format!("Direct-{vid}"), "lengthSeconds": "90" },
+                        "videoDetails": { "videoId": vid, "title": title, "lengthSeconds": "90" },
                         "streamingData": {
                             "adaptiveFormats": [
                                 {
@@ -6961,6 +7095,31 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
+                } else if target.starts_with("/youtubei/v1/next") {
+                    if let Some((delay, reply)) = late_reply {
+                        let (status, title) = match reply {
+                            SignedNextReply::Title(title) => ("200 OK", Some(title)),
+                            SignedNextReply::MissingTitle => ("200 OK", None),
+                            SignedNextReply::Error => ("500 Internal Server Error", None),
+                        };
+                        let body = serde_json::json!({
+                            "videoPrimaryInfoRenderer": { "title": { "simpleText": title } },
+                            "playerOverlays": {
+                                "chapters": [
+                                    { "chapterRenderer": { "timeRangeStartMillis": "0", "title": { "simpleText": "Opening" } } },
+                                    { "chapterRenderer": { "timeRangeStartMillis": "30000", "title": { "simpleText": "Second chapter" } } }
+                                ]
+                            }
+                        }).to_string();
+                        thread::spawn(move || {
+                            thread::sleep(delay);
+                            let _ = write!(
+                                sock,
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                        });
+                    }
                 } else if target.starts_with("/videoplayback") {
                     assert!(target.contains("n=PRE%3A") || target.contains("n=PRE:"));
                     let data = if target.contains("t=a") {
@@ -6980,12 +7139,14 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             }
         });
 
-        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
-        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_data_dir(Some(root.join("data")));
         resolver.set_cache_dir(Some(cache_dir.clone()));
         resolver.set_direct_signed_player_for_test(Arc::new(
-            DirectSignedPlayer::for_loopback_test(origin),
+            DirectSignedPlayer::for_loopback_test(origin).with_metadata_notify(metadata_notify),
         ));
+        resolver
+            .configure(UrlResolverMode::System, None, None)
+            .unwrap();
         resolver.configure_access(true, false);
         resolver.config.managed_executable = Some(exe.clone());
         resolver.managed = vec![yt_tool, deno_tool];
@@ -6993,12 +7154,35 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             .access_action(&YoutubeAccessAction::Account { connected: true })
             .unwrap();
 
+        SignedLoopback {
+            stop,
+            server: Some(srv),
+            iframe_hits,
+            js_hits,
+            calls_log,
+            executable: exe,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_signed_session_caches_player_skips_yt_dlp_and_isolates_cache() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sess-ok");
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let fixture = signed_loopback(&mut resolver, root.path(), None, Arc::new(|| {}));
+        let exe = &fixture.executable;
         let cookies = signed_test_cookies();
         for (req_id, url) in [
             (1u64, "https://www.youtube.com/watch?v=aqz-KE-bpKQ"),
             (2u64, "https://www.youtube.com/watch?v=LXb3EKWsInQ"),
         ] {
-            resolver.start_with_account(exe.clone(), url.to_owned(), None, req_id, SignIn::Allowed);
+            resolver.start_with_account(
+                exe.to_owned(),
+                url.to_owned(),
+                None,
+                req_id,
+                SignIn::Allowed,
+            );
             let evs = resolver.take_access_events();
             let gen_id = match evs.as_slice() {
                 [YoutubeAccessEvent::AccountCookies { generation }] => *generation,
@@ -7019,16 +7203,13 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             );
         }
 
-        stop.store(true, Ordering::Release);
-        srv.join().unwrap();
-
-        assert_eq!(iframe_hits.load(Ordering::Acquire), 1);
-        assert_eq!(js_hits.load(Ordering::Acquire), 1);
+        assert_eq!(fixture.iframe_hits.load(Ordering::Acquire), 1);
+        assert_eq!(fixture.js_hits.load(Ordering::Acquire), 1);
         assert!(
-            !calls_log.exists(),
+            !fixture.calls_log.exists(),
             "direct signed open must not invoke yt-dlp"
         );
-        let acct_dir = cache_dir.join("yt-ejs-account");
+        let acct_dir = root.path().join("cache/yt-ejs-account");
         assert!(acct_dir.join("signed-player.json").exists());
 
         // Switching account off wipes signed-player.json and yt-ejs-account.

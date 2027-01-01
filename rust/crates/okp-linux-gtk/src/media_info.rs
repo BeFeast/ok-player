@@ -259,8 +259,7 @@ impl ShownInfo {
     }
 
     /// All that the engine tells is of the stream that plays now, which can be another one of the same
-    /// item. The title and the address stay as the window has told them, also when a private session
-    /// has begun or ended meanwhile.
+    /// item. Only the original load's pending signed metadata may change the displayed title.
     fn follow(&mut self, newer: Self) {
         self.info.sections = newer.info.sections;
         self.info.tracks = newer.info.tracks;
@@ -341,7 +340,11 @@ fn shown_info(state: &PlayerState, mut media_info: MediaInfo) -> ShownInfo {
             .or(playlist_title.as_deref())
             .or(engine_title)
             .filter(|text| !okp_session::media_info::is_address(text));
-        let title = okp_core::nfo_metadata::display_title(None, name, fallback);
+        let title = if youtube.is_some() && state.engine_title_is_display_only {
+            current_media_title(state)
+        } else {
+            okp_core::nfo_metadata::display_title(None, name, fallback)
+        };
         return ShownInfo {
             info: media_info,
             title,
@@ -497,6 +500,7 @@ fn show_media_info(
             missing.then_some("Loading…"),
             Rc::clone(&status_toast),
             Rc::clone(&seek),
+            Some(&subtitle),
         ));
         if missing {
             load_youtube_page(
@@ -505,6 +509,7 @@ fn show_media_info(
                 sheet,
                 Rc::clone(&status_toast),
                 okp_core::youtube_direct_signed::fetch_watch_page,
+                Some(&subtitle),
             );
         }
         scroller
@@ -560,6 +565,15 @@ fn show_media_info(
             window: window.downgrade(),
             state: Rc::downgrade(state),
             item,
+            signed_open: {
+                let player = state.borrow();
+                player
+                    .pending_signed_metadata
+                    .is_some()
+                    .then(|| crate::playlist_ops::signed_metadata_load(&player))
+            }
+            .into(),
+            subtitle,
             shown: RefCell::new(shown),
             tab: Rc::clone(&current_tab),
             asked: Cell::new(None),
@@ -771,6 +785,7 @@ pub(crate) fn load_youtube_page(
     sheet: &MediaInfoSheet,
     status_toast: Rc<StatusToast>,
     fetch: fn(&str) -> Option<okp_core::youtube_access::YoutubeVideo>,
+    subtitle: Option<&gtk::Label>,
 ) {
     let Some(page_url) = sheet.youtube.as_ref().map(|video| video.page_url.clone()) else {
         return;
@@ -783,6 +798,7 @@ pub(crate) fn load_youtube_page(
     let seek = description_seek(state, Rc::clone(&status_toast));
     let state = Rc::downgrade(state);
     let mut sheet = sheet.clone();
+    let subtitle = subtitle.map(|label| label.downgrade());
     glib::timeout_add_local(Duration::from_millis(50), move || {
         let Some(scroller) = scroller.upgrade() else {
             return glib::ControlFlow::Break;
@@ -824,6 +840,7 @@ pub(crate) fn load_youtube_page(
                 status,
                 Rc::clone(&status_toast),
                 Rc::clone(&seek),
+                subtitle.as_ref().and_then(glib::WeakRef::upgrade).as_ref(),
             )));
         }
         glib::ControlFlow::Break
@@ -940,12 +957,19 @@ pub(crate) fn media_info_about_content(
     description_status: Option<&str>,
     status_toast: Rc<StatusToast>,
     seek: Rc<dyn Fn(u32)>,
+    subtitle: Option<&gtk::Label>,
 ) -> gtk::Box {
     let content = media_info_content_box();
 
     let header_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
     header_card.add_css_class("okp-info-section");
     let title = gtk::Label::new(Some(&about.title));
+    if let Some(subtitle) = subtitle {
+        subtitle
+            .bind_property("label", &title, "label")
+            .sync_create()
+            .build();
+    }
     title.add_css_class("okp-media-info-about-title");
     title.set_xalign(0.0);
     title.set_wrap(true);
@@ -1201,6 +1225,8 @@ struct LiveInfo {
     state: std::rc::Weak<RefCell<PlayerState>>,
     /// The window goes on being about this one.
     item: PlaylistItem,
+    signed_open: Cell<Option<okp_session::url_resolve::SignedMetadataLoad>>,
+    subtitle: gtk::Label,
     shown: RefCell<ShownInfo>,
     tab: Rc<Cell<MediaInfoTab>>,
     /// The engine was asked for numbers then.
@@ -1283,6 +1309,17 @@ impl LiveInfo {
         let Some(state) = self.state.upgrade() else {
             return;
         };
+        {
+            let player = state.borrow();
+            if self.signed_open.get() == Some(crate::playlist_ops::signed_metadata_load(&player))
+                && player.pending_signed_metadata.is_none()
+                && let Some(title) = &player.resolved_url_title
+            {
+                self.subtitle.set_text(title);
+                self.shown.borrow_mut().title.clone_from(title);
+                self.signed_open.set(None);
+            }
+        }
         let told = state
             .borrow()
             .mpv

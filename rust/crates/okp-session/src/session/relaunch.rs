@@ -2346,6 +2346,7 @@ impl Session {
         let engine = &*self.shared.engine;
         let ((capture, joined), waits, generation, timeout, result) = {
             let mut state = lock(&self.shared.state);
+            state.pending_signed_metadata = None;
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             // Not over a queue on the disk that this launch has not shown.

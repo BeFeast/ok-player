@@ -527,6 +527,8 @@ struct PlayerState {
     /// Resolved stream identity for matching engine events. History keeps the page URL.
     resolved_engine_url: Option<String>,
     resolved_url_title: Option<String>,
+    engine_title_is_display_only: bool,
+    pending_signed_metadata: Option<okp_session::url_resolve::SignedOpenMetadata>,
     resolved_youtube: Option<okp_core::youtube_access::YoutubeVideo>,
     resolved_web_page: Option<okp_core::web_page::WebPage>,
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,

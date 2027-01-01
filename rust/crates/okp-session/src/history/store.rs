@@ -349,6 +349,26 @@ impl HistoryStore {
         }
     }
 
+    pub(super) fn enrich_url_title(
+        &mut self,
+        source: &PlaylistItem,
+        title: &str,
+        private_session: bool,
+    ) -> bool {
+        if self.write_mode(source, private_session) != HistoryWriteMode::Record {
+            return false;
+        }
+        let Some(record) = self.data.files.get_mut(&source.history_key()) else {
+            return false;
+        };
+        if record.view.hidden_from_history || record.title.as_deref() == Some(title) {
+            return false;
+        }
+        record.title = Some(title.to_owned());
+        self.dirty = true;
+        true
+    }
+
     /// Release a per-source removal guard only for a user-initiated reopen.
     pub fn begin_source_open(&mut self, source: &PlaylistItem, intent: HistoryOpenIntent) {
         self.recording_session.source_opened(source, intent);
