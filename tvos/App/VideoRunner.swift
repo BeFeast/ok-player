@@ -279,6 +279,13 @@ final class VideoRunner {
         session.attach(transport, for: request)
         let captions = Task { await watchCaptions(of: player) }
         defer { captions.cancel() }
+        #if os(tvOS) && targetEnvironment(simulator)
+        // Probe AVKit focus with a synthetic cue on a practice stream only.
+        var cueStart: Double?
+        var offered = false
+        let screenController = controller
+        defer { screenController.contextualActions = [] }
+        #endif
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
@@ -310,6 +317,36 @@ final class VideoRunner {
             }
             session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
+            #if os(tvOS) && targetEnvironment(simulator)
+            let now = player.currentTime().seconds
+            if shown, playing, now.isFinite, cueStart == nil {
+                cueStart = now + 8
+                print("intro probe: start=\(now + 8) end=\(now + 28)")
+            }
+            if let start = cueStart {
+                let end = start + 20
+                if !offered, now >= start, now < end {
+                    offered = true
+                    print("intro probe: offered at \(now)")
+                    screenController.contextualActions = [UIAction(title: "Skip intro") { [weak player, weak screenController] _ in
+                        guard let player, let screenController, screenController.player === player,
+                              !screenController.contextualActions.isEmpty else { return }
+                        screenController.contextualActions = []
+                        let position = player.currentTime().seconds
+                        guard position >= start, position < end else { return }
+                        print("intro probe: selected at \(position)")
+                        Task { @MainActor in
+                            let done = await player.seek(to: CMTime(seconds: end, preferredTimescale: 600),
+                                                         toleranceBefore: .zero, toleranceAfter: .zero)
+                            print("intro probe: done=\(done) at \(player.currentTime().seconds)")
+                        }
+                    }]
+                } else if offered, !(now >= start && now < end), !screenController.contextualActions.isEmpty {
+                    screenController.contextualActions = []
+                    print("intro probe: expired at \(now)")
+                }
+            }
+            #endif
             session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
