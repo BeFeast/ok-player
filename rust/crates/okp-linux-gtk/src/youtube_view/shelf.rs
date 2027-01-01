@@ -8,6 +8,8 @@ use okp_core::video_suggestions::{self as suggestions, Service, Suggestion, Vote
 const FRESH: Duration = Duration::from_secs(6 * 60 * 60);
 /// A service that did not answer is asked again with a later visit.
 const RETRY: Duration = Duration::from_secs(5 * 60);
+/// How long a card takes to come or go, in milliseconds.
+const SLIDE: u32 = 220;
 
 /// A suggested video as its card shows it.
 #[derive(Clone, PartialEq)]
@@ -15,6 +17,17 @@ struct Offer {
     video: FeedVideo,
     suggestion: Suggestion,
     liked: bool,
+}
+
+impl Offer {
+    /// The card looks the same but for the mark of Yes.
+    fn reads_like(&self, other: &Self) -> bool {
+        let plain = |it: &Self| Suggestion {
+            vote: None,
+            ..it.suggestion.clone()
+        };
+        self.video == other.video && plain(self) == plain(other)
+    }
 }
 
 #[derive(Default)]
@@ -30,7 +43,18 @@ pub(super) struct Shelf {
     serial: u64,
     /// What is on the page now, and the width it was made for.
     drawn: (Vec<Offer>, i32),
-    pictures: Vec<(gtk::Picture, String)>,
+    cards: Vec<Card>,
+    line: Option<gtk::Box>,
+    /// The next ones come from the service, to a page that is already there.
+    arrives: bool,
+}
+
+/// One video on the page, in a place that opens and closes.
+struct Card {
+    offer: Offer,
+    slot: gtk::Revealer,
+    picture: gtk::Picture,
+    yes: gtk::Button,
 }
 
 /// What the page is asked for by the settings.
@@ -72,7 +96,7 @@ impl YoutubeView {
         let directory = settings_directory(&player.borrow());
         let service = directory.as_deref().and_then(Service::load);
         let service = service.filter(|service| service.on);
-        let (serial, watched) = {
+        let (serial, watched, anew) = {
             let mut shelf = self.shelf.borrow_mut();
             if shelf.service != service {
                 shelf.suggestions.clear();
@@ -91,9 +115,12 @@ impl YoutubeView {
             {
                 return;
             }
+            // Some are on the page, and it is asked only for a free place.
+            let anew = shelf.asked.is_none() && !shelf.suggestions.is_empty();
             shelf.serial += 1;
             shelf.asked = Some((Instant::now(), false));
-            (shelf.serial, self.seen_suggestions(&shelf.suggestions))
+            let watched = self.seen_suggestions(&shelf.suggestions);
+            (shelf.serial, watched, anew)
         };
         let Some(service) = service else {
             self.render_shelf();
@@ -109,9 +136,15 @@ impl YoutubeView {
             };
             let seen = {
                 let mut shelf = view.shelf.borrow_mut();
-                shelf.asked = Some((Instant::now(), reply.is_some()));
-                // Also none: the ones from six hours ago are for then.
-                shelf.suggestions = reply.unwrap_or_default();
+                shelf.asked = Some((Instant::now(), reply.is_some() || anew));
+                shelf.suggestions = match reply {
+                    Some(reply) if anew => suggestions::in_place(&shelf.suggestions, reply),
+                    // The place stays free. The others are as good as a moment ago.
+                    None if anew => std::mem::take(&mut shelf.suggestions),
+                    // Also none: the ones from six hours ago are for then.
+                    reply => reply.unwrap_or_default(),
+                };
+                shelf.arrives = shelf.cards.is_empty();
                 view.seen_suggestions(&shelf.suggestions)
             };
             view.render_shelf();
@@ -272,17 +305,31 @@ impl YoutubeView {
     pub(super) fn render_shelf(self: &Rc<Self>) {
         let offers = self.offers();
         let width = (self.pane_width() - 60).clamp(240, 430);
-        if self.shelf.borrow().drawn == (offers.clone(), width) {
+        let arrives = std::mem::take(&mut self.shelf.borrow_mut().arrives);
+        let (same, in_place) = {
+            let shelf = self.shelf.borrow();
+            let same = shelf.drawn == (offers.clone(), width);
+            (
+                same,
+                !offers.is_empty() && !shelf.cards.is_empty() && shelf.drawn.1 == width,
+            )
+        };
+        if same {
+            return;
+        }
+        if in_place {
+            self.change_shelf(offers, width);
             return;
         }
         clear(&self.shelf_box);
         self.shelf_box.set_visible(!offers.is_empty());
-        let mut pictures = Vec::new();
+        let line = row(0);
+        let cards: Vec<Card> = offers.iter().map(|it| self.slot_card(it, width)).collect();
         if !offers.is_empty() {
             self.shelf_box.append(&label("Next step", "yt-title"));
-            let line = row(12);
-            for offer in &offers {
-                line.append(&self.offer_card(offer, width, &mut pictures));
+            for card in &cards {
+                card.slot.set_reveal_child(true);
+                line.append(&card.slot);
             }
             let strip = gtk::ScrolledWindow::builder()
                 .vscrollbar_policy(gtk::PolicyType::Never)
@@ -297,37 +344,154 @@ impl YoutubeView {
                 }
             });
             self.shelf_box.append(&strip);
-            // The strip asks for the height of its cards as if no line in them were broken.
-            let (least, ..) = line.measure(gtk::Orientation::Horizontal, -1);
-            let (_, height, ..) = line.measure(gtk::Orientation::Vertical, least);
-            line.set_size_request(-1, height);
+            fit_height(&line, &cards);
         }
         {
             let mut shelf = self.shelf.borrow_mut();
             shelf.drawn = (offers, width);
-            shelf.pictures = pictures;
+            shelf.cards = cards;
+            shelf.line = Some(line);
         }
+        // With the page it is there at once. Later it makes its room, and the feed does not jump.
+        self.shelf_slot.set_transition_duration(0);
+        self.shelf_slot.set_reveal_child(!arrives);
+        self.shelf_slot.set_transition_duration(SLIDE);
+        self.shelf_slot.set_reveal_child(true);
         self.want_shelf_pictures();
         // Its pictures have a place only after the next layout.
         self.restore();
     }
+    /// Only the cards that differ change. The others keep their pictures, and the strip its place.
+    fn change_shelf(self: &Rc<Self>, offers: Vec<Offer>, width: i32) {
+        let (before, line) = {
+            let mut shelf = self.shelf.borrow_mut();
+            let Some(line) = shelf.line.clone() else {
+                return;
+            };
+            (std::mem::take(&mut shelf.cards), line)
+        };
+        let same = |a: &Offer, b: &Offer| a.video.video_id == b.video.video_id;
+        let (mut stay, go): (Vec<Card>, Vec<Card>) = before
+            .into_iter()
+            .partition(|card| offers.iter().any(|it| same(it, &card.offer)));
+        for card in go {
+            if card.slot.focus_child().is_some() {
+                // Otherwise the focus looks for a place itself, and the page scrolls there.
+                self.scroller.grab_focus();
+            }
+            card.slot.set_can_target(false);
+            if let Some(tile) = card.slot.child() {
+                tile.add_css_class("is-away");
+            }
+            card.slot.set_reveal_child(false);
+        }
+        let mut cards: Vec<Card> = Vec::with_capacity(offers.len());
+        let mut comes = Vec::new();
+        for offer in &offers {
+            let known = stay.iter().position(|it| same(&it.offer, offer));
+            let left = cards.last().map(|it| &it.slot);
+            let card = match known.map(|place| stay.remove(place)) {
+                Some(mut card) => {
+                    if !card.offer.reads_like(offer) {
+                        let (tile, picture, yes) = self.offer_card(offer, width);
+                        card.slot.set_child(Some(&tile));
+                        (card.picture, card.yes) = (picture, yes);
+                        self.want_picture(&card);
+                    }
+                    selected(&card.yes, offer.liked);
+                    card.offer = offer.clone();
+                    // One that is leaving still has its place between the others.
+                    let mut there = card.slot.prev_sibling();
+                    while let Some(gone) = there.take_if(|it| !it.can_target()) {
+                        there = gone.prev_sibling();
+                    }
+                    if there.as_ref() != left.map(|it| it.upcast_ref()) {
+                        line.reorder_child_after(&card.slot, left);
+                    }
+                    card
+                }
+                None => {
+                    let card = self.slot_card(offer, width);
+                    self.want_picture(&card);
+                    line.insert_child_after(&card.slot, left);
+                    comes.push(card.slot.clone());
+                    card
+                }
+            };
+            cards.push(card);
+        }
+        fit_height(&line, &cards);
+        for slot in comes {
+            slot.set_reveal_child(true);
+        }
+        {
+            let mut shelf = self.shelf.borrow_mut();
+            shelf.drawn = (offers, width);
+            shelf.cards = cards;
+        }
+        // A picture has a place only after the next layout.
+        let weak = Rc::downgrade(self);
+        let laid_out = Cell::new(false);
+        self.scroller.add_tick_callback(move |scroller, _| {
+            if !laid_out.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(view) = weak.upgrade() {
+                view.thumbnails.pump(scroller);
+            }
+            glib::ControlFlow::Break
+        });
+    }
     /// A new feed forgets every picture that was asked for, and the shelf stays above it.
     pub(super) fn want_shelf_pictures(&self) {
-        for (picture, url) in &self.shelf.borrow().pictures {
-            self.thumbnails.request(picture, url);
+        for card in &self.shelf.borrow().cards {
+            self.want_picture(card);
+        }
+    }
+    fn want_picture(&self, card: &Card) {
+        if let Some(url) = &card.offer.video.thumbnail_url {
+            self.thumbnails.request(&card.picture, url);
+        }
+    }
+    /// A card in a place that opens and closes. The gap to the next one is in it, and goes with it.
+    fn slot_card(self: &Rc<Self>, offer: &Offer, width: i32) -> Card {
+        let (tile, picture, yes) = self.offer_card(offer, width);
+        let slot = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideLeft)
+            .transition_duration(SLIDE)
+            .child(&tile)
+            .build();
+        slot.connect_child_revealed_notify(|slot| {
+            // Closed for good: nothing opens one of these again.
+            if !slot.is_child_revealed() && !slot.reveals_child() {
+                let slot = slot.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(line) = slot.parent().and_downcast::<gtk::Box>() {
+                        line.remove(&slot);
+                    }
+                });
+            }
+        });
+        Card {
+            offer: offer.clone(),
+            slot,
+            picture,
+            yes,
         }
     }
     fn offer_card(
         self: &Rc<Self>,
         offer: &Offer,
         width: i32,
-        pictures: &mut Vec<(gtk::Picture, String)>,
-    ) -> gtk::Box {
+    ) -> (gtk::Box, gtk::Picture, gtk::Button) {
         let (video, about) = (&offer.video, &offer.suggestion);
         let tile = column(8);
         tile.add_css_class("yt-card");
         tile.add_css_class("yt-offer");
         tile.set_size_request(width, -1);
+        tile.set_margin_end(12);
+        // As wide as the others, however few there are: one that goes does not stretch the rest.
+        tile.set_hexpand(false);
         let top = row(12);
         tile.append(&top);
         let thumb = gtk::Overlay::new();
@@ -352,7 +516,7 @@ impl YoutubeView {
             thumb.add_overlay(&l);
         }
         if let Some(url) = &video.thumbnail_url {
-            pictures.push((picture, url.clone()));
+            self.thumbnails.show_loaded(&picture, url);
         }
         top.append(&thumb);
         let meta = column(4);
@@ -364,6 +528,7 @@ impl YoutubeView {
             l.set_wrap(true);
             l.set_wrap_mode(pango::WrapMode::WordChar);
             l.set_lines(lines);
+            l.set_max_width_chars(1);
             l.set_tooltip_text(Some(text));
             l
         };
@@ -396,8 +561,18 @@ impl YoutubeView {
         let play = self.action("▶  Play", "Play", move |view| view.open(&opened));
         play.add_css_class("yt-play");
         actions.append(&play);
+        let id = video.video_id.clone();
+        let yes = self.action("Yes", "Good suggestion", move |view| {
+            let liked = {
+                let shelf = view.shelf.borrow();
+                let mut cards = shelf.cards.iter();
+                cards.any(|it| it.offer.video.video_id == id && it.offer.liked)
+            };
+            view.vote(&id, if liked { Vote::Clear } else { Vote::Yes });
+        });
+        selected(&yes, offer.liked);
+        actions.append(&yes);
         for (name, tip, vote) in [
-            ("Yes", "Good suggestion", Vote::Yes),
             ("No", "Not for me: do not suggest it again", Vote::No),
             (
                 "Already know",
@@ -405,16 +580,23 @@ impl YoutubeView {
                 Vote::Known,
             ),
         ] {
-            let on = vote == Vote::Yes && offer.liked;
             let id = video.video_id.clone();
-            let button = self.action(name, tip, move |view| {
-                view.vote(&id, if on { Vote::Clear } else { vote });
-            });
-            selected(&button, on);
-            actions.append(&button);
+            actions.append(&self.action(name, tip, move |view| view.vote(&id, vote)));
         }
-        tile
+        (tile, picture, yes)
     }
+}
+
+/// The strip asks for the height of its cards as if no line in them were broken. It only grows: the
+/// feed below does not move because of one card.
+fn fit_height(line: &gtk::Box, cards: &[Card]) {
+    let tiles = cards.iter().filter_map(|card| card.slot.child());
+    let height = tiles.map(|tile| {
+        let (least, ..) = tile.measure(gtk::Orientation::Horizontal, -1);
+        tile.measure(gtk::Orientation::Vertical, least).1
+    });
+    let height = height.max().unwrap_or(-1).max(line.height_request());
+    line.set_size_request(-1, height);
 }
 
 /// Where the player gets the picture of any video of the page.
@@ -830,6 +1012,45 @@ mod tests {
             let watched = PlaylistItem::Url("https://www.youtube.com/watch?v=offer000001".into());
             page.view().progress(&watched, 99., 100., true);
             assert_eq!(page.titles(&[]), [""; 0]);
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn an_answer_moves_one_card_and_leaves_the_others_as_they_are() {
+        on_gtk_thread(|| {
+            let there = answers(FOUR);
+            let page = Page::with(service(&there));
+            let first = ["First lesson", "Second lesson", "Third lesson"];
+            assert_eq!(page.titles(&first), first);
+            let shelf = page.view().shelf_box.clone();
+            let cards = || descendants_with_class(shelf.upcast_ref(), "yt-offer");
+            let strip = descendants_with_class(shelf.upcast_ref(), "yt-shelf-strip").remove(0);
+            let along = strip
+                .clone()
+                .downcast::<gtk::ScrolledWindow>()
+                .unwrap()
+                .hadjustment();
+            along.set_value(200.);
+            settle_main_loop(3);
+            let (before, height) = (cards(), strip.height());
+            page.press(0, "Yes");
+            settle_main_loop(3);
+            assert_eq!(cards(), before, "Yes only marks its button");
+            page.press(1, "No");
+            let next = ["First lesson", "Third lesson", "Fourth lesson"];
+            assert_eq!(page.titles(&next), next);
+            settle_main_loop(40);
+            let after = cards();
+            assert_eq!(after[..2], [before[0].clone(), before[2].clone()]);
+            assert_eq!(along.value(), 200., "the strip stays where it was");
+            assert_eq!(strip.height(), height, "and so does the feed below");
+            let widths: Vec<_> = after.iter().map(WidgetExt::width).collect();
+            assert!(widths.iter().all(|it| *it == widths[0]), "{widths:?}");
+            page.toast.action.emit_clicked();
+            assert_eq!(page.titles(&first), first);
+            assert_eq!(cards()[0], before[0]);
             page.window.close();
         });
     }

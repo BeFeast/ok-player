@@ -872,6 +872,8 @@ pub(crate) const SHELL_CSS: &str = "
         .yt-actions { margin-top: 3px; }
         .yt-shelf { padding: 12px 18px 4px; }
         .yt-shelf-strip { padding-bottom: 8px; }
+        .yt-offer { transition: border-color 100ms ease, opacity 140ms ease; }
+        .yt-offer.is-away { opacity: 0; }
         .yt-pop { padding: 5px; }
         .yt-empty { padding: 60px 12px; }
         .yt-banner { padding: 7px 12px; margin: 8px 18px 0; border-radius: 9px; }
