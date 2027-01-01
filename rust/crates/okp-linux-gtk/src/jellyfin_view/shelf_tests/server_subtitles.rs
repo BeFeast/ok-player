@@ -437,7 +437,7 @@ fn on_disk(files: &[String]) -> usize {
 fn the_files_of_a_parked_film_go_with_it() {
     type Ends = fn(&Player);
     let ways: [(&str, Ends); 5] = [
-        ("Sign out", |player| player.library.leave_account(false)),
+        ("Sign out", |player| player.library.sign_out()),
         ("adult content is hidden", |player| {
             player.library.set_show_adult(false);
         }),
@@ -663,7 +663,7 @@ fn a_parked_film_keeps_its_files_when_the_sign_in_expires_but_not_after_sign_out
         player.sign_in(&server);
         player.poll();
         assert_eq!(on_disk(&files), 2, "the same account is back");
-        player.library.leave_account(false);
+        player.library.sign_out();
         assert_eq!(on_disk(&files), 0);
     });
 }

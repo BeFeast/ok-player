@@ -672,7 +672,8 @@ pub(crate) fn transport_step(
         });
         (current, times.len())
     });
-    chapter_math::transport_step(current, chapters, direction, state.playlist.list().len())
+    let can_step = state.playlist.step_index(direction as isize).is_some();
+    chapter_math::transport_step(current, chapters, direction, if can_step { 2 } else { 0 })
 }
 
 /// Run a press of the transport's Previous (`-1`) or Next (`1`) button.
@@ -1166,6 +1167,11 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if enabled {
         state.play_on = None;
     }
+    if state.private_session != enabled
+        && let Some(library) = state.library.upgrade()
+    {
+        library.switch_private(enabled, state.current_url.as_deref());
+    }
     if enabled && !state.private_session {
         crate::file_choices::settle_server_film(state);
     }
@@ -1174,6 +1180,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         state.server_subtitles.stop(); // at once: nothing more is asked for or written
     }
     if state.private_session != enabled {
+        if !enabled {
+            state.direct_web_title = None;
+        }
         state
             .remote
             .private_switched(enabled, state.source_generation);

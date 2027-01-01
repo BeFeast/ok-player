@@ -156,6 +156,12 @@ fn preview_entries(playlist: FlatPlaylist) -> Result<Vec<PlaylistEntry>, Preview
 
 impl PlaylistSource {
     pub fn valid(&self) -> bool {
+        self.valid_with_album(false)
+    }
+
+    /// A queue can refer to an album track before it has an edition. An
+    /// explicitly saved playlist still requires the exact edition.
+    pub(crate) fn valid_with_album(&self, allow_album: bool) -> bool {
         match self {
             // Removable media and servers may be offline. Do not stat, resolve or drop it.
             Self::Local { path } => {
@@ -173,7 +179,8 @@ impl PlaylistSource {
                         .bytes()
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
                     && !item.is_nil()
-                    && jellyfin::valid_media_source_id(edition)
+                    && (jellyfin::valid_media_source_id(edition)
+                        || (allow_album && jellyfin::album_edition(edition)))
             }
         }
     }

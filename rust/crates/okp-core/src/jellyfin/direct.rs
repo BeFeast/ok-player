@@ -143,8 +143,27 @@ pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
         .unwrap_or_default()
 }
 
-/// How the engine opens `location`. `start`: where the shell wants it to begin.
+/// Load options on the engine's pre-load worker. A pending page choice may
+/// require a Jellyfin request before the decoder can use it.
 pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, String)> {
+    saved::retry_row_tracks(location, || false);
+    cached_load_options(location, start)
+}
+
+/// Resolve playlist track choices with one deadline for all Jellyfin requests.
+pub fn retry_load_options(
+    location: &str,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Vec<(&'static str, String)> {
+    super::in_turn(deadline.saturating_duration_since(Instant::now()), || {
+        saved::retry_row_tracks(location, || cancelled() || super::turn_is_over());
+    });
+    cached_load_options(location, None)
+}
+
+/// How the shell opens `location` at `start`, using only the options already available.
+pub fn cached_load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, String)> {
     let mut options = if pending().contains_key(location) {
         initial_tracks(location)
     } else {
@@ -158,7 +177,7 @@ pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, St
     options
 }
 
-/// Whether [`load_options`] says which subtitles `location` begins with, or that it has none: they
+/// Whether [`cached_load_options`] says which subtitles `location` begins with, or that it has none: they
 /// were chosen on the page of the film, or were on when it was open before. To be asked before it.
 #[must_use]
 pub fn names_subtitles(location: &str) -> bool {
@@ -210,6 +229,18 @@ struct HandoffPin {
 fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
     static PINS: LazyLock<Mutex<HashMap<String, HandoffPin>>> = LazyLock::new(Mutex::default);
     PINS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Album browsing gives item IDs, not editions. The colon cannot occur in a
+// media source ID. Keep the Audio constraint even after learning the file ID.
+const ALBUM_ORIGINAL: &str = "audio:original";
+const ALBUM_FILE: &str = "audio:file:";
+
+pub(crate) fn album_edition(edition: &str) -> bool {
+    edition == ALBUM_ORIGINAL
+        || edition
+            .strip_prefix(ALBUM_FILE)
+            .is_some_and(valid_media_source_id)
 }
 
 type ResumeRef = (String, Uuid, String);
@@ -275,7 +306,7 @@ pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
     if !is_direct_play(location) {
         return None;
     }
-    if let Some(pin) = saved::resume_pin(location) {
+    if let Some(pin) = saved::resume_pin(location).or_else(|| music::resume_pin(location)) {
         return Some(pin);
     }
     if let Some(pin) = resume_placeholders().get(location) {
@@ -599,7 +630,7 @@ pub(super) fn prepare(
     }
     *handoff = Some(Handoff(
         location,
-        Some(saved::Pin::new(item, selected.id, title)),
+        (!viewing.private).then(|| saved::Pin::new(item, selected.id, title)),
     ));
     Ok(reply)
 }

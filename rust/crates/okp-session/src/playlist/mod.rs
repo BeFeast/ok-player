@@ -193,6 +193,11 @@ pub struct PlaylistState {
     pub original_url: Option<String>,
     pub items: Vec<PlaylistEntry>,
     pub current_index: Option<usize>,
+    /// Transport targets in play order, skipping unavailable entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_index: Option<usize>,
     pub repeat: RepeatMode,
     pub shuffle: bool,
     /// A folder is being listed, or an open's folders and playlist files are
@@ -248,6 +253,8 @@ pub struct PlannedOpen {
 enum Effect {
     /// A step within the playlist: the cursor moves to this index.
     Cursor(usize),
+    /// An explicit forward step, possibly past unavailable rows in shuffle order.
+    ForwardStep(usize),
     /// A new local file: it plays while its folder is listed, followed only by
     /// what was `queued` while the open that found it was being read.
     Folder { queued: Vec<PlaylistItem> },
@@ -297,7 +304,7 @@ impl PlannedOpen {
     /// Whether this replaces Up Next: the user opened something new instead of stepping
     /// through what was queued.
     pub fn opens_new_queue(&self) -> bool {
-        !matches!(self.effect, Effect::Cursor(_))
+        !matches!(self.effect, Effect::Cursor(_) | Effect::ForwardStep(_))
     }
 
     /// External subtitles to load onto the item once it is open.
@@ -1055,6 +1062,8 @@ impl SessionPlaylist {
                 })
                 .collect(),
             current_index: self.list.current_index(),
+            next_index: self.step_index(1),
+            previous_index: self.step_index(-1),
             repeat: self.list.repeat().into(),
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),
@@ -1138,7 +1147,9 @@ impl SessionPlaylist {
 
     pub(crate) fn planned_title(&self, open: &PlannedOpen) -> Option<String> {
         match &open.effect {
-            Effect::Cursor(index) => self.row_title(Some(*index), open.item()),
+            Effect::Cursor(index) | Effect::ForwardStep(index) => {
+                self.row_title(Some(*index), open.item())
+            }
             Effect::List(items, index, labels, titles) => labels
                 .get(*index)
                 .and_then(Clone::clone)
@@ -1725,15 +1736,22 @@ impl SessionPlaylist {
         })
     }
 
-    /// The transport buttons: one step in play order, wrapping at both ends
-    /// whatever the repeat mode.
+    /// Item navigation wraps independently of the automatic advance and repeat settings.
+    pub fn step_index(&self, direction: isize) -> Option<usize> {
+        self.list.playable_step_index(direction, true)
+    }
+
     pub fn step(&self, direction: isize) -> Option<PlannedOpen> {
-        let index = self.list.peek_wrapping_index(direction)?;
+        let index = self.step_index(direction)?;
         if direction < 0 {
             return self.choose(index);
         }
         // Next comes to an episode that was not opened yet at its beginning.
-        self.goes_on(index, okp_core::jellyfin::place_left)
+        let mut open = self.goes_on(index, okp_core::jellyfin::place_left)?;
+        if direction == 1 {
+            open.effect = Effect::ForwardStep(index);
+        }
+        Some(open)
     }
 
     /// The viewer goes to the item at `index`. A film of the library goes on where it was left
@@ -2456,7 +2474,7 @@ impl SessionPlaylist {
         }
         let replaces = open.opens_new_queue();
         match open.effect {
-            Effect::Cursor(index) => {
+            Effect::Cursor(index) | Effect::ForwardStep(index) => {
                 // An item picked from the playlist an open is still being read
                 // to replace: the pick is newer, so the read is dropped. Nobody picked what
                 // follows by itself.
@@ -2468,7 +2486,7 @@ impl SessionPlaylist {
                 {
                     self.leave_opening();
                 }
-                if open.automatic {
+                if open.automatic || matches!(open.effect, Effect::ForwardStep(_)) {
                     self.list.commit_auto_advance(index);
                 } else {
                     self.list.set_current_index(index);

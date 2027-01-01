@@ -9,7 +9,10 @@ use crate::project_health;
 use crate::watch_activity::RemoteDismissals;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 use kept::Kept;
@@ -87,6 +90,16 @@ impl Viewing {
         })
     }
 
+    /// A private request still belongs to this account for film_in_private, but
+    /// has no history, reports, poster cache, or playlist profile.
+    pub(super) fn private_request(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            private: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn account(&self) -> Option<&str> {
         self.identity.as_deref()
     }
@@ -159,11 +172,28 @@ impl Viewing {
         visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
     }
 
+    pub(super) fn playlist_profile_before_adult_labels(
+        &self,
+        visibility: &Visibility,
+    ) -> Option<String> {
+        let identity = self.identity.as_deref().filter(|_| !self.private)?;
+        visibility.playlist_scope_before_adult_labels(identity)
+    }
+
     /// An opaque key for this account's display preferences, such as a
     /// library's order. A private session has none, so it persists nothing.
     pub(super) fn preference_profile(&self) -> Option<String> {
         let identity = self.identity.as_deref().filter(|_| !self.private)?;
         Some(digest(&format!("display-preferences\0{identity}")))
+    }
+
+    pub(super) fn forget_queue_viewers(&self, directory: Option<&Path>) {
+        let folder = self.places.with(|kept| kept.folder.clone());
+        if let Some(folder) = folder.as_deref().or(directory)
+            && let Err(error) = super::forget_viewers(folder)
+        {
+            eprintln!("Could not remove saved queue viewers: {}", error.kind());
+        }
     }
 
     pub(super) fn reset(&mut self) {

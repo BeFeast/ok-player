@@ -47,6 +47,61 @@ fn http_error_status(line: &str) -> Option<u16> {
         .ok()
 }
 
+/// Whether the original HTTP stream supplies the title, rather than a library or page resolver.
+pub fn uses_direct_title(url: &str) -> bool {
+    is_web_address(url)
+        && !crate::youtube_open::is_youtube_url(url)
+        && !crate::jellyfin::is_direct_play(url)
+}
+
+fn displayable_title(title: &str) -> Option<&str> {
+    let title = title.trim();
+    (!title.is_empty()
+        && title != "Untitled media"
+        && !title.contains("://")
+        && !title.starts_with('/'))
+    .then_some(title)
+}
+
+/// Ignore libmpv placeholders and titles that echo the end of the URL.
+pub fn named_title<'a>(url: &str, title: &'a str) -> Option<&'a str> {
+    let title = displayable_title(title)?;
+    if let Some(segment) = crate::media_formats::url_last_segment(url) {
+        let path_end = url.find(['?', '#']).unwrap_or(url.len());
+        let tail = &url[path_end - segment.len()..];
+        if title == tail.trim()
+            || title
+                == String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(tail))
+                    .trim()
+        {
+            return None;
+        }
+    }
+    Some(title)
+}
+
+/// Choose a display title without exposing the URL, including credentials and query parameters.
+pub fn direct_title(url: &str, playlist_title: Option<&str>, media_title: Option<&str>) -> String {
+    if let Some(title) = playlist_title
+        .and_then(|title| named_title(url, title))
+        .or_else(|| media_title.and_then(|title| named_title(url, title)))
+    {
+        return title.to_owned();
+    }
+    let Some(segment) = crate::media_formats::url_last_segment(url) else {
+        return "Network media".to_owned();
+    };
+    let decoded = String::from_utf8(crate::media_formats::percent_decode_lenient(segment));
+    decoded
+        .ok()
+        .filter(|name| !name.chars().any(char::is_control))
+        .as_deref()
+        .and_then(displayable_title)
+        .or_else(|| displayable_title(segment))
+        .unwrap_or("Network media")
+        .to_owned()
+}
+
 /// Whether this line of the log says that a read from the server failed. ffmpeg writes it up to
 /// mpv 0.41, and curl since. A server that answers after that with an error leaves only the first line
 /// of a try behind.
@@ -148,6 +203,16 @@ impl Landing {
                 }
             }
             _ => self.from = Some(at),
+        }
+    }
+
+    /// A decoded landing supersedes the rollback point even before the clock advances again.
+    pub fn confirm(&mut self) {
+        self.waits = false;
+        self.from = None;
+        self.before = None;
+        if !self.asked {
+            self.target = None;
         }
     }
 
@@ -284,6 +349,42 @@ impl LastSeen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_http_title_falls_back_when_mpv_echoes_the_url_tail() {
+        for (url, title, expected) in [
+            (
+                "https://example.test/film.mp4?abcdef",
+                "film.mp4?abcdef",
+                "film.mp4",
+            ),
+            (
+                "https://example.test/Film%20One.mp4?abc%2Fdef",
+                "Film%20One.mp4?abc%2Fdef",
+                "Film One.mp4",
+            ),
+            (
+                "https://example.test/Film%20One.mp4?abc%2Fdef",
+                "Film One.mp4?abc/def",
+                "Film One.mp4",
+            ),
+        ] {
+            assert_eq!(
+                direct_title(url, None, Some(title)),
+                expected,
+                "{url}, {title}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_http_title_preserves_real_question_marks() {
+        let url = "https://example.test/film.mp4?abcdef";
+        assert_eq!(
+            direct_title(url, None, Some("What happened?")),
+            "What happened?"
+        );
+    }
 
     const MIB: i64 = 1024 * 1024;
 

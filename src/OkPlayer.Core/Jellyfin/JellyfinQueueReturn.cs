@@ -220,6 +220,10 @@ public sealed class JellyfinQueueReturn(
     /// <summary>This entry opens nothing before its account is there.</summary>
     public bool Waits(string? row) => row is not null && _waiting.Contains(row);
 
+    /// <summary>A restored row can wait for its account after an ordinary sign-out. The service raises
+    /// SignedOut before Changed, so a row with a live location has not been renamed back yet.</summary>
+    public bool KeepsOnSignOut(string row) => !isPrivate() && (Waits(row) || _opened.ContainsKey(row));
+
     /// <summary>This entry waits, or the server does not offer it: nothing of it was played.</summary>
     public bool Unplayed(string? row) =>
         Waits(row) || IsPage(row) || (row is not null && _opened.ContainsKey(row) && JellyfinPlaylist.IsUnavailable(row));
@@ -517,7 +521,7 @@ public sealed class JellyfinQueueReturn(
             KeepLook(); // while it is still the location that plays
         // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
         // may take its time, and what is watched meanwhile is private.
-        if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
+        if (privateSession && !resume.HoldingJellyfin && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
             WaitAgain(all: true);
         if (privateSession)
             BringOver(); // what this session does is not brought over
@@ -626,6 +630,41 @@ public sealed class JellyfinQueueReturn(
         resume.FileLeft(path);
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
+    }
+
+    /// <summary>Retire the account's queues when the service signs out, before it asks the server to log out.</summary>
+    public void SignedOut(
+        MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isFromPrivate,
+        Action<string> wait, Action close)
+    {
+        bool parked = resume.JellyfinSignedOut(lanes, titleOf, isFromPrivate, KeepsOnSignOut);
+        string? shown = player.Shown;
+        bool retiring = shown is not null && JellyfinPlayback.IsStream(shown)
+            && (player.Active || !KeepsOnSignOut(shown));
+
+        var gone = (player.Queue?.Items ?? []).Where(row =>
+            JellyfinPlayback.IsStream(row) && (retiring || !KeepsOnSignOut(row))).ToHashSet(StringComparer.Ordinal);
+        if (retiring)
+            gone.Add(shown!);
+        if (gone.Count == 0)
+        {
+            if (parked)
+                player.Refresh();
+            return;
+        }
+
+        var (then, next) = RefusedSongs.TakeOut(player.Queue, gone, shown, plays: false, autoAdvance: false);
+        switch (then)
+        {
+            case AfterRefusal.Waits:
+                wait(next!);
+                break;
+            case AfterRefusal.Closes:
+                close();
+                Settle();
+                break;
+        }
+        player.Refresh();
     }
 
     /// <summary>The server does not give these songs any more.</summary>
@@ -1062,7 +1101,10 @@ public sealed class JellyfinQueueReturn(
         {
             var entries = await account.CapturePlaylistAsync(offered);
             for (int i = 0; i < offered.Count; i++)
-                names[offered[i]] = entries[i].Label;
+            {
+                if (entries[i] is { } entry)
+                    names[offered[i]] = entry.Label;
+            }
         }
         catch (JellyfinException e) when (e.Kind != JellyfinFailureKind.Expired)
         {

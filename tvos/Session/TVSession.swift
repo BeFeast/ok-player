@@ -245,11 +245,11 @@ final class TVSession {
             await signedIn(reply, remember: true)
             return
         }
-        await signOut()
+        await signOut(explicit: false)
         error = "Quick Connect timed out. Request another code."
     }
 
-    func signOut() async {
+    func signOut(explicit: Bool = true) async {
         chosenSubtitles = [:]
         let current = begin("Signing out…")
         if device.own != nil {
@@ -266,7 +266,9 @@ final class TVSession {
         } catch {
             warning = "Could not remove the saved account from Keychain."
         }
-        _ = await send(["action": "logout"])
+        var request: [String: Any] = ["action": "logout", "explicit": explicit]
+        if explicit, let own = device.own { request["directory"] = own.places.path }
+        _ = await send(request)
         guard current == epoch else { return }
         status = nil
     }

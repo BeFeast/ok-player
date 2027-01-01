@@ -424,9 +424,15 @@ pub(crate) fn loaded(
         let (audio, subtitle) = named.map_or((false, false), |it| {
             (it.audio.is_some(), it.subtitle.is_some())
         });
+        let (page_audio, page_subtitle) = source
+            .url()
+            .map_or((false, false), okp_core::jellyfin::names_tracks);
+        if page_subtitle {
+            state.choices.hand_picked.subtitles_are_named();
+        }
         let without_named = |picks: PickedTracks| PickedTracks {
-            audio: picks.audio.filter(|_| !audio),
-            subtitle: picks.subtitle.filter(|_| !subtitle),
+            audio: picks.audio.filter(|_| !audio && !page_audio),
+            subtitle: picks.subtitle.filter(|_| !subtitle && !page_subtitle),
             ..picks
         };
         let known = state.history.own_tracks(&tracks).map(without_named);

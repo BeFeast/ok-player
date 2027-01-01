@@ -795,7 +795,7 @@ from 0 in the order of the playlist's `items`.
 | `open_saved {sources, index, youtube_titles?}` | play the selected occurrence in a saved queue, in the exact given order, without folder expansion or deduplication. Reject the entire request if the index or any source is invalid | the open's reply |
 | `open_title {source, resume_from?}` | one chosen title without implicitly queuing its directory, with an optional start in seconds. M3U files retain playlist handling | the open's reply |
 | `open {sources, subtitles?}` | replaces the playlist; see Opening below | the open's reply, `applied` while folders or a playlist file are read, `no_op` when nothing is playable |
-| `next {}`, `previous {}` | one step in play order, wrapping at both ends whatever the repeat mode | the open's reply; `no_op` with fewer than two items |
+| `next {}`, `previous {}` | one playable step in play order, wrapping at both ends whatever the repeat mode | the open's reply; `no_op` without another playable item |
 | `jump {index}` | plays that item (the current one restarts) | the open's reply; `no_op` out of range |
 | `queue {sources, mode}` | `append` or `play_next` around the current item; only media files and plain `http`/`https` URLs, each once | `applied`; `no_op` when nothing new is queueable; `rejected`/`no_active_media` without media |
 | `play_next {index}`, `move {from, to}`, `remove {index}`, `clear_queue {}` | queue edits; the current item is removed only while it waits for Play with nothing open, and the next one waits in its place | `applied`, or `no_op` when nothing changed |
@@ -850,6 +850,8 @@ playlist files belong in a playlist `open`); `close` empties it.
 The query `{"schema_version":1,"query":{"playlist":{}}}` answers
 `result.playlist.playlist`: `items` (`source`, `title`), `current_index`,
 `repeat`, `shuffle`, and `scanning` (a folder or playlist file is being read).
+The optional `next_index` and `previous_index` are the playable transport
+targets in that same list. An absent index means its step is unavailable.
 When a standalone YouTube playlist was opened, the optional `original_url` is
 the canonical playlist page. It survives queue edits and track changes until
 the next replacement or close.

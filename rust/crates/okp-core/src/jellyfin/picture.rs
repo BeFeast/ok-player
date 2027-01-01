@@ -174,23 +174,33 @@ impl Jellyfin {
     /// Like request, but an image read yields the client to navigation, sign-out and playback.
     #[must_use]
     pub fn shared_request(client: &Mutex<Self>, request: &[u8]) -> Value {
+        Self::shared_request_in_session(client, request, false)
+    }
+
+    /// The same for a request of a private session: see [`Self::request_in_session`].
+    #[must_use]
+    pub fn shared_request_in_session(
+        client: &Mutex<Self>,
+        request: &[u8],
+        private: bool,
+    ) -> Value {
         let Ok(mut session) = client.lock() else {
             return refusal(&Failure::Unavailable);
         };
         let Session::Ready(server) = &session.session else {
-            return session.request(request);
+            return session.request_in_session(request, private);
         };
         if !matches!(session.scope, Scope::Configured)
             || session.held_queue.is_some()
             || session.policy_refused
         {
-            return session.request(request);
+            return session.request_in_session(request, private);
         }
         let (ids, wide, single) = match Action::read(request) {
             Ok((Action::Artwork { id }, None, None)) => (vec![id], false, true),
             Ok((Action::Artworks { ids }, None, None)) => (ids, false, false),
             Ok((Action::Backdrop { id }, None, None)) => (vec![id], true, false),
-            other => return session.answer_request(other),
+            other => return session.answer_request(other, private),
         };
         if server.stopped() {
             return refusal(&Failure::Unavailable);

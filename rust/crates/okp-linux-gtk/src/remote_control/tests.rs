@@ -410,6 +410,41 @@ fn a_video_opened_in_a_private_session_stays_unnamed_for_the_phone_after_it() {
 }
 
 #[test]
+fn desktop_and_phone_steps_require_another_playable_row() {
+    let current = PlaylistItem::Url("https://example.org/current.mp4".into());
+    let hidden = okp_core::queue_resume::JellyfinRef {
+        profile: "a".repeat(64),
+        item: "00000000000000000000000000000001".parse().unwrap(),
+        edition: "edit1".into(),
+    };
+    let mut rows = vec![current.clone(), PlaylistItem::Url(hidden.unavailable_row())];
+    let mut state = PlayerState {
+        current_url: Some("https://example.org/current.mp4".into()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        ..PlayerState::default()
+    };
+    for expected in [false, true] {
+        state.playlist = crate::SessionPlaylist::from(okp_core::playlist::Playlist::from_items(
+            rows.clone(),
+            Some(&current),
+            false,
+        ));
+        let desktop = crate::mpris::mpris_snapshot_from_state(&state, None);
+        let phone = host_state(&state, &Mutex::new(desktop.clone()));
+        assert_eq!(
+            (
+                desktop.can_go_next,
+                desktop.can_go_previous,
+                phone.can_next,
+                phone.can_previous
+            ),
+            (expected, expected, expected, expected)
+        );
+        rows.push(PlaylistItem::Url("https://example.org/next.mp4".into()));
+    }
+}
+
+#[test]
 fn the_state_follows_the_source_and_never_quotes_an_address() {
     let mut state = PlayerState::default();
     let mpris = Mutex::new(MprisSnapshot::default());

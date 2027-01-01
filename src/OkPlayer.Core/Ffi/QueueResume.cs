@@ -219,7 +219,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         ReachedEnd = true;
         if (_private && lane == MediaLane.Video && source is not null
-            && !source.Contains("://", StringComparison.Ordinal))
+            && (!source.Contains("://", StringComparison.Ordinal) || Jellyfin.JellyfinPlayback.IsStream(source)))
             Cancel();
     }
 
@@ -350,18 +350,49 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>Only a displaced public queue needs the guest source retired before leaving private mode.</summary>
     public bool ReturnsLocal { get; private set; }
 
+    /// <summary>A public Jellyfin queue is still playing across the switch.</summary>
+    public bool HoldingJellyfin { get; private set; }
+
+    /// <summary>Retire the account checkpoint and remove its live rows from the queues out of view.</summary>
+    /// <returns>Whether the parked queue changed.</returns>
+    public bool JellyfinSignedOut(
+        MediaLanes lanes, Func<string, string> titleOf, Func<string, bool> isPrivate, Func<string, bool>? keeps = null)
+    {
+        HoldingJellyfin = false;
+        Ask(new SignOutQueue());
+        if (PutAway is { } away && SignedOutRows(away, keeps) is { Count: > 0 } putAwayRows)
+        {
+            if (away.Withdraw(putAwayRows, titleOf, isPrivate) is { } remaining)
+                PutAway = remaining;
+            else
+                LetPutAwayGo();
+        }
+        if (lanes.Parked is not { } parked || SignedOutRows(parked, keeps) is not { Count: > 0 } parkedRows)
+            return false;
+        lanes.Withdraw(parkedRows, titleOf, isPrivate);
+        return true;
+    }
+
+    private static HashSet<string> SignedOutRows(ParkedLane lane, Func<string, bool>? keeps) =>
+        (lane.Queue?.Items ?? []).Append(lane.Source)
+            .Where(row => Jellyfin.JellyfinPlayback.IsStream(row) && keeps?.Invoke(row) != true)
+            .ToHashSet(StringComparer.Ordinal);
+
     /// <summary>Capture the public queue in memory while the video keeps playing.
     /// With resume enabled, the core can write a checkpoint in the background.</summary>
     /// <returns>True when the core captured the queue, even if the disk write is still pending.</returns>
     public bool HoldLocal(FrontQueue front, bool resume)
     {
         if (_private || _guest || _withheld || _across || PutAway is not null
-            || front.Lane != MediaLane.Video || front.Source is not { } path
-            || path.Contains("://", StringComparison.Ordinal) || Document(front) is not { } queue)
+            || front.Source is not { } path
+            || (!Jellyfin.JellyfinPlayback.IsStream(path)
+                && (front.Lane != MediaLane.Video || path.Contains("://", StringComparison.Ordinal)))
+            || Document(front) is not { } queue)
             return false;
         double? position = front.Position is { } at && double.IsFinite(at) ? at : null;
         if (Ask(new HoldQueue(queue, position, resume))?.HeldLocal != true)
             return false;
+        HoldingJellyfin = Jellyfin.JellyfinPlayback.IsStream(path);
         _publicReachedEnd = ReachedEnd;
         return true;
     }
@@ -374,6 +405,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         PrivateSwitches++;
         if (privateSession)
             Hold(waiting);
+        else
+            HoldingJellyfin = false;
         (_private, _withheld, _guest) = (privateSession, true, true);
         var reply = Ask(new SetQueuePrivate(privateSession));
         if (privateSession || reply?.Queue is null)
@@ -388,6 +421,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _withheld = true;
         DiscardKept();
         ContinuesLocal = false;
+        HoldingJellyfin = false;
         Ask(new DiscardHeldQueue());
         ForgetPutAway(fromStart: true);
     }
@@ -456,6 +490,21 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 
     /// <summary>Wait until the queue is written, at most until the limit given to <see cref="Quit"/>.</summary>
     public void Finish() => Ask(new FinishQueueResume());
+
+    /// <summary>The next and previous playable row in play order, without moving the cursor.</summary>
+    public (int? Next, int? Previous) PlayableSteps(Playlist? list)
+    {
+        if (list is not { Count: > 1, CurrentIndex: >= 0 })
+            return default;
+        // Only Jellyfin tickets need their original locations for this query. The queue keeps the actual paths,
+        // including Windows file names that cannot cross the UTF-8 ABI, and opens the index the core returns.
+        var queue = Document(list) with
+        {
+            Items = list.Items.Select(path => Jellyfin.JellyfinPlayback.IsStream(path) ? path : string.Empty).ToArray(),
+        };
+        var reply = Ask(new PlayableQueueSteps(queue));
+        return (reply?.Next, reply?.Previous);
+    }
 
     public void Dispose()
     {
@@ -540,6 +589,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(HoldQueue), "hold")]
 [JsonDerivedType(typeof(GiveQueueBack), "giveBack")]
 [JsonDerivedType(typeof(LetQueueGo), "letGo")]
+[JsonDerivedType(typeof(SignOutQueue), "signOut")]
 [JsonDerivedType(typeof(DiscardHeldQueue), "discardHeld")]
 [JsonDerivedType(typeof(DiscardHeldWaitingQueue), "discardHeldWaiting")]
 [JsonDerivedType(typeof(PageOpens), "pageOpens")]
@@ -549,6 +599,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(AnswerQueueRows), "answered")]
 [JsonDerivedType(typeof(QuitWithQueue), "quit")]
 [JsonDerivedType(typeof(FinishQueueResume), "finish")]
+[JsonDerivedType(typeof(PlayableQueueSteps), "playableSteps")]
 internal abstract record QueueResumeRequest;
 
 internal sealed record LaunchQueueResume(string ConfigDir, bool Explicit, bool Private, bool Resume) : QueueResumeRequest;
@@ -590,6 +641,8 @@ internal sealed record GiveQueueBack(string Row, double Position, bool Parked) :
 
 internal sealed record LetQueueGo : QueueResumeRequest;
 
+internal sealed record SignOutQueue : QueueResumeRequest;
+
 internal sealed record DiscardHeldQueue : QueueResumeRequest;
 
 internal sealed record DiscardHeldWaitingQueue : QueueResumeRequest;
@@ -606,6 +659,8 @@ internal sealed record QuitWithQueue(
 
 internal sealed record FinishQueueResume : QueueResumeRequest;
 
+internal sealed record PlayableQueueSteps(QueueDocument Queue) : QueueResumeRequest;
+
 /// <param name="Waits">The current entry of the queue opens nothing yet.</param>
 /// <param name="Sources">What to ask the account for.</param>
 /// <param name="Rows">What its answer changes.</param>
@@ -614,7 +669,8 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
     IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
-    bool WaitsForPlay = false, bool HeldLocal = false, bool ReturnsLocal = false, bool ContinuesLocal = false);
+    bool WaitsForPlay = false, bool HeldLocal = false, bool ReturnsLocal = false, bool ContinuesLocal = false,
+    int? Next = null, int? Previous = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

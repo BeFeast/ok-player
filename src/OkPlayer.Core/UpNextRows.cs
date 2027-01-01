@@ -79,7 +79,10 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
 
     /// <summary>Show the list as it is now. Call it after every change of the list, its cursor or the search.</summary>
     /// <returns>True when the rows are of another list or another search, which is read from the top.</returns>
-    public bool Show(Playlist? list)
+    public bool Show(Playlist? list) => Show(list, list?.PeekNextIndex);
+
+    /// <summary>Show the queue with the transport's exact next playable occurrence.</summary>
+    public bool Show(Playlist? list, int? nextIndex)
     {
         SearchCleared = search.Show(list);
         bool other = !ReferenceEquals(list, _list) || search.Text != _text;
@@ -87,7 +90,6 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
 
         int count = search.Rows.Count, kept = Math.Min(count, Count);
         int current = list?.CurrentIndex ?? -1;
-        string? next = list?.PeekNext; // in play order, so with shuffle and at the end of a repeated list too
         for (int row = 0; row < kept; row++)
             Items[row].Show(Entry(row));
 
@@ -118,7 +120,7 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
             return new UpNextEntry(
                 index, title ?? NameOf(path), title ?? path,
                 IsCurrent: index == current,
-                IsNext: HomeLead.IsSameMedia(path, next),
+                IsNext: index == nextIndex,
                 IsWatched: isWatched(path),
                 CanMoveUp: row > 0,
                 CanMoveDown: row < count - 1,

@@ -29,6 +29,23 @@ public sealed class QueueCaptureTests : IDisposable
             $$$"""{"label":"{{{title}}}","source":{"edition":"e1","item":"{{{Film}}}","kind":"jellyfin","profile":"{{{Profile}}}"}}""")) + "]}";
 
     [Fact]
+    public async Task An_unchecked_song_is_omitted_without_retrying_the_other_rows()
+    {
+        await _app.SignInAsync();
+        string uncheckedSong = FakeJellyfin.Stream.Replace("/Jellyfin.mkv", "/Unavailable");
+        _app.Core["captureplaylist"] = request => request.GetProperty("streams").GetArrayLength() == 2
+            ? Captured("Night").Insert(1, "\"playlistOmitted\":[0],")
+            : request.GetProperty("streams")[0].GetString() == uncheckedSong
+                ? """{"playlistEntries":[],"playlistOmitted":[0]}""" : Captured("Night");
+
+        var queue = await TakeAsync(new(uncheckedSong, "March"), new(FakeJellyfin.Stream, "Night"));
+
+        Assert.Equal("Night", Assert.Single(queue.Entries).Label);
+        Assert.Equal(new LeftOutItem("March", "Jellyfin has not checked this song yet."), Assert.Single(queue.LeftOut));
+        Assert.Single(_app.Core.Requests("captureplaylist"));
+    }
+
+    [Fact]
     public async Task Files_videos_and_jellyfin_titles_are_kept_in_order_by_what_still_plays_another_day()
     {
         await _app.SignInAsync();

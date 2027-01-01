@@ -39,10 +39,10 @@
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).
 //!
-//! **An active local video** keeps playing across both switches. [`ShellQueueResume::hold_local`]
-//! keeps a public snapshot and, when enabled, a checkpoint for the next launch.
-//! [`ShellQueueResume::take_public_local`] returns the public list in place, or for a paused open if the video
-//! was closed or replaced in private, even by another occurrence of the same file.
+//! **An active local video or Jellyfin queue** keeps playing across both switches.
+//! [`ShellQueueResume::hold_local`] keeps a public snapshot and, when enabled, a checkpoint for
+//! the next launch. A local video gets its public list back in place unless it was displaced.
+//! A displaced queue reopens paused, with fresh grants for Jellyfin.
 //!
 //! **A saved queue that nobody has seen yet** is a document in [`ShellQueueResume::unshown`], and
 //! nothing else says so. [`Unshown`] has the rule.
@@ -167,9 +167,10 @@ pub struct ShellQueueResume {
     /// [`Self::discard_held`] drop it.
     held: bool,
     // Independent of the guest playlist, even when both point at the same file.
+    public_jellyfin: Option<ResumeQueue>,
     public_local: Option<PublicLocalQueue>,
     local_resume_place: Option<(PlaylistItem, f64, Option<f64>)>,
-    local_displaced: bool,
+    displaced: bool,
     checkpoint: Option<Checkpoint>,
     /// The YouTube page that came back and has not played yet.
     page: Option<PlaylistItem>,
@@ -302,6 +303,9 @@ impl ShellQueueResume {
             .name("queue-resume".into())
             .spawn(move || {
                 if let Ok(answer) = read() {
+                    if answer.as_ref().is_some_and(ResumeQueue::has_jellyfin) {
+                        jellyfin::learn_viewers(&profile);
+                    }
                     let _ = send.send(answer);
                 }
             });
@@ -330,7 +334,8 @@ impl ShellQueueResume {
         self.held |= std::mem::take(&mut self.kept) | std::mem::take(&mut self.aside);
     }
 
-    /// Freeze the active public queue without stopping playback. The in-memory
+    /// Freeze the active public queue without stopping playback. The original
+    /// local-file API also accepts Jellyfin rows with profile-bound references. The in-memory
     /// return works even with resume disabled or a disk that does not answer.
     pub fn hold_local(&mut self, front: &FrontQueue<'_>) -> bool {
         self.hold_local_with_sync(front, std::fs::File::sync_all)
@@ -341,17 +346,24 @@ impl ShellQueueResume {
         front: &FrontQueue<'_>,
         sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
     ) -> bool {
-        let Some(source @ PlaylistItem::Local(_)) = front.source else {
+        let Some(source) = front.source else {
             return false;
         };
         if self.private_session
             || front.private_session
             || self.has_quit
-            || self.public_local.is_some()
+            || self.has_public_local()
             || self.held
             || self.kept
             || self.aside
-            || front.lane != MediaLane::Video
+            || !match source {
+                PlaylistItem::Local(_) => front.lane == MediaLane::Video,
+                PlaylistItem::Url(url) => {
+                    jellyfin::is_direct_play(url)
+                        && !jellyfin::is_unavailable_playlist_stream(url)
+                        && !self.is_private_place(source)
+                }
+            }
         {
             return false;
         }
@@ -363,26 +375,40 @@ impl ShellQueueResume {
             .or_else(|| front.position.filter(|at| at.is_finite()))
             .or_else(|| self.place_of(source))
             .unwrap_or(0.0);
+        let jellyfin = matches!(source, PlaylistItem::Url(_));
+        let queue = (jellyfin || front.resume_enabled)
+            .then(|| {
+                self.capture(&FrontQueue {
+                    resume_enabled: true,
+                    position: Some(position),
+                    ..*front
+                })
+            })
+            .flatten();
+        if jellyfin && queue.is_none() {
+            return false;
+        }
         if front.resume_enabled
             && self.pending.is_none()
             && self.unshown.is_empty()
             && let Some(profile) = self.profile.as_deref()
-            && let Some(queue) = self.capture(&FrontQueue {
-                position: Some(position),
-                ..*front
-            })
+            && let Some(queue) = &queue
         {
-            match Self::checkpoint(profile, &queue, sync) {
+            match Self::checkpoint(profile, queue, sync) {
                 Ok(checkpoint) => self.checkpoint = Some(checkpoint),
                 Err(error) => eprintln!("Could not checkpoint the queue: {}", error.kind()),
             }
         }
-        self.local_displaced = false;
-        self.public_local = Some(PublicLocalQueue {
-            playlist: list.clone(),
-            position,
-            reopen: false,
-        });
+        self.displaced = false;
+        if jellyfin {
+            self.public_jellyfin = queue;
+        } else {
+            self.public_local = Some(PublicLocalQueue {
+                playlist: list.clone(),
+                position,
+                reopen: false,
+            });
+        }
         true
     }
 
@@ -442,13 +468,13 @@ impl ShellQueueResume {
     /// A public snapshot exists, whether or not its source is still playing.
     #[must_use]
     pub fn has_public_local(&self) -> bool {
-        self.public_local.is_some()
+        self.public_local.is_some() || self.public_jellyfin.is_some()
     }
 
     /// Retire guest playback before changing history policy only if a return is due.
     #[must_use]
     pub fn returns_local(&self) -> bool {
-        self.local_displaced && self.has_public_local()
+        self.displaced && self.has_public_local()
     }
 
     /// Consume only this switch's checkpoint, never another player's replacement.
@@ -456,9 +482,9 @@ impl ShellQueueResume {
         if self.private_session || self.has_quit {
             return None;
         }
-        self.drop_checkpoint();
         let mut queue = self.public_local.take()?;
-        queue.reopen = self.local_displaced;
+        self.drop_checkpoint();
+        queue.reopen = self.displaced;
         if !queue.reopen
             && let Some(row) = queue.playlist.current()
         {
@@ -512,14 +538,31 @@ impl ShellQueueResume {
                 .playlist
                 .set_current_index(index.unwrap_or_default().min(queue.playlist.len() - 1));
             queue.position = 0.0;
-            self.local_displaced = true;
+            self.displaced = true;
         }
         true
     }
 
+    fn remove_public_jellyfin_file(&mut self, gone: &Path) -> bool {
+        let changed = self.public_jellyfin.as_ref().is_some_and(|queue| {
+            queue.entries.iter().any(|entry| {
+                entry
+                    .local_path()
+                    .is_some_and(|path| queue_resume::same_name(path, gone))
+            })
+        });
+        if changed {
+            self.public_jellyfin = self
+                .public_jellyfin
+                .take()
+                .and_then(|queue| queue.without_file(gone));
+        }
+        changed
+    }
+
     /// Removing a local History entry edits only the public snapshot and its checkpoint.
     pub fn forget_public_local_file(&mut self, gone: &Path) {
-        if self.remove_public_local_file(gone) {
+        if self.remove_public_local_file(gone) | self.remove_public_jellyfin_file(gone) {
             self.edit_checkpoint(&[gone.to_owned()], 0);
         }
     }
@@ -530,6 +573,52 @@ impl ShellQueueResume {
             && Self::refuses(&document, 0)
         {
             self.doomed.push(document);
+        }
+    }
+
+    /// Return a displaced queue that played Jellyfin, with fresh grants needed for any Jellyfin rows.
+    pub fn take_public_jellyfin(&mut self) -> Option<ResumeQueue> {
+        if self.private_session || self.has_quit {
+            return None;
+        }
+        let queue = self.public_jellyfin.take()?;
+        self.drop_checkpoint();
+        self.displaced.then_some(queue)
+    }
+
+    /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
+    pub fn forget_jellyfin_checkpoint(&mut self, explicit_sign_out: bool) {
+        if explicit_sign_out
+            && let Some(profile) = &self.profile
+            && let Err(error) = jellyfin::forget_viewers(profile)
+        {
+            eprintln!("Could not remove saved queue viewers: {}", error.kind());
+        }
+        let is_jellyfin = |row: &PlaylistItem| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url));
+        let jellyfin = self
+            .public_jellyfin
+            .take_if(|queue| queue.current_is_jellyfin());
+        let withdrew_current = jellyfin.is_some();
+        if let Some(queue) = jellyfin {
+            let lane = queue.lane();
+            let streams = queue.unavailable_jellyfin_rows();
+            let mut list = Playlist::default();
+            if queue.restore_rows(&mut list, streams) {
+                list.withdraw_matching(is_jellyfin, |_| true);
+                self.public_jellyfin =
+                    ResumeQueue::capture_for_play(&list, 0.0).map(|queue| queue.in_lane(lane));
+                self.displaced |= self.public_jellyfin.is_some();
+            }
+        }
+        let mixed = self
+            .public_local
+            .as_mut()
+            .is_some_and(|queue| queue.playlist.remove_unavailable_matching(is_jellyfin) > 0);
+        if (withdrew_current || mixed) && self.checkpoint.is_some() {
+            // Cancel any in-flight write and remove the old document before publishing
+            // the remaining public rows.
+            self.drop_checkpoint();
+            self.write_public_checkpoint();
         }
     }
 
@@ -563,6 +652,7 @@ impl ShellQueueResume {
 
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
+        self.public_jellyfin = None;
         self.public_local = None;
         self.local_resume_place = None;
         self.drop_checkpoint();
@@ -588,7 +678,7 @@ impl ShellQueueResume {
     /// moves on after it.
     pub fn replaces(&mut self) {
         if self.private_session {
-            self.local_displaced |= self.has_public_local();
+            self.displaced |= self.has_public_local();
             return;
         }
         self.discard_unshown();
@@ -602,7 +692,7 @@ impl ShellQueueResume {
     /// for a private session.
     pub fn leaves(&mut self) {
         self.local_resume_place = None;
-        self.local_displaced |= self.private_session && self.has_public_local();
+        self.displaced |= self.private_session && self.has_public_local();
         self.leave_unread();
         if self.page_opens {
             return;
@@ -678,17 +768,7 @@ impl ShellQueueResume {
             return;
         };
         match checkpoint.cancel() {
-            Publication::Preparing { .. } => {
-                if let (Some(profile), Some(public)) = (&self.profile, &self.public_local)
-                    && let Some(queue) = ResumeQueue::capture(&public.playlist, public.position)
-                {
-                    self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
-                        .map_err(|error| {
-                            eprintln!("Could not checkpoint the queue: {}", error.kind())
-                        })
-                        .ok();
-                }
-            }
+            Publication::Preparing { .. } => self.write_public_checkpoint(),
             Publication::Published(document) => {
                 let left = document
                     .without_checkpoint_files(gone, tries)
@@ -703,6 +783,18 @@ impl ShellQueueResume {
                 });
             }
             Publication::Cancelled => {}
+        }
+    }
+
+    fn write_public_checkpoint(&mut self) {
+        let queue = self.public_jellyfin.clone().or_else(|| {
+            let public = self.public_local.as_ref()?;
+            ResumeQueue::capture(&public.playlist, public.position)
+        });
+        if let (Some(profile), Some(queue)) = (&self.profile, queue) {
+            self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
+                .map_err(|error| eprintln!("Could not checkpoint the queue: {}", error.kind()))
+                .ok();
         }
     }
 
@@ -952,7 +1044,8 @@ impl ShellQueueResume {
     }
 
     /// [`Self::jellyfin_rows`], also for rows of `earlier` profiles that the same sign-in
-    /// had: a profile changes with the content policy. The client checks each title again.
+    /// had, or that belong to the same authenticated viewer. The client checks each title again
+    /// under the current policy.
     #[must_use]
     pub fn jellyfin_rows_since(
         &self,
@@ -964,7 +1057,11 @@ impl ShellQueueResume {
             return JellyfinRows::default();
         };
         let mut rows = queue_resume::unauthorized_rows(list);
-        rows.retain(|(_, row)| row.profile == profile || earlier.contains(&row.profile));
+        rows.retain(|(_, row)| {
+            row.profile == profile
+                || earlier.contains(&row.profile)
+                || jellyfin::same_viewer(profile, &row.profile)
+        });
         for (_, row) in &mut rows {
             profile.clone_into(&mut row.profile);
         }
@@ -1077,7 +1174,7 @@ impl ShellQueueResume {
                 taken_back: Arc::default(),
             })
         };
-        if self.public_local.is_some() && !front.resume_enabled {
+        if self.has_public_local() && !front.resume_enabled {
             self.discard_held();
         }
         if front.private_session {
@@ -1155,8 +1252,8 @@ impl ShellQueueResume {
     /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
     /// Returns what writes the queue anew, which takes as long as the disk does.
     pub fn saved_without(&mut self, gone: &Path) -> Option<Box<dyn FnOnce() + Send>> {
-        if self.has_quit && self.private_session && self.public_local.is_some() {
-            if !self.remove_public_local_file(gone) {
+        if self.has_quit && self.private_session && self.has_public_local() {
+            if !(self.remove_public_local_file(gone) | self.remove_public_jellyfin_file(gone)) {
                 return None;
             }
             let checkpoint = self.checkpoint.as_ref()?;
@@ -1391,6 +1488,14 @@ fn save_with_sync(
         return Err(std::io::ErrorKind::TimedOut.into());
     }
     prepared.commit()?;
+    let refs = queue.jellyfin_refs();
+    if let Err(error) = jellyfin::save_viewers(profile, refs.iter().map(|row| row.profile.as_str()))
+    {
+        eprintln!(
+            "Could not keep the Jellyfin queue viewers: {}",
+            error.kind()
+        );
+    }
     queue_resume::clear_others(profile, slot)
 }
 
@@ -1760,6 +1865,196 @@ mod tests {
         }
     }
 
+    fn sign_out_and_restart(
+        resume_enabled: bool,
+        preparing: bool,
+        playing_film: bool,
+        shuffled: bool,
+    ) {
+        let shelf = shelf();
+        let profile = shelf.profile.path();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile), true, false, resume_enabled);
+        let rows = shelf.films.clone().map(PlaylistItem::Local);
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: "6f9619ff-8b86-4011-b42d-00c04fc964ff".parse().unwrap(),
+            edition: "edition-1".to_owned(),
+        };
+        let film = "okpjellyfin://1/Jellyfin.mkv";
+        let waiting = url(&reference.unavailable_row());
+        let stream = url(film);
+        if playing_film {
+            let waiting_list = Playlist::from_items(vec![waiting.clone()], Some(&waiting), false);
+            let asked = side.jellyfin_rows_since(&waiting_list, Some(&reference.profile), &[]);
+            side.answered(&asked, vec![film.to_owned()], &waiting_list)
+                .unwrap();
+        }
+        let mut list = Playlist::from_items(
+            vec![
+                rows[0].clone(),
+                if playing_film {
+                    stream.clone()
+                } else {
+                    waiting
+                },
+                rows[1].clone(),
+            ],
+            Some(if playing_film { &stream } else { &rows[1] }),
+            false,
+        );
+        if shuffled {
+            // The film is last in playback order, so withdraw must wrap to A.
+            list.restore_shuffle(if playing_film {
+                vec![0, 2, 1]
+            } else {
+                vec![2, 1, 0]
+            });
+        }
+        list.set_repeat(crate::playlist::RepeatMode::One);
+
+        let front = FrontQueue {
+            resume_enabled,
+            ..front_at(&list, 42.0)
+        };
+
+        let (release, wait) = mpsc::channel();
+        let (started, blocked) = mpsc::channel();
+        let old_writer = if preparing {
+            assert!(side.hold_local_with_sync(&front, move |file| {
+                started.send(()).unwrap();
+                wait.recv_timeout(WAIT).unwrap();
+                file.sync_all()
+            }));
+            blocked.recv_timeout(WAIT).unwrap();
+            side.checkpoint.as_mut().unwrap().writer.take()
+        } else {
+            assert!(side.hold_local(&front));
+            if let Some(checkpoint) = &mut side.checkpoint {
+                checkpoint.writer.take().unwrap().join().unwrap();
+                assert!(shelf.on_disk());
+                assert_eq!(queue_resume::all_unshown(profile).len(), 1);
+            }
+            None
+        };
+
+        side.set_private(true);
+        side.forget_jellyfin_checkpoint(true);
+        if let Some(writer) = old_writer {
+            release.send(()).unwrap();
+            writer.join().unwrap();
+        }
+        if !resume_enabled && playing_film {
+            assert_eq!(std::fs::read_dir(profile).unwrap().count(), 0);
+            side.set_private(false);
+            assert!(side.returns_local(), "the successor must reopen");
+            let queue = side.take_public_jellyfin().unwrap();
+            assert_eq!(queue.position, 0.0);
+            let mut list = Playlist::default();
+            assert!(queue.restore(&mut list));
+            assert_eq!(list.items(), rows);
+            assert_eq!(list.current_index(), Some(usize::from(!shuffled)));
+            assert_eq!(list.shuffled_order(), shuffled.then_some([0, 1].as_slice()));
+            assert_eq!(list.repeat(), crate::playlist::RepeatMode::One);
+            return;
+        }
+        quit(
+            &mut side,
+            &FrontQueue {
+                private_session: true,
+                position: Some(99.0),
+                ..front
+            },
+        );
+        drop(side);
+
+        if !resume_enabled {
+            assert_eq!(std::fs::read_dir(profile).unwrap().count(), 0);
+        }
+        for file in std::fs::read_dir(profile).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let document = String::from_utf8_lossy(&bytes);
+            assert!(!document.contains("okpjellyfin"));
+            assert!(!document.contains("jellyfin"));
+        }
+
+        let mut restarted = ShellQueueResume::default();
+        restarted.launch(Some(profile), false, false, true);
+        restarted.player_ready();
+        let deadline = Instant::now() + WAIT;
+        let restored = loop {
+            if let Some(queue) = restarted.take() {
+                break Some(queue);
+            }
+            if !restarted.is_reading() {
+                break None;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        if resume_enabled {
+            let restored = restored.expect("the local queue resumes after private quit");
+            assert_eq!(restored.position, if playing_film { 0.0 } else { 42.0 });
+            let mut list = Playlist::default();
+            assert!(restored.restore_rows(&mut list, Vec::new()));
+            assert_eq!(list.items(), rows);
+            assert_eq!(list.repeat(), crate::playlist::RepeatMode::One);
+            assert_eq!(
+                list.current_index(),
+                Some(usize::from(!playing_film || !shuffled))
+            );
+            let order = if playing_film { [0, 1] } else { [1, 0] };
+            assert_eq!(list.shuffled_order(), shuffled.then_some(order.as_slice()));
+        } else {
+            assert!(restored.is_none());
+        }
+    }
+
+    #[test]
+    fn private_sign_out_restart_preserves_the_published_local_queue() {
+        sign_out_and_restart(true, false, false, true);
+    }
+
+    #[test]
+    fn private_sign_out_restart_preserves_the_local_queue_with_a_pending_write() {
+        sign_out_and_restart(true, true, false, true);
+    }
+
+    #[test]
+    fn private_sign_out_restart_leaves_no_file_when_resume_is_off() {
+        sign_out_and_restart(false, false, false, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_published_linear() {
+        sign_out_and_restart(true, false, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_published_shuffled() {
+        sign_out_and_restart(true, false, true, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_preparing_linear() {
+        sign_out_and_restart(true, true, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_preparing_shuffled() {
+        sign_out_and_restart(true, true, true, true);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_resume_off_linear() {
+        sign_out_and_restart(false, false, true, false);
+    }
+
+    #[test]
+    fn private_sign_out_from_playing_film_resume_off_shuffled() {
+        sign_out_and_restart(false, false, true, true);
+    }
+
     #[test]
     fn private_local_queue_only_reopens_when_displaced() {
         let actions: [Option<Act>; 3] = [
@@ -1826,6 +2121,67 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn private_jellyfin_checkpoint_loses_trashed_local_row_after_quit() {
+        let shelf = shelf();
+        let profile = shelf.profile.path();
+        queue_resume::clear(profile).unwrap();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile), true, false, true);
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: uuid::Uuid::from_u128(1),
+            edition: "edition-1".to_owned(),
+        };
+        let waiting = url(&reference.unavailable_row());
+        let rows = shelf.films.clone().map(PlaylistItem::Local);
+        let list = Playlist::from_items(
+            vec![waiting.clone(), rows[0].clone(), rows[1].clone()],
+            Some(&waiting),
+            false,
+        );
+        let queue = ResumeQueue::capture_waiting(&list, 42.0).unwrap();
+        side.checkpoint =
+            Some(ShellQueueResume::checkpoint(profile, &queue, std::fs::File::sync_all).unwrap());
+        side.public_jellyfin = Some(queue);
+        side.set_private(true);
+        let front = FrontQueue {
+            private_session: true,
+            ..front_at(&list, 42.0)
+        };
+        side.quit(&front, WAIT).unwrap().join().unwrap();
+
+        side.saved_without(&shelf.films[0])
+            .expect("checkpoint must be edited")();
+        let queue = queue_resume::waiting(profile, queue_resume::latest(profile).unwrap())
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.jellyfin_refs(), vec![reference]);
+        assert_eq!(queue.position, 42.0);
+        assert_eq!(
+            queue
+                .entries
+                .iter()
+                .filter_map(|entry| entry.local_path())
+                .collect::<Vec<_>>(),
+            [shelf.films[1].as_path()]
+        );
+    }
+
+    #[test]
+    fn jellyfin_sign_out_removes_saved_viewers() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile.path()), true, false, true);
+        let viewers = profile.path().join("queue-resume-viewers.json");
+        std::fs::write(&viewers, "{}").unwrap();
+        side.forget_jellyfin_checkpoint(true);
+        assert!(!viewers.exists());
     }
 
     #[test]

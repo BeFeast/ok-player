@@ -314,7 +314,13 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
 /// [`retire_loaded_media`] when a server or its account took the media away: a film or a folder that
 /// the viewer has chosen since, and whose disk has not answered, still opens.
 pub(crate) fn retire_but_the_last_choice(state: &Rc<RefCell<PlayerState>>) {
-    let opening = state.borrow().playlist.is_opening();
+    let opening = {
+        let state = state.borrow();
+        if let Some(mpv) = state.mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        state.playlist.is_opening()
+    };
     if opening {
         retire_all_but_a_read(state);
     } else {
@@ -1746,7 +1752,7 @@ pub(crate) fn url_load_file_options(
             ("cache-pause-initial", "no".to_owned()),
             ("cache-on-disk", "no".to_owned()),
         ]);
-        options.extend(okp_core::jellyfin::load_options(url, lane_start));
+        options.extend(okp_core::jellyfin::cached_load_options(url, lane_start));
     }
     options
 }
@@ -2910,6 +2916,7 @@ fn advance_source_generation(
     }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
+    state.direct_web_title = None;
     state.resolved_youtube = None;
     state.resolved_web_page = None;
     reset_storyboard_state(state);

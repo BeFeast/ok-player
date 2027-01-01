@@ -43,7 +43,11 @@ impl Pin {
         let source = PlaylistSource::Jellyfin {
             profile: profile.to_owned(),
             item: self.item,
-            edition: self.edition.clone(),
+            edition: self
+                .edition
+                .strip_prefix(ALBUM_FILE)
+                .unwrap_or(&self.edition)
+                .to_owned(),
         };
         if !source.valid() {
             return Err(Failure::InvalidRequest);
@@ -535,6 +539,7 @@ pub(in crate::jellyfin) fn capture(
         .playlist_profile(&policy)
         .ok_or(Failure::InvalidRequest)?;
     let mut entries = Vec::new();
+    let mut omitted = Vec::new();
     if let Some(album) = album {
         if !streams.is_empty() || !(1..=MAX_ENTRIES).contains(&album.tracks.len()) {
             return Err(Failure::InvalidRequest);
@@ -567,7 +572,7 @@ pub(in crate::jellyfin) fn capture(
         let hidden_id = |id: &str| {
             !policy.shows_all() && !policy.folders().waiting() && policy.folders().hides(id)
         };
-        for location in streams {
+        for (index, location) in streams.into_iter().enumerate() {
             let pin = client
                 .handoff
                 .as_ref()
@@ -590,7 +595,13 @@ pub(in crate::jellyfin) fn capture(
                 Some(pin) => pin,
                 None => unauthorized(&location, profile)?,
             };
-            entries.push(pin.entry(profile)?);
+            // Saved playlists require an exact file. A waiting album row may
+            // still have only an item ID, so leave that row in the live queue.
+            if pin.edition == ALBUM_ORIGINAL {
+                omitted.push(index);
+            } else {
+                entries.push(pin.entry(profile)?);
+            }
         }
         for entry in client.queue.entries() {
             let item = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
@@ -602,7 +613,11 @@ pub(in crate::jellyfin) fn capture(
             entries.push(Pin::new(item, &entry.version, title).entry(profile)?);
         }
     }
-    Ok(json!({"playlistEntries":entries}))
+    let mut reply = json!({"playlistEntries":entries});
+    if !omitted.is_empty() {
+        reply["playlistOmitted"] = json!(omitted);
+    }
+    Ok(reply)
 }
 
 /// References to videos picked in a list, whatever plays now. A title without
@@ -764,8 +779,8 @@ pub fn hold_added_rows<'a>(locations: impl Iterator<Item = &'a str>) {
 }
 
 /// Whether the row opens with a sound that was chosen on the page of the film, and with subtitles. What
-/// was picked in the film before it does not go before that. Not for a choice that the server has not
-/// told the addresses of: the row does not open with it (#1836).
+/// was picked in the film before it does not go before that. An unresolved choice only counts
+/// once the pre-load retry or a policy refresh has resolved it.
 pub fn names_tracks(location: &str) -> (bool, bool) {
     let map = registry();
     let chosen = map.get(location).and_then(|entry| entry.chosen.as_ref());
@@ -788,26 +803,69 @@ pub fn row_tracks(location: &str) -> Option<RowTracks> {
     map.get(location)?.selection().cloned().map(RowTracks)
 }
 
-/// Choose them once more for the address that the row has now. Asks the server. When that says nothing
-/// or refuses the film, they are chosen with the next policy that allows it.
+/// Choose them once more for the address that the row has now. Asks the server.
+/// The selection stays pending if it cannot be resolved yet.
 pub fn choose_row_tracks(location: &str, tracks: &RowTracks) -> bool {
-    let chosen = ticket(location)
-        .filter(|entry| entry.state == State::Ready)
-        .and_then(|entry| {
-            let (server, pin) = (entry.server.upgrade()?, &entry.pin);
-            options::chosen(&server, pin.item, &pin.edition, &tracks.0).ok()
-        });
-    let mut map = registry();
-    let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
+    let before = {
+        let mut map = registry();
+        let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
+            return false;
+        };
+        entry.wanted = Some(tracks.0.clone());
+        entry.clone()
+    };
+    !before.held
+        && before.state == State::Ready
+        && resolve_row_tracks(location, before, &tracks.0, false, || false)
+}
+
+pub fn needs_track_retry(location: &str) -> bool {
+    ticket(location).is_some_and(|entry| entry.wanted.is_some())
+}
+
+pub(super) fn retry_row_tracks(location: &str, cancelled: impl Fn() -> bool) {
+    let Some(before) = ticket(location) else {
+        return;
+    };
+    if let Some(selection) = before.wanted.clone() {
+        resolve_row_tracks(location, before, &selection, true, cancelled);
+    }
+}
+
+fn resolve_row_tracks(
+    location: &str,
+    before: Ticket,
+    selection: &options::Selection,
+    recheck: bool,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    let Some(server) = before.server.upgrade() else {
         return false;
     };
-    let Some((initial, audio)) = chosen else {
-        entry.wanted = Some(tracks.0.clone());
+    let pin = &before.pin;
+    if cancelled() || (recheck && !matches!(visible_row_fresh(&server, pin.item), Ok(Some(_)))) {
+        return false;
+    }
+    if cancelled() {
+        return false;
+    }
+    let Ok((initial, audio)) = options::chosen(&server, pin.item, &pin.edition, selection) else {
+        return false;
+    };
+    let mut map = registry();
+    let Some(entry) = map.get_mut(location).filter(|entry| {
+        !cancelled()
+            && !entry.held
+            && entry.policies == before.policies
+            && entry.wanted.as_ref() == Some(selection)
+            && entry.lives()
+            && !hidden_since(entry)
+    }) else {
         return false;
     };
     entry.wanted = None;
     entry.chosen = Some(Chosen {
-        selection: tracks.0.clone(),
+        selection: selection.clone(),
         initial: Arc::new(initial),
         audio,
     });
@@ -974,7 +1032,12 @@ pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
         return None;
     }
     let pin = &entry.pin;
-    Some((entry.profile.clone(), pin.item, pin.edition.clone()))
+    let edition = if entry.music && valid_media_source_id(&pin.edition) {
+        format!("{ALBUM_FILE}{}", pin.edition)
+    } else {
+        pin.edition.clone()
+    };
+    Some((entry.profile.clone(), pin.item, edition))
 }
 
 /// How the engine loads a row whose tracks were chosen on the page of the film.
@@ -1005,9 +1068,6 @@ fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>
         _ => return Err(Failure::NoDirectPlay),
     };
     let versions = versions(row)?;
-    if music && versions.len() > 1 {
-        return Err(Failure::NoDirectPlay);
-    }
     let mut selected = None;
     for source in versions {
         let id = field(source, "Id")?;
@@ -1071,6 +1131,28 @@ struct Batch {
     streams: Vec<String>,
 }
 
+// Resolve the album item only after the account and visibility checks. Bind
+// the new ticket to the concrete edition so PlaybackInfo must still match.
+fn listed_edition<'a>(row: Option<&'a Value>, edition: &'a str) -> Result<&'a str, Failure> {
+    if !album_edition(edition) {
+        return Ok(edition);
+    }
+    let Some(row) = row else { return Ok(edition) };
+    if row["Type"] != "Audio" {
+        return Err(Failure::NoDirectPlay);
+    }
+    if let Some(id) = edition.strip_prefix(ALBUM_FILE) {
+        return Ok(id);
+    }
+    versions(row)?
+        .iter()
+        .find_map(|source| {
+            music::container(source["Container"].as_str()?)?;
+            file_source_id(source)
+        })
+        .ok_or(Failure::NoDirectPlay)
+}
+
 impl Batch {
     /// A row for each pin, and how many of them are discs. What `checked.rows` does not list has a
     /// row that opens nothing.
@@ -1090,17 +1172,24 @@ impl Batch {
         let mut discs = 0;
         for (item, edition) in pins {
             let hidden_now = hidden_by_folders(server, item);
-            let found = if hidden_now {
-                None
-            } else {
-                match resolve(rows.get(&item), edition) {
-                    // Automatic advance skips a disc; the other rows still play.
-                    Err(Failure::DiscImage) => {
-                        discs += 1;
-                        None
-                    }
-                    other => other?,
+            let row = if hidden_now { None } else { rows.get(&item) };
+            let listed = listed_edition(row, edition)
+                .and_then(|id| resolve(row, id).map(|found| (id, found)));
+            // Keep one occurrence per pin so the playhead and later rows stay aligned.
+            let (edition, found) = match listed {
+                Ok((id, Some(found))) => (id, Some(found)),
+                Ok((_, None)) => (edition.as_str(), None),
+                Err(Failure::NoDirectPlay | Failure::DiscImage | Failure::InvalidReply)
+                    if album_edition(edition) =>
+                {
+                    (edition.as_str(), None)
                 }
+                // Automatic advance skips a disc; the other rows still play.
+                Err(Failure::DiscImage) => {
+                    discs += 1;
+                    (edition.as_str(), None)
+                }
+                Err(error) => return Err(error),
             };
             let (title, music, suffix, state) = match found {
                 Some(m) => (m.title, m.music, m.suffix, State::Ready),
@@ -1390,7 +1479,7 @@ impl Playlists {
             else {
                 return Err(Failure::InvalidRequest);
             };
-            if owner != profile || !source.valid() {
+            if owner != profile || !source.valid_with_album(true) {
                 return Err(Failure::InvalidRequest);
             }
             pins.push((*item, edition));
@@ -1654,8 +1743,13 @@ fn refresh_folder_titles_now(server: &Arc<Server>, folders: &Arc<HiddenFolders>)
             continue;
         }
         let row = checked.rows.get(&item).filter(|_| !hidden_since(entry));
-        if let Ok(Some(found)) = resolve(row, &entry.pin.edition) {
-            entry.pin = Pin::new(item, &entry.pin.edition, found.title);
+        let Ok(listed) = listed_edition(row, &entry.pin.edition)
+            .and_then(|edition| resolve(row, edition).map(|found| (edition, found)))
+        else {
+            continue;
+        };
+        if let (edition, Some(found)) = listed {
+            entry.pin = Pin::new(item, edition, found.title);
             // Publish the label. The decoder still verifies everything on open.
             entry.state = State::Restored;
             entry.music = found.music;
@@ -1891,11 +1985,12 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         } else {
             visible_row_fresh(&server, item)?.ok_or(Failure::NotListed)?
         };
-        let found = resolve(Some(&row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
+        let edition = listed_edition(Some(&row), &ticket.pin.edition)?;
+        let found = resolve(Some(&row), edition)?.ok_or(Failure::NoDirectPlay)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
             return Err(Failure::InvalidRequest);
         }
-        ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
+        ticket.pin = Pin::new(item, edition, found.title);
         ticket.music = found.music;
         ticket.verified_set = verified_set;
         ticket.artwork = if found.music {

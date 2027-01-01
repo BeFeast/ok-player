@@ -870,7 +870,7 @@ impl MpvEngine {
                         return Err("Open this video again from the Jellyfin library.".into());
                     }
                     options.extend_from_slice(&self.jellyfin_options);
-                    options.extend(okp_core::jellyfin::load_options(&url, resume_from));
+                    options.extend(okp_core::jellyfin::cached_load_options(&url, resume_from));
                 } else if crate::repeat_round::is_plain_address(&PlaylistItem::Url(url.clone())) {
                     options.extend(self.mpv.held_end(&url));
                 }

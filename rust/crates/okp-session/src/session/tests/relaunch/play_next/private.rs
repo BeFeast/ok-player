@@ -218,10 +218,20 @@ fn play_after_a_start_without_the_server_keeps_the_film_at_its_place() {
             assert_eq!(shown, if with_a_file { 3 } else { 0 }, "{said}");
             let mut commands = vec![Command::TogglePause {}];
             if with_a_file {
-                // The row is not a page here, so nothing on the screen opens its address.
+                // Next skips the waiting Jellyfin rows and wraps to the local file.
+                assert_eq!(playlist(&session).next_index, Some(0), "{said}");
                 commands = plays(&session, index);
-                commands.retain(|it| !matches!(it, Command::Open { .. } | Command::History { .. }));
-                assert_eq!(commands.len(), 4);
+                commands.retain(|it| {
+                    matches!(
+                        it,
+                        Command::TogglePause {}
+                            | Command::SetPaused { .. }
+                            | Command::Playlist {
+                                action: PlaylistAction::Jump { .. }
+                            }
+                    )
+                });
+                assert_eq!(commands.len(), 3);
             }
             for command in commands {
                 let result = session.dispatch(&command);

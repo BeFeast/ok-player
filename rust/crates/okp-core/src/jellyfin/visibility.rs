@@ -26,6 +26,8 @@ pub(super) struct Visibility {
     choices: Option<Vec<Value>>,
     roots: Vec<Value>,
     forbidden: HashSet<Uuid>,
+    /// Roots forbidden solely by the server's current Adult labels.
+    server_adult: HashSet<Uuid>,
     physical: HashSet<Uuid>,
     // Cached proofs never outlive this policy. Never hold a lock during I/O.
     // Some(root) proves a specific physical collection. None records denial.
@@ -201,7 +203,12 @@ impl Visibility {
         if !show_adult {
             for view in views {
                 if explicit(root_text(view, "Name")?) || labelled(view) {
-                    policy.forbidden.insert(id(view)?);
+                    let root = id(view)?;
+                    if policy.forbidden.insert(root)
+                        && allowed.as_ref().is_none_or(|chosen| chosen.contains(&root))
+                    {
+                        policy.server_adult.insert(root);
+                    }
                 }
             }
         }
@@ -276,14 +283,29 @@ impl Visibility {
         if self.closed {
             return None;
         }
-        let mut denied = self.forbidden.iter().copied().collect::<Vec<_>>();
+        Some(self.scope_with(identity, self.forbidden.iter().copied()))
+    }
+
+    /// Verify the scope an older queue could have had before the server labelled its libraries.
+    /// Explicit library preferences remain in that scope as well.
+    pub(super) fn playlist_scope_before_adult_labels(&self, identity: &str) -> Option<String> {
+        (!self.closed && !self.server_adult.is_empty()).then(|| {
+            self.scope_with(
+                identity,
+                self.forbidden.difference(&self.server_adult).copied(),
+            )
+        })
+    }
+
+    fn scope_with(&self, identity: &str, denied: impl Iterator<Item = Uuid>) -> String {
+        let mut denied = denied.collect::<Vec<_>>();
         denied.sort_unstable();
         let mut bytes = identity.as_bytes().to_vec();
         bytes.push(u8::from(self.show_adult));
         for root in denied {
             bytes.extend_from_slice(root.as_bytes());
         }
-        Some(crate::sha256sums::sha256_hex(&bytes))
+        crate::sha256sums::sha256_hex(&bytes)
     }
 
     pub(super) fn physical_root(&self, row: &Value) -> bool {
@@ -1013,6 +1035,26 @@ impl Visibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_scope_retains_explicit_library_preferences() {
+        let hidden = Uuid::from_u128(1);
+        let newly_labelled = Uuid::from_u128(2);
+        let before = Visibility {
+            forbidden: HashSet::from([hidden]),
+            ..Default::default()
+        };
+        let after = Visibility {
+            forbidden: HashSet::from([hidden, newly_labelled]),
+            server_adult: HashSet::from([newly_labelled]),
+            ..Default::default()
+        };
+        let earlier = after.playlist_scope_before_adult_labels("viewer");
+        assert_eq!(earlier, before.playlist_scope("viewer"));
+        assert_ne!(earlier, after.playlist_scope("viewer"));
+        assert_ne!(earlier, before.playlist_scope("another viewer"));
+        assert_ne!(earlier, Visibility::default().playlist_scope("viewer"));
+    }
 
     #[test]
     fn record_ancestry_overwrite_clears_unchecked_mark() {

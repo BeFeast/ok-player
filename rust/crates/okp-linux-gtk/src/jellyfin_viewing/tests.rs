@@ -491,7 +491,7 @@ fn a_new_sign_in_does_not_wait_for_the_server_of_the_account_that_was_left() {
     let hangs = old.lock().unwrap();
     context
         .with_thread_default(|| {
-            queue.sign_out(Arc::clone(&old));
+            queue.sign_out(Arc::clone(&old), true);
             let done = Rc::clone(&answered);
             queue.push(
                 Client::default(),
@@ -532,7 +532,7 @@ fn leaving_an_account_saves_the_place_and_drops_what_it_only_wanted_to_read() {
                 move |_| read.set(true),
             );
             player.viewing.stop(false);
-            player.queue.sign_out(Arc::clone(&player.client));
+            player.queue.sign_out(Arc::clone(&player.client), true);
         });
         player.settle();
         assert!(!read.get(), "nobody is left to see that reply");

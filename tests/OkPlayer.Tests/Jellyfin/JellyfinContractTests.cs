@@ -30,7 +30,9 @@ public sealed class JellyfinContractTests
         AssertJson("""{"action":"resume","browse":true}""", JellyfinRequests.Resume);
         AssertJson("""{"action":"recent","browse":true}""", JellyfinRequests.Recent);
         AssertJson("""{"action":"credential"}""", JellyfinRequests.Credential);
-        AssertJson("""{"action":"logout"}""", JellyfinRequests.Logout);
+        AssertJson("""{"action":"logout","explicit":false}""", JellyfinRequests.Logout());
+        AssertJson("""{"action":"logout","explicit":true,"directory":"/profile"}""",
+            JellyfinRequests.Logout(true, "/profile"));
         AssertJson("""
             {"action":"visibility","show_adult":false,"private_libraries":[],"private_session":false,"libraries":true,
              "viewing":{"directory":"/a","retention_days":30}}

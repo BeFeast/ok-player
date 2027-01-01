@@ -262,7 +262,7 @@ internal sealed record CheckPlaylistEntries(IReadOnlyList<PlaylistEntry> Entries
 internal sealed record RemovePlaylist(Guid Id) : PlaylistRequest;
 
 /// <summary>The entries for streams that were open (<c>captureplaylist</c>).</summary>
-internal sealed record JellyfinCapturedReply(IReadOnlyList<PlaylistEntry> PlaylistEntries);
+internal sealed record JellyfinCapturedReply(IReadOnlyList<PlaylistEntry> PlaylistEntries, IReadOnlyList<int>? PlaylistOmitted = null);
 
 /// <summary>Streams for saved entries (<c>prepareplaylist</c>).</summary>
 internal sealed record JellyfinPreparedReply(Guid PlaylistBatch, IReadOnlyList<string> PlaylistStreams)

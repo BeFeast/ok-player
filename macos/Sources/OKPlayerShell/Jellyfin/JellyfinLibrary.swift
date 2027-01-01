@@ -140,6 +140,7 @@ struct JellyfinReply: Decodable {
     var queueStream: String?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
+    var playlistOmitted: [Int]?
     var playlistVersionChoices: [JellyfinPlaylistVersionChoice]?
     var playlistStreams: [String]?
     var playlistBatch: UUID?
@@ -2578,7 +2579,9 @@ final class JellyfinLibrary {
             leaves(left)
         }
         if discard { forgetSignIn() }
-        send(["action": "logout"]) { _ in }
+        var request: [String: Any] = ["action": "logout", "explicit": forgetMusic]
+        if forgetMusic, let viewingDirectory { request["directory"] = viewingDirectory.path }
+        send(request) { _ in }
     }
 
     /// `returns`: the same sign-in is still there, and is taken up again.

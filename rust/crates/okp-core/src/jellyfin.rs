@@ -68,21 +68,22 @@ use visibility::Visibility;
 
 pub use direct::saved::{
     RowTracks, add_row, added_film, added_row_lives, choose_row_tracks, hold_added_rows,
-    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, release_added_row,
-    row_changes, row_tracks, saved_account_closed, saved_open_failure, server_unavailable,
-    unavailable_reason, unavailable_title, watch_rows,
+    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, needs_track_retry,
+    release_added_row, row_changes, row_tracks, saved_account_closed, saved_open_failure,
+    server_unavailable, unavailable_reason, unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
 pub use direct::stream_read;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
-    chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
-    initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
+    cached_load_options, chosen_in_private, direct_play_title, discard_music_stream, goes_on,
+    hold_break, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
     is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
-    private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
+    private_session_over, queued_music_album, queued_music_track, resume_pin, retry_load_options,
+    starts_over,
 };
-pub(crate) use direct::{resume_placeholder, valid_media_source_id};
+pub(crate) use direct::{album_edition, resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
@@ -93,6 +94,7 @@ pub use intro::skip_intro;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
+pub(crate) use viewers::same_viewer;
 pub use viewers::{
     add_viewers, forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers,
 };
@@ -213,6 +215,8 @@ enum Action {
         root: Uuid,
         parent: Uuid,
         ids: Vec<Uuid>,
+        #[serde(default)]
+        private: bool,
     },
     /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
     /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
@@ -394,7 +398,11 @@ enum Action {
         #[serde(default)]
         folder: Vec<Uuid>,
     },
-    Logout,
+    Logout {
+        #[serde(default)]
+        explicit: bool,
+        directory: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -445,7 +453,7 @@ impl Action {
                 | Self::Connect { .. }
                 | Self::Login { .. }
                 | Self::Disconnect
-                | Self::Logout
+                | Self::Logout { .. }
                 | Self::ClearViewing
                 | Self::RetainViewing { .. }
         )
@@ -455,7 +463,7 @@ impl Action {
     fn changes_the_account(&self) -> bool {
         matches!(
             self,
-            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout
+            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout { .. }
         )
     }
 }
@@ -699,12 +707,20 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        self.answer_request(Action::read(request))
+        self.request_in_session(request, false)
+    }
+
+    /// Apply privacy to the next library request without revoking a live decoder's
+    /// grants or losing the album already listed by the shell. Account and policy
+    /// changes themselves must still reach the permanent viewing state.
+    pub fn request_in_session(&mut self, request: &[u8], private: bool) -> Value {
+        self.answer_request(Action::read(request), private)
     }
 
     fn answer_request(
         &mut self,
         parsed: Result<(Action, Option<u64>, Option<u64>), Failure>,
+        private: bool,
     ) -> Value {
         let (action, ask, after) = match parsed {
             Ok((action, ask, after)) => (Ok(action), ask, after),
@@ -712,7 +728,29 @@ impl Jellyfin {
         };
         self.term = self.viewing.places.term(ask, after);
         let polling = matches!(action, Ok(Action::Poll));
-        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
+        let result = action.and_then(|action| {
+            let chosen_private = matches!(
+                action,
+                Action::Play { private: true, .. }
+                    | Action::PlayQueued { private: true, .. }
+                    | Action::QueueMusic { private: true, .. }
+            );
+            let private_read = private
+                && !action.changes_what_is_kept()
+                && !matches!(
+                    action,
+                    Action::Poll | Action::Restore { .. } | Action::KeepViewing { .. }
+                );
+            if self.viewing.private || !(chosen_private || private_read) {
+                return self.dispatch(action, ask);
+            }
+            let isolated = self.viewing.private_request();
+            let public = std::mem::replace(&mut self.viewing, isolated);
+            let result = self.dispatch(action, ask);
+            self.viewing = public;
+            result
+        });
+        let reply = match result {
             Ok(response) => response,
             // The viewer has signed out, and that is why. The account stays until `logout`, which tells
             // the server, and saves what it has to save before that.
@@ -847,7 +885,13 @@ impl Jellyfin {
                 self.session = Session::SignedOut;
                 Ok(json!({}))
             }
-            Action::Logout => {
+            Action::Logout {
+                explicit,
+                directory,
+            } => {
+                if explicit {
+                    self.viewing.forget_queue_viewers(directory.as_deref());
+                }
                 self.logout();
                 Ok(json!({}))
             }
@@ -932,6 +976,11 @@ impl Jellyfin {
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
                             if let Some(viewer) = self.viewing.preference_profile() {
                                 viewers::note(&profile, &viewer);
+                                if let Some(previous) =
+                                    self.viewing.playlist_profile_before_adult_labels(&policy)
+                                {
+                                    viewers::note(&previous, &viewer);
+                                }
                             }
                             reply["playlistProfile"] = profile.into();
                         }
@@ -1128,9 +1177,17 @@ impl Jellyfin {
                         }
                         return Ok(reply);
                     }
-                    Action::QueueMusic { root, parent, ids } => {
+                    Action::QueueMusic {
+                        root, parent, ids, ..
+                    } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
-                        return self.music.queue(server, parent, tracks, ids);
+                        return self.music.queue(
+                            server,
+                            parent,
+                            tracks,
+                            ids,
+                            self.viewing.playlist_profile(visibility),
+                        );
                     }
                     Action::TvPlay {
                         id,

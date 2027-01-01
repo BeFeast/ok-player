@@ -29,9 +29,22 @@ pub(super) fn note(profile: &str, viewer: &str) {
     known().insert(profile.to_owned(), viewer.to_owned());
 }
 
+#[cfg(test)]
+pub(super) fn simulate_restart(profile: &str) {
+    known().remove(profile);
+}
+
 /// None when nobody has said whose it is, as for a queue of an earlier version.
 pub(super) fn viewer_of(profile: &str) -> Option<String> {
     known().get(profile).cloned()
+}
+
+/// Both scopes must have authenticated ownership before a saved row can change scopes.
+pub(crate) fn same_viewer(profile: &str, other: &str) -> bool {
+    let known = known();
+    known
+        .get(profile)
+        .is_some_and(|viewer| known.get(other) == Some(viewer))
 }
 
 pub(super) fn note_row_of_another(location: &str) {

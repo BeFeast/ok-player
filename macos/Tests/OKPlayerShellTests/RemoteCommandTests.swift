@@ -164,7 +164,8 @@ final class RemoteCommandTests: XCTestCase {
         XCTAssertEqual(source.fire(.nextTrack), .noSuchContent)
         XCTAssertTrue(session.commands.isEmpty)
 
-        playlist.state = PlaylistState(items: [item("a.mkv"), item("b.mkv"), item("c.mkv")], currentIndex: 2)
+        playlist.state = PlaylistState(items: [item("a.mkv"), item("b.mkv"), item("c.mkv")],
+                                       currentIndex: 2, nextIndex: 0, previousIndex: 1)
         controller.refresh()
         XCTAssertEqual(playlist.position, QueuePosition(index: 2, count: 3))
         XCTAssertEqual(source.offeredSteps.last?.next, true, "the session wraps at the end whatever the repeat mode")

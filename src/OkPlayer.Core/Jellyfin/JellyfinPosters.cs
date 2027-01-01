@@ -28,6 +28,8 @@ public sealed class JellyfinPosters : IDisposable
     /// <summary>The poster if it is here. Otherwise it is fetched and <see cref="Loaded"/> follows, once.</summary>
     public byte[]? Get(string id)
     {
+        if (_service.DeferringPolicy)
+            return null; // a background poster must not withdraw the active reader
         if (_kept.TryGetValue(id, out var image))
             return image;
         if (_asked.Add(id))

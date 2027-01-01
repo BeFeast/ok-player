@@ -34,6 +34,7 @@ public sealed partial class JellyfinService(
         public readonly SerialWorker Requests = new("Jellyfin requests");
         public string? User;
         public bool Private;   // the policy the core applies now
+        public bool DeferredPrivatePolicy;
         public bool Saved;     // the sign-in on disk is this one
         public readonly HashSet<string> Streams = []; // the locations this account was given
     }
@@ -48,6 +49,14 @@ public sealed partial class JellyfinService(
 
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
     public event Action? Changed;
+
+    /// <summary>The account is being signed out or replaced.</summary>
+    public event Action? SignedOut;
+
+    internal bool DeferringPolicy => _session is { DeferredPrivatePolicy: true };
+
+    /// <summary>A policy refresh would revoke the reader of the current album or playlist.</summary>
+    public Func<bool>? KeepQueuePlaying { get; init; }
 
     /// <summary>The server refuses a folder that it had listed. The account and everything of its other folders stay. Told
     /// with the songs that came from there, which open no more. What the server lists itself, such as what to continue, may
@@ -145,7 +154,24 @@ public sealed partial class JellyfinService(
     {
         bool forget = _session is { Saved: true } || !isPrivate();
         Notice = null;
-        Close(logout: true);
+        if (_session is null && history is not null)
+        {
+            await Retiring;
+            await Task.Run(() =>
+            {
+                try
+                {
+                    using var transport = connect();
+                    transport.Request(JellyfinRequests.Logout(true, history.Directory));
+                }
+                catch (Exception e)
+                {
+                    log($"jellyfin: logout failed ({e.GetType().Name})");
+                }
+            });
+        }
+        else
+            Close(logout: true, explicitSignOut: true);
         log("jellyfin: signed out");
         if (forget && !await Task.Run(store.Forget))
             throw new JellyfinException(JellyfinFailureKind.Failed,
@@ -175,8 +201,36 @@ public sealed partial class JellyfinService(
             Tell(JellyfinRequests.FilmInPublic(open));
         }
         ViewingChanged?.Invoke();
-        if (_ready && _session is { } session && session.Private != isPrivate())
+        if (!_ready || _session is not { } session)
+            return;
+        // AskAsync applies the pending policy before any private library request.
+        // A switch alone must not withdraw a live decoder's grant.
+        if (isPrivate() && !session.Private && KeepQueuePlaying?.Invoke() == true)
+        {
+            if (!session.DeferredPrivatePolicy)
+            {
+                session.DeferredPrivatePolicy = true;
+                TellChanged(); // clear public shelves, even with a library window open
+            }
+            return;
+        }
+        if (session.Private != isPrivate())
             await SendPolicyAsync(session);
+        else if (!isPrivate() && session.DeferredPrivatePolicy)
+        {
+            session.DeferredPrivatePolicy = false;
+            TellChanged();
+        }
+    }
+
+    /// <summary>The viewer started browsing. Recheck the private policy before using any listed ID.</summary>
+    internal async Task ApplyDeferredPolicyAsync()
+    {
+        var session = Current();
+        await SendPolicyAsync(session);
+        RequireCurrent(session);
+        if (!isPrivate() || !session.Private)
+            throw new OperationCanceledException();
     }
 
     public async Task<IReadOnlyList<JellyfinVideo>> ContinueWatchingAsync() =>
@@ -308,6 +362,7 @@ public sealed partial class JellyfinService(
             JellyfinLibrariesReply reply;
             do
             {
+                session.DeferredPrivatePolicy = false;
                 session.Private = isPrivate();
                 _retentionDays = history?.RetentionDays() ?? 0;
                 reply = Decode(await SendAsync(session,
@@ -556,18 +611,22 @@ public sealed partial class JellyfinService(
     }
 
     /// <summary>Leave the session. A request still running finishes first, on its own.</summary>
-    private void Close(bool logout)
+    private void Close(bool logout, bool explicitSignOut = false)
     {
         if (_session is not { } session)
             return;
         EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
+        // A private sign-in has no persistent profile to prove ownership on re-entry.
+        // Expiry must retire the old queue even though no logout request is sent.
+        if (listed && (logout || isPrivate()))
+            SignedOut?.Invoke();
         (_session, _ready, _owed, _sending, Libraries, _viewing) = (null, false, null, null, [], null);
         var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Retiring = retired.Task;
         session.Places.Post(() =>
         {
-            string request = JellyfinRequests.Logout;
+            string request = JellyfinRequests.Logout(explicitSignOut, history?.Directory);
             try
             {
                 if (logout && session.Transport.Ahead(request)?.Ask is { } ask)

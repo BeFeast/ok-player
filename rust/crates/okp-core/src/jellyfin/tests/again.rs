@@ -24,6 +24,7 @@ struct Host {
     url: String,
     log: Arc<Mutex<Vec<String>>>,
     away: Arc<AtomicBool>,
+    fail_playback_info_once: Arc<AtomicBool>,
     hidden: Arc<AtomicBool>,
     /// It answers nothing but 403, as outside the hours of an account.
     closed: Arc<AtomicBool>,
@@ -39,11 +40,13 @@ impl Host {
             url,
             log: Arc::default(),
             away: Arc::default(),
+            fail_playback_info_once: Arc::default(),
             hidden: Arc::default(),
             closed: Arc::default(),
             slow: Arc::default(),
         };
         let (log, away) = (host.log.clone(), host.away.clone());
+        let fail_playback_info_once = host.fail_playback_info_once.clone();
         let hidden = host.hidden.clone();
         let closed = host.closed.clone();
         let slow = host.slow.clone();
@@ -55,6 +58,7 @@ impl Host {
                 }
                 let (log, hidden, slow) = (log.clone(), hidden.clone(), slow.clone());
                 let closed = closed.load(Ordering::SeqCst);
+                let fail_playback_info_once = fail_playback_info_once.clone();
                 // An open film that nobody reads on holds its answer up, and only its own.
                 thread::spawn(move || {
                     let request = read_request(&stream);
@@ -73,7 +77,12 @@ impl Host {
                         .to_string()
                         .into_bytes()
                     } else if path.contains("/PlaybackInfo") {
-                        json!({"MediaSources":sources()}).to_string().into_bytes()
+                        if fail_playback_info_once.swap(false, Ordering::SeqCst) {
+                            status = 503;
+                            Vec::new()
+                        } else {
+                            json!({"MediaSources":sources()}).to_string().into_bytes()
+                        }
                     } else if path.contains("/Subtitles/") {
                         b"1\n00:00:01,000 --> 00:00:02,000\nHarbour\n".to_vec()
                     } else if path.starts_with("/Videos/") {
@@ -1059,4 +1068,150 @@ fn a_film_of_play_next_waits_while_the_account_is_not_let_in() {
     policy(&mut client, &dir, false);
     assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
     assert!(resume_pin(&row).is_some() && DirectStream::open(&row).is_some());
+}
+
+#[test]
+fn private_jellyfin_video_returns_only_after_displacement() {
+    use crate::playlist::{Playlist, PlaylistItem};
+    use crate::queue_handoff::{FrontQueue, ShellQueueResume};
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let stream = queue_row(&mut client, None);
+    let row = PlaylistItem::Url(stream.clone());
+    let list = Playlist::from_items(vec![row.clone()], Some(&row), false);
+    for action in ["toggle", "close", "replace", "clear", "crash"] {
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(dir.path()), true, false, true);
+        let front = FrontQueue {
+            playlist: Some(&list),
+            source: Some(&row),
+            position: Some(37.0),
+            lane: crate::media_lanes::MediaLane::Video,
+            private_session: false,
+            resume_enabled: true,
+        };
+        assert!(side.hold_local(&front));
+        side.set_private(true);
+        let path = dir.path().join("queue-resume-jellyfin.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("://") && !disk.contains("token"));
+        match action {
+            "toggle" => (),
+            "close" => side.leaves(),
+            "clear" => {
+                side.replaces();
+                side.discard_held();
+            }
+            _ => side.replaces(),
+        }
+        assert!(!side.hold_local(&FrontQueue {
+            position: Some(99.0),
+            ..front
+        }));
+        let queue = if action == "crash" {
+            drop(side);
+            crate::queue_resume::waiting(dir.path(), crate::queue_resume::Slot::Jellyfin)
+                .unwrap()
+                .unwrap()
+                .read()
+                .unwrap()
+        } else {
+            side.set_private(false);
+            let queue = side.take_public_jellyfin();
+            assert!(!path.exists());
+            queue
+        };
+        if matches!(action, "toggle" | "clear") {
+            assert!(queue.is_none());
+            continue;
+        }
+        let queue = queue.unwrap();
+        assert_eq!(queue.position, 37.0);
+        assert!(queue.current_is_jellyfin());
+        let fresh = client
+            .authorize_resume_pins(&queue.jellyfin_refs())
+            .unwrap();
+        assert_ne!(fresh[0], stream);
+    }
+}
+
+#[test]
+fn private_1899_play_does_not_use_the_public_policy_for_lookup_or_reporting() {
+    let _player = only_player();
+    let host = Host::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = host.client(&dir, false);
+    assert_eq!(
+        request(&mut client, json!({"action":"consent","enabled":true}))["sync"],
+        true
+    );
+    host.asked();
+    let reply = request(
+        &mut client,
+        json!({"action":"play","id":ID,"lookup":true,"private":true}),
+    );
+    let stream = reply["stream"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let asked = host.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|path| path.contains("enableUserData=false")),
+        "{asked:?}"
+    );
+    assert!(
+        !asked
+            .iter()
+            .any(|path| path.contains("/UserData") || path.contains("enableUserData=true"))
+    );
+    assert_eq!(reply["canResume"], false);
+    assert!(resume_pin(stream).is_none());
+    assert!(DirectStream::open(stream).is_some());
+    // A private choice does not change the policy for a subsequent public one.
+    assert!(resume_pin(&play(&mut client, None)).is_some());
+}
+/// An Up Next row got a new address but the server was away when its page
+/// selection was transferred. Retry after recovery needs both load options.
+#[test]
+fn up_next_retry_restores_page_tracks_after_jellyfin_recovers() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let original = queue_row(&mut client, Some(json!({"audio":5,"subtitle":4})));
+    let tracks = row_tracks(&original).unwrap();
+    for failed_open in [false, true] {
+        let row = queue_row(&mut client, None);
+        host.fail_playback_info_once.store(true, Ordering::SeqCst);
+        assert!(!choose_row_tracks(&row, &tracks));
+        assert_eq!(names_tracks(&row), (false, false));
+        assert!(cached_load_options(&row, None).is_empty());
+
+        if failed_open {
+            host.away.store(true, Ordering::SeqCst);
+            assert!(DirectStream::open(&row).is_none());
+            assert!(server_unavailable(&row).is_some());
+            host.away.store(false, Ordering::SeqCst);
+        }
+
+        let options = load_options(&row, None);
+        assert_eq!(names_tracks(&row), (true, true));
+        assert_eq!(option(&options, "aid").as_deref(), Some("3"));
+        assert_eq!(option(&options, "sid").as_deref(), Some("2"));
+        let sound = option(&options, "audio-file").expect("selected audio file");
+        let text = option(&options, "sub-file").expect("selected subtitle file");
+        let _stream = DirectStream::open(&row).expect("Jellyfin is back");
+        assert_eq!(audio_choices(&row)[0].uri, sound);
+        assert_eq!(
+            subtitles(&row, None).unwrap()["chosen"]["file"]["path"],
+            text
+        );
+        assert!(std::fs::exists(text).unwrap());
+    }
 }

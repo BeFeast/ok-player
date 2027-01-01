@@ -20,12 +20,13 @@ public sealed class JellyfinRefusedTests : IDisposable
     private readonly HashSet<string> _refused = [];
     private readonly LoopbackServer _server;
     private readonly JellyfinService _player;
+    private bool _private;
 
     public JellyfinRefusedTests()
     {
         _server = new LoopbackServer(Answer);
-        _player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => false, _ => { },
-            new JellyfinHistoryPlace(_directory, () => 0));
+        _player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => _private, _ => { },
+            new JellyfinHistoryPlace(_directory, () => 0)) { KeepQueuePlaying = () => true };
     }
 
     public void Dispose()
@@ -51,9 +52,9 @@ public sealed class JellyfinRefusedTests : IDisposable
             "MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav",
             "MediaStreams":[{"Type":"Audio","Codec":"pcm_s16le","Index":0}]}]
             """;
-        const string mkv = """
+        string mkv = $$"""
             "MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"mkv",
-            "RunTimeTicks":72000000000,"Size":1000}]
+            "RunTimeTicks":72000000000,"Size":{{Tone.Length}}}]
             """;
         if (target.Contains("?ids=", StringComparison.Ordinal)) // the titles of a saved playlist
             return Page([.. new[] { Row(Song, "Overture", "Audio", "," + wav), Row(Second, "Air", "Audio", "," + wav), Row(Night, "Night", "Movie", "," + mkv) }
@@ -76,7 +77,7 @@ public sealed class JellyfinRefusedTests : IDisposable
             _ when target.StartsWith("/Audio/", StringComparison.Ordinal) => HttpAnswer.Part(call, Tone),
             _ when target.EndsWith("/UserData", StringComparison.Ordinal) => HttpAnswer.Json(
                 $$"""{"ItemId":"{{Night}}","PlaybackPositionTicks":0,"PlayCount":0,"Played":false,"LastPlayedDate":null}"""),
-            _ when target.StartsWith("/Videos/", StringComparison.Ordinal) => HttpAnswer.Part(call, new byte[1000]),
+            _ when target.StartsWith("/Videos/", StringComparison.Ordinal) => HttpAnswer.Part(call, Tone),
             _ when target.Contains("parentId=" + Records) => Page(Row(Album, "Dawn", "MusicAlbum", $",\"ParentId\":\"{Records}\"")),
             _ when target.Contains("parentId=" + Album) => Page(
                 Row(Song, "Overture", "Audio", $",\"ParentId\":\"{Album}\""), Row(Second, "Air", "Audio", $",\"ParentId\":\"{Album}\"")),
@@ -90,6 +91,46 @@ public sealed class JellyfinRefusedTests : IDisposable
         await _player.ChildrenAsync(Records, Records, 0, music: true);
         var (songs, _) = await _player.ChildrenAsync(Records, Album, 0, music: true);
         return [.. (await _player.QueueMusicAsync(Records, Album, songs)).Select(song => song.Stream)];
+    }
+
+    [LibmpvFact]
+    public Task Private_film_seek_and_close_send_no_places() => CheckPrivatePlaybackAsync(music: false);
+
+    [LibmpvFact]
+    public Task Private_song_seek_and_close_send_no_places() => CheckPrivatePlaybackAsync(music: true);
+
+    private async Task CheckPrivatePlaybackAsync(bool music)
+    {
+        string[] songs = await PlayAlbumAsync();
+        await _player.SetSyncAsync(true, _player.ConsentScope);
+        Assert.True(_player.SyncEnabled);
+        var playback = music
+            ? new JellyfinPlayback(songs[0], "Overture", 0)
+            : (await _player.PlayAsync((await _player.ChildrenAsync(Films, Films, 0)).Entries.Single().Video!)).Playback!;
+        _player.Watch(playback);
+        using var engine = new JellyfinStreamProtocolTests.Engine();
+        Assert.True(engine.AddProtocol(out var problem), problem);
+        engine.Open(playback.Stream);
+        void ObserveAfter(double seconds)
+        {
+            engine.Until(() => engine.Mpv.GetPropertyDouble("time-pos") > seconds, "playback advances");
+            _player.Observe(engine.Mpv.GetPropertyDouble("time-pos")!.Value, 60, playing: true);
+        }
+        ObserveAfter(0.2);
+        Assert.True(_player.Saved(TimeSpan.FromSeconds(20)));
+        int before = _server.Calls.Count;
+        _private = true;
+        await _player.PrivateChangedAsync();
+        Assert.True(_player.DeferringPolicy);
+        ObserveAfter(0.6);
+        engine.Mpv.CommandAsync("seek", "45", "absolute+exact");
+        ObserveAfter(45.2);
+        _player.SetPlaying(false);
+        _player.Shutdown(TimeSpan.FromSeconds(20));
+        Assert.Empty(engine.Errors);
+        Assert.DoesNotContain(_server.Calls.Skip(before), call =>
+            call.Target.Contains("/Sessions/Playing") || call.Target.Contains("/UserData")
+            || System.Text.Encoding.UTF8.GetString(call.Body).Contains("PositionTicks"));
     }
 
     private async Task RefuseAsync(string library, string? folder = null, bool music = false)
@@ -131,7 +172,7 @@ public sealed class JellyfinRefusedTests : IDisposable
         var film = (await _player.ChildrenAsync(Films, Films, 0)).Entries.Single().Video!;
         var playback = (await _player.PlayAsync(film)).Playback!;
         var saved = await _player.CapturePlaylistAsync([playback.Stream]);
-        var playlist = await _player.PreparePlaylistAsync([.. saved.Select(entry => entry.Source)]);
+        var playlist = await _player.PreparePlaylistAsync([Assert.IsType<PlaylistEntry>(Assert.Single(saved)).Source]);
         await _player.ActivatePlaylistAsync(playlist);
         _player.Watch(playback);
         _player.Observe(1800, 7200, playing: true);

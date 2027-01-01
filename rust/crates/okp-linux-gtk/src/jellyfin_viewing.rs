@@ -3,8 +3,8 @@
 //! The shared core keeps the place in a file of its own, one per account, next to the
 //! history; this shell only says where the playhead is. Every request to the client goes
 //! through one [`RequestQueue`], so a place is written before the sign-out, account change
-//! or clearing that follows it. Nothing here asks the core to tell the server: consent is
-//! never sent, so the core never reports playback to Jellyfin.
+//! or clearing that follows it. A private switch cancels reports even when a public
+//! profile already has consent to sync.
 
 use crate::jellyfin_view::VideoStart;
 use gtk::{gio, glib};
@@ -28,11 +28,6 @@ const CHECKPOINT: Duration = Duration::from_secs(1);
 
 fn unavailable() -> Value {
     json!({"error":"Jellyfin is unavailable."})
-}
-
-/// One request, on the calling thread.
-pub(crate) fn exchange(client: &Client, request: &[u8]) -> Value {
-    Jellyfin::shared_request(client, request)
 }
 
 /// The disk and network each see the requests in submission order. The disk thread
@@ -78,16 +73,19 @@ impl Writer {
     }
 }
 
-fn complete(client: &Client, prepared: mpsc::Receiver<Prepared>) -> Value {
+fn complete(client: &Client, prepared: mpsc::Receiver<Prepared>, private: bool) -> Value {
     match prepared.recv() {
         Ok(Prepared::Answer(answer)) => answer,
-        Ok(Prepared::Send(request)) => exchange(client, &request),
+        Ok(Prepared::Send(request)) => {
+            Jellyfin::shared_request_in_session(client, &request, private)
+        }
         Err(_) => unavailable(),
     }
 }
 
 struct Job {
     client: Client,
+    private: bool,
     prepared: mpsc::Receiver<Prepared>,
     /// Changes what is kept on this computer, so it is sent even when its account is left.
     saves: bool,
@@ -100,6 +98,7 @@ struct Job {
 /// thread. A reply is handled on the main thread before the next request starts.
 #[derive(Default)]
 pub(crate) struct RequestQueue {
+    private: Cell<bool>,
     jobs: RefCell<VecDeque<Job>>,
     writer: RefCell<Option<Writer>>,
     running: Cell<bool>,
@@ -131,6 +130,7 @@ impl RequestQueue {
         done: impl FnOnce(Value) + 'static,
     ) {
         self.start(Job {
+            private: self.private.get(),
             prepared: self.prepare(&client, request.clone()),
             client,
             saves: matches!(
@@ -145,12 +145,13 @@ impl RequestQueue {
     /// The account of `client` is left. What it still has to save is saved, what it only
     /// wanted to read is dropped, and it signs out in its turn. The next request, usually
     /// another sign-in, does not wait for the old server to answer that.
-    pub(crate) fn sign_out(self: &Rc<Self>, client: Client) {
+    pub(crate) fn sign_out(self: &Rc<Self>, client: Client, explicit: bool) {
         self.jobs
             .borrow_mut()
             .retain(|job| job.saves || !Arc::ptr_eq(&job.client, &client));
         self.start(Job {
-            prepared: self.prepare(&client, json!({"action":"logout"})),
+            private: self.private.get(),
+            prepared: self.prepare(&client, json!({"action":"logout","explicit":explicit})),
             client,
             saves: false,
             wanted: Box::new(|| true),
@@ -177,7 +178,9 @@ impl RequestQueue {
                     done,
                     ..
                 } = job;
-                let reply = gio::spawn_blocking(move || complete(&client, prepared));
+                // Choices made in private stay private, even across a delayed dispatch.
+                let private = job.private || queue.private.get();
+                let reply = gio::spawn_blocking(move || complete(&client, prepared, private));
                 let Some(done) = done else { continue };
                 done(reply.await.unwrap_or_else(|_| unavailable()));
             }
@@ -325,7 +328,6 @@ pub(crate) struct Viewing {
     /// Bumps when what was observed but not yet sent must be dropped.
     epoch: Cell<u64>,
     clearings: Cell<u64>,
-    private: Cell<bool>,
     /// The core does not follow this one. Asking again would only fail again.
     refused: RefCell<Option<String>>,
     notice: RefCell<Option<Notice>>,
@@ -340,7 +342,6 @@ impl Viewing {
             tracking: RefCell::default(),
             epoch: Cell::new(0),
             clearings: Cell::new(0),
-            private: Cell::new(false),
             refused: RefCell::default(),
             notice: RefCell::default(),
             on_stopped: RefCell::default(),
@@ -393,7 +394,7 @@ impl Viewing {
     /// this account.
     pub(crate) fn watch(&self, client: Client, stream: &str, private: bool, writable: bool) {
         self.stop(false);
-        if private || !writable {
+        if private || self.queue.private.get() || !writable {
             return;
         }
         *self.tracking.borrow_mut() = Some(Tracking {
@@ -424,17 +425,32 @@ impl Viewing {
         self.say(okp_core::jellyfin::NOT_KEPT);
     }
 
+    /// The switch can be followed by quit or EOF before another engine poll.
+    pub(crate) fn switch_private(&self, private: bool, open: Option<&str>) {
+        self.queue.private.set(private);
+        if private {
+            if let Some(tracking) = self.tracking.borrow().as_ref()
+                && open == Some(&tracking.stream)
+                && let Some(last) = tracking.last
+            {
+                // Only a later movement or actual playback makes this a private place.
+                okp_core::jellyfin::film_in_private(&tracking.stream, last.position, false);
+            }
+            self.forget();
+        }
+    }
+
     /// One engine poll: the media open now, where its playhead is, and whether the session
     /// is private. Cheap when nothing changed.
     pub(crate) fn follow(&self, open: Option<&str>, playhead: Option<Playhead>, private: bool) {
         if private {
-            if !self.private.replace(true) {
+            if !self.queue.private.replace(true) {
                 self.forget();
             }
             self.tracking.borrow_mut().take();
             return;
         }
-        self.private.set(false);
+        self.queue.private.set(false);
         let sample = {
             let mut tracking = self.tracking.borrow_mut();
             let Some(tracking) = tracking.as_mut() else {
@@ -597,7 +613,7 @@ impl Viewing {
     pub(crate) fn finish(&self) -> Option<JoinHandle<()>> {
         self.epoch.set(self.epoch.get() + 1);
         let tracking = self.tracking.borrow_mut().take();
-        if self.private.get() {
+        if self.queue.private.get() {
             return None;
         }
         let Some((tracking, last)) = tracking.and_then(|t| t.on_leaving().map(|last| (t, last)))
@@ -615,7 +631,7 @@ impl Viewing {
         let client = tracking.client;
         let prepared = self.queue.prepare(&client, request);
         Some(std::thread::spawn(move || {
-            if let Some(error) = complete(&client, prepared)["error"].as_str() {
+            if let Some(error) = complete(&client, prepared, false)["error"].as_str() {
                 eprintln!("jellyfin: the last place was not saved: {error}");
             }
         }))
@@ -702,7 +718,7 @@ impl Viewing {
             request,
             move || {
                 me.upgrade()
-                    .is_some_and(|me| me.epoch.get() == epoch && !me.private.get())
+                    .is_some_and(|me| me.epoch.get() == epoch && !me.queue.private.get())
             },
             done,
         );

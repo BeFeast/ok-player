@@ -499,6 +499,52 @@ fn an_address_that_breaks_off_says_so_and_goes_on_there() {
     }
 }
 
+#[test]
+fn named_http_media_keeps_its_title_when_the_connection_breaks() {
+    let _lock = engine_lock();
+    let title = "What happened?";
+    let body = made(
+        "film.wav",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=8000:cl=mono",
+            "-t",
+            "90",
+            "-metadata",
+            "title=What happened?",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    );
+    let broken = Page {
+        body: body.into(),
+        wall: Some(60 * SECOND),
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![broken, whole(3)], RepeatMode::Off);
+    web.session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    assert_eq!(web.session.snapshot().title.as_deref(), Some(title));
+    web.seek(57.0);
+    web.until("a card", |web| !web.failures.is_empty() && web.ended());
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert_eq!(web.session.snapshot().title.as_deref(), Some(title));
+    let okp_session::protocol::QueryResult::QueueView { view } = web
+        .session
+        .query(&okp_session::protocol::Query::QueueView {})
+    else {
+        panic!("expected Up Next");
+    };
+    assert_eq!(view.rows[0].title, title);
+    web.session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: false },
+    });
+    assert_eq!(web.session.snapshot().title.as_deref(), Some("0.wav"));
+}
+
 /// ffmpeg has one log in a process, and libmpv gives it to the engine that was there first. That can be
 /// one that takes long to close, or one that makes a picture.
 #[test]

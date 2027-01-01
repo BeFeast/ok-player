@@ -82,7 +82,9 @@ final class CompactPresentationTests: XCTestCase {
         mini.update(view, title: "Film", playing: true)
         XCTAssertEqual(mini.seek.accessibilityValueDescription(), "16:40 of 01:06:40")
         let music = MusicView()
-        music.showTransport(view, playing: true, canStep: false)
+        music.showTransport(view, playing: true, canNext: false, canPrevious: true)
+        XCTAssertFalse(music.next.isEnabled)
+        XCTAssertTrue(music.previous.isEnabled)
         XCTAssertEqual(music.seek.accessibilityValueDescription(), "16:40 of 01:06:40")
     }
 }

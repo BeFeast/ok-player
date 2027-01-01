@@ -5,6 +5,7 @@ import Foundation
 struct SavedPlaylistQueue: Equatable {
     enum Failure: String, LocalizedError {
         case unavailable = "Open something in the player, then try again."
+        case uncheckedSongs = "No songs can be saved from this queue because Jellyfin has not checked them yet."
         case scanning = "Wait for Up Next to finish loading."
         case unsupported = "This queue includes a temporary stream. Save local media, YouTube videos or Jellyfin editions."
         case jellyfin = "Check your Jellyfin profile and the available editions, then try again."
@@ -20,20 +21,36 @@ struct SavedPlaylistQueue: Equatable {
     let entries: [SavedPlaylistEntry]
     let originalURL: String?
     let suggestedName: String
+    let omittedSongs: Int
+
+    var saveNotice: String {
+        switch omittedSongs {
+        case 0: return "Saved to Playlists"
+        case 1: return "Saved to Playlists. 1 song omitted because Jellyfin has not checked it yet."
+        default: return "Saved to Playlists. \(omittedSongs) songs omitted because Jellyfin has not checked them yet."
+        }
+    }
 
     /// Jellyfin replies contain only stable references, in the same order
     /// as the requested grants.
-    init(playlist: PlaylistState, jellyfin: [SavedPlaylistEntry]) throws {
+    init(playlist: PlaylistState, jellyfin: [SavedPlaylistEntry], omitted: [Int] = []) throws {
         guard playlist.guest != true else { throw Failure.privacy }
         guard !playlist.scanning else { throw Failure.scanning }
-        guard jellyfin.count == playlist.items.filter({ $0.source.isJellyfinStream }).count,
+        let streamCount = playlist.items.filter { $0.source.isJellyfinStream }.count
+        let omittedIndices = Set(omitted)
+        guard omittedIndices.count == omitted.count,
+              omittedIndices.allSatisfy({ (0..<streamCount).contains($0) }),
+              jellyfin.count == streamCount - omittedIndices.count,
               jellyfin.allSatisfy({ if case .jellyfin = $0.source { return true }; return false })
         else { throw Failure.jellyfin }
         var refs = jellyfin.makeIterator()
+        var streamIndex = 0
         var rows: [SavedPlaylistEntry] = []
         for entry in playlist.items {
             let source = entry.source
             if source.isJellyfinStream {
+                defer { streamIndex += 1 }
+                if omittedIndices.contains(streamIndex) { continue }
                 guard let pin = refs.next() else { throw Failure.jellyfin }
                 rows.append(pin)
             } else if source.kind == .local {
@@ -50,7 +67,10 @@ struct SavedPlaylistQueue: Equatable {
             }
         }
         let safeEntries = rows.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
-        guard let first = safeEntries.first else { throw Failure.unavailable }
+        guard let first = safeEntries.first else {
+            throw omittedIndices.isEmpty ? Failure.unavailable : Failure.uncheckedSongs
+        }
+        omittedSongs = omittedIndices.count
         entries = safeEntries
         originalURL = playlist.originalUrl
         suggestedName = first.label
@@ -62,6 +82,7 @@ struct SavedPlaylistQueue: Equatable {
         entries = tracks.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
         originalURL = nil
         suggestedName = album
+        omittedSongs = 0
     }
 
     /// Build one atomic command so an unavailable source never starts the
@@ -115,6 +136,7 @@ extension PlayerApp {
         guard queue.guest != true else { throw SavedPlaylistQueue.Failure.privacy }
         let streams = queue.items.compactMap { $0.source.isJellyfinStream ? $0.source.location : nil }
         var refs: [SavedPlaylistEntry] = []
+        var omitted: [Int] = []
         if !streams.isEmpty {
             let reply = try await library.playlistRequest(["action": "captureplaylist", "streams": streams])
             guard !client.store.privateSession, library.musicTrack == nil,
@@ -123,8 +145,9 @@ extension PlayerApp {
             }
             guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
             refs = entries
+            omitted = reply.playlistOmitted ?? []
         }
-        return try SavedPlaylistQueue(playlist: queue, jellyfin: refs)
+        return try SavedPlaylistQueue(playlist: queue, jellyfin: refs, omitted: omitted)
     }
 
     @MainActor

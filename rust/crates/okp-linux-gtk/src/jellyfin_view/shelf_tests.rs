@@ -8,6 +8,7 @@ mod live;
 mod resumed_queue;
 mod server_subtitles;
 mod skip_intro;
+mod withdrawn_frame;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -92,6 +93,8 @@ struct Host {
     unplaced: Mutex<HashSet<String>>,
     /// It does not search.
     no_search: AtomicBool,
+    /// Requests are received but receive no reply while this is set.
+    silent: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -163,6 +166,7 @@ impl Server {
             no_played: AtomicBool::new(false),
             no_search: AtomicBool::new(false),
             unplaced: Mutex::default(),
+            silent: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -276,6 +280,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     }
     reader.read_exact(&mut vec![0; length])?;
     host.lines.lock().unwrap().push(line.trim_end().to_owned());
+    while host.silent.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);
@@ -389,12 +396,20 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         let item = item.find(|item| route.contains(item["Id"].as_str().unwrap()));
         let above = |row: &&Value| item.is_some_and(|item| row["Id"] == item["ParentId"]);
         let mut chain: Vec<_> = folders.iter().filter(above).cloned().collect();
-        chain.push(json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
+        let views = host.more_views.lock().unwrap();
+        let root = views
+            .iter()
+            .find(above)
+            .cloned()
+            .unwrap_or_else(|| json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
+        chain.push(root);
         return Value::Array(chain);
     }
-    let more = host.more_views.lock().unwrap();
-    if route.ends_with("/UserViews") && !more.is_empty() {
-        return json!({"TotalRecordCount":more.len(),"Items":*more});
+    if route.ends_with("/UserViews") {
+        let more = host.more_views.lock().unwrap();
+        if !more.is_empty() {
+            return json!({"TotalRecordCount":more.len(),"Items":*more});
+        }
     }
     let folders = host.folders.lock().unwrap();
     let inside = folders
@@ -421,6 +436,9 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
+    if route.ends_with("/UserData") {
+        return json!({"ItemId":FILM,"PlaybackPositionTicks":0,"Played":false,"PlayCount":0});
+    }
     let rows: Vec<Value> = if route.ends_with("/Users/Me") {
         let user = host.account.load(Ordering::SeqCst);
         return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer","Policy":{"EnableAllFolders":true}});
@@ -495,7 +513,12 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             .into_iter()
             .filter(|item| query.contains(&id(item)))
             .map(|mut item| {
-                item["MediaSources"] = json!([{"Id":"edit1","Protocol":"File","Container":"wav"}]);
+                let edition = if item["Type"] == "Audio" {
+                    "song"
+                } else {
+                    "edit1"
+                };
+                item["MediaSources"] = json!([{"Id":edition,"Protocol":"File","Container":"wav"}]);
                 item
             })
             .collect()
@@ -865,7 +888,7 @@ fn a_folder_opens_with_an_empty_filter_and_back_brings_the_text_back() {
 
         library.open_root("");
         type_in("Banshee");
-        library.leave_account(false);
+        library.sign_out();
         player.settle();
         assert_eq!(text(), "", "after signing out");
     });

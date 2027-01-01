@@ -57,6 +57,7 @@ final class SavedPlaylistController {
                 try Task.checkCancellation()
                 guard self.model?.selection == playlist else { return }
                 try await store.replaceSnapshot(id: playlist.id, entries: queue.entries)
+                if queue.omittedSongs > 0 { app.statusLayer.show(toast: queue.saveNotice, dwell: Toast.sentenceDwell) }
                 try await self.refresh(store)
             }
         }
@@ -419,7 +420,11 @@ final class SavedPlaylistController {
                 if let url { _ = try await store.saveOriginal(label: label, url: url) }
                 else { _ = try await store.saveSnapshot(label: label, entries: queue.entries) }
                 try Task.checkCancellation()
-                self?.app?.statusLayer.show(toast: "Saved to Playlists")
+                if url == nil, queue.omittedSongs > 0 {
+                    self?.app?.statusLayer.show(toast: queue.saveNotice, dwell: Toast.sentenceDwell)
+                } else {
+                    self?.app?.statusLayer.show(toast: "Saved to Playlists")
+                }
                 try await self?.refresh(store)
             }
         }
