@@ -88,6 +88,8 @@ struct Page {
     stalls: Option<usize>,
     /// What a new connection gets: this answer, or none at all when it is empty.
     refuses: Option<&'static str>,
+    /// The first attempt to resume at or beyond the wall gets HTTP 503.
+    unavailable_once: bool,
 }
 
 #[derive(Default)]
@@ -97,6 +99,8 @@ struct Host {
     /// Those of the engine, which always names where it begins. On a machine with yt-dlp the player asks
     /// for the same pages with that too, for the copies that it keeps, and names nothing.
     played: Vec<usize>,
+    unavailable: Vec<usize>,
+    resumed: Vec<usize>,
 }
 
 struct Web {
@@ -104,6 +108,7 @@ struct Web {
     host: Arc<Mutex<Host>>,
     sources: Vec<MediaSource>,
     failures: Vec<String>,
+    completed: Vec<MediaSource>,
     /// What a shell was told since the last clear: each status, and the furthest place.
     statuses: Vec<Status>,
     furthest: f64,
@@ -136,7 +141,22 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         if range.is_some() {
             host.played.push(number);
         }
-        host.pages[number].clone()
+        let page = host.pages[number].clone();
+        if let Some(from) = range {
+            if page.unavailable_once && page.wall.is_some_and(|wall| from >= wall) {
+                host.pages[number].wall = None;
+                host.pages[number].unavailable_once = false;
+                host.unavailable.push(from);
+                return write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+            if host.unavailable.contains(&from) && number == 0 {
+                host.resumed.push(from);
+            }
+        }
+        page
     };
     if let Some(answer) = page.refuses {
         if answer.is_empty() {
@@ -274,6 +294,10 @@ fn gzip(body: &[u8]) -> Vec<u8> {
 impl Web {
     /// These pages in Up Next, and the first one plays.
     fn plays(pages: Vec<Page>, mode: RepeatMode) -> Self {
+        Self::plays_with_options(pages, mode, &[])
+    }
+
+    fn plays_with_options(pages: Vec<Page>, mode: RepeatMode, options: &[(&str, &str)]) -> Self {
         let dir = unique_temp_dir("okp-web");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -301,7 +325,18 @@ impl Web {
             // A name that is known to be media: anything else is looked up as a page first.
             .map(|n| MediaSource::url(format!("http://127.0.0.1:{port}/{n}.wav")))
             .collect();
-        let session = Session::new(&headless_config(dir.path())).unwrap();
+        let mut config = headless_config(dir.path());
+        config
+            .mpv_options
+            .extend(
+                options
+                    .iter()
+                    .map(|&(name, value)| okp_session::protocol::MpvOption {
+                        name: name.into(),
+                        value: value.into(),
+                    }),
+            );
+        let session = Session::new(&config).unwrap();
         for action in [
             PlaylistAction::Open {
                 sources: sources.clone(),
@@ -322,6 +357,7 @@ impl Web {
             host,
             sources,
             failures: Vec::new(),
+            completed: Vec::new(),
             statuses: Vec::new(),
             furthest: 0.0,
             dir,
@@ -351,6 +387,7 @@ impl Web {
             for event in self.session.drain_events() {
                 match event {
                     Event::Error { message, .. } => self.failures.push(message),
+                    Event::FilmEnded { source, .. } => self.completed.push(source),
                     Event::SnapshotChanged { changes } => {
                         for change in changes {
                             match change {
@@ -839,6 +876,65 @@ fn a_seek_to_a_server_that_is_gone_is_no_end() {
             .history(0)
             .is_some_and(|(watched, _)| watched)));
     }
+}
+
+#[test]
+fn an_external_subtitle_404_preserves_honest_eof() {
+    let _lock = engine_lock();
+    for seek in [false, true] {
+        let missing = Page {
+            refuses: Some("404 Not Found"),
+            ..Page::default()
+        };
+        let mut web = Web::plays(vec![whole(6), whole(3), missing], RepeatMode::Off);
+        web.until("the film plays", |web| web.at() > 0.3);
+        if seek {
+            web.seek(3.0);
+            web.until("the seek lands and the film plays on", |web| web.at() > 3.2);
+        }
+        let path = web.sources[2].location.replace(".wav", ".srt");
+        web.session.dispatch(&Command::AddSubtitle { path });
+        web.until("mpv requests the missing subtitle", |web| {
+            web.host
+                .lock()
+                .unwrap()
+                .opened
+                .iter()
+                .any(|&(page, _)| page == 2)
+        });
+        web.until("the film ends and the queue advances", |web| {
+            web.completed.contains(&web.sources[0]) && web.row() == 1
+        });
+        assert!(wait_for(|| web
+            .history(0)
+            .is_some_and(|(watched, _)| watched)));
+        assert!(!web.failures.iter().any(|message| is_break(message)));
+    }
+}
+
+#[test]
+fn an_http_503_followed_by_mpv_reconnect_preserves_honest_eof() {
+    let _lock = engine_lock();
+    let film = Page {
+        wall: Some(SECOND * 4 + 44),
+        unavailable_once: true,
+        ..whole(8)
+    };
+    let mut web = Web::plays_with_options(
+        vec![film, whole(3)],
+        RepeatMode::Off,
+        &[("stream-lavf-o", "reconnect=1,reconnect_on_http_error=503")],
+    );
+    web.until("the recovered film ends and the queue advances", |web| {
+        web.completed.contains(&web.sources[0]) && web.row() == 1
+    });
+    assert!(wait_for(|| web
+        .history(0)
+        .is_some_and(|(watched, _)| watched)));
+    assert_eq!(web.failures, [] as [&str; 0]);
+    let host = web.host.lock().unwrap();
+    assert_eq!(host.unavailable.len(), 1);
+    assert!(host.resumed.contains(&host.unavailable[0]));
 }
 
 /// The film stands at its honest end, paused, and its last picture keeps it there. The server goes, and
