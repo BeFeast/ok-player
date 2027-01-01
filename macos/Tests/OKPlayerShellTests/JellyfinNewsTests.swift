@@ -596,16 +596,21 @@ final class JellyfinNewsTests: XCTestCase {
     /// What could not be checked in the new reading has to be read from the start, as in the first one.
     func testAListThatIsReadAgainSaysWhetherItHasToBeReloaded() throws {
         try connect()
-        let page = try openLibrary([node("ant")])
+        let page = try openLibrary([node("ant"), node("bee")])
         look(2)
         try answer("news", again(2))
         var partial = JellyfinReply(entries: [try node("ant")], missing: "Unchecked", reloadFolder: true)
         partial.news = 2
+        partial.nextOffset = 1
         try answer("children", partial)
-        XCTAssertTrue(page.reloadFolder)
+        XCTAssertFalse(page.reloadFolder, "its rows are not on the screen yet")
+        try list([node("bee")], news: 2)
+        XCTAssertEqual(page.entries.map(\.id), ["ant", "bee"])
+        XCTAssertTrue(page.reloadFolder, "the first page said so, and not the last one")
         library.loadMore(page, retry: 0)
         XCTAssertEqual(last("children")?["offset"] as? Int, 0)
         XCTAssertNil(last("children")?["retry"])
+        partial.nextOffset = nil
         try answer("children", partial)
         XCTAssertTrue(page.reloadFolder)
 
