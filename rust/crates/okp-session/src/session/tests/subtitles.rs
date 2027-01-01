@@ -934,6 +934,41 @@ fn a_second_subtitle_that_does_not_come_back_gets_no_delay() {
     }
 }
 
+#[test]
+fn an_expired_secondary_request_preserves_the_delay_while_tracks_are_empty() {
+    let dir = unique_temp_dir("okp-session-empty-subtitle-tracks");
+    let (session, handle) = session_with_profile(dir.path());
+    let tracks = || {
+        vec![
+            mpv_sub(1, "en", "subrip", false, None, true),
+            mpv_sub(2, "he", "subrip", false, None, false),
+        ]
+    };
+    load_file(&session, &handle, "/media/test.mkv", tracks());
+    let delay = Command::SetSubtitleDelay { seconds: 1.0 };
+    assert!(matches!(
+        session.dispatch(&delay),
+        DispatchResult::Accepted { .. }
+    ));
+
+    let mut state = lock(&session.shared.state);
+    let engine = &*session.shared.engine;
+    state.tracks.set_asked_secondary(Some(2));
+    handle.publish(|obs| obs.tracks.clear(), vec![]);
+    state.refresh(engine, Instant::now());
+    assert!(state.open_subtitles().0.is_empty());
+    assert_eq!(state.tracks.wanted_secondary(), Some(2));
+
+    // The next delay check runs before an engine observation clears the expired request.
+    std::thread::sleep(crate::tracks::ANSWERS + Duration::from_millis(100));
+    assert!(state.tracks.secondary_request_expired());
+    let before = handle.forwarded().len();
+    state.follow_file_delays(engine, Instant::now());
+    handle.publish(|obs| obs.tracks = tracks(), vec![]);
+    state.refresh(engine, Instant::now());
+    assert_eq!(&handle.forwarded()[before..], &[]);
+}
+
 /// #1880. Nothing of this waits for the engine to tell which subtitle is on.
 #[test]
 fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {

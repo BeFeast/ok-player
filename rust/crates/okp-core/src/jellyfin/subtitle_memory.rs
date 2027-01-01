@@ -840,17 +840,20 @@ impl SubtitleMemory {
     }
 
     /// The viewer asked for a subtitle while the film does not play: its stream broke off, or loads
-    /// again. `last` is what the film was like before that. It has this one once it is back.
-    pub fn asked_away(&mut self, request: &Request, last: &Playing) {
+    /// again. `last` keeps the film's last observation and the selections made since then.
+    pub fn asked_away(&mut self, request: &Request, last: &mut Playing) {
         match request {
             Request::Second(id) => {
                 self.with_second(last, Some(*id), |second, choices, last| {
                     second.asked_away(choices, *id, last);
                 });
+                last.other = *id;
+                self.first.second_asked = None;
             }
             Request::Track(id) => {
                 self.second.gives_way();
                 self.first.asked_away(&mut self.choices, *id, last);
+                last.selected = *id;
             }
             Request::File(_) | Request::Delay => {}
         }

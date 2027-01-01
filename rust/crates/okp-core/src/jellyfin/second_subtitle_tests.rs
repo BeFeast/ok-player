@@ -522,9 +522,11 @@ fn a_choice_while_the_film_is_away_holds_when_it_is_back() {
         if private {
             player.private_session();
         }
-        let last = player.now.clone();
-        player.memory.asked_away(&Request::Second(None), &last);
-        player.memory.asked_away(&Request::Track(Some(1)), &last);
+        let mut last = player.now.clone();
+        player.memory.asked_away(&Request::Second(None), &mut last);
+        player
+            .memory
+            .asked_away(&Request::Track(Some(1)), &mut last);
         let kept = [player.kept("film"), player.kept_second("film")];
         let expected = if private {
             [sidecar(HEBREW), sidecar(RUSSIAN)]
@@ -535,9 +537,11 @@ fn a_choice_while_the_film_is_away_holds_when_it_is_back() {
         player.load_again_with(&[HEBREW, RUSSIAN]);
         assert_eq!(player.both(), (Some(1), None));
 
-        let last = player.now.clone();
-        player.memory.asked_away(&Request::Track(None), &last);
-        player.memory.asked_away(&Request::Second(Some(2)), &last);
+        let mut last = player.now.clone();
+        player.memory.asked_away(&Request::Track(None), &mut last);
+        player
+            .memory
+            .asked_away(&Request::Second(Some(2)), &mut last);
         player.load_again_with(&[HEBREW, RUSSIAN]);
         assert_eq!(player.both(), (None, Some(2)));
     }

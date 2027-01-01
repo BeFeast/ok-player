@@ -469,8 +469,10 @@ fn an_away_second_subtitle_choice_updates_the_legacy_delay_owner() {
         assert_eq!(before["delay"], 1.0);
         assert_eq!(before["delayOf"], "s:4:heb:0");
 
-        let last = player.now.clone();
-        player.memory.asked_away(&Request::Second(second), &last);
+        let mut last = player.now.clone();
+        player
+            .memory
+            .asked_away(&Request::Second(second), &mut last);
         let after = on_disk(folder.path());
         assert_eq!(
             (&after["delay"], &after["delayOf"]),
@@ -478,6 +480,45 @@ fn an_away_second_subtitle_choice_updates_the_legacy_delay_owner() {
         );
         assert_eq!(after["delays"], before["delays"]);
     }
+}
+
+fn an_away_pair_keeps_the_new_second_delay(first: Option<i64>, requests: [Request; 2]) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut player = Player::film_of(folder.path());
+    player.choose(Some(3));
+    player.set_delay(2.0);
+    player.rests();
+    player.choose(None);
+    player.choose_second(Some(2));
+    player.set_delay(1.0);
+    player.rests();
+    if first.is_some() {
+        player.choose(first);
+    }
+
+    let mut last = player.now.clone();
+    assert_eq!(player.both(), (first, Some(2)));
+    for request in requests {
+        player.memory.asked_away(&request, &mut last);
+    }
+    let entry = on_disk(folder.path());
+    assert_eq!(
+        (&entry["delay"], &entry["delayOf"]),
+        (&json!(2.0), &json!("s:7:rus:0"))
+    );
+}
+
+#[test]
+fn away_first_off_then_second_switch_keeps_the_new_second_delay() {
+    an_away_pair_keeps_the_new_second_delay(
+        Some(1),
+        [Request::Track(None), Request::Second(Some(3))],
+    );
+}
+
+#[test]
+fn away_second_switch_then_first_off_keeps_the_new_second_delay() {
+    an_away_pair_keeps_the_new_second_delay(None, [Request::Second(Some(3)), Request::Track(None)]);
 }
 
 /// The numbers that a shell tells, one after the other, for a track and for none.

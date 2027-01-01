@@ -10040,8 +10040,11 @@ impl State {
             .tracks
             .wanted_secondary()
             .filter(|id| Some(*id) != first);
-        // A request that expired without a track on screen has no delay owner.
-        is_off |= first.is_none() && second.is_none() && self.tracks.secondary_request_expired();
+        // An expired request means Off only after the engine reports subtitle tracks.
+        is_off |= !tracks.is_empty()
+            && first.is_none()
+            && second.is_none()
+            && self.tracks.secondary_request_expired();
         let snapshot = self.machine.machine().snapshot();
         let film = match &snapshot.source {
             Some(PlaylistItem::Local(film)) => Some(film.as_path()),

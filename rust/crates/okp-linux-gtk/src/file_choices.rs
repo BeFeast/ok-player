@@ -1331,7 +1331,7 @@ fn asked_for(state: &mut PlayerState, request: SubtitleRequest) {
         if in_private(state) {
             last.film = SubtitleFilm::Nobody;
         }
-        state.server_film.memory.asked_away(&request, &last);
+        state.server_film.memory.asked_away(&request, &mut last);
         state.server_film.last = Some(last);
     }
 }
