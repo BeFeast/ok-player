@@ -1622,7 +1622,7 @@ impl Jellyfin {
                             self.viewing.private,
                         )?;
                         let rows = page.as_object_mut().and_then(|page| page.remove("rows"));
-                        let rows: Vec<Uuid> = rows
+                        let rows: Vec<news::Row> = rows
                             .and_then(|rows| serde_json::from_value(rows).ok())
                             .unwrap_or_default();
                         self.libraries.lists.read_movies(browse, &page, &rows);
@@ -2388,7 +2388,11 @@ fn movies_by_ids(server: &Server, ids: &[Uuid], browse: bool) -> Result<Value, F
 }
 
 /// All films in their order.
-fn movie_order(server: &Server, start: usize, count: usize) -> Result<(Vec<Uuid>, usize), Failure> {
+fn movie_order(
+    server: &Server,
+    start: usize,
+    count: usize,
+) -> Result<(Vec<news::Row>, usize), Failure> {
     let query = [
         ("recursive", "true"),
         ("includeItemTypes", "Movie"),
@@ -2399,13 +2403,13 @@ fn movie_order(server: &Server, start: usize, count: usize) -> Result<(Vec<Uuid>
     order(server, &query, start, count)
 }
 
-/// Which titles a list has, in its order, and how many there are.
+/// Which titles a list has, in its order, how each of them looks, and how many there are.
 fn order(
     server: &Server,
     query: &[(&str, &str)],
     start: usize,
     count: usize,
-) -> Result<(Vec<Uuid>, usize), Failure> {
+) -> Result<(Vec<news::Row>, usize), Failure> {
     let (start, count) = (start.to_string(), count.to_string());
     let mut query = query.to_vec();
     query.extend([
@@ -2413,7 +2417,9 @@ fn order(
         ("limit", count.as_str()),
         ("enableTotalRecordCount", "true"),
         ("enableUserData", "false"),
-        ("enableImages", "false"),
+        ("enableImages", "true"),
+        ("enableImageTypes", "Primary,Thumb,Backdrop"),
+        ("imageTypeLimit", "1"),
     ]);
     let reply = server.get("/Items", &query)?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
@@ -2421,9 +2427,8 @@ fn order(
         .as_u64()
         .and_then(|total| usize::try_from(total).ok())
         .ok_or(Failure::InvalidReply)?;
-    let id = |row: &Value| Uuid::parse_str(row["Id"].as_str()?).ok();
-    let ids: Option<Vec<_>> = rows.iter().map(id).collect();
-    Ok((ids.ok_or(Failure::InvalidReply)?, total))
+    let rows: Option<Vec<_>> = rows.iter().map(news::row).collect();
+    Ok((rows.ok_or(Failure::InvalidReply)?, total))
 }
 
 /// What a shell may show of these films of the server.
@@ -2518,14 +2523,14 @@ fn movies(
     let mut identities = std::collections::HashMap::new();
     let listed = &rows[..count as usize];
     let items = films_of(listed, browse, visibility, &mut identities);
-    let ids: Vec<_> = listed.iter().map(|row| &row["Id"]).collect();
+    let listed: Option<Vec<_>> = listed.iter().map(news::row).collect();
     // Offsets count server rows, so an invalid row cannot shift subsequent pages.
     let first = if count == 0 { 0 } else { offset + 1 };
     let last = if count == 0 { 0 } else { offset + count };
     let previous = offset.checked_sub(limit);
     let next = (offset + limit < end).then_some(offset + limit);
     Ok((
-        json!({"items":items,"rows":ids,"page":{
+        json!({"items":items,"rows":listed,"page":{
             "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
         }}),
         identities,
