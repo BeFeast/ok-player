@@ -1257,6 +1257,13 @@ impl SavedJellyfinQueue {
     /// `replies` answer the relaunch, after the sign-in and the rows that
     /// built the queue.
     pub(super) fn new(replies: Vec<Value>) -> (Self, String, std::thread::JoinHandle<()>) {
+        Self::with_local_row(replies, true)
+    }
+
+    fn with_local_row(
+        replies: Vec<Value>,
+        include_local: bool,
+    ) -> (Self, String, std::thread::JoinHandle<()>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let viewing = root.join("jf-view");
@@ -1274,11 +1281,11 @@ impl SavedJellyfinQueue {
         fs::create_dir_all(root.join("elsewhere")).unwrap();
         let other = root.join("elsewhere/other.flac");
         fs::write(&other, b"other").unwrap();
-        quit_on(
-            root,
-            vec![url_source(&streams[0]), MediaSource::local(&local)],
-            0,
-        );
+        let mut sources = vec![url_source(&streams[0])];
+        if include_local {
+            sources.push(MediaSource::local(&local));
+        }
+        quit_on(root, sources, 0);
         (Self { dir, local, other }, address, server)
     }
 
@@ -1314,6 +1321,159 @@ impl SavedJellyfinQueue {
         assert_refused_with_local_row(&session, &engine, &self.local);
         assert!(pending(self.root()).exists());
         (session, engine)
+    }
+}
+
+const WAITING_NOTICE: &str = "This Jellyfin title waits for its sign-in and server";
+
+fn notices(session: &Session) -> Vec<String> {
+    session
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_serial(session: &Session) -> u64 {
+    lock(&session.shared.state).user_open_serial
+}
+
+fn waiting_step(action: PlaylistAction) -> Command {
+    Command::Playlist { action }
+}
+
+#[test]
+fn waiting_jellyfin_open_commands_keep_the_stand_in_out_of_the_engine() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let (session, engine) = saved.refused();
+    let before = playlist(&session);
+    let source = before.items[0].source.clone();
+    assert!(okp_core::jellyfin::is_resume_placeholder(&source.location));
+    let serial = open_serial(&session);
+    notices(&session);
+    for command in [
+        Command::Open {
+            source: source.clone(),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        },
+        Command::History {
+            action: HistoryAction::Open {
+                source,
+                resume_from: Some(30.0),
+            },
+        },
+    ] {
+        let result = session.dispatch(&command);
+        assert!(no_open_forwarded(&engine), "{command:?}: {result:?}");
+        assert_eq!(result, DispatchResult::NoOp {}, "{command:?}");
+        assert_eq!(playlist(&session), before);
+        assert_eq!(open_serial(&session), serial);
+        assert_eq!(notices(&session), [WAITING_NOTICE]);
+    }
+}
+
+#[test]
+fn waiting_jellyfin_survives_refused_links_and_empty_launch_args() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let (session, engine) = saved.refused();
+    let before = playlist(&session);
+    let serial = open_serial(&session);
+    notices(&session);
+    for (command, expected_notices) in [
+        (
+            Command::HandleLink {
+                uri: "ok-player://open?nothing=1".to_owned(),
+                origin: LinkOrigin::LaunchServices,
+            },
+            1,
+        ),
+        (
+            Command::HandleLaunchArgs {
+                args: Vec::new(),
+                origin: LinkOrigin::CommandLine,
+            },
+            0,
+        ),
+    ] {
+        session.dispatch(&command);
+        assert_eq!(notices(&session).len(), expected_notices);
+        let result = session.dispatch(&waiting_step(PlaylistAction::Jump { index: 0 }));
+        assert!(no_open_forwarded(&engine), "{command:?}: {result:?}");
+        assert_eq!(result, DispatchResult::NoOp {}, "{command:?}");
+        assert_eq!(playlist(&session), before);
+        assert_eq!(open_serial(&session), serial);
+        assert_eq!(notices(&session), [WAITING_NOTICE]);
+    }
+}
+
+#[test]
+fn waiting_jellyfin_no_op_steps_do_not_supersede_links() {
+    let (saved, _, server) = SavedJellyfinQueue::with_local_row(Vec::new(), false);
+    server.join().unwrap();
+    let (session, engine) = saved.waiting();
+    let serial = open_serial(&session);
+    for (action, expected_notices) in [
+        (PlaylistAction::Jump { index: 99 }, &[][..]),
+        (PlaylistAction::Next {}, &[WAITING_NOTICE][..]),
+    ] {
+        let command = waiting_step(action);
+        assert_eq!(session.dispatch(&command), DispatchResult::NoOp {});
+        assert_eq!(open_serial(&session), serial, "{command:?}");
+        assert_eq!(notices(&session), expected_notices);
+    }
+    assert!(no_open_forwarded(&engine));
+}
+
+#[test]
+fn waiting_jellyfin_play_space_and_next_each_retry_authorization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (saved, _, server) = SavedJellyfinQueue::with_local_row(Vec::new(), false);
+    server.join().unwrap();
+    let (session, engine) = session_at(saved.root());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&requests);
+    session.set_jellyfin_authorizer(Some(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        None
+    })));
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let serial = open_serial(&session);
+    notices(&session);
+    for (index, command) in [
+        Command::SetPaused { paused: false },
+        Command::TogglePause {},
+        waiting_step(PlaylistAction::Next {}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            session.dispatch(command),
+            DispatchResult::NoOp {},
+            "{command:?}"
+        );
+        assert_eq!(open_serial(&session), serial, "{command:?}");
+        assert_eq!(notices(&session), [WAITING_NOTICE], "{command:?}");
+        assert!(
+            wait_for(|| {
+                let state = lock(&session.shared.state);
+                state.relaunch.holding()
+                    && state.relaunch.settled()
+                    && requests.load(Ordering::SeqCst) == index + 2
+            }),
+            "{command:?} did not request fresh authorization"
+        );
+        assert!(no_open_forwarded(&engine), "{command:?}");
     }
 }
 

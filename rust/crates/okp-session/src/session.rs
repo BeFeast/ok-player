@@ -1512,7 +1512,7 @@ impl Session {
                 } else if opens {
                     state.replaced(public);
                 }
-                if opens || steps {
+                if opens {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
                 let from = state.playlist.list().current_index();
@@ -1526,6 +1526,12 @@ impl Session {
                     state.has_replaced(public);
                 }
                 if steps {
+                    if matches!(
+                        result,
+                        DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
+                    ) {
+                        state.user_open_serial = state.user_open_serial.wrapping_add(1);
+                    }
                     state.step_replaces_queue(from, &result);
                 }
                 result
@@ -1701,11 +1707,11 @@ impl Session {
                     DispatchResult::Applied {}
                 }
                 Command::HandleLink { uri, origin } => {
-                    state.relaunch.gives_way();
+                    state.relaunch.yields_to_handoff();
                     state.handle_link(engine, uri, *origin)
                 }
                 Command::HandleLaunchArgs { args, origin } => {
-                    state.relaunch.gives_way();
+                    state.relaunch.yields_to_handoff();
                     state.handle_launch_args(engine, args, *origin)
                 }
                 _ => rejected(RejectReason::Malformed),
@@ -3482,6 +3488,14 @@ impl State {
         command: &Command,
         quitting: bool,
     ) -> DispatchResult {
+        if self.opens_waiting_jellyfin(command)
+            || matches!(
+                command,
+                Command::SetPaused { paused: false } | Command::TogglePause {}
+            ) && self.jellyfin_waits_in_front()
+        {
+            return self.goes_on_waiting();
+        }
         let private = self.history.is_private();
         let subtitle = TrackKind::Subtitle;
         if matches!(command, Command::SelectTrack { kind, .. } if *kind == subtitle)
@@ -8244,6 +8258,9 @@ impl State {
                 if let Some(place) = self.page_to_play(&command) {
                     return self.play_page(engine, place);
                 }
+                if self.opens_waiting_jellyfin(&command) {
+                    return self.goes_on_waiting();
+                }
                 self.replaced(!self.history.is_private());
                 let result = self.forward(engine, &command);
                 if matches!(result, DispatchResult::Accepted { .. }) {
@@ -8325,6 +8342,8 @@ impl State {
                     };
                     if let Some(place) = self.page_to_play(&command) {
                         self.play_page(engine, place);
+                    } else if self.opens_waiting_jellyfin(&command) {
+                        self.goes_on_waiting();
                     } else {
                         self.replaced(!self.history.is_private());
                         let result = self.forward(engine, &command);
@@ -9653,6 +9672,12 @@ impl State {
             DispatchResult::Applied {}
         } else {
             match self.playlist.dispatch(action, current.as_ref()) {
+                Step::Reply(DispatchResult::NoOp {})
+                    if matches!(action, PlaylistAction::Next {})
+                        && self.jellyfin_waits_in_front() =>
+                {
+                    self.goes_on_waiting()
+                }
                 Step::Reply(result) => result,
                 Step::Open(open) => self.open_planned(engine, open, opening),
                 Step::SavedM3u { count } => {

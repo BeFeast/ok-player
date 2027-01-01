@@ -381,6 +381,14 @@ impl Relaunch {
         self.cancel_but_page();
     }
 
+    /// A handoff may take over an automatic restore. A queue already waiting for
+    /// Jellyfin stays until the handoff actually opens something.
+    pub(super) fn yields_to_handoff(&mut self) {
+        if self.waiting.is_none() {
+            self.gives_way();
+        }
+    }
+
     pub(super) fn is_reading_page(&self) -> bool {
         self.reads_page && self.pending.is_some()
     }
@@ -1023,18 +1031,26 @@ impl State {
             self.page_is_in_front();
             self.follow_waiting();
         }
-        self.relaunch.asks_again = true;
+        self.relaunch.asks_again |= self.relaunch.waiting.is_none() || self.relaunch.shown;
     }
 
-    /// The library has changed since the rows were asked for the last time, and may give out now what
-    /// it refused then.
+    /// Ask again for either the hidden saved queue or its visible Up Next rows.
     fn ask_for_rows_again(&mut self) {
-        if self.relaunch.rows.is_none()
-            && !self.history.is_private()
-            && (self.relaunch.waiting.is_none() || self.relaunch.shown)
-            && std::mem::take(&mut self.relaunch.asks_again)
-        {
-            self.authorize_rows();
+        if self.relaunch.rows.is_some() || self.history.is_private() {
+            return;
+        }
+        let hidden = self.relaunch.waiting.is_some() && !self.relaunch.shown;
+        if hidden && (self.relaunch.pending.is_some() || !self.can_restore()) {
+            return;
+        }
+        if std::mem::take(&mut self.relaunch.asks_again) {
+            if hidden {
+                if self.relaunch.authorizer.is_some() {
+                    self.authorize_waiting(false);
+                }
+            } else {
+                self.authorize_rows();
+            }
         }
     }
 
@@ -1720,6 +1736,26 @@ impl State {
         let page = self.relaunch.page.as_ref();
         let front_waits = page.is_some_and(|(page, _)| waits_for_own_account(page));
         (front_waits || self.relaunch.waiting.is_some()) && waits_for_own_account(row)
+    }
+
+    pub(super) fn opens_waiting_jellyfin(&self, command: &Command) -> bool {
+        matches!(command, Command::Open { source, .. } if self.keeps_waiting(&source.to_item()))
+    }
+
+    /// An ordinary relaunch can be waiting for Jellyfin without a page for Play.
+    pub(super) fn jellyfin_waits_in_front(&self) -> bool {
+        self.machine.machine().snapshot().source.is_none()
+            && (self
+                .playlist
+                .list()
+                .current()
+                .is_some_and(|row| self.keeps_waiting(row))
+                || self.playlist.list().is_empty()
+                    && self
+                        .relaunch
+                        .waiting
+                        .as_ref()
+                        .is_some_and(ResumeQueue::current_is_jellyfin))
     }
 
     /// The answer to Play then: nothing changes, and the rows are asked for again.
