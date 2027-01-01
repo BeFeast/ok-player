@@ -42,15 +42,6 @@ final class SubtitlePlaceTests: XCTestCase {
         return try XCTUnwrap(seen, "no line alone on the screen, \(when)", line: line).maxY
     }
 
-    private func press(_ button: XCUIRemote.Button) {
-        XCUIRemote.shared.press(button)
-        usleep(600_000)
-    }
-
-    private var focused: String {
-        app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.label
-    }
-
     func testTheLinesAreAtTheBottomAfterAChoiceAndASleep() throws {
         guard let port = ProcessInfo.processInfo.environment["OKP_LINES_PORT"] else {
             throw XCTSkip("Run UITests/verify-lines.py")
@@ -62,26 +53,23 @@ final class SubtitlePlaceTests: XCTestCase {
         XCTAssertTrue(film.waitForExistence(timeout: 30))
         for _ in 0..<20 where !film.hasFocus { usleep(200_000) }
         XCTAssertTrue(film.hasFocus)
-        press(.playPause)
+        pressRemote(.playPause)
         _ = try lineEnds("the film plays")
 
         // The transport bar, the button of the subtitles above it, and the second track.
-        press(.select)
-        press(.up)
-        for way in [XCUIRemote.Button.left, .left, .right, .right] where !focused.hasPrefix("Subtitles") { press(way) }
-        press(.select)
-        for _ in 0..<5 where !focused.hasPrefix("English · Commentary") { press(.down) }
-        XCTAssertTrue(focused.hasPrefix("English · Commentary"), "the focus is on \(focused)")
-        press(.select)
-        press(.playPause)
+        openList("Subtitles", with: "Off", in: app)
+        for _ in 0..<5 where !focus(in: app).hasPrefix("English · Commentary") { pressRemote(.down) }
+        XCTAssertTrue(focus(in: app).hasPrefix("English · Commentary"), "the focus is on \(focus(in: app))")
+        pressRemote(.select)
+        pressRemote(.playPause)
         let chosen = try lineEnds("after the choice")
         XCTAssertGreaterThan(chosen, 0.9, "without the bar the line is at the bottom")
 
-        press(.home)
+        pressRemote(.home)
         sleep(2)
         app.activate()
         sleep(4)
-        press(.playPause)
+        pressRemote(.playPause)
         // The bar of the wake has gone.
         sleep(6)
         XCTAssertEqual(try lineEnds("after the sleep"), chosen, accuracy: 0.03, "the line is where it was before the sleep")

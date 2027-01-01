@@ -536,7 +536,9 @@ final class VideoRunner {
         controller.transportBarCustomMenuItems = [subtitleMenu, soundMenu].compactMap { $0 }
     }
 
-    /// Another sound is another stream, and its screen gets a list of its own.
+    /// Another sound is another stream, and its screen gets a list of its own. AVKit has an audio button
+    /// too, with a wave and the loudness of the sound, and no way to add to it or to leave it out. So
+    /// this one has another name and another picture.
     private func listSounds() {
         guard let tracks = session.tracks, !tracks.audio.isEmpty else { return }
         let rows = tracks.audio.map { track in
@@ -544,7 +546,7 @@ final class VideoRunner {
                 _ = self?.session.choose(track: track.id)
             }
         }
-        soundMenu = UIMenu(title: "Audio", image: UIImage(systemName: "waveform"), options: .singleSelection, children: rows)
+        soundMenu = UIMenu(title: "Audio Language", image: UIImage(systemName: "globe"), options: .singleSelection, children: rows)
         showMenus()
     }
 
