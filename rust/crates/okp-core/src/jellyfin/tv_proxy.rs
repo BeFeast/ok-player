@@ -790,6 +790,19 @@ fn manifest(response: Response<ureq::Body>) -> io::Result<Option<String>> {
     Ok((body.len() as u64 <= MAX_MANIFEST).then_some(body))
 }
 
+fn peer_open(stream: &TcpStream) -> bool {
+    let mut byte = [0_u8; 1];
+    let _ = stream.set_nonblocking(true);
+    let open = match stream.peek(&mut byte) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+        Err(_) => false,
+    };
+    let _ = stream.set_nonblocking(false);
+    open
+}
+
 fn runtime_ticks_of(path: &str) -> Option<u64> {
     let query = path.split_once('?')?.1;
     query.split('&').find_map(|param| {
@@ -1612,20 +1625,11 @@ impl Session {
             ),
             Some(_) if head => ("text/vtt", String::new()),
             Some(part) => {
-                let (vtt, next) = self
-                    .subtitles
-                    .part_or_range(track, part, &|| !self.done.load(Ordering::Acquire));
-                if let Some((next_track, next_part, generation)) = next {
-                    let sub_next = Arc::clone(&self.subtitles);
-                    let done_next = Arc::clone(&self.done);
-                    let _ = thread::Builder::new()
-                        .name("tv-sub-next".into())
-                        .spawn(move || {
-                            sub_next.prefetch_part(next_track, next_part, generation, &|| {
-                                !done_next.load(Ordering::Acquire)
-                            });
-                        });
-                }
+                let Some(vtt) = self.subtitles.part_or_range(track, part, &|| {
+                    !self.done.load(Ordering::Acquire) && peer_open(&stream)
+                }) else {
+                    return Ok(());
+                };
                 ("text/vtt", vtt)
             }
         };
