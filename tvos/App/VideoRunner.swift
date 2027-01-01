@@ -525,7 +525,8 @@ final class VideoRunner {
                     await (session.transport as? PlayerTransport)?.settle()
                 }
                 if self.note != note { self.note = note }
-                let problem = !chosen || captions.loading ? nil
+                let problem = !chosen ? nil
+                    : captions.loading ? (watch.isSlow ? TVCaptionWatch.slow : nil)
                     : captions.failed ? "The subtitles did not load. Choose them again to retry."
                     : captions.silent == true ? "There are no lines in these subtitles." : nil
                 session.shows(TVSubtitlesOn(name: on.map { names[$0] }, loading: chosen && captions.loading, problem: problem), request)
