@@ -901,7 +901,21 @@ impl YoutubeView {
         let Some(player) = self.player.upgrade() else {
             return;
         };
-        if let Some(message) = route_open_url_text(&player, video.watch_url()) {
+        let cover = player.borrow().picture_cover.clone();
+        let picture = video.thumbnail_url.as_deref();
+        if let Some(cover) = cover
+            && let Some(picture) = picture.and_then(|url| self.thumbnails.loaded(url))
+        {
+            cover.offer(video.watch_url(), picture);
+        }
+        let url = video.watch_url();
+        let refused = route_open_url_text(&player, url.clone());
+        if refused.is_none() {
+            // The page is not read yet, and the card knows its name.
+            let mut player = player.borrow_mut();
+            player.playlist.set_url_title(url, video.title.clone());
+        }
+        if let Some(message) = refused {
             self.toast.show(&message);
         } else if let Some(played) = self.on_played.borrow().as_ref() {
             played();
@@ -1558,6 +1572,57 @@ mod tests {
             assert_eq!(tiles(view), cards, "and the prepared cards");
             assert_eq!(channel_buttons(view), channels);
             window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_pressed_card_shows_its_picture_until_the_video_has_one() {
+        on_gtk_thread(|| {
+            let player = crate::picture_cover::tests::Window::new(true);
+            player.pages();
+            let film = player.film("film.mkv");
+            player.open(&film);
+            player.until("the film before", |player| {
+                player.plays(&film) && player.shows_film()
+            });
+
+            let parent = gtk::ApplicationWindow::builder().build();
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&parent, Rc::clone(&player.state), toast);
+            surface.set_has_media(true);
+            let view = &surface.youtube;
+            let picture = "https://i.ytimg.com/vi/video000001/hq720.jpg";
+            view.thumbnails
+                .keep(picture, crate::picture_cover::tests::green());
+            view.open(&FeedVideo {
+                video_id: "video000001".into(),
+                title: "Episode".into(),
+                thumbnail_url: Some(picture.into()),
+                ..Default::default()
+            });
+            player.next_frame();
+            assert!(player.shows_green(), "with the next frame");
+            assert_eq!(current_media_title(&player.state.borrow()), "Episode");
+
+            let cue = || {
+                let playback = Some(PlaybackState::default());
+                current_canvas_layers(&player.state, &surface, false, true, playback).cue
+            };
+            let loading = Some(okp_core::canvas_layers::CanvasCue::Loading);
+            assert_eq!(cue(), loading);
+            player.answer();
+            player.until("the video", |player| {
+                // To the end it is that picture, and the viewer is told that the video loads.
+                if player.shows_green() {
+                    assert!(cue() == loading || player.has_own_picture());
+                } else {
+                    assert!(player.has_own_picture(), "not the film before");
+                }
+                player.shows_film()
+            });
+            assert_eq!(cue(), None);
+            parent.destroy();
         });
     }
 

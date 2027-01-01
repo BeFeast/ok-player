@@ -2985,6 +2985,21 @@ fn follow_network_wait(
         .then(|| buffering_label(refilled));
 }
 
+fn cover_waits_with_thumbnail(state: &PlayerState) -> bool {
+    let cover = state.picture_cover.as_ref();
+    cover.is_some_and(picture_cover::PictureCover::waits_with_thumbnail)
+}
+
+/// The engine has loaded a page before its first picture is there. While its thumbnail stands in
+/// for that, the page still loads for the viewer.
+fn shown_load_state(state: &PlayerState) -> network_media::MediaLoadState {
+    use network_media::MediaLoadState;
+    match state.media_load_state {
+        MediaLoadState::Playing if cover_waits_with_thumbnail(state) => MediaLoadState::Loading,
+        other => other,
+    }
+}
+
 /// The layers over the canvas for the surface that owns the window right now.
 pub(crate) fn current_canvas_layers(
     state: &Rc<RefCell<PlayerState>>,
@@ -2997,7 +3012,7 @@ pub(crate) fn current_canvas_layers(
         owner: surface.canvas_owner(compact),
         has_media,
         song: current_audio_path(state).is_some(),
-        load_state: state.borrow().media_load_state,
+        load_state: shown_load_state(&state.borrow()),
         paused: playback.is_some_and(|playback| playback.paused),
         buffering: state.borrow().buffering_line.is_some(),
     })
@@ -3014,7 +3029,10 @@ fn update_media_state_surface(
         let state = state.borrow();
         let details = (state.media_load_state == network_media::MediaLoadState::Failed)
             .then(|| super::failure_details(&state));
-        let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
+        overlay
+            .over_thumbnail
+            .set(cover_waits_with_thumbnail(&state));
+        let loading_text = (shown_load_state(&state) == network_media::MediaLoadState::Loading
             && state.current_url.is_some())
         .then(|| state.url_resolver.open_progress_label())
         .flatten()

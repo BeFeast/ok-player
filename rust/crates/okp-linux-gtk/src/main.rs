@@ -1676,6 +1676,8 @@ struct MediaStateOverlay {
     /// A load shows its spinner only after [`LOADING_REVEAL_DELAY`]: a local file that
     /// opens at once never flashes one.
     loading_reveal: Rc<RefCell<Option<glib::SourceId>>>,
+    /// What loads shows its thumbnail meanwhile.
+    over_thumbnail: Rc<Cell<bool>>,
 }
 
 /// How long a load runs before its spinner appears.
@@ -1874,6 +1876,7 @@ impl MediaStateOverlay {
             error_details,
             details_expander,
             loading_reveal: Rc::new(RefCell::new(None)),
+            over_thumbnail: Rc::default(),
         }
     }
 
@@ -1953,9 +1956,9 @@ impl MediaStateOverlay {
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
-                // A wait in the middle of a film has a picture behind it: the ring of the load
-                // goes on in the capsule of the paused cue.
-                if layers.cue == Some(CanvasCue::Buffering) {
+                // A wait in the middle of a film has a picture behind it, and so has a page whose
+                // thumbnail is shown: the ring of the load goes on in the capsule of the paused cue.
+                if self.over_thumbnail.get() || layers.cue == Some(CanvasCue::Buffering) {
                     self.loading.add_css_class("okp-paused-cue");
                     self.loading_label.remove_css_class("okp-loading-label");
                 } else {

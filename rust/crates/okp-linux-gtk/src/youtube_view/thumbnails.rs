@@ -80,6 +80,13 @@ pub(super) struct Thumbnails {
     epoch: Cell<u64>,
 }
 impl Thumbnails {
+    pub fn loaded(&self, url: &str) -> Option<gdk::Texture> {
+        self.cache.borrow_mut().get(url).cloned()
+    }
+    #[cfg(test)]
+    pub fn keep(&self, url: &str, picture: gdk::Texture) {
+        self.cache.borrow_mut().put(url.into(), picture);
+    }
     pub fn reset_targets(&self) {
         self.pending.borrow_mut().clear();
         self.failed.borrow_mut().clear();
