@@ -32,6 +32,9 @@ final class SkipIntroButton: NSButton {
     /// The video view: with the focus there, nothing else waits for Return.
     weak var video: NSView?
     private var hovered = false { didSet { needsDisplay = true } }
+    /// The press of the mouse that has skipped took the button away. What follows of a double click would
+    /// fall on the video below.
+    private var clicked = false
 
     init() {
         super.init(frame: NSRect(origin: .zero, size: SkipIntroPlace.size))
@@ -87,7 +90,20 @@ final class SkipIntroButton: NSButton {
 
     @objc private func pressed() {
         guard !isHidden else { return }
+        if NSApp.currentEvent?.type == .leftMouseUp { pressedByMouse() } else { onSkip?() }
+    }
+
+    func pressedByMouse() {
+        clicked = true
         onSkip?()
+    }
+
+    /// The rest of a double or triple click whose first one has skipped. Any new click ends it.
+    func takesRestOfClick(_ event: NSEvent) -> Bool {
+        guard clicked, event.type == .leftMouseDown || event.type == .leftMouseUp else { return false }
+        if event.clickCount > 1 { return true }
+        if event.type == .leftMouseDown { clicked = false }
+        return false
     }
 
     /// Return, which the window offers only after the viewer's own shortcuts. In a text field, a list
@@ -117,7 +133,8 @@ final class SkipIntroLayer {
     private var film: (location: String, seconds: Double, length: Double)?
     /// The marks may come while the film is paused, when the session has nothing to report.
     private var timer: Timer?
-    var panelWidth: CGFloat = 0 { didSet { update() } }
+    /// The panels that can lie at the right side of the picture, those that are shown now.
+    var sidePanels: () -> [NSView] = { [] }
     private weak var root: NSView?
     private weak var controls: NSView?
     private var trailing: NSLayoutConstraint!
@@ -183,8 +200,10 @@ final class SkipIntroLayer {
     func update() {
         guard let root else { return }
         let top = controls.map { $0.convert($0.bounds, to: root).maxY } ?? 0
+        let panel = sidePanels().filter { !$0.isHiddenOrHasHiddenAncestor && $0.isDescendant(of: root) }
+            .map { root.bounds.maxX - $0.convert($0.bounds, to: root).minX }.max() ?? 0
         let place = offered && allowed
-            ? SkipIntroPlace(window: root.bounds.size, controls: top, panel: panelWidth) : nil
+            ? SkipIntroPlace(window: root.bounds.size, controls: top, panel: panel) : nil
         if let place {
             trailing.constant = -place.trailing
             bottom.constant = -place.bottom

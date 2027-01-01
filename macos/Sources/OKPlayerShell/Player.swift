@@ -255,6 +255,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         history.firstRun.openButton.allowsKeyFocus = verification?.control != "welcome_focus_disabled"
         skipIntro.install(in: root, above: osc, controls: osc.panel)
         skipIntro.button.video = videoArea
+        skipIntro.sidePanels = { [weak self] in
+            guard let self else { return [] }
+            return [upNext.panel, MainActor.assumeIsolated { self.focus.panel }].compactMap { $0 }
+        }
         skipIntro.dispatch = { [weak self] command in _ = self?.client?.dispatch(command) }
         upNext.install(in: root, below: browser.tabs, above: osc.panel)
         lyrics.install(in: root, above: videoArea, below: osc)
@@ -274,7 +278,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, !["panel_pin_disabled", "queue_pin_disabled"].contains(self.verification?.control ?? "") else { return }
             self.statusLayer.overlay.queuePanel = visible && !self.music.isActive ? self.upNext.panel : nil
             self.osc.showPanel(visible ? self.upNext.panel.selectedTab : nil)
-            self.skipIntro.panelWidth = visible && !self.music.isActive ? 352 + 14 : 0
+            self.skipIntro.update()
             if visible { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             if self.music.isActive {
                 if visible { self.lyrics.hide() }
@@ -402,7 +406,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.miniPlayer.isActive { return self.miniPlayer.handle(event) }
             if self.music.isActive { return self.music.handle(event) }
             let trackInput = event.type != .keyDown && self.tracks.handleWindowInput(event)
-            return trackInput || self.skipIntro.button.handleKey(event, focus: self.window.firstResponder)
+            return trackInput || self.skipIntro.button.takesRestOfClick(event)
+                || self.skipIntro.button.handleKey(event, focus: self.window.firstResponder)
                 || self.osc.handleWindowInput(event)
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }

@@ -59,6 +59,60 @@ final class SkipIntroTests: XCTestCase {
         }
     }
 
+    /// Half of a small window: there is no room beside the panel, and nothing to press under it.
+    func testAPanelThatLeavesNoRoomTakesTheButtonAndItsKeyAway() throws {
+        let (layer, root, controls) = layer(NSSize(width: 360, height: 400))
+        controls.frame = NSRect(x: 8, y: 14, width: 344, height: 104)
+        let panel = NSView(frame: NSRect(x: 360 - 14 - 194, y: 100, width: 194, height: 290))
+        root.addSubview(panel)
+        layer.sidePanels = { [panel] }
+        layer.sessionChanged(at(40))
+        XCTAssertTrue(layer.button.isHidden)
+        XCTAssertFalse(layer.button.handleKey(try key(36), focus: nil))
+        panel.isHidden = true
+        layer.update()
+        XCTAssertFalse(layer.button.isHidden)
+    }
+
+    /// The first click takes the button away, and the second would be one on the video: full screen.
+    func testTheRestOfADoubleClickDoesNotReachTheVideo() throws {
+        _ = NSApplication.shared
+        let window = PlayerWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+                                  styleMask: PlayerWindow.style, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = try XCTUnwrap(window.contentView), osc = NSView(frame: root.bounds)
+        root.addSubview(osc)
+        let layer = SkipIntroLayer()
+        layer.ask = { _, _, _, _ in 90.5 }
+        layer.install(in: root, above: osc, controls: NSView())
+        layer.sessionChanged(at(40))
+        var skips = 0, reached: [Int] = []
+        layer.dispatch = { _ in skips += 1 }
+        window.onPlayerInput = { event in
+            if layer.button.takesRestOfClick(event) { return true }
+            reached.append(event.clickCount)
+            return true
+        }
+        func send(_ type: NSEvent.EventType, _ count: Int) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: 20, y: 20), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)))
+        }
+        try send(.leftMouseDown, 2)
+        XCTAssertEqual(reached, [2], "a double click of the video is its own")
+        layer.button.pressedByMouse()
+        XCTAssertEqual(skips, 1)
+        for (type, count) in [(NSEvent.EventType.leftMouseDown, 2), (.leftMouseUp, 2), (.leftMouseDown, 3)] {
+            try send(type, count)
+        }
+        XCTAssertEqual(reached, [2])
+        try send(.leftMouseDown, 1)
+        try send(.leftMouseDown, 2)
+        XCTAssertEqual(reached, [2, 1, 2], "the next click is an ordinary one again")
+        XCTAssertEqual(skips, 1)
+    }
+
     func testItIsAskedOnlyForAnOpenJellyfinFilm() {
         let (layer, _, _) = layer()
         for none in [at(40, .opening), at(40, .ended), at(40, .playing, "https://a/film.mkv"), SessionSnapshot()] {
@@ -101,7 +155,10 @@ final class SkipIntroTests: XCTestCase {
     func testASidePanelMovesItAndASmallWindowHasNoRoom() {
         let (layer, root, _) = layer()
         layer.sessionChanged(at(40))
-        layer.panelWidth = 366
+        let panel = NSView(frame: NSRect(x: 1280 - 366, y: 100, width: 352, height: 500))
+        root.addSubview(panel)
+        layer.sidePanels = { [panel] }
+        layer.update()
         root.layoutSubtreeIfNeeded()
         XCTAssertEqual(layer.button.frame.maxX, 1280 - 366 - 24)
         XCTAssertNil(SkipIntroPlace(window: NSSize(width: 500, height: 400), controls: 118, panel: 366))

@@ -97,6 +97,8 @@ extension PlayerApp {
             _ = client?.dispatch(.seek(seconds: seconds, mode: .absolute, precision: .exact))
         })
         syncFocusButton()
+        root.layoutSubtreeIfNeeded()
+        skipIntro.update()
     }
 
     @MainActor @discardableResult func dismissFocus() -> Bool {
@@ -105,6 +107,7 @@ extension PlayerApp {
         focusLocation = nil
         focus.dismiss()
         syncFocusButton()
+        skipIntro.update()
         return visible
     }
 
