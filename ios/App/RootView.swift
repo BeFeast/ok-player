@@ -109,12 +109,18 @@ private struct TVBanner: View {
     }
 }
 
-/// What plays and the way to another player sit above the tab bar on every tab.
+/// What plays and the way to another player sit above the tab bar on every tab. The lists end where the panel
+/// begins: a page that a navigation stack has opened does not learn of an inset around the stack, and its last
+/// rows would stay under the panel.
 private struct TabChrome: ViewModifier {
     var namesPlayer = true
 
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar(namesPlayer: namesPlayer) }
+        VStack(spacing: 0) {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            PlayerBar(namesPlayer: namesPlayer)
+        }
+        .background(Color(.canvas).ignoresSafeArea())
     }
 }
 
