@@ -456,6 +456,30 @@ fn what_an_older_player_moves_goes_to_the_second_that_was_on() {
     }
 }
 
+#[test]
+fn an_away_second_subtitle_choice_updates_the_legacy_delay_owner() {
+    for (second, legacy_owner) in [(Some(3), json!("s:7:rus:0")), (None, Value::Null)] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut player = Player::film_of(folder.path());
+        player.choose(None);
+        player.choose_second(Some(2));
+        player.set_delay(1.0);
+        player.rests();
+        let before = on_disk(folder.path());
+        assert_eq!(before["delay"], 1.0);
+        assert_eq!(before["delayOf"], "s:4:heb:0");
+
+        let last = player.now.clone();
+        player.memory.asked_away(&Request::Second(second), &last);
+        let after = on_disk(folder.path());
+        assert_eq!(
+            (&after["delay"], &after["delayOf"]),
+            (&json!(0.0), &legacy_owner)
+        );
+        assert_eq!(after["delays"], before["delays"]);
+    }
+}
+
 /// The numbers that a shell tells, one after the other, for a track and for none.
 #[test]
 fn a_delay_after_the_choice_is_kept_and_the_engine_is_told_nothing_more() {

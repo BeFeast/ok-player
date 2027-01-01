@@ -876,7 +876,8 @@ impl SubtitleMemory {
         let before = writes.then(|| kept(&self.choices));
         let done = does(&mut self.second, &mut self.choices, &of_second);
         if before.is_some_and(|before| before != kept(&self.choices)) {
-            self.first.chosen(&mut self.choices, now, None);
+            let on = asked.unwrap_or_else(|| self.first.other(now));
+            self.first.chosen(&mut self.choices, now, on);
         }
         done
     }
@@ -993,7 +994,7 @@ impl Rules {
             && let Some(own) = playback.own.clone()
         {
             choices.keep_pick(self.place, film, own, playback.own_rank);
-            self.chosen(choices, last, id);
+            self.chosen(choices, last, id.or(self.other(last)));
         }
     }
 
@@ -1213,13 +1214,12 @@ impl Rules {
     }
 
     /// The viewer has turned this one on, or none, and that is written down.
-    fn chosen(&mut self, choices: &mut SubtitleChoices, now: &Playing, id: Option<i64>) {
+    fn chosen(&mut self, choices: &mut SubtitleChoices, now: &Playing, on: Option<i64>) {
         if self.place != Place::First {
             return;
         }
         // What waits is older, and so is what it says of the subtitle that is on.
         self.write_delay(choices);
-        let on = id.or(self.other(now));
         let track = on.and_then(|id| now.subtitle(id));
         self.turned_on(choices, now, track.as_ref(), track.as_ref());
     }
@@ -1643,7 +1643,7 @@ impl Rules {
                 choices.keep_pick(self.place, film, pick, playback.own_rank);
             }
             if is_kept {
-                self.chosen(choices, now, now.selected);
+                self.chosen(choices, now, leading);
             } else if self.place == Place::First
                 && let Some(track) = leading.and_then(|id| now.subtitle(id))
             {
@@ -1661,7 +1661,7 @@ impl Rules {
         {
             playback.owed = false;
             choices.keep_pick(self.place, film, own, playback.own_rank);
-            self.chosen(choices, now, now.selected);
+            self.chosen(choices, now, leading);
         }
         let Some(playback) = &mut self.playback else {
             return;

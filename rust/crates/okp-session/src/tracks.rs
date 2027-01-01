@@ -196,10 +196,18 @@ impl TrackState {
         self.asked_secondary_id = Some((id, Instant::now()));
     }
 
-    /// The second subtitle, from the moment that the engine was asked for it.
+    /// The second subtitle, including a request that the engine still has time to answer.
     pub(crate) fn wanted_secondary(&self) -> Option<i64> {
+        if self.secondary_request_expired() {
+            return self.observed_secondary_id;
+        }
         self.asked_secondary_id
             .map_or(self.observed_secondary_id, |(asked, _)| asked)
+    }
+
+    pub(crate) fn secondary_request_expired(&self) -> bool {
+        self.asked_secondary_id
+            .is_some_and(|(_, at)| at.elapsed() > ANSWERS)
     }
 
     pub(crate) fn observed_secondary(&self) -> Option<i64> {

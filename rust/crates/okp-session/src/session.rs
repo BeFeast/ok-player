@@ -10023,7 +10023,7 @@ impl State {
         &mut self,
         then: impl FnOnce(&mut FileSubtitleDelays, &Shown) -> T,
     ) -> T {
-        let (tracks, [mut first, mut second]) = self.open_subtitles();
+        let (tracks, [mut first, _]) = self.open_subtitles();
         let mut is_off = false;
         // The engine tells of what it was asked for a moment later.
         if let Some((asked, at)) = self.file_delays.asked {
@@ -10036,14 +10036,12 @@ impl State {
                 is_off = asked.is_none();
             }
         }
-        let wanted = self.tracks.wanted_secondary();
-        if wanted != second {
-            // The one that was the second is on no more, and is not the first one either.
-            second = wanted;
-        }
-        if second == first {
-            second = None;
-        }
+        let second = self
+            .tracks
+            .wanted_secondary()
+            .filter(|id| Some(*id) != first);
+        // A request that expired without a track on screen has no delay owner.
+        is_off |= first.is_none() && second.is_none() && self.tracks.secondary_request_expired();
         let snapshot = self.machine.machine().snapshot();
         let film = match &snapshot.source {
             Some(PlaylistItem::Local(film)) => Some(film.as_path()),

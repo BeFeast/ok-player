@@ -914,12 +914,19 @@ fn a_second_subtitle_that_does_not_come_back_gets_no_delay() {
         load_file(&session, &handle, "/media/Other.mkv", vec![]);
         handle.refuse_second.store(refused, Ordering::Release);
         load_file(&session, &handle, source, tracks(false));
-        if !refused {
-            std::thread::sleep(crate::tracks::ANSWERS + Duration::from_millis(100));
+        {
+            // Keep the event loop from refreshing the engine before we change the delay.
+            let mut state = lock(&session.shared.state);
+            if !refused {
+                assert_eq!(state.tracks.wanted_secondary(), Some(2));
+                std::thread::sleep(crate::tracks::ANSWERS + Duration::from_millis(100));
+            }
+            // Nothing is on, so this delay waits for the first subtitle that is chosen.
+            assert!(matches!(
+                state.dispatch_player(&*session.shared.engine, &delay(3.0)),
+                DispatchResult::Accepted { .. }
+            ));
         }
-        sub_settings(&session);
-        // Nothing is on, so this one waits for the first subtitle that is chosen.
-        session.dispatch(&delay(3.0));
         session.dispatch(&primary_command(Some(1)));
         assert_eq!(sub_settings(&session).delay.value, 3.0, "{refused}");
         session.dispatch(&primary_command(Some(2)));
