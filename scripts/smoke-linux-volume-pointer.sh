@@ -52,7 +52,7 @@ REPORT="$OUT_DIR/pointer-results.txt"
 
 set +e
 xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp -extension GLX' \
-  dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$LOG" "$REPORT" "$TOLERANCE" \
+  dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$LOG" "$REPORT" "$TOLERANCE" "$ROOT/scripts/smoke-volume-pointer-log.sh" \
   >"$LOG" 2>&1 <<'POINTER'
 set -euo pipefail
 BINARY="$1"
@@ -61,6 +61,7 @@ OUT_DIR="$3"
 LOG="$4"
 REPORT="$5"
 TOLERANCE="$6"
+source "$7"
 
 export GDK_BACKEND=x11
 export GSK_RENDERER=cairo
@@ -140,13 +141,6 @@ sleep 0.5
 
 failures=0
 
-# Last published geometry line for a phase, written after `marker`. The app writes a line in
-# pieces, so one without its last field is still being written: leave it for the next look.
-last_line() {
-  local phase="$1" marker="$2"
-  tail -n +"$marker" "$LOG" |
-    grep -E "interaction: volume-pointer phase=$phase .* track-width=[0-9]+$" | tail -n1 || true
-}
 field() {
   sed -E "s/.* $2=([-0-9.]+).*/\1/" <<<"$1"
 }
@@ -159,7 +153,7 @@ line_count() {
 check() {
   local label="$1" phase="$2" marker="$3" line=""
   for _ in {1..200}; do
-    line="$(last_line "$phase" "$marker")"
+    line="$(last_line "$phase" "$marker" "$LOG")"
     [[ -n "$line" ]] && break
     sleep 0.05
   done
@@ -255,7 +249,7 @@ for track_x in 14 30 55 80 104; do
 done
 
 # Press on the thumb 5px right of its centre: the thumb must come to the cursor.
-latest="$(last_line release 1)"
+latest="$(last_line release 1 "$LOG")"
 thumb_x="$(awk -v t="$(field "$latest" thumb-center)" 'BEGIN { printf "%d", t + 0.5 }')"
 aim "$((thumb_x + 5))"
 marker="$(( $(line_count) + 1 ))"

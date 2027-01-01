@@ -317,6 +317,10 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/ci-rust-queue.Tests.py
 
+      - name: Volume pointer log waits for complete records
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: ./scripts/tests/smoke-volume-pointer-log.Tests.sh
+
       - name: Lane split policy tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/lane-split.Tests.sh
