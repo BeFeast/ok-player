@@ -66,3 +66,29 @@ struct TVCard: Identifiable, Equatable {
         }
     }
 }
+
+/// Resolve the banner from the visible rows even while the second request is in flight.
+struct TVShelves {
+    let continuing: [TVCard]
+    let recent: [TVCard]
+    let removed: Set<String>
+
+    init(previous: Set<String>, continuing: [TVCard], recent: [TVCard]) {
+        let shown = Set(continuing.map(\.id))
+        let removed = previous.subtracting(shown)
+        self.continuing = continuing
+        self.removed = removed
+        self.recent = recent.filter { !shown.contains($0.id) }.map { card in
+            card.refreshed(with: nil, finished: removed.contains(card.id))
+        }
+    }
+
+    func banner(for id: String?) -> TVCard? {
+        continuing.first { $0.id == id } ?? recent.first { $0.id == id } ?? continuing.first ?? recent.first
+    }
+
+    func details(for card: TVCard) -> TVCard {
+        let entry = continuing.first { $0.id == card.id } ?? recent.first { $0.id == card.id }
+        return card.refreshed(with: entry, finished: removed.contains(card.id))
+    }
+}

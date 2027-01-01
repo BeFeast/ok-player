@@ -214,7 +214,7 @@ struct TVHome: View {
               !Task.isCancelled, var shown = details, shown.id == card.id else { return }
         shown.overview = row.overview ?? shown.overview
         shown.duration = row.duration ?? shown.duration
-        if !continuing.contains(where: { $0.id == card.id }) { shown.position = row.position ?? shown.position }
+        if !continuing.contains(where: { $0.id == card.id }) && !recent.contains(where: { $0.id == card.id }) && shown.position == card.position { shown.position = row.position ?? shown.position }
         details = shown
     }
 
@@ -274,6 +274,21 @@ struct TVHome: View {
         }
     }
 
+    private func updateShelves(previous: Set<String>, continuing rows: [TVCard], recent films: [TVCard]) {
+        let shelves = TVShelves(previous: previous, continuing: rows, recent: films)
+        continuing = shelves.continuing
+        recent = shelves.recent
+        if let card = details { details = shelves.details(for: card) }
+        selected = shelves.banner(for: selected?.id)
+        if let selected, !libraries, origin != nil {
+            let key = (rows.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
+            if origin != key {
+                origin = key
+                if details == nil { focus = key }
+            }
+        }
+    }
+
     private func load() async {
         loading = true
         problem = nil
@@ -282,38 +297,20 @@ struct TVHome: View {
         let data = await connection.ask(library: ["browse": ["node": "jellyfin.continue"]])
         guard !Task.isCancelled else { return }
         if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
-            continuing = page.cards
+            updateShelves(previous: previous, continuing: page.cards, recent: recent)
             if first { focusFirstCard() }
         } else { problem = "Could not load Continue Watching." }
         let latest = await connection.requestData(["action": "recent", "browse": true, "films": true], as: TVCard.Latest.self)
         guard !Task.isCancelled else { return }
         if let latest, latest.filmsMissing != true {
-            let shown = Set(continuing.map(\.id))
-            recent = latest.cards.filter { !shown.contains($0.id) }
+            updateShelves(previous: previous, continuing: continuing, recent: latest.cards)
         } else { problem = "Could not load Recently Added." }
         if continuing.isEmpty && recent.isEmpty && (session.awaitingFolderIndex || problem != nil) {
             problem = "Could not check your libraries. Try again."
         }
         loading = false
         if problem != nil { await session.checkSignIn() }
-        guard !Task.isCancelled else { return }
-        let all = continuing + recent
-        if let card = details {
-            let leftShelf = previous.contains(card.id) && !continuing.contains { $0.id == card.id }
-            details = card.refreshed(with: all.first { $0.id == card.id }, finished: leftShelf)
-        }
-        selected = all.first { $0.id == selected?.id } ?? all.first
-        if first {
-            if continuing.isEmpty { focusFirstCard() }
-            return
-        }
-        if let selected, !libraries {
-            let key = (continuing.contains { $0.id == selected.id } ? "continue:" : "recent:") + selected.id
-            if origin != nil {
-                origin = key
-                if details == nil { focus = key }
-            }
-        }
+        if !Task.isCancelled && first && continuing.isEmpty { focusFirstCard() }
     }
 
     private func focusFirstCard() {

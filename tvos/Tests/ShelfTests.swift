@@ -42,4 +42,26 @@ final class ShelfTests: XCTestCase {
         let answer = try JSONDecoder().decode(TVReply.self, from: Data(#"{"home":7,"images":false,"user":"Ada"}"#.utf8))
         XCTAssertEqual(answer.user, "Ada")
     }
+
+    func testFinishedBannerChangesBeforeRecentFilmsReplyAndStaysCurrent() {
+        let ended = TVCard(id: "a", title: "Arrival", duration: 1200, position: 1190)
+        let next = TVCard(id: "b", title: "Sea", duration: 1200, position: 30)
+        let pending = TVShelves(previous: ["a", "b"], continuing: [next], recent: [])
+        XCTAssertEqual(pending.banner(for: ended.id), next)
+        XCTAssertFalse(pending.details(for: ended).resume)
+        let late = TVShelves(previous: ["a", "b"], continuing: [next], recent: [ended, next])
+        XCTAssertEqual(late.recent.map(\.id), ["a"])
+        XCTAssertEqual(late.banner(for: next.id), next)
+        XCTAssertEqual(late.banner(for: ended.id)?.position, 0)
+        XCTAssertTrue(late.details(for: next).resume)
+    }
+
+    func testEmptyContinueClearsBannerWithoutLosingOtherRecentPositions() {
+        let other = TVCard(id: "b", title: "Sea", position: 30)
+        let empty = TVShelves(previous: ["a"], continuing: [], recent: [])
+        XCTAssertNil(empty.banner(for: "a"))
+        let latest = TVShelves(previous: ["a"], continuing: [], recent: [other])
+        XCTAssertEqual(latest.banner(for: "a"), other)
+        XCTAssertTrue(latest.details(for: other).resume)
+    }
 }
