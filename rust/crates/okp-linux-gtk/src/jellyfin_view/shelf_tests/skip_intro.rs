@@ -101,3 +101,55 @@ fn a_press_of_skip_intro_goes_to_the_end_of_the_titles_and_nothing_else_does() {
         window.destroy();
     });
 }
+
+/// The next episode opens by itself from a saved row, and not from the page of a title.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_episode_that_up_next_opens_by_itself_has_its_own_button() {
+    on_gtk_thread(|| {
+        let server = folder_queue::a_folder_of_videos();
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let skip = SkipIntro::new(&player.state);
+        let shown = || {
+            skip.update(true, 700, 100.0);
+            skip.widget().is_visible()
+        };
+        player.library.open_root(MOVIES);
+        player.settle();
+        let rows = player.library.model.borrow().path[0].entries.clone();
+        player.library.open_folder(&rows[0]);
+        player.settle();
+        let rows = player.library.model.borrow().path[1].entries.clone();
+        player
+            .library
+            .open_details(rows[0].clone(), FILM.to_owned(), 0.0);
+        player.settle();
+        let page = player.library.details_box.upcast_ref();
+        let play = crate::tests::descendants_with_class(page, "okp-library-primary-btn")
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .expect("Play");
+        play.emit_clicked();
+        player.settle();
+        film_has_loaded(&player);
+        player.until("the button of the first", shown);
+
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        player.until("the button of the next", shown);
+        let asked = |id: &str| {
+            let lines = server.host.lines.lock().unwrap();
+            let path = format!("/MediaSegments/{id}?");
+            lines.iter().filter(|line| line.contains(&path)).count()
+        };
+        assert_eq!([asked(FILM), asked(OTHER), asked(EPISODE)], [1, 1, 0]);
+        assert!(skip.press());
+        player.until("the end of its titles", || {
+            let state = player.state.borrow();
+            let mpv = state.mpv.as_ref().unwrap();
+            let at = mpv.observed_playback_state().time_pos;
+            at.is_some_and(|at| at >= INTRO_END - 0.5)
+        });
+    });
+}
