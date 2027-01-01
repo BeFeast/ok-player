@@ -317,6 +317,9 @@ final class VideoRunner {
             }
             session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
+            #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
+            if shown && playing { introSample("playing", player) }
+            #endif
             session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)

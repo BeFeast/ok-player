@@ -17,7 +17,12 @@ final class IntroAction {
         jumps = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.timeJumpedNotification, object: player.currentItem, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                #if OKP_INTRO_TEST && targetEnvironment(simulator)
+                if let self { introSample("jump", self.player) }
+                #endif
+                self?.refresh()
+            }
         }
     }
 
@@ -41,6 +46,9 @@ final class IntroAction {
         // Replacing the action on every clock tick would also reset its focus.
         guard offered == nil else { return }
         let id = UUID()
+        #if OKP_INTRO_TEST && targetEnvironment(simulator)
+        introSample("offer", player)
+        #endif
         offered = id
         controller.contextualActions = [UIAction(title: "Skip intro") { [weak self] _ in
             guard let self, self.offered == id else { return }
@@ -57,3 +65,14 @@ final class IntroAction {
         if controller.player === player { controller.contextualActions = [] }
     }
 }
+
+#if OKP_INTRO_TEST && targetEnvironment(simulator)
+/// A snapshot of the UI can miss a one-frame offer. Report only the synthetic movie clock.
+@MainActor
+func introSample(_ event: String, _ player: AVPlayer) {
+    let env = ProcessInfo.processInfo.environment
+    guard let port = env["OKP_INTRO_PORT"].flatMap(UInt16.init),
+          let url = URL(string: "http://127.0.0.1:\(port)/__sample/\(event)/\(player.currentTime().seconds)") else { return }
+    URLSession.shared.dataTask(with: url).resume()
+}
+#endif
