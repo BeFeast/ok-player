@@ -10906,7 +10906,6 @@ impl State {
                 {
                     return false;
                 }
-                self.legacy_replay_on_failure = false;
                 if let Some(guest) = &mut self.guest_start {
                     // The first request may succeed even when the immediately
                     // following range is refused. Keep the entry silent only
@@ -16626,29 +16625,71 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         #[cfg(unix)]
         #[test]
         fn legacy_stream_failure_replays_after_second_403() {
-            legacy_stream_failure("HTTP error 403 Forbidden", true, false, false);
+            legacy_stream_failure(LegacyFailure::SecondRefusal);
         }
 
         #[cfg(unix)]
         #[test]
         fn legacy_stream_failure_replays_after_connection_drop() {
-            legacy_stream_failure("Connection reset by peer", false, false, false);
+            legacy_stream_failure(LegacyFailure::Disconnected);
         }
 
         #[cfg(unix)]
         #[test]
         fn legacy_stream_failure_keeps_original_error_if_copy_is_corrupt() {
-            legacy_stream_failure("Connection reset by peer", false, true, false);
+            legacy_stream_failure(LegacyFailure::CorruptCopy);
         }
 
         #[cfg(unix)]
         #[test]
         fn legacy_stream_failure_does_not_replay_after_file_loaded() {
-            legacy_stream_failure("Connection reset by peer", false, false, true);
+            legacy_stream_failure(LegacyFailure::AfterFileLoaded);
         }
 
         #[cfg(unix)]
-        fn legacy_stream_failure(message: &str, retry: bool, corrupt: bool, loaded: bool) {
+        #[test]
+        fn legacy_guest_start_replays_after_page_resolve_fails() {
+            legacy_stream_failure(LegacyFailure::HeldResolveFailed);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_guest_start_replays_after_second_403() {
+            legacy_stream_failure(LegacyFailure::HeldSecondRefusal);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn legacy_guest_start_does_not_replay_after_release() {
+            legacy_stream_failure(LegacyFailure::AfterGuestRelease);
+        }
+
+        #[cfg(unix)]
+        #[derive(Clone, Copy)]
+        enum LegacyFailure {
+            SecondRefusal,
+            Disconnected,
+            CorruptCopy,
+            AfterFileLoaded,
+            HeldResolveFailed,
+            HeldSecondRefusal,
+            AfterGuestRelease,
+        }
+
+        #[cfg(unix)]
+        fn legacy_stream_failure(scenario: LegacyFailure) {
+            use LegacyFailure::*;
+            let corrupt = matches!(scenario, CorruptCopy);
+            let loaded = matches!(scenario, AfterFileLoaded | AfterGuestRelease);
+            let retry = matches!(
+                scenario,
+                SecondRefusal | HeldResolveFailed | HeldSecondRefusal
+            );
+            let message = if retry {
+                "HTTP error 403 Forbidden"
+            } else {
+                "Connection reset by peer"
+            };
             let root = TestDir::new();
             let cache_dir = root.path().join("cache");
             let cached = seed_legacy_youtube_copy(&cache_dir);
@@ -16723,11 +16764,6 @@ printf '%s' '{{"title":"Fixture","duration":120,"url":"{stream}"}}'
                 }),
                 DispatchResult::Applied {}
             );
-            if loaded {
-                play_loaded(&handle, 1);
-                assert!(wait_for(|| session.snapshot().status == Status::Playing));
-            }
-
             let diagnostic_messages = vec![message.to_owned()];
             let reason = EndFileReason::Error(-13);
             let failure = || MpvEvent::EndFile {
@@ -16736,16 +16772,72 @@ printf '%s' '{{"title":"Fixture","duration":120,"url":"{stream}"}}'
                 path: Some(stream.to_owned()),
                 last_duration: None,
             };
-            if retry {
-                lock(&session.shared.state)
-                    .playlist
-                    .set_url_title(url.into(), "Fixture".into());
-                handle.publish_for_loads(|_| {}, vec![(failure(), Some(1))]);
-                assert!(wait_for(|| lock(&handle.resolved_opens).len() == 2));
-                assert_eq!(session.snapshot().status, Status::Opening);
+            let resolve_fails = matches!(scenario, HeldResolveFailed);
+            if resolve_fails {
+                okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexit 1\n");
             }
-            session.drain_events();
-            let load = if retry { 2 } else { 1 };
+            let held = matches!(scenario, HeldResolveFailed | HeldSecondRefusal);
+            if held || matches!(scenario, AfterGuestRelease) {
+                // The fake engine normally opens without holding guest playback.
+                // Keep FileLoaded and the pre-release refusal under one lock.
+                let engine = session.shared.engine.as_ref();
+                let observation = engine.observe();
+                let mut state = lock(&session.shared.state);
+                state.guest_start = Some(GuestStart::Loading);
+                assert!(!state.reconcile_event(
+                    engine,
+                    EntryEvent {
+                        event: MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        playlist_entry_id: Some(1),
+                    },
+                    &observation,
+                ));
+                assert_eq!(state.machine.machine().status(), PlaybackStatus::Opening);
+                if held {
+                    assert!(!state.reconcile_event(
+                        engine,
+                        EntryEvent {
+                            event: failure(),
+                            playlist_entry_id: Some(1),
+                        },
+                        &observation,
+                    ));
+                    assert_eq!(state.pending_stream_retry.as_deref(), Some(url));
+                    state.notify_signal.notify();
+                } else {
+                    let now = Instant::now() + Duration::from_secs(1);
+                    assert!(!state.check_youtube_transport(engine, &observation, now));
+                    assert!(matches!(state.guest_start, Some(GuestStart::Releasing(_))));
+                    assert!(state.check_youtube_transport(
+                        engine,
+                        &observation,
+                        now + Duration::from_secs(1),
+                    ));
+                    assert_eq!(state.machine.machine().status(), PlaybackStatus::Playing);
+                }
+            } else if loaded {
+                play_loaded(&handle, 1);
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            }
+
+            if !held {
+                session.drain_events();
+            }
+            if retry {
+                if !held {
+                    lock(&session.shared.state)
+                        .playlist
+                        .set_url_title(url.into(), "Fixture".into());
+                    handle.publish_for_loads(|_| {}, vec![(failure(), Some(1))]);
+                }
+                if !resolve_fails {
+                    assert!(wait_for(|| lock(&handle.resolved_opens).len() == 2));
+                    assert_eq!(session.snapshot().status, Status::Opening);
+                }
+            }
+            let load = if retry && !resolve_fails { 2 } else { 1 };
             if corrupt {
                 // Hold reconciliation through both reports so verification cannot finish
                 // between observing the first failure and checking the waiting state.
@@ -16765,7 +16857,7 @@ printf '%s' '{{"title":"Fixture","duration":120,"url":"{stream}"}}'
                     assert!(!state.end_failed);
                 }
                 state.notify_signal.notify();
-            } else {
+            } else if !resolve_fails {
                 handle.publish_for_loads(|_| {}, vec![(failure(), Some(load))]);
             }
 
