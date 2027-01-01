@@ -34,6 +34,7 @@ class FakeMac:
         self.prefs = {"volume": 19}
         self.now = 0.0
         self.running, self.next_pid = {}, 100      # pid -> source of the version it runs
+        self.updaters = set()                      # those of them that are its updater
         self.helpers = set()                       # pids that are not the player itself
         self.files = {}                            # pid -> inode of its executable
         self.media, self.asserted, self.testing, self.exports = None, "", False, False
@@ -84,6 +85,8 @@ class FakeMac:
             self.start(app)
 
     def runs(self, pid, executable):
+        if executable.name == "okp-updater":
+            return pid in self.updaters
         return pid not in self.helpers and self.files[pid] == executable.stat().st_ino
 
     def signed(self, app):
@@ -194,6 +197,38 @@ class Moment(SwapCase):
         self.mac.preferences = during_the_backup
         self.assert_refused("writing a clip")
         self.assertEqual(list(self.mac.running.values()), [OLD])
+
+    def updater_waits(self, source=None):
+        """The player's own updater, with a build ready beside the app."""
+        self.mac.start(self.app)
+        self.mac.helpers.add(self.mac.next_pid)
+        self.mac.updaters.add(self.mac.next_pid)
+        if source:
+            bundle(self.app.parent / ".okp-update-x1" / self.app.name, source, "9.9")
+
+    def test_the_players_own_updater_with_the_same_build_installs_it_itself(self):
+        self.mac.start(self.app)
+        self.updater_waits(NEW)
+        self.assert_refused("holds this build and installs it at the quit")
+        self.assertEqual(list(self.mac.running.values()), [OLD, OLD])
+
+    def test_the_players_own_updater_with_another_build_or_an_unreadable_one(self):
+        for held, why in (("c" * 40, "another build, " + "c" * 40), (None, "cannot be read")):
+            with self.subTest(why):
+                self.setUp()
+                self.mac.start(self.app)
+                self.updater_waits(held)
+                self.assert_refused(why)
+
+    def test_an_updater_that_comes_after_the_agreement_stops_the_quit(self):
+        self.mac.start(self.app)
+        preferences = self.mac.preferences
+        def during_the_backup():
+            if not self.mac.updaters:
+                self.updater_waits("c" * 40)
+            return preferences()
+        self.mac.preferences = during_the_backup
+        self.assert_refused("another build")
 
     def test_a_player_under_test_is_not_touched(self):
         self.mac.start(self.app)

@@ -10,6 +10,7 @@ It looks once and does not wait for a better moment:
   open    one process runs. Without --user-agreed nothing is touched and the exit code is 3: ask the
           person at the Mac first. With it the player is asked to quit, never forced, and opened again.
           A player that is writing a clip or a video is not asked to quit, agreed or not.
+          Nor is one whose own updater waits for its end: that one changes the same bundle.
 Anything it cannot read counts as "not now".
 
 The new bundle takes the place of the old one in a single step, so there is always an app at the
@@ -51,6 +52,7 @@ MEDIA_MENU = ("Close media", "Play / Pause", "Seek Forward", "Media info")
 MEDIA_CONTROL = re.compile(r"(Close Media|Return to video|Expand Mini-Player|Seek|Pause|Mute|Unmute)\b")
 # Names of the files an export or a saved video grows in, beside the chosen name.
 UNFINISHED = re.compile(r"\.ok-player-[^\n]*\.partial")
+UPDATER = "Contents/MacOS/okp-updater"
 AGAIN, QUIT_WAIT, LATE_QUIT_WAIT, START_WAIT, STAY_UP, TURN_WAIT = 2, 15, 90, 25, 10, 120
 
 
@@ -152,7 +154,7 @@ class Mac:
         if any(child in pids and UNFINISHED.search(command) for child, _, command in rows):
             return True
         # Its exit code is 1 as soon as one of the processes has ended, so the output has to speak.
-        files = self.run("lsof", "-w", "-Fn", "-p", ",".join(map(str, sorted(pids)))).stdout
+        files = self.run("/usr/sbin/lsof", "-w", "-Fn", "-p", ",".join(map(str, sorted(pids)))).stdout
         if not files.strip():
             raise SwapError("the open files of the player cannot be read")
         return bool(UNFINISHED.search(files))
@@ -255,7 +257,16 @@ def in_use(mac, pid):
     return None
 
 
-def decide(mac, app, old_source, agreed):
+def held_by_updater(app):
+    """The commit of the build that the player's own updater has ready beside the app, or None."""
+    try:
+        staged, = app.parent.glob(f".okp-update-*/{app.name}")
+        return info(staged).get("OKPSourceSHA")
+    except (OSError, ValueError):
+        return None
+
+
+def decide(mac, app, old_source, agreed, source=None):
     """Whether the bundle may be replaced right now. Any error or unknown answer means no."""
     try:
         if info(app).get("OKPSourceSHA") != old_source:
@@ -263,6 +274,12 @@ def decide(mac, app, old_source, agreed):
         pids = mac.processes(app)
         if not pids:
             return Verdict("closed", None, "OK Player is not running")
+        if any(mac.runs(pid, app / UPDATER) for pid in pids):
+            held = held_by_updater(app)
+            if held and held == source:
+                return Verdict(None, None, "the player's own updater holds this build and installs it at the quit")
+            return Verdict(None, None, "the player's own updater waits for the quit with "
+                           + (f"another build, {held}" if held else "a build that cannot be read"))
         if len(pids) > 1:
             return Verdict(None, None, f"{len(pids)} processes run from the installed bundle")
         if mac.has_test_settings(pids[0]):
@@ -449,7 +466,7 @@ class Swap:
 
     # the swap ----------------------------------------------------------------
     def look(self):
-        verdict = decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.agreed)
+        verdict = decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.agreed, self.source)
         if verdict.case and self.running(self.stage) != []:
             return Verdict(None, None, "the waiting copy of the new build runs, or that cannot be ruled out")
         return verdict
