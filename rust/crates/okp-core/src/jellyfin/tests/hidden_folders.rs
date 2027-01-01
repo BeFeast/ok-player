@@ -1229,6 +1229,94 @@ fn lookup_checks_one_title_while_the_list_is_pending_and_after_it_arrives() {
 }
 
 #[test]
+fn remote_movies_undetermined() {
+    let cases = [(Some(503), 0), (Some(429), 0), (None, 1000)];
+    let errors = cases.map(|(status, delay)| {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        let mut row = film(OPEN_FILM, TRIPS);
+        row["AncestorFailure"] = json!(status);
+        row["DelayMs"] = json!(delay);
+        *fake.world.films.lock().unwrap() = vec![row];
+        fake.lists(List::Fails);
+        let mut client = fake.client(&dir);
+        assert_eq!(settled(&mut client)["folders"], "later");
+        let result = in_turn(Duration::from_millis(500), || client.remote_movies(None, 0));
+        assert_eq!(fake.asked(&format!("{}/Ancestors", hex(OPEN_FILM))), 1);
+        result.err()
+    });
+    assert_eq!(
+        errors.map(|error| match error {
+            Some(remote::RemoteFailure::Unavailable(why)) => Some(why),
+            _ => None,
+        }),
+        [Some(Failure::FoldersUnavailable.message()); 3],
+        "503, 429, timeout"
+    );
+}
+
+#[test]
+fn remote_movies_empty_page_keeps_next() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut rows = (0..PAGE_SIZE)
+        .map(|n| {
+            let mut row = film(0x500 + n as u128, TRIPS);
+            row["AncestorFailure"] = 500.into();
+            row
+        })
+        .collect::<Vec<_>>();
+    rows.push(film(LETTER_FILM, LETTER));
+    *fake.world.films.lock().unwrap() = rows;
+    fake.lists(List::Fails);
+    let mut client = fake.client(&dir);
+    assert_eq!(settled(&mut client)["folders"], "later");
+    let page = client.remote_movies(None, 0).unwrap();
+    assert!(page.rows.is_empty());
+    assert_eq!(
+        page.missing.as_deref(),
+        Some(Failure::FoldersUnavailable.message())
+    );
+    assert_eq!(page.next, Some(PAGE_SIZE as u32));
+    let page = client.remote_movies(None, page.next.unwrap()).unwrap();
+    assert_eq!(ids(&Value::Array(page.rows)), [LETTER_FILM]);
+    assert_eq!(page.missing, None);
+}
+
+#[test]
+fn remote_movies_hidden_folders_are_not_reported_missing() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Fails);
+    let mut client = fake.client(&dir);
+    assert_eq!(settled(&mut client)["folders"], "later");
+    let page = client.remote_movies(None, 0).unwrap();
+    assert_eq!(ids(&Value::Array(page.rows)), THE_REST);
+    assert_eq!(page.missing, None);
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(HIDDEN_FILM))), 1);
+}
+
+#[test]
+fn remote_movies_missing_reaches_browse_json() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Fails);
+    let mut client = fake.client(&dir);
+    assert_eq!(settled(&mut client)["folders"], "later");
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["Id"] == hex(LETTER_FILM))
+        .unwrap()["AncestorFailure"] = 500.into();
+    let (status, page) = crate::remote::tests::browse_movies(client);
+    assert_eq!(status, 200);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["items"][0]["id"],
+        format!("jellyfin.video.{}", hex(OPEN_FILM))
+    );
+    assert_eq!(page["missing"], Failure::FoldersUnavailable.message());
+}
+
+#[test]
 fn failed_folder_read_still_allows_proven_short_shelves_and_search() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     let mut client = fake.client(&dir);
@@ -1246,6 +1334,10 @@ fn failed_folder_read_still_allows_proven_short_shelves_and_search() {
     }
     let proven = client.remote_movies(None, 0).unwrap();
     assert_eq!(ids(&Value::Array(proven.rows)), [OPEN_FILM]);
+    assert_eq!(
+        proven.missing.as_deref(),
+        Some(Failure::FoldersUnavailable.message())
+    );
     for action in ["resume", "recent"] {
         let rows = shelf(&mut client, action);
         assert!(ids(&rows["items"]).contains(&OPEN_FILM), "{rows}");

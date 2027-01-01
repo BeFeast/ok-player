@@ -18,7 +18,7 @@ mod profile;
 mod server;
 mod signed;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tls;
 
 pub use local::LocalLibrary;

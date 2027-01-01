@@ -214,7 +214,13 @@ impl Jellyfin {
                 .and_then(|n| u32::try_from(n).ok());
             let rows = page["items"].as_array().cloned().unwrap_or_default();
             let folder = within.map(|root| (root, root));
-            me.offer(rows.into_iter().map(|row| (row, folder)).collect(), next)
+            let mut offered =
+                me.offer(rows.into_iter().map(|row| (row, folder)).collect(), next)?;
+            offered.missing = page["missing"].as_str().map(str::to_owned);
+            if offered.missing.is_some() && offered.rows.is_empty() && next.is_none() {
+                return Err(Failure::FoldersUnavailable);
+            }
+            Ok(offered)
         })
     }
 

@@ -429,7 +429,11 @@ impl RemoteCatalogue {
             .iter()
             .filter_map(|row| video(row, true))
             .collect();
-        self.page(title, layout, items, page.next.map(|next| next.to_string()))
+        let mut answer = self.page(title, layout, items, page.next.map(|next| next.to_string()));
+        if let Some(why) = page.missing {
+            answer["missing"] = why.into();
+        }
+        answer
     }
 
     fn shows(&self, host: &dyn RemoteHost, cursor: Option<&str>) -> Result<Value, ApiError> {

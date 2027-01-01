@@ -560,32 +560,45 @@ impl Visibility {
         Self::probe(&pending, wanted, |item| self.check(server, item))
     }
 
-    /// Preserve the normal batched path until the first full folder check fails.
+    /// Prepare the shelf and report whether any fallback ancestry remains undetermined.
     pub(super) fn prepare_shelf<'a>(
         &self,
         server: &Server,
         rows: impl IntoIterator<Item = &'a Value>,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         if self.folders.needs_proof() {
             let rows = rows.into_iter().cloned().collect::<Vec<_>>();
             self.prove_short(server, &rows)
         } else {
-            self.prepare_rows(server, rows)
+            self.prepare_rows(server, rows)?;
+            Ok(false)
         }
     }
 
     /// When the server cannot list its folders, a short shelf can still prove each place.
-    pub(super) fn prove_short(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
-        match self.prepare_found(server, rows) {
-            Ok(()) | Err(Failure::Unavailable | Failure::RateLimited) => {}
+    pub(super) fn prove_short(&self, server: &Server, rows: &[Value]) -> Result<bool, Failure> {
+        let interrupted = match self.prepare_found(server, rows) {
+            Ok(()) => false,
+            Err(Failure::Unavailable | Failure::RateLimited) => true,
             Err(error) => return Err(error),
-        }
+        };
         for row in rows.iter().filter(|row| self.permits_found(row)) {
             if let Ok(item) = id(row) {
                 self.folders.prove(item);
             }
         }
-        Ok(())
+        if self.shows_all() || (self.restricted() && self.physical.is_empty()) {
+            return Ok(false);
+        }
+        let set = self.folders.set();
+        // A transport failure can stop probes before they flag individual titles.
+        // A cached negative verdict has been checked and must stay private.
+        Ok(rows.iter().filter(|row| self.eligible(row)).any(|row| {
+            id(row).is_ok_and(|item| {
+                (interrupted || self.ancestry_unchecked(item))
+                    && self.cached_ancestry(item, row, set).is_none()
+            })
+        }))
     }
 
     /// While the folder scan is unavailable, try a sibling if the first title

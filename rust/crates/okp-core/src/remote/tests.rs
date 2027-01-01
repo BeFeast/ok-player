@@ -1085,6 +1085,12 @@ impl Player {
     }
 }
 
+pub(crate) fn browse_movies(client: Jellyfin) -> (u16, Value) {
+    let (player, token) = Player::with_library(&Arc::new(Mutex::new(client)));
+    let answer = player.get("/v1/browse?node=jellyfin.movies", &token);
+    (answer.status, answer.json())
+}
+
 /// #1645
 #[test]
 fn a_refused_library_does_not_stop_a_search_of_the_others() {

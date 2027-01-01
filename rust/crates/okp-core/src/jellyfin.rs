@@ -2101,7 +2101,12 @@ fn movies(
     }
     // Preserve the server total so the UI can disclose a truncated collection.
     let count = count.min(end.saturating_sub(offset));
-    visibility.prepare_shelf(server, &rows[..count as usize])?;
+    let incomplete = visibility.prepare_shelf(
+        server,
+        rows[..count as usize]
+            .iter()
+            .filter(|row| row["Type"] == "Movie"),
+    )?;
     let mut items = Vec::new();
     let mut identities = std::collections::HashMap::new();
     for row in rows
@@ -2125,12 +2130,13 @@ fn movies(
     let last = if count == 0 { 0 } else { offset + count };
     let previous = offset.checked_sub(limit);
     let next = (offset + limit < end).then_some(offset + limit);
-    Ok((
-        json!({"items":items,"page":{
-            "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
-        }}),
-        identities,
-    ))
+    let mut page = json!({"items":items,"page":{
+        "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
+    }});
+    if incomplete {
+        page["missing"] = Failure::FoldersUnavailable.message().into();
+    }
+    Ok((page, identities))
 }
 
 /// Films the server considers close to this one, from the same library.
