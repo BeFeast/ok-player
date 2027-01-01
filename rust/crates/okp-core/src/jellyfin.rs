@@ -1012,6 +1012,10 @@ impl Jellyfin {
                             self.catalogue.withdraw_title(&id);
                             self.remote.catalogue.withdraw_title(&id);
                         }
+                        if ready.search_changed {
+                            self.catalogue.invalidate_search();
+                            reply["searchChanged"] = true.into();
+                        }
                         let mut fits = true;
                         if let Some((browse, tape)) = ready.begun {
                             let begun = server::replay(tape, || {
@@ -1625,6 +1629,7 @@ impl Jellyfin {
                             browse,
                             &self.viewing,
                         )?;
+                        self.libraries.lists.read_search();
                         (Shelf::Search, browse, page, identities)
                     }
                     Action::Find {
@@ -1649,6 +1654,7 @@ impl Jellyfin {
                             true,
                             &self.viewing,
                         )?;
+                        self.libraries.lists.read_search();
                         (Shelf::Found(root, parent), true, page, identities)
                     }
                     Action::Discover(options) => {

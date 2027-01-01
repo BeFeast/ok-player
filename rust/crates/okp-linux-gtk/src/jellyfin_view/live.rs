@@ -247,7 +247,7 @@ impl LibrarySurface {
         for folder in again {
             self.read_behind(&folder);
         }
-        if searches {
+        if searches || reply["searchChanged"] == true {
             self.search_again();
         }
     }

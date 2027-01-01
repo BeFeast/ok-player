@@ -153,6 +153,8 @@ struct State {
     /// Something is here that no shell was told of.
     owes: bool,
     gone: HashSet<Uuid>,
+    searched: bool,
+    search_changed: bool,
     /// Other folders are hidden than the shell knows of.
     hides_others: bool,
     /// The set of hidden folders that the shell was told of. Zero before the first one.
@@ -181,6 +183,7 @@ pub(in crate::jellyfin) struct Ready {
     /// What is begun, after one of these titles got another number.
     pub(in crate::jellyfin) begun: Option<(bool, Tape)>,
     pub(in crate::jellyfin) gone: HashSet<Uuid>,
+    pub(in crate::jellyfin) search_changed: bool,
     /// All that is shown is to be looked at again.
     pub(in crate::jellyfin) hides_others: bool,
     pub(in crate::jellyfin) movies: Option<(bool, News)>,
@@ -318,6 +321,12 @@ impl Lists {
         }
     }
 
+    pub(in crate::jellyfin) fn read_search(&self) {
+        if let Some(mut state) = self.state() {
+            state.searched = true;
+        }
+    }
+
     pub(in crate::jellyfin) fn take(&self) -> Ready {
         let Some(mut state) = self.state() else {
             return Ready::default();
@@ -344,6 +353,7 @@ impl Lists {
             home: state.home.take().map(|tape| (how, tape)),
             begun,
             gone: std::mem::take(&mut state.gone),
+            search_changed: std::mem::take(&mut state.search_changed),
             hides_others: std::mem::take(&mut state.hides_others),
             movies,
         }
@@ -430,7 +440,18 @@ impl Lists {
             }
         }
         let hides_others = lock(state).hides_others;
-        let mut told = hides_others;
+        let search_changed = {
+            let mut state = desk.write()?;
+            let changed = state.searched
+                && (change.compare
+                    || !change.updated.is_empty()
+                    || !change.removed.is_empty()
+                    || !change.added.is_empty());
+            state.search_changed |= changed;
+            state.owes |= changed;
+            changed
+        };
+        let mut told = hides_others || search_changed;
 
         let home = {
             let state = lock(state);

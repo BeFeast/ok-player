@@ -1352,6 +1352,26 @@ fn another_order_of_all_films_does_not_bring_a_closed_library_back() {
 }
 
 #[test]
+fn a_rename_invalidates_the_search_page_and_the_next_search_names_it_anew() {
+    let fake = Fake::new(&[(1, "Anna")]);
+    fake.world.tells_folders.store(true, Ordering::SeqCst);
+    let mut client = fake.client();
+    let search = json!({"action":"search","browse":true,"query":"Anna"});
+    let first = good(&mut client, search.clone());
+    assert_eq!(first["items"][0]["title"], "Anna");
+
+    fake.world.films.lock().unwrap()[0]["Name"] = "Anna Maria".into();
+    fake.say("ItemsUpdated", &[1]);
+    grown(&client, 0);
+    let news = good(&mut client, json!({"action":"news"}));
+    assert_eq!(news["searchChanged"], true, "{news}");
+    let history = request(&mut client, json!({"action":"history"}));
+    assert_eq!(history["searchItems"], json!([]), "{history}");
+    let second = good(&mut client, search);
+    assert_eq!(second["items"][0]["title"], "Anna Maria");
+}
+
+#[test]
 fn history_does_not_bring_a_closed_library_back_to_a_search() {
     let fake = Fake::new(&[(1, "Anna")]);
     fake.world.tells_folders.store(true, Ordering::SeqCst);

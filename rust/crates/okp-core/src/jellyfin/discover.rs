@@ -1030,6 +1030,15 @@ impl Catalogue {
         Some(Value::Array(grouped))
     }
 
+    pub(super) fn invalidate_search(&mut self) {
+        self.doubted.extend(
+            self.pages
+                .keys()
+                .copied()
+                .filter(|shelf| matches!(shelf, Shelf::Search | Shelf::Found(..))),
+        );
+    }
+
     fn search_items(&self) -> Option<Value> {
         self.grouped_shelf_items(Shelf::Search)
     }
