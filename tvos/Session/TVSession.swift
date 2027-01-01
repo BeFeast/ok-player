@@ -788,7 +788,7 @@ extension TVSession {
                        playOn: @escaping (String, Double, Double) -> Bool) async {
         let initialSignOuts = signOuts
         func eligible() -> Bool {
-            !Task.isCancelled && wanted() && signOuts == initialSignOuts &&
+            !viewerChose && !Task.isCancelled && wanted() && signOuts == initialSignOuts &&
                 !privateSession && presentation == nil && opens == 0 && (user == nil || sameAccount())
         }
         var first = true

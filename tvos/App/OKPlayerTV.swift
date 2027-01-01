@@ -60,7 +60,7 @@ struct OKPlayerTV: App {
                             ProgressView(status)
                         } else {
                             Text(session.error ?? "No visible libraries for this account.")
-                            Button("Try Again") { Task { await session.refresh() } }.systemLabel()
+                            Button("Try Again") { session.cancelUpdateRestore(); Task { await session.refresh() } }.systemLabel()
                         }
                         Spacer()
                     } else {
@@ -149,18 +149,19 @@ struct OKPlayerTV: App {
             if !showingRemote, session.user != nil {
                 Button(libraries ? "Home" : "Libraries") {
                     waitingForFirstCard = false
+                    session.cancelUpdateRestore()
                     libraries.toggle()
                 }
                     .systemLabel().focused($libraryButtonFocused)
             }
             Spacer()
             // The page has its own way out, and its switch must get the focus.
-            if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
+            if !showingRemote { Button("Phone Remote") { session.cancelUpdateRestore(); showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
                 Menu {
-                    Button("Refresh") { Task { await session.refresh() } }
+                    Button("Refresh") { session.cancelUpdateRestore(); Task { await session.refresh() } }
                         .disabled(session.status != nil)
-                    Button("Sign Out", role: .destructive) { confirmingSignOut = true }
+                    Button("Sign Out", role: .destructive) { session.cancelUpdateRestore(); confirmingSignOut = true }
                 } label: {
                     Label(user, systemImage: "person.crop.circle").lineLimit(1)
                 }.systemLabel()
@@ -196,12 +197,15 @@ private struct SignInScreen: View {
                         .multilineTextAlignment(.center)
                 }
                 if session.saved || session.error != nil {
-                    Button("Try Again") { Task { await session.retry() } }.systemLabel()
+                    Button("Try Again") { session.cancelUpdateRestore(); Task { await session.retry() } }.systemLabel()
                 }
                 if session.saved {
                     Button("Forget This Account") { Task { await session.signOut() } }.systemLabel()
                 } else {
-                    TextField("Server address", text: $session.address)
+                    TextField("Server address", text: Binding(get: { session.address }, set: { value in
+                        session.cancelUpdateRestore()
+                        session.address = value
+                    }))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .systemLabel()
@@ -210,7 +214,7 @@ private struct SignInScreen: View {
                                isOn: $session.allowHTTP)
                             .systemLabel()
                     }
-                    Button("Quick Connect") { Task { await session.pair() } }
+                    Button("Quick Connect") { session.cancelUpdateRestore(); Task { await session.pair() } }
                         .disabled(session.address.isEmpty)
                         .systemLabel()
                 }
@@ -300,7 +304,7 @@ struct LibraryScreen: View {
                     // Told beside the button.
                 } else if let error = session.error {
                     Text(error).foregroundStyle(Color(.warning))
-                    Button("Try Again") { Task { await session.refresh() } }.systemLabel()
+                    Button("Try Again") { session.cancelUpdateRestore(); Task { await session.refresh() } }.systemLabel()
                 } else if let status = session.status {
                     HStack { ProgressView(); Text(status) }
                         // The rows are gone, and the focus would jump to the libraries.
@@ -563,6 +567,7 @@ struct LibraryScreen: View {
     private var mayMoveFocus: Bool { left != nil && (focus == left || !arrived) }
 
     private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
+        session.cancelUpdateRestore()
         lastPlayed = nil
         if spot != .more { beforeMore = nil }
         left = spot

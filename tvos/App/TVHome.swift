@@ -40,6 +40,7 @@ struct TVHome: View {
         ZStack {
             if libraries {
                 LibraryScreen(artwork: artwork, inspect: { card in
+                    session.cancelUpdateRestore()
                     details = continuing.first(where: { $0.id == card.id })
                         ?? recent.first(where: { $0.id == card.id }) ?? card
                 }, playNow: { card in
@@ -149,11 +150,11 @@ struct TVHome: View {
                                 focus = "retry"
                             }
                         }
-                        Button("Browse Libraries") { libraries = true }.systemLabel()
+                        Button("Browse Libraries") { session.cancelUpdateRestore(); libraries = true }.systemLabel()
                     }
                 }
             } else if continuing.isEmpty && recent.isEmpty {
-                Button("Browse Libraries") { libraries = true }.systemLabel()
+                Button("Browse Libraries") { session.cancelUpdateRestore(); libraries = true }.systemLabel()
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -192,6 +193,7 @@ struct TVHome: View {
                         let key = (wide ? "continue:" : "recent:") + card.id
                         Button {
                             origin = key
+                            session.cancelUpdateRestore()
                             details = card
                         } label: {
                             tile(card, wide: wide, focused: focus == key)
@@ -293,6 +295,7 @@ struct TVHome: View {
 
     private func play(_ card: TVCard, resume: Bool, fromHero: Bool = false) {
         guard !opening, session.presentation == nil else { return }
+        session.cancelUpdateRestore()
         opening = true
         let before = session.opens
         let wasDetail = details != nil
