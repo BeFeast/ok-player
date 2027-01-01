@@ -142,9 +142,10 @@ final class JellyfinDirectory {
     }
 
     /// The same after it was read again from its first page.
-    func renew(_ fresh: [JellyfinNode], next: Int?, missing: [Int: String]) {
+    func renew(_ fresh: [JellyfinNode], next: Int?, missing: [Int: String], reload: Bool) {
         replace(fresh)
         missingPages = missing
+        reloadFolder = reload
         nextOffset = next
         error = nil
     }

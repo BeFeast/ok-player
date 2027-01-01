@@ -593,6 +593,50 @@ final class JellyfinNewsTests: XCTestCase {
         XCTAssertEqual(library.musicTrack?.id, "b")
     }
 
+    /// What could not be checked in the new reading has to be read from the start, as in the first one.
+    func testAListThatIsReadAgainSaysWhetherItHasToBeReloaded() throws {
+        try connect()
+        let page = try openLibrary([node("ant")])
+        look(2)
+        try answer("news", again(2))
+        var partial = JellyfinReply(entries: [try node("ant")], missing: "Unchecked", reloadFolder: true)
+        partial.news = 2
+        try answer("children", partial)
+        XCTAssertTrue(page.reloadFolder)
+        library.loadMore(page, retry: 0)
+        XCTAssertEqual(last("children")?["offset"] as? Int, 0)
+        XCTAssertNil(last("children")?["retry"])
+        try answer("children", partial)
+        XCTAssertTrue(page.reloadFolder)
+
+        look(3)
+        try answer("news", again(3))
+        try list([node("ant"), node("bee")], news: 3)
+        XCTAssertFalse(page.reloadFolder)
+        XCTAssertTrue(page.missingPages.isEmpty)
+    }
+
+    /// The queue is a list of its own when the folder has more than songs.
+    func testReloadWaitsForTheMusicOfAMixedList() throws {
+        try connect()
+        library.openLibrary(root)
+        let first = try song("a")
+        var partial = JellyfinReply(entries: [try node("road", folder: true), first], missing: "Unchecked",
+                                    reloadFolder: true)
+        partial.news = 1
+        try answer("children", partial)
+        let page = try XCTUnwrap(library.directory)
+        library.playTracks(in: page, from: first)
+        XCTAssertEqual(decoder.opened, [0])
+        XCTAssertFalse(library.musicSession.playing === page)
+        library.loadMore(page, retry: 0)
+        XCTAssertEqual(count("children"), 1)
+        XCTAssertEqual(page.entries.map(\.id), ["road", "a"])
+        library.musicSession.stop()
+        library.loadMore(page, retry: 0)
+        XCTAssertEqual(count("children"), 2)
+    }
+
     func testAStartDuringAReadingThatFailsSaysSo() throws {
         try connect()
         let page = try openLibrary([song("a")], next: 1)

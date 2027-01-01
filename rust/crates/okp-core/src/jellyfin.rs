@@ -19,11 +19,8 @@ mod libraries;
 mod matroska;
 mod mp4;
 pub mod mpv_stream;
-<<<<<<< HEAD
 mod news;
-=======
 mod picture;
->>>>>>> e60a2877a
 mod posters;
 mod queue;
 pub(crate) mod remote;
