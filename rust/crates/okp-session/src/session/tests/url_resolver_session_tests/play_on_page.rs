@@ -121,17 +121,17 @@ fn a_video_that_played_before_an_update_goes_on_once_from_its_place() {
     assert_eq!(waiting_at(&session), None);
 }
 
-/// The minute is for the decision. An address that takes long does not use it up.
+/// The minute is for the decision. Once it is made, the press is used up, and an address that takes
+/// long can not be too late.
 #[test]
-fn an_address_that_comes_after_the_minute_still_plays() {
+fn the_press_is_used_up_before_the_address_comes() {
     let dir = left_at(575.0, &[]);
     let holds = dir.path().join("fake-yt-dlp.holds");
     fs::write(&holds, "").unwrap();
-    let (session, engine) = restored(&dir, Some(press(58)));
-    let started = dir.path().join("fake-yt-dlp.started");
-    let _ = fs::remove_file(&started);
-    assert!(comes(&session, || session.snapshot().status == Status::Opening));
-    goes_by(&session, 3_000);
+    let (session, engine) = restored(&dir, Some(press(5)));
+    assert!(comes(&session, || asked(&dir) == 1));
+    assert_eq!(session.snapshot().status, Status::Opening);
+    assert!(lock(&session.shared.state).relaunch.play_on.is_none());
     assert!(lock(&engine.resolved_opens).is_empty());
     fs::remove_file(&holds).unwrap();
     assert!(comes(&session, || !lock(&engine.resolved_opens).is_empty()));
