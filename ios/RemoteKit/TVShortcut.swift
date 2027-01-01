@@ -37,6 +37,12 @@ public struct TVShortcut: Sendable {
 
 /// The receiving TV has to offer this exact video before it can be played.
 public enum TVSelection {
+    /// An independent sign-in on the phone must not cancel a command from the TV library.
+    public static func permits(phonePolicy: Int?, current: Int, isPrivate: Bool) -> Bool {
+        guard let phonePolicy else { return true }
+        return !isPrivate && phonePolicy == current
+    }
+
     public static func request(for item: BrowseItem, in page: BrowsePage, start: PlayRequest.Start) -> PlayRequest? {
         guard item.kind == .video, item.id.hasPrefix("jellyfin.video."),
               page.items.contains(where: { $0.kind == .video && $0.id == item.id }) else { return nil }

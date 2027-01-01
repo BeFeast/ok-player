@@ -118,3 +118,12 @@ extension TVShortcutTests {
         XCTAssertEqual(TVShortcut.defaultName, "OK TV")
     }
 }
+
+extension TVShortcutTests {
+    func testOnlyPhoneSelectionsDependOnThePhoneLibrary() {
+        XCTAssertTrue(TVSelection.permits(phonePolicy: nil, current: 2, isPrivate: false))
+        XCTAssertTrue(TVSelection.permits(phonePolicy: 1, current: 1, isPrivate: false))
+        XCTAssertFalse(TVSelection.permits(phonePolicy: 1, current: 2, isPrivate: false))
+        XCTAssertFalse(TVSelection.permits(phonePolicy: 1, current: 1, isPrivate: true))
+    }
+}

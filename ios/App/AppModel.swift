@@ -207,8 +207,8 @@ final class AppModel {
 
     /// Other libraries may be shown now, or none. What is on the screen is from before that.
     func ownLibraryChanged() {
-        tvLaunch.cancel()
         guard link.isOwn else { return }
+        tvLaunch.cancel()
         root.clear()
         if own.session.isOpen { link.resume() }
     }

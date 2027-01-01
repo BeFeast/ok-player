@@ -40,11 +40,12 @@ final class TVLaunch {
         cancel()
         problem = nil
         let current = attempt
-        let policy = model.own.session.policies
+        let phonePolicy = model.link.isOwn ? model.own.session.policies : nil
         let source = model.link.player?.id
         let valid = {
             self.attempt == current && model.link.player?.id == source &&
-            model.own.session.policies == policy && (!model.link.isOwn || !model.own.session.privateSession) &&
+            TVSelection.permits(phonePolicy: phonePolicy, current: model.own.session.policies,
+                                isPrivate: model.own.session.privateSession) &&
             model.remembered.contains { $0.id == tv.id && $0.platform == "tvos" }
         }
         status = "Connecting to \(tv.name)…"
