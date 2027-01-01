@@ -67,6 +67,8 @@ class Jellyfin(remote.Jellyfin):
             return self.reply([{"Name": "Movies", "Id": remote.fake.hover.FOLDER, "Type": "CollectionFolder",
                                 "CollectionType": "movies"}])
         if uri.path == "/UserItems/Resume":
+            if params.get("parentId", "").replace("-", "") not in ("", remote.fake.hover.FOLDER):
+                return self.rows()
             if not Jellyfin.played:
                 return self.rows(LAST, NEXT, THIRD)
             if Jellyfin.case.endswith("slow"):
