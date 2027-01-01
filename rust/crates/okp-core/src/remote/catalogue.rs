@@ -769,6 +769,12 @@ fn video(row: &Value, name_series: bool) -> Option<Value> {
     item.insert("id".into(), jellyfin_video_id(id).into());
     item.insert("type".into(), "video".into());
     item.insert("source".into(), "jellyfin".into());
+    // A list can mix them, and the phone has a tab for each.
+    match row["kind"].as_str() {
+        Some("Episode") => item.insert("role".into(), "episode".into()),
+        Some("Movie") => item.insert("role".into(), "movie".into()),
+        _ => None,
+    };
     item.insert("title".into(), row["title"].as_str()?.into());
     let subtitle = if row["kind"] == "Episode" {
         let number = match (row["season"].as_u64(), row["episode"].as_u64()) {

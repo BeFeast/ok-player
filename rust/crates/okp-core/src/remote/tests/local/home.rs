@@ -143,6 +143,37 @@ fn an_episode_that_was_begun_is_gone_on_with_and_nothing_follows_it_yet() {
 }
 
 #[test]
+fn a_list_of_films_and_episodes_says_which_is_which() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut there = vec![row(1, FILM, "Low Tide", "Movie")];
+    there.extend(show());
+    let server = Server::start(films(), there);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 600.0, true, false);
+    phone.browse("jellyfin.recent");
+    let episode = phone.plays(LATER);
+    phone.watches(&episode["place"], 600.0, true, false);
+
+    let going_on = phone.browse("jellyfin.continue");
+    let mut roles: Vec<_> = going_on["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["title"].as_str(), item["role"].as_str()))
+        .collect();
+    roles.sort();
+    assert_eq!(
+        roles,
+        [
+            (Some("Low Tide"), Some("movie")),
+            (Some("Three"), Some("episode"))
+        ]
+    );
+}
+
+#[test]
 fn what_is_new_is_one_card_for_a_show_and_leaves_out_what_was_begun() {
     let folder = tempfile::tempdir().unwrap();
     let mut there = vec![

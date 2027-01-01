@@ -33,7 +33,7 @@ CI builds neither this app nor the Apple TV app.
 
 ## Screens
 
-- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait.
+- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait. Above its library Movies has the films that were begun, and TV Shows the episodes.
 - **Home** has the rows of the player that is chosen: Continue Watching, Next Episode, Recently Added and films like the last one that was watched, then every library without a tab. The core makes them (`jellyfin/remote/home.rs`), `HomeShelves` loads them, and `HomeRows` only draws them: the title that was begun last stands large with its Play button, and the rows follow. An empty row is left out, and one that did not load says why. An older player has Continue Watching only. Without a player or a sign-in Home leads to it with one tap.
 - **The page of a film** comes with a tap on its cover: what it is about, Play or Resume, and From the beginning. Only the large card of Home and a web video play at once.
 - **Settings**, behind the gear on Home, has the players in the network and their pairing, this phone with its libraries, its server and the Private Session, and where its films play. Without a player it says what to open and where to turn remotes on, and the list fills by itself. An address is typed only as the last way, at the end of the list. The line above the tabs names what is chosen and leads there.

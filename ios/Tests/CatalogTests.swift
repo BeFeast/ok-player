@@ -12,7 +12,7 @@ final class CatalogTests: XCTestCase {
                                  folder("go", "jellyfin", "continue"), folder("films", "jellyfin", "movies"),
                                  folder("later", "youtube", "new-role"), folder("radio", "other", "stations")])
         XCTAssertEqual(tabs.map(\.kind), [.movies, .shows, .youtube, .more])
-        XCTAssertEqual(tabs[0].shelf?.id, "go")
+        XCTAssertEqual(tabs.map(\.shelf?.id), ["go", "go", nil, nil])
         XCTAssertEqual(tabs[2].folders.map(\.id), ["subs", "later"])
         XCTAssertEqual(tabs[3].folders.map(\.id), ["radio"])
     }
@@ -22,6 +22,32 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(Catalog.tabs([folder("go", "jellyfin", "continue")]).map(\.shelf?.id), ["go"])
         XCTAssertEqual(Catalog.tabs([folder("go", "jellyfin", "continue"), folder("x", "o", nil)]).map(\.kind), [.more])
         XCTAssertTrue(Catalog.tabs([]).isEmpty)
+    }
+
+    private func onShelf(_ items: String) throws -> [[String]] {
+        let page = try JSONDecoder().decode(BrowsePage.self, from: Data(#"{"title":"Continue watching","layout":"list","items":[\#(items)]}"#.utf8))
+        let tabs = Catalog.tabs([folder("go", "jellyfin", "continue"), folder("films", "jellyfin", "movies"), folder("tv", "jellyfin", "shows")])
+        XCTAssertEqual(tabs.map(\.kind), [.movies, .shows])
+        return tabs.map { $0.onShelf(page.items).map(\.id) }
+    }
+
+    func testAnEpisodeIsGoneOnWithUnderTVShowsAndAFilmUnderMovies() throws {
+        XCTAssertEqual(try onShelf(#"""
+            {"id":"e","type":"video","source":"jellyfin","role":"episode","title":"Chapter 3","subtitle":"56 Days · S1 E3","progress":0.3},
+            {"id":"f","type":"video","source":"jellyfin","role":"movie","title":"Americana","subtitle":"2025","progress":0.6},
+            {"id":"bare","type":"video","source":"jellyfin","role":"episode","title":"Pilot"},
+            {"id":"year","type":"video","source":"jellyfin","role":"episode","title":"Pilot","subtitle":"1923"}
+            """#), [["f"], ["e", "bare", "year"]])
+    }
+
+    /// The TV may have an older version than this phone.
+    func testAnOlderPlayerThatDoesNotNameEpisodesIsSortedByTheLineUnderTheTitle() throws {
+        XCTAssertEqual(try onShelf(#"""
+            {"id":"e","type":"video","source":"jellyfin","title":"Chapter 3","subtitle":"56 Days · S1 E3"},
+            {"id":"f","type":"video","source":"jellyfin","title":"Americana","subtitle":"2025"},
+            {"id":"special","type":"video","source":"jellyfin","title":"Extra","subtitle":"Episode 4"},
+            {"id":"undated","type":"video","source":"jellyfin","title":"Low Tide"}
+            """#), [["f", "undated"], ["e", "special"]])
     }
 
     func testSearchSourcesComeFromTheFolders() {

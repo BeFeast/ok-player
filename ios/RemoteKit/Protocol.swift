@@ -220,6 +220,7 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
     public var title: String
     public var subtitle: String?
     public var source: String?
+    /// What a folder is for. Of a video: `movie` or `episode`, nil from an older player.
     public var role: String?
     public var duration: Double?
     public var progress: Double?
@@ -251,6 +252,13 @@ public struct BrowseItem: Decodable, Hashable, Identifiable, Sendable {
 
     /// A tap shows what it is first. A tap by accident must not turn a TV on.
     public var hasPage: Bool { kind == .video && source != "youtube" }
+    /// An older player does not say it. Under a film it has the year or nothing, under an episode its show and number.
+    public var isEpisode: Bool {
+        guard kind == .video, source != "youtube" else { return false }
+        if let role { return role == "episode" }
+        guard let subtitle else { return false }
+        return !(subtitle.count == 4 && subtitle.allSatisfy(\.isNumber))
+    }
     /// There is a place to go on from.
     public var isBegun: Bool { (progress ?? 0) > 0 }
 
