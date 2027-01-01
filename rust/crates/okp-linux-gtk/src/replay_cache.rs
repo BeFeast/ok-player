@@ -375,18 +375,19 @@ mod tests {
     #[test]
     fn cached_fallback_preserves_history_title_and_current_decoder_notices() {
         let root = tempfile::tempdir().unwrap();
-        let url = "https://example.com/episode";
+        let server = okp_test_fixtures::TextHost::start(|_| (404, String::new()));
+        let url = server.address("episode");
         let physical = root.path().join("cached.mp4");
         let mut history = HistoryStore::open_test(root.path().join("history.json"));
         history.record_source_opened(
-            &PlaylistItem::Url(url.into()),
+            &PlaylistItem::Url(url.clone()),
             Some(30.0),
             false,
             okp_core::nfo_metadata::HistoryTitleUpdate::Set("Original episode title".into()),
         );
         let state = Rc::new(RefCell::new(PlayerState {
             history,
-            current_url: Some(url.into()),
+            current_url: Some(url.clone()),
             replay_engine_path: Some(physical.clone()),
             url_history_load_confirmed: true,
             mpv: Some(Mpv::new().expect("libmpv is required by the existing GTK suite")),
@@ -398,7 +399,7 @@ mod tests {
         assert!(runtime_decoder_notice(&state, None, Some("/stale.mp4"), &messages).is_none());
         assert!(!fallback_cached_replay_to_url(&state, Some("/stale.mp4")));
         assert!(fallback_cached_replay_to_url(&state, physical.to_str()));
-        assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+        assert_eq!(state.borrow().current_url.as_deref(), Some(url.as_str()));
         assert!(state.borrow().replay_engine_path.is_none());
         state.borrow_mut().history.written();
         let persisted = fs::read_to_string(root.path().join("history.json")).unwrap();

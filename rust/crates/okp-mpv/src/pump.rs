@@ -327,10 +327,9 @@ impl Snapshot {
 
     fn reads_network_log(&mut self, message: &str) {
         if is_http_refusal(message) {
-            if self.web.landing.target().is_some() {
-                self.seek_http_refusal = true;
-                self.recheck_web_end();
-            }
+            self.web.refused = true;
+            self.seek_http_refusal |= self.web.landing.target().is_some();
+            self.recheck_web_end();
         } else if is_lost_connection(message) {
             self.loses_connection();
         }
@@ -2859,6 +2858,59 @@ mod tests {
         snapshot.reads_network_log("[ffmpeg] http: HTTP error 404 Not Found");
         assert_eq!(snapshot.web_end, WebEnd::Lost);
         assert_eq!(snapshot.place, Some(60.0));
+    }
+
+    /// Nobody has sought. The line can come before the file is closed, or after it.
+    #[test]
+    fn issue_2038_a_refused_next_part_is_no_end() {
+        const LINE: &str = "ffmpeg: http: HTTP error 404 Not Found";
+        for early in [true, false] {
+            let mut film = looked_at_too_early();
+            if early {
+                film.reads_network_log(LINE);
+            }
+            film.ends_web(true, None);
+            film.reads_network_log(LINE);
+            assert_eq!(film.web_end, WebEnd::Lost, "{early}");
+            assert_eq!(film.place, Some(60.0));
+        }
+        // A cover was refused. The film had come as a whole, and the clock was at its end.
+        let mut whole = looked_at_too_early();
+        (whole.web.read, whole.web.position) = (whole.web.size, Some(200.0));
+        whole.reads_network_log(LINE);
+        whole.ends_web(true, None);
+        whole.reads_network_log(LINE);
+        assert_eq!(whole.web_end, WebEnd::Whole);
+        // The viewer has left the film.
+        let mut left = looked_at_too_early();
+        left.reads_network_log(LINE);
+        left.ends_web(false, None);
+        left.reads_network_log(LINE);
+        assert_eq!(left.web_end, WebEnd::Whole);
+    }
+
+    /// The demuxer reads ahead and is refused while the film plays what it has. That counts at the end.
+    #[test]
+    fn a_film_plays_on_for_a_while_after_its_next_part_was_refused() {
+        let start = Instant::now();
+        let mut film = Snapshot {
+            location: Some("http://a/b.mp4".to_owned()),
+            hold: Hold::Waits,
+            ..Snapshot::default()
+        };
+        film.reads_network_log("ffmpeg: http: HTTP error 404 Not Found");
+        for step in 1..5_u32 {
+            let playback = PlaybackState {
+                time_pos: Some(f64::from(step)),
+                duration: Some(600.0),
+                ..PlaybackState::default()
+            };
+            let bytes = Some([Some(i64::from(step) * 1_000_000), Some(100_000_000)]);
+            let now = start + Duration::from_secs(1) * step;
+            film.follow_clock(playback, bytes, Some("no"), true, now);
+        }
+        film.ends_web(true, Some(600.0));
+        assert_eq!((film.web_end, film.place), (WebEnd::Lost, Some(4.0)));
     }
 
     /// The look came so early that the file still had its size.
