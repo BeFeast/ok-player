@@ -34,20 +34,22 @@ pub(super) struct Share {
     told: Option<Point>,
 }
 
-/// Whether the server has written `point`. It keeps no place near the start of a film and takes one
-/// near its end for the end; where, is a setting of the server.
-fn is_written(data: &Value, point: Point, length: u64) -> bool {
-    let (ticks, played) = (data["position"].as_u64(), data["played"] == true);
-    if point.finished {
-        return played && ticks == Some(0);
+impl Point {
+    /// In the last tenth the server may take it for the end, by a setting of its own.
+    fn is_near_the_end(self, length: u64) -> bool {
+        self.finished || self.ticks >= length / 10 * 9
     }
-    ticks == Some(point.ticks)
-        || ticks == Some(0)
-            && if played {
-                point.ticks >= length / 10 * 8
-            } else {
-                point.ticks <= length / 10
-            }
+
+    /// Whether the server has written it.
+    fn is_written(self, data: &Value, length: u64) -> bool {
+        let (ticks, played) = (data["position"].as_u64(), data["played"] == true);
+        let is_over = played && ticks == Some(0) && self.is_near_the_end(length);
+        is_over || !self.finished && !played && ticks == Some(self.ticks)
+    }
+}
+
+fn user_data(item: Uuid) -> String {
+    format!("/UserItems/{}/UserData", item.simple())
 }
 
 /// Seconds since 1970 as the server writes them.
@@ -98,8 +100,26 @@ impl Share {
     }
 
     fn knows(&self, data: &Value) -> bool {
-        let mine = |point: &Point| is_written(data, *point, self.length);
+        let mine = |point: &Point| point.is_written(data, self.length);
         self.baseline == *data || self.sent.iter().any(mine)
+    }
+
+    fn write(&self, server: &Server, item: Uuid, point: Point, when: u64) -> Result<(), Failure> {
+        // As other devices do it, with the rules of the server for the end of a film. Near the start those
+        // would clear the place that is there, so any other place is written as it is.
+        if point.is_near_the_end(self.length) {
+            let payload = json!({
+                "ItemId":item.simple().to_string(), "MediaSourceId":self.source,
+                "PositionTicks":point.ticks, "Failed":false,
+            });
+            server.post("/Sessions/Playing/Stopped", Some(payload))?;
+        } else {
+            let payload = json!({
+                "PlaybackPositionTicks":point.ticks, "Played":false, "LastPlayedDate":utc(when),
+            });
+            server.post(&user_data(item), Some(payload))?;
+        }
+        Ok(())
     }
 
     /// `Ok(false)`: the server has another file or another place by now.
@@ -127,32 +147,22 @@ impl Share {
         if !self.knows(&data) {
             return Ok(false);
         }
-        if !(self.sent.contains(&point) && is_written(&data, point, self.length)) {
+        if !(self.sent.contains(&point) && point.is_written(&data, self.length)) {
             if !wanted() {
                 return Ok(false);
             }
             self.sent.push(point);
-            let payload = json!({
-                "ItemId":item.simple().to_string(), "MediaSourceId":self.source,
-                "PositionTicks":point.ticks, "Failed":false,
-            });
-            server.post("/Sessions/Playing/Stopped", Some(payload))?;
+            self.write(server, item, point, when)?;
             data = stamp(server, item)?;
-            if !is_written(&data, point, self.length) {
+            if !point.is_written(&data, self.length) {
                 return Ok(false);
             }
         }
-        // The server dates a film when it begins, and it heard of no beginning. Without the date
-        // another device would take its own older place for the later one.
-        if timestamp(&data["date"]).unwrap_or(0) < when && wanted() {
-            let path = format!("/UserItems/{}/UserData", item.simple());
-            match server.post(&path, Some(json!({"LastPlayedDate":utc(when)}))) {
-                Ok(_) => data = stamp(server, item)?,
-                // Some accounts may not write it. The place is there.
-                Err(Failure::Denied) => {}
-                Err(error) => return Err(error),
-            }
-            if !is_written(&data, point, self.length) {
+        // For a stop the server writes the time of the request, and this one can be late.
+        if timestamp(&data["date"]).unwrap_or(0).abs_diff(when) > 2 && wanted() {
+            server.post(&user_data(item), Some(json!({"LastPlayedDate":utc(when)})))?;
+            data = stamp(server, item)?;
+            if !point.is_written(&data, self.length) {
                 return Ok(false);
             }
         }
@@ -263,16 +273,17 @@ mod tests {
     }
 
     #[test]
-    fn the_servers_own_rules_for_the_start_and_the_end_are_no_other_device() {
+    fn only_near_its_end_may_the_server_take_a_place_for_another_one() {
         let (length, at) = (1000, |ticks, finished| Point { ticks, finished });
-        let data = |ticks: u64, played: bool| json!({"position":ticks,"played":played});
-        assert!(is_written(&data(500, false), at(500, false), length));
-        assert!(is_written(&data(0, false), at(40, false), length));
-        assert!(is_written(&data(0, true), at(950, false), length));
-        assert!(is_written(&data(0, true), at(1000, true), length));
-        assert!(!is_written(&data(0, false), at(500, false), length));
-        assert!(!is_written(&data(0, true), at(500, false), length));
-        assert!(!is_written(&data(600, false), at(500, false), length));
-        assert!(!is_written(&data(0, false), at(1000, true), length));
+        let is = |point: Point, ticks: u64, played: bool| {
+            point.is_written(&json!({"position":ticks,"played":played}), length)
+        };
+        assert!(is(at(500, false), 500, false));
+        assert!(is(at(950, false), 0, true) && is(at(950, false), 950, false));
+        assert!(is(at(1000, true), 0, true));
+        assert!(!is(at(40, false), 0, false), "somebody has cleared it");
+        assert!(!is(at(500, false), 0, true) && !is(at(500, false), 600, false));
+        assert!(!is(at(500, false), 500, true), "marked as watched");
+        assert!(!is(at(1000, true), 0, false));
     }
 }

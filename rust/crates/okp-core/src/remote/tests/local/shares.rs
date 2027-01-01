@@ -2,9 +2,10 @@
 use super::*;
 
 const STOPPED: &str = "/Sessions/Playing/Stopped";
+const PLACE: &str = "POST /UserItems/";
 const SECOND: u64 = 10_000_000;
 
-/// The place near the start or the end is the server's own rule. It dates no film for a stop.
+/// For a stop it has rules of its own near the start and the end, and takes the time of the request.
 pub(super) fn write(line: &str, sent: &[u8], titles: &mut [Value]) -> Option<Value> {
     let sent: Value = serde_json::from_slice(sent).ok()?;
     if line.contains(STOPPED) {
@@ -17,7 +18,10 @@ pub(super) fn write(line: &str, sent: &[u8], titles: &mut [Value]) -> Option<Val
             ticks
         };
         title["UserData"]["PlaybackPositionTicks"] = kept.into();
-        title["UserData"]["Played"] = played.into();
+        title["UserData"]["Played"] = (played || title["UserData"]["Played"] == true).into();
+        if played || kept > 0 {
+            title["UserData"]["LastPlayedDate"] = "2099-01-01T00:00:00Z".into();
+        }
         return Some(json!({}));
     }
     let item = line.split("/UserItems/").nth(1)?;
@@ -93,9 +97,14 @@ impl Tv {
         assert!(reply["error"].is_null(), "{reply}");
     }
 
-    fn stops_told(&self) -> usize {
+    /// How often the server was asked to write a place.
+    fn writes(&self) -> usize {
         let told = self.server.told();
-        told.iter().filter(|line| line.contains(STOPPED)).count()
+        told.iter().filter(|line| line.contains(PLACE)).count()
+    }
+
+    fn user_data(&self, key: &str) -> Value {
+        self.server.titles.lock().unwrap()[0]["UserData"][key].clone()
     }
 }
 
@@ -118,8 +127,35 @@ fn the_server_hears_of_every_pause_and_of_the_stop() {
         json!({"action":"observe","stream":again,"position":6000.0,"duration":6000.0,
         "playing":false,"stopped":true,"finished":true}),
     );
-    let titles = tv.server.titles.lock().unwrap();
-    assert_eq!(titles[0]["UserData"]["Played"], true);
+    assert_eq!(tv.user_data("Played"), true);
+    assert_ne!(tv.user_data("LastPlayedDate"), "2099-01-01T00:00:00Z");
+
+    // Seen once more, from the start. The server would clear a place there.
+    let film = tv.opens();
+    tv.pauses(&film, 240.0);
+    assert_eq!((tv.there(), tv.user_data("Played")), (240, json!(false)));
+    // Left in the credits: what that means is up to the server.
+    tv.sample(&film, 5700.0, true, false);
+    tv.sample(&film, 5700.0, false, true);
+    assert_eq!((tv.there(), tv.user_data("Played")), (0, json!(true)));
+}
+
+#[test]
+fn a_late_report_has_the_time_of_the_viewing() {
+    let tv = Tv::new(true);
+    let film = tv.opens();
+    tv.fails(&[PLACE]);
+    tv.pauses(&film, 1200.0);
+    let watched = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::thread::sleep(Duration::from_millis(3100));
+    tv.fails(&[]);
+    tv.comes_back();
+    let date = tv.user_data("LastPlayedDate");
+    let date = crate::project_health::parse_utc_timestamp(date.as_str().unwrap()).unwrap();
+    assert!(watched.abs_diff(date) <= 1, "{watched} {date}");
 }
 
 #[test]
@@ -172,7 +208,7 @@ fn a_look_back_is_not_told() {
 
 #[test]
 fn a_place_that_did_not_get_through_is_told_again() {
-    for failing in [STOPPED, "/UserData", "/PlaybackInfo"] {
+    for failing in [PLACE, "/UserData", "/PlaybackInfo"] {
         let tv = Tv::new(true);
         let film = tv.opens();
         tv.fails(&[failing]);
@@ -192,9 +228,9 @@ fn a_place_that_did_not_get_through_is_told_again() {
         tv.pauses(&film, 1500.0);
         tv.pauses(&film, 1600.0);
         tv.fails(&[]);
-        let before = tv.stops_told();
+        let before = tv.writes();
         tv.pauses(&film, 1700.0);
-        assert_eq!((tv.there(), tv.stops_told() - before), (1700, 1));
+        assert_eq!((tv.there(), tv.writes() - before), (1700, 1));
 
         // Closed while it is away, and opened again.
         tv.fails(&[failing]);
@@ -207,7 +243,8 @@ fn a_place_that_did_not_get_through_is_told_again() {
 
 #[test]
 fn an_answer_that_was_lost_is_no_other_device() {
-    for lost in [STOPPED, "POST /UserItems/"] {
+    {
+        let lost = PLACE;
         let tv = Tv::new(true);
         let film = tv.opens();
         tv.server.silent.lock().unwrap().push(lost.into());
@@ -215,7 +252,7 @@ fn an_answer_that_was_lost_is_no_other_device() {
         assert_eq!(tv.there(), 1200);
         tv.server.silent.lock().unwrap().clear();
         tv.comes_back();
-        assert_eq!(tv.stops_told(), 1, "{lost}: it was there already");
+        assert_eq!(tv.writes(), 1, "{lost}: it was there already");
         assert_eq!(tv.pauses(&film, 1500.0)["reported"], true, "{lost}");
         assert_eq!(tv.there(), 1500);
 
@@ -226,6 +263,21 @@ fn an_answer_that_was_lost_is_no_other_device() {
         assert_eq!(tv.pauses(&film, 1700.0)["reported"], true, "{lost}");
         assert_eq!(tv.there(), 1700);
     }
+    // The same for the end, which has a way of its own.
+    let tv = Tv::new(true);
+    let film = tv.opens();
+    tv.sample(&film, 5700.0, true, false);
+    tv.server.silent.lock().unwrap().push(STOPPED.into());
+    tv.sample(&film, 5700.0, false, true);
+    tv.server.silent.lock().unwrap().clear();
+    tv.comes_back();
+    assert_eq!(tv.user_data("Played"), true);
+    assert_ne!(tv.user_data("LastPlayedDate"), "2099-01-01T00:00:00Z");
+    let stops = tv.server.told();
+    assert_eq!(
+        stops.iter().filter(|line| line.contains(STOPPED)).count(),
+        1
+    );
 }
 
 #[test]
@@ -243,7 +295,7 @@ fn a_place_of_another_device_is_not_replaced() {
     // It waited while the other one went on.
     let tv = Tv::new(true);
     let film = tv.opens();
-    tv.fails(&[STOPPED]);
+    tv.fails(&[PLACE]);
     tv.pauses(&film, 1200.0);
     tv.elsewhere(4000);
     tv.fails(&[]);
@@ -259,10 +311,10 @@ fn what_waits_is_dropped_with_the_consent_and_with_the_account() {
     ] {
         let tv = Tv::new(true);
         let film = tv.opens();
-        tv.fails(&[STOPPED]);
+        tv.fails(&[PLACE]);
         tv.pauses(&film, 1200.0);
         tv.fails(&[]);
-        let before = tv.stops_told();
+        let before = tv.writes();
         let is_logout = leaves["action"] == "logout";
         tv.app.ask(leaves);
         if is_logout {
@@ -273,6 +325,6 @@ fn what_waits_is_dropped_with_the_consent_and_with_the_account() {
         }
         tv.app.ask(json!({"action":"consent","enabled":true}));
         tv.comes_back();
-        assert_eq!((tv.there(), tv.stops_told()), (0, before));
+        assert_eq!((tv.there(), tv.writes()), (0, before));
     }
 }
