@@ -389,7 +389,7 @@ int main(void) {
                         process.wait()
                 self.assertNotEqual(status, 0)
                 self.assertEqual(phase, "ready\n")
-                self.assertIn("Another OK Player is still open or being installed. Close it", error)
+                self.assertIn("Close the other OK Player or restart the computer", error)
                 self.assertEqual(self.target.readlink(), self.previous)
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
@@ -404,7 +404,7 @@ int main(void) {
         self.confirmed_then_quit(release, record, take_back)
         build, error = self.opened(record)
         self.assertEqual(build, OLD_BUILD)
-        self.assertIn("was installed just now", error)
+        self.assertIn("A newer build is installed. Close OK Player", error)
 
     def test_an_offer_newer_than_the_build_installed_meanwhile_is_installed(self):
         release = self.release(build=NEW_BUILD + 1)
@@ -428,7 +428,7 @@ int main(void) {
         link = Path(f"builds/{NEW_BUILD + 1}/{name(NEW_BUILD + 1)}")
         build, error = self.opened(record)
         self.assertEqual(build, NEW_BUILD + 1)
-        self.assertIn("was installed just now", error)
+        self.assertIn("A newer build is installed. Close OK Player", error)
         self.assertEqual(self.target.readlink(), link)
 
     def test_a_link_that_leaves_the_builds_is_refused(self):
@@ -440,7 +440,7 @@ int main(void) {
         status, phase, error = self.apply(release)
         self.assertNotEqual(status, 0)
         self.assertEqual(phase, "")
-        self.assertIn("a file that is not its own", error)
+        self.assertIn("This copy cannot update itself", error)
 
     def test_a_damaged_build_is_not_updated_over(self):
         release = self.release()
@@ -451,8 +451,8 @@ int main(void) {
         status, phase, error = self.apply(release)
         self.assertNotEqual(status, 0)
         self.assertEqual(phase, "")
-        self.assertIn("a file that is not its own", error)
-        self.assertIn("Download OK Player again", error)
+        self.assertIn("This copy cannot update itself", error)
+        self.assertIn("Download OK Player and install it again", error)
         self.assertEqual(self.target.readlink(), self.previous)
 
     def test_release_replaced_after_staging_is_not_installed(self):

@@ -412,12 +412,12 @@ fn plain(reason: &str, otherwise: &str) -> String {
     eprintln!("Updater: {reason}");
     let last = reason.lines().last().unwrap_or_default();
     let said = [
-        "OK Player on this computer was replaced by a file that is not its own",
-        "Another update was installed just now",
+        "This copy cannot update itself. Download OK Player and install it again.",
+        "A newer build is installed. Close OK Player and open it again.",
         "This build is already current",
         "The channel changed. Check for updates again",
         "OK Player did not quit in time",
-        "Another OK Player is still open",
+        "Close the other OK Player or restart the computer, then update again.",
     ];
     if said.iter().any(|start| last.starts_with(start)) {
         last.to_owned()

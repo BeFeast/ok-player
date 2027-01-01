@@ -9,14 +9,12 @@ use std::process::{Command, Stdio};
 pub const PLATFORM: Platform = Platform::Linux;
 const MANAGED_IMAGE: &str = "OK-Player.AppImage";
 const LOCK: &str = ".appimage.lock";
-/// What the viewer reads. It says what to do.
-const FOREIGN: &str = "OK Player on this computer was replaced by a file that is not its own, so it \
-     cannot update itself. Download OK Player again and install it once.";
+/// What the viewer reads. It says what to do, and a notice in the player shows 72 characters of it.
+const FOREIGN: &str = "This copy cannot update itself. Download OK Player and install it again.";
 const NOTHING_OPENS: &str = "OK Player could not open again after the update. Download OK Player again and install it once.";
-const MEANWHILE: &str =
-    "Another update was installed just now. Close OK Player and open it again to use it.";
+const MEANWHILE: &str = "A newer build is installed. Close OK Player and open it again.";
 
-const STILL_OPEN: &str = "Another OK Player is still open or being installed. Close it and install the update again. If you see none, restart the computer.";
+const STILL_OPEN: &str = "Close the other OK Player or restart the computer, then update again.";
 
 /// The right to change the installation, for as long as it lives.
 struct InstallLock {
@@ -583,6 +581,14 @@ fn image_identity(path: &Path) -> Result<(u64, u64)> {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+
+    /// A notice in the player cuts the middle out of a longer one, and with it what to do.
+    #[test]
+    fn what_the_viewer_reads_fits_in_a_notice() {
+        for message in [FOREIGN, MEANWHILE, STILL_OPEN] {
+            assert!(message.chars().count() <= 72, "{message}");
+        }
+    }
 
     #[test]
     fn a_player_is_told_from_what_it_leaves_behind() {
