@@ -81,6 +81,8 @@ public final class PlayerLink {
     @ObservationIgnored private var volumeTask: Task<Void, Never>?
     /// Changes when a command starts and ends; a poll that overlaps one is stale.
     @ObservationIgnored private var epoch = 0
+    /// Seeks that wait for an earlier command. Until theirs is sent the player can only report the old place.
+    @ObservationIgnored private var waitingSeeks = 0
 
     public init(memory: PlayerMemory, secrets: PlayerSecrets, own: OwnPlayer? = nil, transport: Transport = NetworkTransport(),
                 sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) }) {
@@ -193,7 +195,7 @@ public final class PlayerLink {
                     let started = epoch
                     let state = try await client.state()
                     try Task.checkCancellation()
-                    if started == epoch { clock = PlaybackClock(state: state, receivedAt: Date()) }
+                    if started == epoch { take(state) }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -281,14 +283,26 @@ public final class PlayerLink {
     // MARK: Commands
 
     public func send(_ action: PlayerAction) {
-        // Shown at once, otherwise the slider jumps back until the reply.
-        if case .seek(let seconds) = action, var moved = clock {
-            moved.state.position = seconds
-            moved.receivedAt = Date()
-            clock = moved
+        var seeks = false
+        // Shown at once, otherwise the position jumps back until the reply.
+        if case .seek(let seconds) = action {
+            seeks = true
+            if var moved = clock {
+                moved.state.position = seconds
+                moved.receivedAt = Date()
+                clock = moved
+            }
         }
         let command = PlayerCommand(action)
-        enqueue { try await $0.command(command) }
+        enqueue(seeks: seeks) { try await $0.command(command) }
+    }
+
+    /// What the player reports, except the place while a chosen one is not sent yet.
+    private func take(_ state: PlayerState) {
+        let now = Date()
+        var state = state
+        if waitingSeeks > 0, let clock, clock.state.item == state.item { state.position = clock.position(at: now) }
+        clock = PlaybackClock(state: state, receivedAt: now)
     }
 
     public func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
@@ -315,11 +329,13 @@ public final class PlayerLink {
     }
 
     /// Actions run in the order they were tapped.
-    private func enqueue(_ call: @escaping (PlayerCalls) async throws -> PlayerState) {
+    private func enqueue(seeks: Bool = false, _ call: @escaping (PlayerCalls) async throws -> PlayerState) {
         let earlier = lastCommand
         let chosen = player?.id
+        if seeks { waitingSeeks += 1 }
         lastCommand = Task {
             await earlier?.value
+            if seeks { waitingSeeks -= 1 }
             await execute(on: chosen, call)
         }
     }
@@ -336,7 +352,7 @@ public final class PlayerLink {
         do {
             let state = try await call(client.calls)
             guard player?.id == chosen, self.client?.endpoint == client.endpoint else { return }
-            clock = PlaybackClock(state: state, receivedAt: Date())
+            take(state)
             notice = nil
         } catch {
             guard player?.id == chosen, !(error is CancellationError) else { return }

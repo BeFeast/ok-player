@@ -52,15 +52,18 @@ struct NowPlayingView: View {
 
     private func controls(_ state: PlayerState, _ item: NowPlayingItem) -> some View {
         VStack(spacing: 20) {
-            NowPlayingArtwork(value: item.artwork).frame(maxHeight: .infinity).padding(.vertical, 8)
-            VStack(spacing: 4) {
-                Text(item.title).font(.title3.bold()).foregroundStyle(Color(.text)).lineLimit(2).accessibilityIdentifier("title")
-                if let subtitle = item.subtitle { Text(subtitle).foregroundStyle(Color(.textMuted)).lineLimit(1) }
-                if let line = message(state) { Text(line.text).font(.footnote).foregroundStyle(Color(line.role)).padding(.top, 4) }
+            SeekArea(state: state) {
+                VStack(spacing: 16) {
+                    NowPlayingArtwork(value: item.artwork).frame(maxHeight: .infinity).padding(.vertical, 8)
+                    VStack(spacing: 4) {
+                        Text(item.title).font(.title3.bold()).foregroundStyle(Color(.text)).lineLimit(2).accessibilityIdentifier("title")
+                        if let subtitle = item.subtitle { Text(subtitle).foregroundStyle(Color(.textMuted)).lineLimit(1) }
+                        if let line = message(state) { Text(line.text).font(.footnote).foregroundStyle(Color(line.role)).padding(.top, 4) }
+                    }
+                    .multilineTextAlignment(.center)
+                }
             }
-            .multilineTextAlignment(.center)
             Group {
-                Scrubber(state: state)
                 transport(state)
                 if let tracks = link.tracks { TrackPicker(tracks: tracks) }
                 if link.controlsVolume { volume(state) }
@@ -155,57 +158,5 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .background(Color(.surfaceRaised), in: Capsule())
         }
-    }
-}
-
-/// The position. It keeps its own clock: a Slider inside a TimelineView loses the end of a drag.
-private struct Scrubber: View {
-    @Environment(AppModel.self) private var model
-    var state: PlayerState
-    @State private var now = Date()
-    /// The value under the finger; nil when the slider follows the player.
-    @State private var dragged: Double?
-    @State private var isDragging = false
-    @State private var lastSeek: Double?
-
-    private var duration: Double { state.duration ?? 0 }
-    private var position: Double { dragged ?? model.link.position(at: now) }
-
-    var body: some View {
-        VStack(spacing: 2) {
-            Slider(value: Binding(get: { min(position, max(duration, 1)) }, set: move), in: 0...max(duration, 1)) { editing in
-                isDragging = editing
-                if editing { dragged = position } else if let target = dragged { seek(target) }
-            }
-            .tint(Color(.accent))
-            .disabled(!state.can.seek || duration <= 0)
-            .accessibilityLabel("Position")
-            .accessibilityValue(TimeText.clock(position))
-            HStack {
-                Text(TimeText.clock(position))
-                Spacer()
-                if duration > 0 { Text("-" + TimeText.clock(max(0, duration - position))) }
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(Color(.textMuted))
-        }
-        .task {
-            while !Task.isCancelled {
-                now = Date()
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-        }
-    }
-
-    /// The slider can report its value once more after the finger is gone, and VoiceOver changes it without any drag.
-    private func move(_ value: Double) {
-        if isDragging { dragged = value } else if value != lastSeek { seek(value) }
-    }
-
-    private func seek(_ target: Double) {
-        lastSeek = target
-        dragged = nil
-        now = Date()
-        model.link.send(.seek(target))
     }
 }

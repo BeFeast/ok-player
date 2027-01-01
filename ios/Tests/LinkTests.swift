@@ -129,6 +129,29 @@ final class LinkTests: XCTestCase {
         link.suspend()
     }
 
+    func testAChosenPlaceStaysWhileAnEarlierCommandIsAnswered() async {
+        let transport = ScriptedTransport { request, _ in
+            guard request.target == "/v1/command" else { return Self.healthy(request) }
+            if String(decoding: request.body, as: UTF8.self).contains("seek") { return json(stateJSON(position: 80)) }
+            try await Task.sleep(for: .milliseconds(150))
+            return json(stateJSON(position: 20))
+        }
+        let link = link(transport)
+        link.choose(desk)
+        _ = await eventually { link.phase == .connected }
+        link.send(.skip(10))
+        link.send(.seek(80))
+        var lowest = link.position(at: Date())
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .milliseconds(5))
+            if transport.requests.filter({ $0.request.target == "/v1/command" }).count == 2 { break }
+            lowest = min(lowest, link.position(at: Date()))
+        }
+        XCTAssertGreaterThanOrEqual(lowest, 80, "the place must not jump back to the one before the seek")
+        XCTAssertEqual(transport.requests.filter { $0.request.target == "/v1/command" }.count, 2)
+        link.suspend()
+    }
+
     func testVolumeSendsTheLastValueWithoutEveryStep() async {
         let transport = ScriptedTransport { request, _ in
             guard request.target == "/v1/command" else { return Self.healthy(request) }
