@@ -1711,7 +1711,6 @@ fn tv_resume_without_server_row(server_data: Value, finished: bool) {
     *server.titles.lock().unwrap() = vec![title];
     let shelf = tv.browse("jellyfin.continue");
     let start = tv.goes_on(FILM, 1500.0)["start"].clone();
-    eprintln!("Continue: {:?}, Resume: {start}", titles(&shelf));
     if finished {
         assert!(titles(&shelf).is_empty());
         assert_eq!(start, 0.0);
