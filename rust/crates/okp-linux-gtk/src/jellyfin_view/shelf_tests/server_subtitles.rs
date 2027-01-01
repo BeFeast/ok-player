@@ -946,9 +946,14 @@ fn a_file_that_could_not_be_read_comes_after_a_private_session_with_a_retry() {
         crate::playback::switch_private_session(&player.state);
         retry(&player);
         there(&player, &["heb"]);
+        let private = files(&player);
+        assert!(!private.is_empty());
         let before = asked(&server);
         comes_back_after_private(&player);
         has(&player, Some("rus"), None, "it is back");
+        // None of the copies of the private session is used or left.
+        assert_eq!(on_disk(&private), 0);
+        assert!(files(&player).iter().all(|file| !private.contains(file)));
         let lines = server.host.lines.lock().unwrap();
         let files = lines.iter().filter(|line| line.contains("/Subtitles/"));
         let later: Vec<_> = files.skip(before).collect();
