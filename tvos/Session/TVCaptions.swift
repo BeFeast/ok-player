@@ -79,6 +79,12 @@ struct TVCaptionWatch {
     /// A renewed request for status must not repeat an earlier error.
     mutating func showLoadingAgain() { loadingSince = nil }
 
+    /// Only an explicit choice starts a fresh attempt on the same track.
+    mutating func retrySelection() {
+        loadingSince = nil
+        failedSince = nil
+    }
+
     /// `chosen`: the viewer has a track on, not one that the system shows by itself for the few
     /// foreign lines of a film. `shown`: the film has its first picture. Choosing a track again
     /// before that makes the player go back, and a slow encoder starts over: 25 s instead of 11.
