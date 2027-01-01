@@ -37,8 +37,9 @@ IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number
 
 
 SEASON = uuid.UUID(int=uuid.UUID(IDS[0]).int + 0x1000).hex
-EPISODE_SEVEN = uuid.UUID(int=1007).hex
-GRID_TESTS = ["One", "Nine", "Ten", "Eleven", "Twelve", "TwentyFive", "Movies", "Details", "Return"]
+EPISODES = {uuid.UUID(int=1000 + n).hex for n in range(1, 101)}
+GRID_TESTS = ["One", "Nine", "Ten", "Eleven", "Twelve", "TwentyFive", "Hundred",
+              "Movies", "MoviesSixty", "MoviesTwoHundred", "Details", "Return"]
 
 
 def grid_rows(count, episodes):
@@ -84,21 +85,33 @@ class Jellyfin(remote.Jellyfin):
             return
         path = uri.path.replace("-", "").lower()
         if GRID:
-            if path.startswith("/__size/"):
-                self.server.size = int(path.split("/")[-1])
+            if path.startswith(("/__size/", "/__movies/")):
+                count = int(path.split("/")[-1])
+                if path.startswith("/__movies/"):
+                    self.server.movies = count
+                else:
+                    self.server.size = count
+                    self.server.streamed = None
                 return self.reply({})
-            if path == "/items" and parent == SEASON:
-                return self.rows(*grid_rows(self.server.size, True))
-            if path == "/items" and parent == hover.FOLDER and "startIndex" in params:
-                return self.rows(*grid_rows(9, False))
-            if EPISODE_SEVEN in path:
+            if path.startswith("/__streamed/"):
+                return self.reply({"episode": self.server.streamed})
+            if path == "/items" and parent in (SEASON, hover.FOLDER) and "startIndex" in params:
+                episodes = parent == SEASON
+                count = self.server.size if episodes else self.server.movies
+                start, limit = int(params["startIndex"]), int(params["limit"])
+                rows = list(grid_rows(count, episodes))[start:start + limit]
+                return self.reply({"Items": rows, "TotalRecordCount": count, "StartIndex": start})
+            episode = next((part for part in path.split("/") if part in EPISODES), None)
+            if episode:
                 if path.endswith("/ancestors"):
                     return self.reply([{"Id": SEASON, "Type": "Season"}, {"Id": IDS[0], "Type": "Series"},
                                        {"Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"}])
                 if path.startswith("/videos/") or path.endswith("/playbackinfo") or path.endswith("/userdata"):
-                    self.path = self.path.replace(str(uuid.UUID(EPISODE_SEVEN)), EPISODE_SEVEN)
-                    self.path = self.path.replace(EPISODE_SEVEN, remote.MOVIE)
-                    return super().do_GET()
+                    self.path = self.path.replace(str(uuid.UUID(episode)), episode).replace(episode, remote.MOVIE)
+                    super().do_GET()
+                    if "/hls1/main/" in path:
+                        self.server.streamed = int(episode, 16) - 1000
+                    return
         if self.child in path and "/ancestors" in path:
             return self.reply([hidden, {"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder",
                                         "CollectionType": "movies"}])
@@ -137,6 +150,8 @@ def main():
         server.film, server.fixture = None, (remote.fake.movie(120), {}, b"", b"")
         if GRID:
             server.size = 10
+            server.movies = 9
+            server.streamed = None
             server.text_delay = 0
             server.film = remote.Server("ffmpeg", Path(folder), "h264", 0)
         server.fixture[0].update(ParentId=remote.fake.hover.STORAGE,

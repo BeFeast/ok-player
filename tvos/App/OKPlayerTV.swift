@@ -388,7 +388,7 @@ struct LibraryScreen: View {
     }
 
     // The cover owns focus until onDismiss. Scroll first so even a distant
-    // card can enter the lazy grid and consume the same target as folder Back.
+    // card can consume the same target as folder Back.
     private func restoreCard(using proxy: ScrollViewProxy) {
         guard !inspecting, session.presentation == nil, let id = lastPlayed,
               session.entries.contains(where: { $0.id == id }) else { return }
@@ -407,18 +407,20 @@ struct LibraryScreen: View {
     }
 
     // Make each row a single scroll destination and a full-width focus section.
-    // Only visible rows need to create their artwork views.
+    // Keep every focus target alive, but load artwork only around the active row.
     private var episodeRows: some View {
         let items = session.entries
         let columns = Self.episodeColumns
         let count = (items.count + columns - 1) / columns
-        return LazyVStack(spacing: 32) {
+        let selected = activeEpisode?.id
+        let activeRow = (items.firstIndex { $0.id == selected } ?? 0) / columns
+        return VStack(spacing: 32) {
             ForEach(0..<count, id: \.self) { row in
                 let start = row * columns
                 let end = min(start + columns, items.count)
                 HStack(spacing: 32) {
                     ForEach(items[start..<end]) { item in
-                        entryButton(item, height: 272)
+                        entryButton(item, height: 272, showArtwork: abs(row - activeRow) <= 1)
                             .frame(maxWidth: .infinity)
                     }
                     ForEach(0..<(start + columns - end), id: \.self) { _ in
@@ -427,11 +429,12 @@ struct LibraryScreen: View {
                     }
                 }
                 .focusSection()
+                .id(row)
             }
         }
     }
 
-    private func entryButton(_ item: TVItem, height: CGFloat) -> some View {
+    private func entryButton(_ item: TVItem, height: CGFloat, showArtwork: Bool = true) -> some View {
         Button {
             if item.folder {
                 open(session.path + [item], from: .loading)
@@ -444,9 +447,11 @@ struct LibraryScreen: View {
                 ZStack {
                     Color(.surfaceRaised)
                     Image(systemName: symbol(item)).font(.title)
-                    TVPicture(artwork: artwork, id: item.id,
-                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
-                              tag: item.kind == "BoxSet" ? item.artworkTag : nil)
+                    if showArtwork {
+                        TVPicture(artwork: artwork, id: item.id,
+                                  fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
+                                  tag: item.kind == "BoxSet" ? item.artworkTag : nil)
+                    }
                 }
                 .frame(height: height)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
