@@ -51,3 +51,42 @@ final class TVShortcutTests: XCTestCase {
         XCTAssertTrue(TVSelection.available(.idle))
     }
 }
+
+extension TVShortcutTests {
+    @MainActor func testWaitingForSignInRetriesOnlyTheSearch() async throws {
+        let film = BrowseItem(id: "jellyfin.video.a", kind: .video, title: "A")
+        var searches = 0
+        var plays = 0
+        let starting = PlayerFault(status: 503, code: "unavailable", message: "Not ready")
+        do {
+            try await TVSelection.start(film, from: .resume, valid: { true }, search: {
+                searches += 1
+                if searches < 3 { throw starting }
+                return BrowsePage(title: "", layout: .list, items: [film])
+            }, state: { .idle }, play: { _ in plays += 1; throw starting }, wait: {})
+            XCTFail("The play error must reach the caller")
+        } catch let error as PlayerFault { XCTAssertEqual(error, starting) }
+        XCTAssertEqual(searches, 3)
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor func testCancelledOrExpiredLibraryWaitNeverSendsPlay() async throws {
+        for cancel in [true, false] {
+            var valid = true
+            var now = ContinuousClock.now
+            var searches = 0
+            let film = BrowseItem(id: "jellyfin.video.a", kind: .video, title: "A")
+            do {
+                try await TVSelection.start(film, from: .resume, valid: { valid }, search: {
+                    searches += 1
+                    throw PlayerFault(status: 503, code: "unavailable", message: "Not ready")
+                }, state: { XCTFail(); return .idle }, play: { _ in XCTFail() }, wait: {
+                    if cancel { valid = false } else { now += .seconds(30) }
+                }, now: { now })
+                XCTFail()
+            } catch is CancellationError { XCTAssertTrue(cancel) }
+            catch let fault as PlayerFault { XCTAssertFalse(cancel); XCTAssertEqual(fault.status, 503) }
+            XCTAssertEqual(searches, 1)
+        }
+    }
+}

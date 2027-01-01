@@ -6,13 +6,11 @@ import UIKit
 @MainActor @Observable
 final class TVLaunch {
     var destination = "" { didSet { if destination != oldValue { cancel() } } }
-    var name: String {
-        get { names[destination] ?? "" }
-        set {
-            names[destination] = newValue
-            UserDefaults.standard.set(names, forKey: "tvShortcutNames")
-            cancel()
-        }
+    func name(for id: String) -> String { names[id] ?? "" }
+    func setName(_ value: String, for id: String) {
+        names[id] = value
+        UserDefaults.standard.set(names, forKey: "tvShortcutNames")
+        cancel()
     }
     private var names = UserDefaults.standard.dictionary(forKey: "tvShortcutNames") as? [String: String] ?? [:]
     private(set) var status: String?
@@ -38,7 +36,7 @@ final class TVLaunch {
         }
     }
 
-    func send(_ item: BrowseItem, from start: PlayRequest.Start, to tv: RememberedPlayer, model: AppModel) {
+    func send(_ item: BrowseItem?, from start: PlayRequest.Start, to tv: RememberedPlayer, model: AppModel) {
         cancel()
         problem = nil
         let current = attempt
@@ -46,7 +44,7 @@ final class TVLaunch {
         let source = model.link.player?.id
         let valid = {
             self.attempt == current && model.link.player?.id == source &&
-            model.own.session.policies == policy && !model.own.session.privateSession &&
+            model.own.session.policies == policy && (!model.link.isOwn || !model.own.session.privateSession) &&
             model.remembered.contains { $0.id == tv.id && $0.platform == "tvos" }
         }
         status = "Connecting to \(tv.name)…"
@@ -84,26 +82,32 @@ final class TVLaunch {
                     problem = "Pair with \(tv.name) again from Home."
                     return
                 }
+                guard let item else { model.use(tv); return }
                 status = "Finding the video on \(tv.name)…"
-                let page = try await client.search(source: "jellyfin", text: String(item.title.prefix(200)))
-                guard valid(), model.active else { return }
-                guard let request = TVSelection.request(for: item, in: page, start: start) else {
-                    problem = "This video was not found in the library on \(tv.name)."
-                    return
-                }
-                let state = try await client.state()
-                guard valid(), model.active else { return }
-                guard TVSelection.available(state.status) else {
-                    problem = "\(tv.name) already has a video open. Close it first."
-                    return
-                }
-                status = "Starting on \(tv.name)…"
-                _ = try await client.play(request)
+                try await TVSelection.start(item, from: start, valid: { valid() && model.active }, search: {
+                    try await client.search(source: "jellyfin", text: String(item.title.prefix(200)))
+                }, state: {
+                    try await client.state().status
+                }, play: { request in
+                    self.status = "Starting on \(tv.name)…"
+                    _ = try await client.play(request)
+                }, wait: {
+                    self.status = "Waiting for the library on \(tv.name)…"
+                    try await Task.sleep(for: .seconds(1))
+                })
                 guard valid(), model.active else { return }
                 model.use(tv)
                 model.sheet = .nowPlaying
             } catch {
-                if valid() { problem = "Could not start the video on \(tv.name). Check OK Player on the TV." }
+                guard valid(), !(error is CancellationError) else { return }
+                switch error {
+                case TVSelection.Failure.busy: problem = "\(tv.name) already has a video open. Close it first."
+                case TVSelection.Failure.playerError: problem = "Dismiss the playback error on \(tv.name) first."
+                case TVSelection.Failure.missing:
+                    problem = "The TV search did not return this video. Open the film or episode in the library on \(tv.name)."
+                case let fault as PlayerFault where fault.code == "unavailable": problem = fault.message
+                default: problem = "Could not start the video on \(tv.name). Check OK Player on the TV."
+                }
             }
         }
     }

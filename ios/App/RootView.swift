@@ -129,9 +129,14 @@ struct StartView: View {
                 Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
             }
         } else if let problem = model.obstacle {
-            ProblemView(problem: problem) {
-                model.link.resume()
-                Task { await model.root.reload() }
+            VStack {
+                ProblemView(problem: problem) {
+                    model.link.resume()
+                    Task { await model.root.reload() }
+                }
+                if let tv = model.link.player, tv.platform == "tvos", model.link.phase != .connected {
+                    WakeTVButton(tv: tv).padding()
+                }
             }
         } else if model.root.isLoaded, !model.root.isLoading {
             NothingToBrowse()

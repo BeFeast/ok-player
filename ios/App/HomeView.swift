@@ -19,7 +19,7 @@ struct HomeView: View {
         NavigationStack(path: $model.homePath) {
             List {
                 ownSection
-                if model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty {
+                if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {
                     TVDestination()
                 }
                 if model.link.isOwn { otherLibraries }
@@ -258,23 +258,42 @@ private struct TVDestination: View {
 
     var body: some View {
         @Bindable var launch = model.tvLaunch
+        let selected = model.link.isOwn ? model.playbackTV : model.link.player
         Section {
-            Picker("Play on", selection: $launch.destination) {
-                Text("This iPhone").tag("")
-                ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
+            if model.link.isOwn {
+                Picker("Play on", selection: $launch.destination) {
+                    Text("This iPhone").tag("")
+                    ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
+                }
             }
-            if model.playbackTV != nil {
-                TextField("Shortcut name", text: $launch.name)
+            if let tv = selected {
+                TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
+                                                          set: { launch.setName($0, for: tv.id) }))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                if !model.link.isOwn && model.link.phase != .connected {
+                    WakeTVButton(tv: tv)
+                }
             }
         } header: {
             Text("Playback destination")
         } footer: {
-            if let tv = model.playbackTV {
+            if let tv = selected {
                 Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
             }
         }
         .listRowBackground(Color(.surface))
+    }
+}
+
+struct WakeTVButton: View {
+    @Environment(AppModel.self) private var model
+    let tv: RememberedPlayer
+
+    var body: some View {
+        Button("Wake \(tv.name)", systemImage: "appletv") {
+            model.tvLaunch.send(nil, from: .resume, to: tv, model: model)
+        }
+        .disabled(model.tvLaunch.status != nil)
     }
 }
