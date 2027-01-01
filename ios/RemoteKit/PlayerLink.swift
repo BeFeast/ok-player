@@ -75,7 +75,7 @@ public final class PlayerLink {
         let endpoint: PlayerEndpoint?
     }
     @ObservationIgnored private var client: Connection?
-    @ObservationIgnored private let lists = Relisting()
+    @ObservationIgnored private let lists: Relisting
     @ObservationIgnored private let own: OwnPlayer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Task<Void, Never>?
@@ -92,6 +92,7 @@ public final class PlayerLink {
         self.own = own
         self.transport = transport
         self.sleep = sleep
+        lists = Relisting(sleep: sleep)
     }
 
     public var state: PlayerState? { clock?.state }
@@ -264,7 +265,11 @@ public final class PlayerLink {
     }
 
     public func artwork(path: String) async throws -> Data {
-        try await ask { calls in try await self.lists.listed(path, ask: Self.asking(calls)) { try await calls.artwork(path: path) } }
+        try await ask { calls in
+            try await self.lists.listed(path, ask: Self.asking(calls)) {
+                try await self.lists.patiently { try await calls.artwork(path: path) }
+            }
+        }
     }
 
     private static func asking(_ calls: PlayerCalls) -> Relisting.Ask {

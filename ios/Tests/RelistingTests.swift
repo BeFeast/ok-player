@@ -10,6 +10,8 @@ private final class Shelves {
     /// Titles whose picture the player does not have.
     var bare: Set<String> = []
     var pause: Duration = .zero
+    /// How many questions it answers with that it is not ready.
+    var notReady = 0
 
     func startsAgain() {
         listed = []
@@ -23,6 +25,7 @@ private final class Shelves {
     func browse(_ list: Relisting.List, _ cursor: String?) async throws -> BrowsePage {
         pages.append("\(Self.name(list)) \(cursor ?? "-")")
         try await Task.sleep(for: pause)
+        try ready()
         switch list {
         case .folder(nil): return offer([BrowseItem(id: "shows", kind: .folder, title: "Shows"), BrowseItem(id: "movies", kind: .folder, title: "Movies")])
         // It names the folder it was opened from too.
@@ -39,8 +42,15 @@ private final class Shelves {
 
     func open(_ key: String) async throws -> String {
         try await Task.sleep(for: pause)
+        try ready()
         guard listed.contains(key), !bare.contains(key) else { throw Self.refusal }
         return key
+    }
+
+    private func ready() throws {
+        guard notReady > 0 else { return }
+        notReady -= 1
+        throw PlayerFault(status: 503, code: "unavailable", message: "Jellyfin folders are still loading. Try again shortly.")
     }
 
     private static func name(_ list: Relisting.List) -> String {
@@ -61,14 +71,16 @@ private final class Shelves {
 @MainActor
 final class RelistingTests: XCTestCase {
     private let player = Shelves()
-    private let lists = Relisting()
+    private let lists = Relisting(sleep: { try await Task.sleep(for: .milliseconds(Int($0))) })
 
     private func browse(_ list: Relisting.List, _ cursor: String? = nil) async throws -> BrowsePage {
         try await lists.list(list, cursor: cursor) { try await self.player.browse($0, $1) }
     }
 
     private func open(_ key: String) async throws -> String {
-        try await lists.listed(key, ask: { try await self.player.browse($0, $1) }) { try await self.player.open(key) }
+        try await lists.listed(key, ask: { try await self.player.browse($0, $1) }) {
+            try await self.lists.patiently { try await self.player.open(key) }
+        }
     }
 
     /// The covers on the screen are asked for at once. Returns those that came.
@@ -86,6 +98,23 @@ final class RelistingTests: XCTestCase {
         let came = await covers(page.items)
         XCTAssertEqual(came, page.items.compactMap(\.artwork))
         XCTAssertEqual(player.pages, ["movies -"])
+    }
+
+    func testCoversWaitForAPlayerThatStillReadsItsLibrary() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.pause = .milliseconds(2)
+        player.notReady = page.items.count + 3
+        let came = await covers(page.items)
+        XCTAssertEqual(came, page.items.compactMap(\.artwork))
+    }
+
+    func testAPlayerThatStaysAwayIsNotAskedForever() async throws {
+        let page = try await browse(.folder("movies"))
+        player.startsAgain()
+        player.notReady = .max
+        let came = await covers(page.items)
+        XCTAssertEqual(came, [])
     }
 
     func testCoversOfALaterPageComeToo() async throws {

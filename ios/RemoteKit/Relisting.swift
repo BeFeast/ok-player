@@ -31,6 +31,12 @@ final class Relisting {
     /// Refused also right after they were listed.
     private var absent: Set<String> = []
     private var time = 0
+    private let sleep: PlayerLink.Sleep
+    /// A player that has just started reads its library first and says that it is not available yet.
+    private static let waits: [TimeInterval] = [1, 2, 3, 4, 5]
+
+    init(sleep: @escaping PlayerLink.Sleep) { self.sleep = sleep }
+
     /// Grows with every other player. An answer of an earlier one is not written down.
     private var player = 0
 
@@ -71,6 +77,13 @@ final class Relisting {
                 throw again
             }
         }
+    }
+
+    func patiently<T>(_ call: () async throws -> T) async throws -> T {
+        for wait in Self.waits {
+            do { return try await call() } catch let fault as PlayerFault where fault.code == "unavailable" { try await sleep(wait) }
+        }
+        return try await call()
     }
 
     /// A folder opens only when the list it is in was read as well.
@@ -115,7 +128,7 @@ final class Relisting {
                 let before = try await earlier?.value
                 let cursor = before?.next
                 if before != nil, cursor == nil { throw HTTPError.malformed }
-                let page = try await asked(place.list, cursor, ask)
+                let page = try await patiently { try await self.asked(place.list, cursor, ask) }
                 guard player == self.player else { throw CancellationError() }
                 remember(page, of: place.list, at: number)
                 return page
