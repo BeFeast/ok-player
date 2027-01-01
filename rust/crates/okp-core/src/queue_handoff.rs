@@ -1956,6 +1956,45 @@ mod tests {
         }
     }
 
+    /// The player closes in a private session, and the disk takes five seconds for the queue from before it.
+    #[test]
+    fn a_held_queue_outlives_a_close_in_private_on_a_slow_disk() {
+        // What a close waited before, and what it waits now.
+        let closes = [(1500, false), (7000, true)].map(|(grace, kept)| {
+            thread::spawn(move || {
+                let shelf = shelf();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(shelf.profile.path()), true, false, true);
+                let rows = shelf.films.clone().map(PlaylistItem::Local);
+                let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+                let front = front_at(&list, 37.0);
+                assert!(side.hold_local_with_sync(&front, |file| {
+                    thread::sleep(Duration::from_secs(5));
+                    file.sync_all()
+                }));
+                side.hold();
+                side.set_private(true);
+                let private = FrontQueue {
+                    private_session: true,
+                    ..front
+                };
+                let (deadline, probe) = (Duration::from_millis(grace), Duration::from_millis(750));
+                let writer =
+                    side.quit_after_flush(&private, Instant::now() + deadline, probe, false);
+                writer.expect("the shell waits for it").join().unwrap();
+                assert_eq!(shelf.on_disk(), kept, "{grace} ms");
+                if kept {
+                    let queue = queue_resume::take(shelf.profile.path()).unwrap().unwrap();
+                    assert_eq!(queue.current_source(&[]), Some(rows[0].clone()));
+                    assert_eq!(queue.position, 37.0);
+                }
+            })
+        });
+        for close in closes {
+            close.join().unwrap();
+        }
+    }
+
     fn sign_out_and_restart(
         resume_enabled: bool,
         preparing: bool,
