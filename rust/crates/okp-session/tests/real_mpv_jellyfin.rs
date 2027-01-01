@@ -1343,7 +1343,12 @@ fn a_library_film_goes_on_where_it_broke_off() {
     use okp_session::playlist::{PlaylistAction, RepeatMode};
     use std::sync::atomic::Ordering;
     let _lock = engine_lock();
-    for mode in [RepeatMode::Off, RepeatMode::All] {
+    // Also from where the viewer had sought to just before, when something had come from there.
+    for (mode, sought) in [
+        (RepeatMode::Off, None),
+        (RepeatMode::All, None),
+        (RepeatMode::Off, Some(3.0)),
+    ] {
         let root = unique_temp_dir("okp-jellyfin-goes-on");
         let Some(mut film) = LibraryFilm::plays(root.path(), false, 2.0) else {
             return;
@@ -1354,6 +1359,21 @@ fn a_library_film_goes_on_where_it_broke_off() {
         film.until("it plays", |film| {
             film.session.snapshot().time_pos.is_some_and(|at| at > 2.3)
         });
+        if let Some(seconds) = sought {
+            film.session
+                .dispatch(&Command::SetPaused { paused: true });
+            film.session.dispatch(&Command::Seek {
+                mode: SeekMode::Absolute,
+                precision: SeekPrecision::Exact,
+                seconds,
+            });
+            film.until("the new place", |film| {
+                let at = film.session.snapshot().time_pos;
+                at.is_some_and(|at| (at - seconds).abs() < 0.2)
+            });
+            film.session
+                .dispatch(&Command::SetPaused { paused: false });
+        }
         film.away.store(true, Ordering::SeqCst);
         let mut place = None;
         assert!(wait_for(|| {
@@ -1365,7 +1385,7 @@ fn a_library_film_goes_on_where_it_broke_off() {
             place.is_some()
         }));
         let place = place.unwrap();
-        assert!(place > 2.2, "{place}");
+        assert!(place > sought.map_or(2.2, |at| at - 0.2), "{place}");
         let retry = Command::Open {
             source,
             resume_from: None,

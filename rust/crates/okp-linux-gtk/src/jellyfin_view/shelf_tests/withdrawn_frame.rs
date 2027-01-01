@@ -75,7 +75,20 @@ fn canvas_pixel(window: &gtk::ApplicationWindow, canvas: &gtk::Overlay) -> Optio
     Some(u32::from_ne_bytes(pixels[middle..middle + 4].try_into().unwrap()) & 0xffffff)
 }
 
-fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
+/// The library with one film, and a window with its video and the cover over that.
+struct Stage {
+    server: Server,
+    folder: tempfile::TempDir,
+    state: Rc<RefCell<PlayerState>>,
+    player: Player,
+    root: gtk::Overlay,
+    area: gtk::DrawingArea,
+    cover: crate::picture_cover::PictureCover,
+    window: gtk::ApplicationWindow,
+    _css: AppStylesheet,
+}
+
+fn stage() -> Stage {
     let server = Server::start_with(vec![film(FILM, "A Night at Sea")], bright_film(120));
     server.change(FILM, |item| item["Tags"] = json!(["Adult"]));
     let folder = tempfile::tempdir().unwrap();
@@ -120,6 +133,31 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     player.until("software renderer is ready", || {
         state.borrow().mpv.is_some()
     });
+    Stage {
+        server,
+        folder,
+        state,
+        player,
+        root,
+        area,
+        cover,
+        window,
+        _css,
+    }
+}
+
+fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
+    let Stage {
+        server,
+        folder,
+        state,
+        player,
+        root,
+        area: _area,
+        cover,
+        window,
+        _css,
+    } = stage();
     player.open(FILM);
     let bright = || canvas_pixel(&window, &root).is_some_and(|pixel| pixel > 0xaaaaaa);
     let toast = crate::StatusToast::new();
@@ -128,6 +166,10 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
     let polls = || {
         crate::drain_mpv_events(&state, &toast);
         cover.follow(&state.borrow());
+        // Reading a picture takes longer than a frame of the film. With one step of the loop after each,
+        // there is always a picture of libmpv to take in first, and the window never draws a frame.
+        let end = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < end && glib::MainContext::default().iteration(false) {}
     };
     player.until("a bright frame is presented", || {
         polls();
@@ -224,4 +266,50 @@ fn withdraw_frame(paused: bool, silent: bool, withdraw: impl FnOnce(&Player)) {
             .is_none()
     });
     window.destroy();
+}
+
+/// The film plays in the loop that the window runs in, which looks every 200 ms. The cover goes as soon as
+/// there is a picture, also on a busy machine.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_plays_loses_its_cover_in_the_loop_of_the_window() {
+    on_gtk_thread(|| {
+        let stage = stage();
+        stage.player.open(FILM);
+        let clock = stage.area.frame_clock().expect("a window on the screen");
+        let (frames, begun) = (clock.frame_counter(), Instant::now());
+        let (main, uncovered) = (glib::MainLoop::new(None, false), Rc::new(Cell::new(None)));
+        let poll = {
+            let (state, cover) = (Rc::clone(&stage.state), stage.cover.clone());
+            let (main, uncovered) = (main.clone(), Rc::clone(&uncovered));
+            let toast = crate::StatusToast::new();
+            glib::timeout_add_local(Duration::from_millis(200), move || {
+                crate::drain_mpv_events(&state, &toast);
+                cover.follow(&state.borrow());
+                if !cover.widget().is_visible() {
+                    uncovered.set(Some(begun.elapsed()));
+                }
+                if uncovered.get().is_some() || begun.elapsed() > Duration::from_secs(20) {
+                    main.quit();
+                }
+                glib::ControlFlow::Continue
+            })
+        };
+        main.run();
+        poll.remove();
+        let frames = clock.frame_counter() - frames;
+        let after = uncovered.get();
+        eprintln!("uncovered after {after:?}, {frames} frames drawn");
+        assert!(after.is_some(), "the film plays under the cover, {frames} frames drawn");
+        let pixel = canvas_pixel(&stage.window, &stage.root);
+        assert!(pixel.is_some_and(|pixel| pixel > 0xaaaaaa), "{pixel:x?}");
+        let engine = |stop: &dyn Fn(&Mpv)| stop(stage.state.borrow().mpv.as_ref().unwrap());
+        engine(&|mpv| mpv.stop().unwrap());
+        stage.player.until("the engine stops", || {
+            let state = stage.state.borrow();
+            let playback = state.mpv.as_ref().unwrap().observed_playback_state();
+            playback.time_pos.is_none()
+        });
+        stage.window.destroy();
+    });
 }
