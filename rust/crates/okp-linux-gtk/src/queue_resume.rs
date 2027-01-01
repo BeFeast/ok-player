@@ -702,9 +702,6 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
     let Some(front) = front else {
         return;
     };
-    if let Some(mpv) = state.borrow().mpv.as_ref() {
-        let _ = mpv.stop();
-    }
     let unnamed = {
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)

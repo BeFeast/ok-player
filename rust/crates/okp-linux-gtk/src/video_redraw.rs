@@ -67,6 +67,20 @@ struct Shared {
     target: VideoRedrawTarget,
 }
 
+impl Shared {
+    fn queue_on_main_thread(&self) {
+        if let Some(widget) = self.widget.upgrade() {
+            match self.target {
+                VideoRedrawTarget::GlArea => match widget.downcast_ref::<gtk::GLArea>() {
+                    Some(area) => area.queue_render(),
+                    None => widget.queue_draw(),
+                },
+                VideoRedrawTarget::DrawingArea => widget.queue_draw(),
+            }
+        }
+    }
+}
+
 /// Cross-thread redraw request for one realized video area.
 ///
 /// Cloning is cheap. The handle may be poked from libmpv's internal threads; the
@@ -91,6 +105,11 @@ impl VideoRedrawSignal {
     /// Requests one redraw of the video area. Safe from any thread.
     pub(crate) fn request(&self) {
         request_shared(&self.shared);
+    }
+
+    /// Queue a fresh render before GTK composites a newly revealed video area.
+    pub(crate) fn queue_on_main_thread(&self) {
+        self.shared.queue_on_main_thread();
     }
 
     /// Stops all further redraws; called when the render context goes away.
@@ -118,16 +137,8 @@ fn request_shared(shared: &Arc<Shared>) {
     // DEFAULT priority matches the timer this replaces, so a redraw is never
     // starved behind GTK's own idle work during playback.
     glib::idle_add_full(glib::Priority::DEFAULT, move || {
-        if shared.coalescer.take()
-            && let Some(widget) = shared.widget.upgrade()
-        {
-            match shared.target {
-                VideoRedrawTarget::GlArea => match widget.downcast_ref::<gtk::GLArea>() {
-                    Some(area) => area.queue_render(),
-                    None => widget.queue_draw(),
-                },
-                VideoRedrawTarget::DrawingArea => widget.queue_draw(),
-            }
+        if shared.coalescer.take() {
+            shared.queue_on_main_thread();
         }
         glib::ControlFlow::Break
     });

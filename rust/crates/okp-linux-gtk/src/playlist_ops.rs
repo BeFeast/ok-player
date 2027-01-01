@@ -314,7 +314,14 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
 /// [`retire_loaded_media`] when a server or its account took the media away: a film or a folder that
 /// the viewer has chosen since, and whose disk has not answered, still opens.
 pub(crate) fn retire_but_the_last_choice(state: &Rc<RefCell<PlayerState>>) {
-    let opening = state.borrow().playlist.is_opening();
+    let opening = {
+        let state = state.borrow();
+        crate::mpv_bridge::set_video_withdrawn(&state, true);
+        if let Some(mpv) = state.mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        state.playlist.is_opening()
+    };
     if opening {
         retire_all_but_a_read(state);
     } else {

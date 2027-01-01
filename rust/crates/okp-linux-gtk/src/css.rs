@@ -128,6 +128,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
+        window.okp-player-window.okp-native-video.video-withdrawn {
+            background: @okp_bg;
+        }
+
         .okp-window-chrome {
             min-height: 42px;
             background: transparent;

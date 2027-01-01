@@ -541,6 +541,7 @@ struct PlayerState {
     render_target_size: Option<okp_mpv::RenderTargetSize>,
     native_video_plane: Option<Arc<NativeVideoPlane>>,
     native_render_loop: Option<NativeRenderLoop>,
+    video_widget: glib::WeakRef<gtk::Widget>,
     /// Demand-driven redraw of the GtkGLArea / software video area (#1277).
     video_redraw: Option<video_redraw::VideoRedrawSignal>,
     presentation_recorder: Option<Arc<PresentationRecorder>>,
