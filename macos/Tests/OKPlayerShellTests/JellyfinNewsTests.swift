@@ -520,6 +520,28 @@ final class JellyfinNewsTests: XCTestCase {
         XCTAssertEqual(count("discover"), before + 2)
     }
 
+    /// The last page came while the viewer was elsewhere. The long list does not become a short one.
+    func testTheFirstPagesDoNotReplaceALongListThatIsReadAgain() throws {
+        try connect()
+        holds.insert("movies")
+        library.show(.movies)
+        films = [film("a")]
+        try answer("movies", movies(["a"], total: 5, next: 1))
+        library.show(.home)
+        try answer("movies", movies(["b", "c", "d", "e"], from: 1, total: 5))
+        films = ["a", "b", "c", "d", "e"].map { film($0) }
+        library.show(.movies)
+        XCTAssertEqual(library.items.count, 5)
+        look(2)
+        try answer("news", moviesNews(2, anew: true))
+        films = [film("0"), film("a")]
+        try answer("movies", movies(["0", "a"], total: 6, next: 2))
+        XCTAssertEqual(library.items.count, 5)
+        films = ["0", "a", "b", "c", "d", "e"].map { film($0) }
+        try answer("movies", movies(["b", "c", "d", "e"], from: 2, total: 6))
+        XCTAssertEqual(library.items.count, 6)
+    }
+
     func testMoviesThatCouldNotBeReadAgainAreTriedUntilTheyAre() throws {
         films = [film("ant"), film("cat")]
         try connect()
