@@ -6,7 +6,7 @@ public struct CatalogTab: Hashable, Identifiable, Sendable {
     public enum Kind: String, Sendable { case movies, shows, youtube, more }
 
     public var kind: Kind
-    /// Shown as a shelf above the folders (Continue watching).
+    /// Shown as a shelf above the folders (Continue watching). Movies and TV Shows share it: each draws `onShelf` of it.
     public var shelf: BrowseItem?
     public var folders: [BrowseItem]
     public var id: Kind { kind }
@@ -17,6 +17,15 @@ public struct CatalogTab: Hashable, Identifiable, Sendable {
         case .shows: return "TV Shows"
         case .youtube: return "YouTube"
         case .more: return "More"
+        }
+    }
+
+    /// What of the shelf belongs here. The player lists films and episodes in one row.
+    public func onShelf(_ items: [BrowseItem]) -> [BrowseItem] {
+        switch kind {
+        case .movies: return items.filter { !$0.isEpisode }
+        case .shows: return items.filter(\.isEpisode)
+        case .youtube, .more: return items
         }
     }
 }
@@ -39,9 +48,9 @@ public enum Catalog {
             grouped[kind].map { CatalogTab(kind: kind, shelf: nil, folders: $0) }
         }
         if let shelf {
-            if let host = tabs.firstIndex(where: { $0.kind == .movies }) ?? tabs.firstIndex(where: { $0.kind == .shows }) {
-                tabs[host].shelf = shelf
-            } else {
+            let hosts = tabs.indices.filter { [.movies, .shows].contains(tabs[$0].kind) }
+            for host in hosts { tabs[host].shelf = shelf }
+            if hosts.isEmpty {
                 tabs.append(CatalogTab(kind: .more, shelf: shelf, folders: grouped[.more] ?? []))
                 tabs = tabs.filter { $0.kind != .more || $0.shelf != nil }
             }

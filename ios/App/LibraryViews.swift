@@ -12,7 +12,7 @@ struct LibraryTab: View {
         NavigationStack {
             Group {
                 if let folder {
-                    FolderView(folder: folder, shelf: tab.shelf, choices: tab.folders, chosen: $chosen).id(folder.id)
+                    FolderView(folder: folder, tab: tab, choices: tab.folders, chosen: $chosen).id(folder.id)
                 }
             }
             .navigationTitle(tab.title)
@@ -27,14 +27,14 @@ struct LibraryTab: View {
 struct FolderView: View {
     @Environment(AppModel.self) private var model
     private let folder: BrowseItem
-    private let shelf: BrowseItem?
+    private let tab: CatalogTab?
     private let choices: [BrowseItem]
     @Binding private var chosen: String?
     @State private var list: PagedList?
 
-    init(folder: BrowseItem, shelf: BrowseItem? = nil, choices: [BrowseItem] = [], chosen: Binding<String?> = .constant(nil)) {
+    init(folder: BrowseItem, tab: CatalogTab? = nil, choices: [BrowseItem] = [], chosen: Binding<String?> = .constant(nil)) {
         self.folder = folder
-        self.shelf = shelf
+        self.tab = tab
         self.choices = choices
         _chosen = chosen
     }
@@ -42,7 +42,7 @@ struct FolderView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let shelf { ShelfView(folder: shelf) }
+                if let tab, let shelf = tab.shelf { ShelfView(folder: shelf, tab: tab) }
                 if choices.count > 1 { picker }
                 if let list {
                     PagedItems(list: list, empty: empty)
@@ -90,15 +90,18 @@ struct FolderView: View {
     }
 }
 
-/// Continue watching: a row that scrolls sideways. It hides itself when empty.
+/// Continue watching, as far as it belongs to the tab: a row that scrolls sideways. It hides itself when empty.
 private struct ShelfView: View {
     @Environment(AppModel.self) private var model
     var folder: BrowseItem
+    var tab: CatalogTab
     @State private var list: PagedList?
+
+    private var items: [BrowseItem] { tab.onShelf(list?.items ?? []) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let list, !list.items.isEmpty { ShelfRow(title: folder.title, items: list.items, isWide: list.layout != .posters) }
+            if let list, !items.isEmpty { ShelfRow(title: folder.title, items: items, isWide: list.layout != .posters) }
         }
         // What was watched changes with every video, so this loads again when one starts or stops.
         .task(id: Key(connections: model.link.connections, title: model.link.state?.item?.title)) {
