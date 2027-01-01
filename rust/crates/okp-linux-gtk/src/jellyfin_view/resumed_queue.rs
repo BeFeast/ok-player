@@ -322,6 +322,7 @@ impl LibrarySurface {
     pub(super) fn renew_client(&self) {
         if self.unusable_client.take() {
             self.client.take();
+            self.follow_news();
             self.album_reads.borrow_mut().clear();
             self.plays_asked.set(0); // nobody hears the answers
         }

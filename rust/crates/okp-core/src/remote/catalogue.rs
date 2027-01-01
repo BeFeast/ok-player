@@ -277,7 +277,21 @@ impl RemoteCatalogue {
 
     /// A picture of a library item. Other pictures are public links.
     pub(super) fn artwork(&self, host: &dyn RemoteHost, item: Uuid) -> Result<Vec<u8>, ApiError> {
-        self.jellyfin(host, |client| client.remote_artwork(item))
+        self.picture(host, item, false)
+    }
+
+    pub(super) fn picture(
+        &self,
+        host: &dyn RemoteHost,
+        item: Uuid,
+        wide: bool,
+    ) -> Result<Vec<u8>, ApiError> {
+        let plan = self.jellyfin(host, |client| client.plan_picture(item, wide))?;
+        let data = in_turn(TURN, || plan.fetch()).map_err(|reason| match reason {
+            RemoteFailure::Unavailable(message) => unavailable(message),
+            _ => no_picture(),
+        })?;
+        self.jellyfin(host, |client| client.finish_picture(item, &plan, data))
             .map_err(|error| match error.status {
                 404 => no_picture(),
                 _ => error,

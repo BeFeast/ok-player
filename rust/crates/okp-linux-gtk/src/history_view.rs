@@ -678,7 +678,7 @@ impl EmptySurface {
         let rail = rail
             .filter(|rail| rail.stands_in(&host))
             .unwrap_or_else(|| {
-                let rail = Rc::new(crate::home_rail::HomeRail::new(&host, self));
+                let rail = Rc::new(crate::home_rail::HomeRails::new(&host, self));
                 *self.home_rail.borrow_mut() = Some(Rc::clone(&rail));
                 rail
             });

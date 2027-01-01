@@ -4,6 +4,7 @@
 //! scripts/smoke-linux-toast-behaviour.sh.
 
 mod folder_queue;
+mod live;
 mod resumed_queue;
 mod server_subtitles;
 mod skip_intro;
@@ -83,6 +84,14 @@ struct Host {
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
     away: AtomicBool,
+    /// It does not tell its newest titles.
+    no_newest: AtomicBool,
+    /// It does not tell what was played last.
+    no_played: AtomicBool,
+    /// It does not say in which folders these titles are.
+    unplaced: Mutex<HashSet<String>>,
+    /// It does not search.
+    no_search: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -111,6 +120,9 @@ struct Host {
     fail_folders: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
+    /// Those who listen for its events. None may while it is deaf.
+    peers: Mutex<Vec<tungstenite::WebSocket<TcpStream>>>,
+    deaf: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -147,6 +159,10 @@ impl Server {
             damaged_subtitles: Mutex::new(HashSet::from(["2".to_owned()])),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
+            no_newest: AtomicBool::new(false),
+            no_played: AtomicBool::new(false),
+            no_search: AtomicBool::new(false),
+            unplaced: Mutex::default(),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -164,6 +180,8 @@ impl Server {
             slow_folders: AtomicBool::new(false),
             fail_folders: AtomicBool::new(false),
             music: AtomicBool::new(false),
+            peers: Mutex::default(),
+            deaf: AtomicBool::new(true),
             stop: AtomicBool::new(false),
         });
         let served = Arc::clone(&host);
@@ -174,7 +192,16 @@ impl Server {
                         stream.set_nonblocking(false).unwrap();
                         let host = Arc::clone(&served);
                         // A reader may hang up in the middle of an answer.
-                        std::thread::spawn(move || drop(answer(&stream, &host)));
+                        std::thread::spawn(move || {
+                            if wants_events(&stream) {
+                                if !host.deaf.load(Ordering::SeqCst) {
+                                    let peer = tungstenite::accept(stream).unwrap();
+                                    host.peers.lock().unwrap().push(peer);
+                                }
+                                return;
+                            }
+                            drop(answer(&stream, &host));
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -210,6 +237,16 @@ impl Drop for Server {
         self.host.stop.store(true, Ordering::SeqCst);
         let _ = self.thread.take().unwrap().join();
     }
+}
+
+fn wants_events(stream: &TcpStream) -> bool {
+    let question = b"GET /socket";
+    let mut head = [0; 11];
+    while stream
+        .peek(&mut head)
+        .is_ok_and(|read| (1..head.len()).contains(&read))
+    {}
+    head == *question
 }
 
 const FOLDER_LIST: &str = "includeItemTypes=Folder";
@@ -256,12 +293,24 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (playback_status as u16, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && bad == 302 {
         (302, String::new(), Vec::new())
+    } else if route.ends_with("/Ancestors")
+        && host
+            .unplaced
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| route.contains(id))
+    {
+        (500, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
         (401, String::new(), NOT_PERMITTED.to_vec())
     } else if refuses_saved
         || host.away.load(Ordering::SeqCst)
+        || host.no_newest.load(Ordering::SeqCst) && query.contains("DateCreated")
+        || host.no_played.load(Ordering::SeqCst) && query.contains("DatePlayed")
+        || host.no_search.load(Ordering::SeqCst) && query.contains("searchTerm=")
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())
@@ -353,6 +402,20 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         .find(|(id, _)| query.contains(&format!("parentId={id}")));
     if let Some((_, rows)) = inside {
         let start = first_row(query);
+        if let Some(ids) = query.split('&').find_map(|part| part.strip_prefix("ids=")) {
+            let named = |row: &&Value| ids.contains(row["Id"].as_str().unwrap());
+            let page: Vec<_> = rows.iter().filter(named).collect();
+            return json!({"TotalRecordCount":page.len(),"StartIndex":0,"Items":page});
+        }
+        if let Some(term) = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("searchTerm="))
+        {
+            let term = term.replace("%20", " ").replace('+', " ");
+            let named = |row: &&Value| row["Name"].as_str().unwrap().contains(&term);
+            let page: Vec<_> = rows.iter().filter(named).collect();
+            return json!({"TotalRecordCount":page.len(),"StartIndex":0,"Items":page});
+        }
         let page: Vec<_> = rows.iter().skip(start).take(36).collect();
         return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
     }
@@ -419,7 +482,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             "CollectionType":"movies","IsFolder":true}),
         ]
     } else if route.ends_with("/UserItems/Resume") {
-        let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
+        let closed = host.refused.lock().unwrap().contains(MOVIES);
+        let started = |item: &Value| !closed && item["UserData"]["PlaybackPositionTicks"] != 0;
         items.into_iter().filter(started).collect()
     } else if let Some(item) = items
         .iter()
@@ -439,7 +503,14 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         let named = |item: &Value| item["Name"].as_str().unwrap().contains("Harbour");
         items.into_iter().filter(named).collect()
     } else if route.ends_with("/Items") && query.contains("DateCreated") {
-        let listed = |item: &Value| item["Unlisted"] != true;
+        // The list of films alone has all of them, unless their library is closed to the account.
+        let films = query
+            .split('&')
+            .any(|part| part == "includeItemTypes=Movie");
+        let closed = films && host.refused.lock().unwrap().contains(MOVIES);
+        let listed = |item: &Value| {
+            !closed && item["Unlisted"] != true && (films || item["AmongFilms"] != true)
+        };
         items.into_iter().filter(listed).collect()
     } else {
         Vec::new()
@@ -2127,6 +2198,15 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().filter(|line| line.contains(what)).count()
         };
+        // Recently Added of all kinds, and of films alone.
+        let filled = || {
+            let lines = server.host.lines.lock().unwrap();
+            let lists = lines
+                .iter()
+                .filter(|line| line.contains("sortBy=DateCreated"));
+            let (all, films): (Vec<_>, Vec<_>) = lists.partition(|line| line.contains("Episode"));
+            (all.len(), films.len())
+        };
         // The shelves have arrived, but no title is offered before the first folder check.
         assert_eq!(shown(), (list(&[]), list(&[]), list(&[])));
         // A choice made before the policy change proves just this title by id.
@@ -2138,7 +2218,7 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
         let start = VideoStart::Resume(0.0);
         player.library.open_choice(film, start, None);
         player.settle();
-        let (first, before) = (player.stream(), asked("sortBy=DateCreated"));
+        let (first, before) = (player.stream(), filled());
 
         server.host.slow_folders.store(false, Ordering::SeqCst);
         let rest = (list(&[FILM]), list(&[]), list(&[FILM]));
@@ -2147,7 +2227,7 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
         let since = Instant::now();
         player.until("a while", || since.elapsed() > Duration::from_secs(1));
         assert_eq!(shown(), rest);
-        assert_eq!(asked("sortBy=DateCreated"), before + 1, "filled up once");
+        assert_eq!(filled(), (before.0 + 1, before.1 + 1), "filled up once");
         assert_eq!(asked(FOLDER_LIST), 1);
 
         // The film that is open goes on, and so does the hidden one that is its next row.

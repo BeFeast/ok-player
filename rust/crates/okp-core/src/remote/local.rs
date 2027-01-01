@@ -68,9 +68,16 @@ enum Question {
         cursor: Option<String>,
     },
     /// `path` as a list gave it in `artwork`.
-    Artwork { path: String },
+    Artwork {
+        path: String,
+    },
+    Backdrop {
+        item: String,
+    },
     /// Make a listed video known to `row` and `tvplay` of the client.
-    Choose { item: String },
+    Choose {
+        item: String,
+    },
 }
 
 pub struct LocalLibrary {
@@ -113,6 +120,11 @@ impl LocalLibrary {
                     .and_then(|item| Uuid::try_parse(item).ok())
                     .ok_or_else(ApiError::bad_request)?;
                 let image = self.catalogue.artwork(&self.host, item)?;
+                Ok(json!({"jpeg":STANDARD.encode(image)}))
+            }
+            Question::Backdrop { item } => {
+                let id = Uuid::try_parse(&item).map_err(|_| ApiError::bad_request())?;
+                let image = self.catalogue.picture(&self.host, id, true)?;
                 Ok(json!({"jpeg":STANDARD.encode(image)}))
             }
             Question::Choose { item } => {

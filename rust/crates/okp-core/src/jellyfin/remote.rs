@@ -8,9 +8,10 @@ use super::libraries::{self, Libraries};
 use super::visibility::Visibility;
 use super::{
     Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, allowed, catalogue, discover,
-    movies, posters, turn_is_over,
+    movies,
+    picture::{Download, Picture},
+    turn_is_over,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -358,7 +359,14 @@ impl Jellyfin {
     }
 
     /// JPEG bytes for a row the phone or the window lists.
+    #[cfg(test)]
     pub(crate) fn remote_artwork(&mut self, id: Uuid) -> Result<Vec<u8>, RemoteFailure> {
+        let plan = self.plan_picture(id, false)?;
+        let data = plan.fetch()?;
+        self.finish_picture(id, &plan, data)
+    }
+
+    pub(crate) fn plan_picture(&mut self, id: Uuid, wide: bool) -> Result<Picture, RemoteFailure> {
         self.remote(|me, server, policy| {
             me.prove_browsed(server, policy, id)?;
             let item = id;
@@ -371,8 +379,33 @@ impl Jellyfin {
             } else {
                 &me.catalogue
             };
-            let image = posters::get(server, &id, shelves, me.viewing.posters.as_ref())?;
-            STANDARD.decode(image).map_err(|_| Failure::InvalidReply)
+            if wide {
+                shelves.title(&id)?;
+            }
+            Picture::new(me, server, shelves, id, wide)
+        })
+    }
+
+    pub(crate) fn finish_picture(
+        &mut self,
+        id: Uuid,
+        plan: &Picture,
+        data: Download,
+    ) -> Result<Vec<u8>, RemoteFailure> {
+        self.remote(|me, server, policy| {
+            let key = me
+                .listed_id(id, |catalogue, key| catalogue.allows_artwork(key))
+                .ok_or(Failure::InvalidRequest)?;
+            let shelf = if me.remote.catalogue.allows_artwork(&key) {
+                &me.remote.catalogue
+            } else {
+                &me.catalogue
+            };
+            if !plan.matches(server, shelf) {
+                return Err(Failure::InvalidRequest);
+            }
+            me.still_listed(server, policy, id, &key)?;
+            Ok(data.finish())
         })
     }
 
@@ -383,14 +416,14 @@ impl Jellyfin {
             me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
-                .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
+                .listed_id(id, |catalogue, id| catalogue.row_to_ask(id).is_ok())
                 .ok_or(Failure::InvalidRequest)?;
             me.still_listed(server, policy, item, &id)?;
             let row = me
                 .remote
                 .catalogue
                 .row(&id)
-                .or_else(|_| me.catalogue.row(&id))?
+                .or_else(|_| me.catalogue.row_to_ask(&id))?
                 .clone();
             // The choice opens it for the window as long as what listed it for the phone.
             let source = me.remote.catalogue.copy(&id).cloned();
@@ -416,8 +449,19 @@ impl Jellyfin {
                 .into_iter()
                 .find(|id| self.remote.catalogue.copy(id).is_some())
             && folders.hides(&id)
-            && let Some(row) = folders.location(&id)
+            && let Some(mut row) = folders.location(&id)
         {
+            let listed = self
+                .remote
+                .catalogue
+                .artwork_row(&id)
+                .ok_or(Failure::InvalidRequest)?;
+            row["Type"] = listed["kind"].clone();
+            // A virtual collection has no physical root. Its checked members,
+            // never an ancestry probe on the collection, authorize its cover.
+            if row["Type"] == "BoxSet" {
+                return Ok(());
+            }
             policy.prove_short(server, &[row])?;
         }
         Ok(())
@@ -548,7 +592,10 @@ impl Jellyfin {
         self.libraries.issue(&policy);
         let result = work(self, &server, &policy);
         let closed = self.close_refused();
-        self.remote.untold.extend(closed);
+        if !closed.is_empty() {
+            self.remote.untold.extend(closed);
+            self.news.grow(); // the window shows it still
+        }
         if server.stopped() {
             // The viewer signed out meanwhile. The account stays for `logout`, as in `request`.
             return Err(RemoteFailure::SignedOut);

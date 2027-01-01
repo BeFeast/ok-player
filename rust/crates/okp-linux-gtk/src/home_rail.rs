@@ -1,5 +1,5 @@
-//! The films and episodes of the connected library on Home: what can be continued first, then
-//! films to pick from. The rail changes in place, so neither the page nor the rail moves and the
+//! The films and episodes of the connected library on Home: what can be continued, and in a rail
+//! of its own the films that were added last. A rail changes in place, so neither the page nor the rail moves and the
 //! keyboard focus stays while a video plays (#1531).
 
 use super::*;
@@ -18,19 +18,57 @@ struct Card {
     position: Rc<Cell<f64>>,
 }
 
-pub(crate) struct HomeRail {
+/// Both rails, under each other. The history of this computer has its own "Continue" above, so the
+/// first one says where its films come from.
+pub(crate) struct HomeRails {
     host: gtk::Box,
-    heading: gtk::Label,
+    to_continue: HomeRail,
+    added: HomeRail,
+}
+
+impl HomeRails {
+    /// Empty rails in `host`, which it shows once there is something in them.
+    pub(crate) fn new(host: &gtk::Box, surface: &EmptySurface) -> Self {
+        Self {
+            host: host.clone(),
+            to_continue: HomeRail::new(host, surface, "Continue from Jellyfin"),
+            added: HomeRail::new(host, surface, "Recently added"),
+        }
+    }
+
+    pub(crate) fn stands_in(&self, host: &gtk::Box) -> bool {
+        self.host == *host
+    }
+
+    pub(crate) fn update(
+        &self,
+        movies: &[HomeMovieItem],
+        textures: &HashMap<String, gdk::Texture>,
+    ) {
+        let (begun, added): (Vec<_>, Vec<_>) = movies.iter().partition(|movie| movie.continues);
+        self.to_continue.update(&begun, textures);
+        self.added.update(&added, textures);
+        // One way to all films is enough, beside the films when there are some.
+        self.to_continue.all.set_visible(added.is_empty());
+        self.host.set_visible(!movies.is_empty());
+    }
+}
+
+struct HomeRail {
+    section: gtk::Box,
+    all: gtk::Button,
     row: gtk::Box,
     cards: RefCell<Vec<Card>>,
     library: std::rc::Weak<jellyfin_view::LibrarySurface>,
 }
 
 impl HomeRail {
-    /// An empty rail in `host`, which it shows once there is something in it.
-    pub(crate) fn new(host: &gtk::Box, surface: &EmptySurface) -> Self {
+    fn new(host: &gtk::Box, surface: &EmptySurface, title: &str) -> Self {
+        let section = gtk::Box::new(gtk::Orientation::Vertical, host.spacing());
+        section.set_visible(false);
+        host.append(&section);
         let heading_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let heading = gtk::Label::new(Some("Movies"));
+        let heading = gtk::Label::new(Some(title));
         heading.add_css_class("okp-home-section-title");
         heading.set_xalign(0.0);
         heading.set_hexpand(true);
@@ -47,7 +85,7 @@ impl HomeRail {
             });
         }
         heading_row.append(&all);
-        host.append(&heading_row);
+        section.append(&heading_row);
 
         let rail = gtk::ScrolledWindow::new();
         rail.add_css_class("okp-home-movies-scroller");
@@ -59,38 +97,22 @@ impl HomeRail {
         row.set_margin_top(4);
         row.set_margin_bottom(8);
         rail.set_child(Some(&row));
-        host.append(&rail);
+        section.append(&rail);
         Self {
-            host: host.clone(),
-            heading,
+            section,
+            all,
             row,
             cards: RefCell::default(),
             library: Rc::downgrade(&surface.library),
         }
     }
 
-    pub(crate) fn stands_in(&self, host: &gtk::Box) -> bool {
-        self.host == *host
-    }
-
     /// Show `movies`. The card of a film that stays is the same widget, with new content only
     /// when the film or its poster changed.
-    pub(crate) fn update(
-        &self,
-        movies: &[HomeMovieItem],
-        textures: &HashMap<String, gdk::Texture>,
-    ) {
-        let heading = if movies.iter().any(|movie| movie.episode.is_some()) {
-            "Movies and shows"
-        } else {
-            "Movies"
-        };
-        if self.heading.text() != heading {
-            self.heading.set_text(heading);
-        }
+    fn update(&self, movies: &[&HomeMovieItem], textures: &HashMap<String, gdk::Texture>) {
         let mut old = self.cards.take();
         let mut cards: Vec<Card> = Vec::with_capacity(movies.len());
-        for movie in movies {
+        for &movie in movies {
             let texture = movie
                 .cover
                 .as_ref()
@@ -122,7 +144,7 @@ impl HomeRail {
         for gone in old {
             self.row.remove(&gone.button);
         }
-        self.host.set_visible(!cards.is_empty());
+        self.section.set_visible(!cards.is_empty());
         *self.cards.borrow_mut() = cards;
     }
 }

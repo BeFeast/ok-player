@@ -1427,7 +1427,7 @@ struct EmptySurface {
     >,
     home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
     /// What stands in that host now, so that new content changes it in place.
-    home_rail: Rc<RefCell<Option<Rc<home_rail::HomeRail>>>>,
+    home_rail: Rc<RefCell<Option<Rc<home_rail::HomeRails>>>>,
     /// Where an empty Home puts a Jellyfin film to continue, on its backdrop, with what the
     /// lead's button needs to play it.
     home_jellyfin_lead_host: Rc<RefCell<Option<JellyfinLeadHost>>>,
