@@ -1,6 +1,6 @@
 use std::time::{Instant, SystemTime};
 
-use crate::signed_updates::{Release, SAME_NUMBER};
+use crate::signed_updates::{Release, SAME_NUMBER, ends_offer};
 
 use super::{Channel, FOCUS_THROTTLE};
 
@@ -152,7 +152,13 @@ impl AppImageUpdateLifecycle {
     pub fn finish_install(&mut self, result: Result<(), String>) {
         if self.work == Some(AppImageWork::Install) {
             self.work = None;
-            self.problem = result.err();
+            let problem = result.err();
+            if problem.as_deref().is_some_and(ends_offer) {
+                self.offer = None;
+                self.skipped = false;
+            }
+            self.apart = problem.as_deref() == Some(SAME_NUMBER);
+            self.problem = problem.filter(|_| !self.apart);
         }
     }
 
@@ -199,6 +205,7 @@ impl AppImageUpdateLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signed_updates::{ALREADY_CURRENT, CHANNEL_CHANGED, SUPERSEDED, WITHDRAWN};
 
     fn release(build: u32) -> Release {
         serde_json::from_value(serde_json::json!({
@@ -241,5 +248,31 @@ mod tests {
 
         let view = checked(&mut updates, Ok(None));
         assert_ne!(view.status, calm);
+    }
+
+    #[test]
+    fn a_refused_install_takes_back_an_offer_that_the_channel_no_longer_has() {
+        let refused = |problem: &str| {
+            let mut updates = AppImageUpdateLifecycle::new(Channel::Beta);
+            updates.start_check(false, Instant::now());
+            updates.finish_check(Ok(Some(release(101))), Some("101"), SystemTime::now());
+            assert_eq!(updates.view().install_label, "Install Anyway");
+            assert!(updates.start_install().is_some());
+            updates.finish_install(Err(problem.to_owned()));
+            updates.view()
+        };
+        for problem in [ALREADY_CURRENT, CHANNEL_CHANGED, SUPERSEDED, WITHDRAWN] {
+            let view = refused(problem);
+            assert_eq!(view.status, problem);
+            assert!(!view.has_offer && !view.can_install && !view.can_skip && view.can_check);
+        }
+        let view = refused(SAME_NUMBER);
+        assert!(view.status.contains("did not come from the Beta channel"));
+        assert!(!view.has_offer && !view.can_install);
+
+        // The download can be tried again.
+        let view = refused("Offline");
+        assert_eq!(view.status, "Offline");
+        assert!(view.can_install);
     }
 }

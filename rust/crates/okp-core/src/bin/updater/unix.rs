@@ -1,5 +1,7 @@
 use okp_core::signed_update_state::Revalidation;
-use okp_core::signed_updates::{Channel, Feed, Platform, Release};
+use okp_core::signed_updates::{
+    ALREADY_CURRENT, CHANNEL_CHANGED, Channel, Feed, Platform, Release,
+};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
@@ -98,9 +100,9 @@ pub fn run() -> Result<()> {
     let (commands, staging_guard) = watch_input(adapter::quit_limit(fixture));
     let release = feed
         .check(adapter::PLATFORM, channel, &build, &source)?
-        .ok_or("This build is already current.")?;
+        .ok_or(ALREADY_CURRENT)?;
     if release.sha256 != expected {
-        return Err("The channel changed. Check for updates again.".into());
+        return Err(CHANNEL_CHANGED.into());
     }
     let old = adapter::installation(&target, &build, &source, fixture)?;
     // Create and register the staging directory under one lock, so the player's

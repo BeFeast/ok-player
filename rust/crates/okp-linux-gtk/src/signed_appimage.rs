@@ -1,6 +1,9 @@
 use super::*;
 use okp_core::signed_update_state::AppImageUpdateLifecycle;
-use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release, SAME_NUMBER};
+use okp_core::signed_updates::{
+    ALREADY_CURRENT, CHANNEL_CHANGED, CHECK_INTERVAL, Channel, Platform, Release, SAME_NUMBER,
+    SUPERSEDED, WITHDRAWN,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -248,11 +251,10 @@ impl AppImageUpdates {
             move || {
                 let output = command.output().map_err(|error| error.to_string())?;
                 if !output.status.success() {
-                    let reason = String::from_utf8_lossy(&output.stderr);
-                    if reason.lines().last() == Some(SAME_NUMBER) {
-                        return Err(SAME_NUMBER.to_owned());
-                    }
-                    return Err(plain(&reason, CHECK_FAILED));
+                    return Err(plain(
+                        &String::from_utf8_lossy(&output.stderr),
+                        CHECK_FAILED,
+                    ));
                 }
                 serde_json::from_slice::<Option<Release>>(&output.stdout)
                     .map_err(|error| error.to_string())
@@ -409,14 +411,19 @@ const NOT_CONFIRMED: &str = "Could not confirm the update. Try again later.";
 /// What the viewer reads of a refusal of the updater (#1927): what to do, and nothing of how it works
 /// inside. The reason goes to the log.
 fn plain(reason: &str, otherwise: &str) -> String {
+    plain_logged(reason, otherwise, &mut std::io::stderr().lock())
+}
+
+fn plain_logged(reason: &str, otherwise: &str, log: &mut dyn Write) -> String {
     let reason = reason.trim();
-    eprintln!("Updater: {reason}");
+    let _ = writeln!(log, "Updater: {reason}");
     let last = reason.lines().last().unwrap_or_default();
     let said = [
         "This copy cannot update itself. Download OK Player and install it again.",
         "A newer build is installed. Close OK Player and open it again.",
-        "This build is already current",
-        "The channel changed. Check for updates again",
+        SAME_NUMBER,
+        ALREADY_CURRENT,
+        CHANNEL_CHANGED,
         "OK Player did not quit in time",
         "Close the other OK Player or restart the computer, then update again.",
     ];
@@ -459,8 +466,8 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
         .map_err(|error| error.to_string())?;
     let problem = match line.trim_end() {
         "confirmed" => return Ok(child),
-        "superseded" => "A newer build replaced this update. Check for updates again.".to_owned(),
-        "withdrawn" => "This update was withdrawn. OK Player stays on this version.".to_owned(),
+        "superseded" => SUPERSEDED.to_owned(),
+        "withdrawn" => WITHDRAWN.to_owned(),
         other => match other.strip_prefix("retry ") {
             Some(detail) => plain(detail, NOT_CONFIRMED),
             None => "The updater stopped unexpectedly.".to_owned(),
@@ -550,6 +557,15 @@ mod tests {
                 .as_deref(),
             Some(NOT_INSTALLED)
         );
+    }
+
+    #[test]
+    fn the_log_has_the_reason_behind_the_calm_words() {
+        let mut log = Vec::new();
+        let reason = format!("warning: something else\n{SAME_NUMBER}\n");
+        assert_eq!(plain_logged(&reason, CHECK_FAILED, &mut log), SAME_NUMBER);
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("something else") && log.contains(SAME_NUMBER));
     }
 
     #[test]

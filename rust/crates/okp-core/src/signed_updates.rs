@@ -311,6 +311,24 @@ impl Feed {
 /// The channel is at the number of the running build, with other source code. Nothing of it may
 /// be installed over this build. The check itself worked, so a shell can say so calmly.
 pub const SAME_NUMBER: &str = "The release has this build number but a different source revision.";
+pub const ALREADY_CURRENT: &str = "This build is already current.";
+pub const CHANNEL_CHANGED: &str = "The channel changed. Check for updates again.";
+pub const SUPERSEDED: &str = "A newer build replaced this update. Check for updates again.";
+pub const WITHDRAWN: &str = "This update was withdrawn. OK Player stays on this version.";
+
+/// Whether an install was refused because the channel no longer has what was offered. After any
+/// other failure the same offer can be tried again.
+#[must_use]
+pub fn ends_offer(problem: &str) -> bool {
+    [
+        SAME_NUMBER,
+        ALREADY_CURRENT,
+        CHANNEL_CHANGED,
+        SUPERSEDED,
+        WITHDRAWN,
+    ]
+    .contains(&problem)
+}
 
 pub fn matches_payload(release: &Release, path: &Path) -> Result<bool> {
     let file = File::open(path).map_err(|error| error.to_string())?;
