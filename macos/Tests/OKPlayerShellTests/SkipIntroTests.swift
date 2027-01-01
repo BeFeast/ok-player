@@ -163,8 +163,10 @@ final class SkipIntroTests: XCTestCase {
         XCTAssertEqual(layer.button.frame.maxX, 1280 - 366 - 24)
         XCTAssertNil(SkipIntroPlace(window: NSSize(width: 500, height: 400), controls: 118, panel: 366))
         XCTAssertNil(SkipIntroPlace(window: NSSize(width: 480, height: 180), controls: 118, panel: 0))
+        panel.setFrameOrigin(NSPoint(x: 500 - 366, y: 100))
         root.setFrameSize(NSSize(width: 500, height: 400))
         XCTAssertTrue(layer.button.isHidden)
+        panel.setFrameOrigin(NSPoint(x: 1280 - 366, y: 100))
         root.setFrameSize(NSSize(width: 1280, height: 720))
         XCTAssertFalse(layer.button.isHidden)
         layer.allowed = false
