@@ -27,6 +27,7 @@ pub(super) use music::Music;
 pub(super) use still::still;
 mod clip;
 use super::focus::FocusLease;
+use super::intro::IntroLease;
 use super::server::{Failure, MediaRoute, RangeBudget, Server};
 use super::subtitles::{self, SubtitleLease};
 use super::trickplay::PreviewLease;
@@ -924,6 +925,7 @@ pub struct DirectStream {
     reader: PlaybackReader,
     _preview: Option<PreviewLease>,
     _focus: Option<FocusLease>,
+    _intro: Option<IntroLease>,
     _audio: Option<audio::Lease>,
     _clip: Option<clip::ClipLease>,
     _subtitles: Option<SubtitleLease>,
@@ -941,6 +943,7 @@ impl DirectStream {
             reader: PlaybackReader::default(),
             _preview: None,
             _focus: None,
+            _intro: None,
             _clip: None,
             _subtitles: None,
             _audio: None,
@@ -1000,6 +1003,13 @@ impl DirectStream {
             entry.verified_scenes,
             Uuid::parse_str(&entry.source.version).ok(),
         );
+        // Another edition is a title of its own, with marks on its own clock.
+        let of_file = match entry.source.item_chapters {
+            true => Some(entry.source.item),
+            false => Uuid::parse_str(&entry.source.version).ok(),
+        };
+        let intro =
+            of_file.map(|item| IntroLease::register(location, entry.source.server.clone(), item));
         let subtitles = SubtitleLease::register(
             location,
             entry.source.server.clone(),
@@ -1021,6 +1031,7 @@ impl DirectStream {
             reader: PlaybackReader::default(),
             _preview: preview,
             _focus: Some(focus),
+            _intro: intro,
             _subtitles: Some(subtitles),
         })
     }
