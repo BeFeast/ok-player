@@ -19,7 +19,11 @@ mod libraries;
 mod matroska;
 mod mp4;
 pub mod mpv_stream;
+<<<<<<< HEAD
 mod news;
+=======
+mod picture;
+>>>>>>> e60a2877a
 mod posters;
 mod queue;
 pub(crate) mod remote;
@@ -701,7 +705,14 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let (action, ask, after) = match Action::read(request) {
+        self.answer_request(Action::read(request))
+    }
+
+    fn answer_request(
+        &mut self,
+        parsed: Result<(Action, Option<u64>, Option<u64>), Failure>,
+    ) -> Value {
+        let (action, ask, after) = match parsed {
             Ok((action, ask, after)) => (Ok(action), ask, after),
             Err(error) => (Err(error), None, None),
         };

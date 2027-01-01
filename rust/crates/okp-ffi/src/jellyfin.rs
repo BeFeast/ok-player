@@ -167,10 +167,7 @@ pub unsafe extern "C" fn okp_jellyfin_request(
         return ptr::null_mut();
     }
     let request = unsafe { CStr::from_ptr(request_json) }.to_bytes();
-    let Ok(mut session) = client.client.lock() else {
-        return ptr::null_mut();
-    };
-    let response = session.request(request);
+    let response = Jellyfin::shared_request(&client.client, request);
     CString::new(response.to_string()).map_or(ptr::null_mut(), CString::into_raw)
 }
 

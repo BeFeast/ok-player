@@ -14,6 +14,7 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
 const MAX_IMAGE: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Cache {
     root: PathBuf,
     account: String,
@@ -32,7 +33,7 @@ impl Cache {
         (&self.root, &self.account)
     }
 
-    fn path(&self, id: &str, version: &str) -> io::Result<PathBuf> {
+    pub(super) fn path(&self, id: &str, version: &str) -> io::Result<PathBuf> {
         // The account is itself a digest of origin, server UUID and user UUID.
         let key =
             crate::sha256sums::sha256_hex(format!("{}:{id}:{version}", self.account).as_bytes());
@@ -171,7 +172,8 @@ pub(super) fn get(
         Some("Backdrop/0") => "Backdrop/0",
         _ => "Primary",
     };
-    load(server, id, kind, path)
+    let source = row.and_then(|r| r["coverSource"].as_str()).unwrap_or(id);
+    load(server, source, kind, path)
 }
 
 fn load(
@@ -192,7 +194,7 @@ fn load(
     Ok(STANDARD.encode(bytes))
 }
 
-fn read(path: &Path) -> Option<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_IMAGE {
         return None;
@@ -215,7 +217,7 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static WRITER: Mutex<()> = Mutex::new(());
     let _guard = WRITER.lock().map_err(|_| io::ErrorKind::Other)?;
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
