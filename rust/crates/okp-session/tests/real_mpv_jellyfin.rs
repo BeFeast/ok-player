@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MOVIE: &str = "26d0a6ed629f4ef78fbe19b4c451952b";
 const EDITION: &str = "c17974a682154f8289a35fd0460da330";
@@ -77,7 +77,7 @@ fn serve(
     container: &'static str,
     sound: Vec<u8>,
     preselect: bool,
-) -> (String, std::thread::JoinHandle<()>) {
+) -> (String, std::thread::JoinHandle<usize>) {
     assert!(data.len() < 1_048_576);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -85,14 +85,16 @@ fn serve(
     let worker = std::thread::spawn(move || {
         // The details route reads PlaybackInfo and credits first. The
         // player then opens the chosen sidecars before any preview calls.
-        let steps: &[usize] = if preselect {
-            &[0, 1, 2, 9, 2, 10, 3, 4, 7, 8, 5, 6]
+        let steps = if preselect {
+            vec![0, 1, 2, 9, 2, 10, 3, 4, 7, 5, 6]
         } else if sound.is_empty() {
-            &[0, 1, 2, 3, 4, 5, 6]
+            vec![0, 1, 2, 3, 4, 5, 6]
         } else {
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
         };
-        for &step in steps {
+        let mut steps = std::collections::VecDeque::from(steps);
+        let mut audio_requests = 0;
+        while let Some(step) = steps.pop_front() {
             let mut socket = None;
             assert!(wait_for(|| {
                 socket = listener.accept().ok();
@@ -160,12 +162,26 @@ fn serve(
                     assert!(line.contains(EDITION));
                     (200, "Content-Type: image/jpeg\r\n".into(), trickplay_sheet())
                 }
-                _ => {
-                    let last = if step == 7 {0} else {sound.len()-1};
+                7 => {
                     assert!(line.starts_with(&format!("GET /OKPlayer/Audio/{MOVIE}/{EDITION}/7 ")));
-                    assert!(fields.contains(&format!("range: bytes=0-{last}\n")));
+                    audio_requests += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    let last = if fields.contains("range: bytes=0-0\n") {
+                        steps.push_front(7);
+                        0
+                    } else {
+                        let requested_end = fields
+                            .lines()
+                            .find_map(|h| h.strip_prefix("range: bytes=0-"))
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        assert!((sound.len() - 1..1 << 20).contains(&requested_end));
+                        sound.len() - 1
+                    };
                     (206, format!("Content-Range: bytes 0-{last}/{}\r\nContent-Type: audio/mp4\r\nETag: \"sidecar1\"\r\n", sound.len()),sound[..=last].to_vec())
                 }
+                _ => unreachable!(),
             };
             write!(
                 client,
@@ -175,6 +191,7 @@ fn serve(
             .unwrap();
             client.write_all(&bytes).unwrap();
         }
+        audio_requests
     });
     (address, worker)
 }
@@ -982,10 +999,17 @@ fn exercise_playback(preselect: bool) {
         assert!(pixels[center + channel] > 225 && pixels[center + 2 - channel] < 30);
         keys.push(key);
     }
-    if !preselect && container != "wav" {
-        check_external_audio(&session);
+    let audio_ready = (!preselect && container != "wav").then(|| check_external_audio(&session));
+    let audio_requests = worker.join().unwrap();
+    if let Some(elapsed) = audio_ready {
+        eprintln!(
+            "Sidecar audio-ready: {audio_requests} HTTP requests, {} ms",
+            elapsed.as_millis()
+        );
+        assert_eq!(audio_requests, 1);
+    } else {
+        assert_eq!(audio_requests, usize::from(preselect));
     }
-    worker.join().unwrap();
     if !preselect && container != "wav" {
         check_jellyfin_subtitle_selection(&session, root.path());
     }
@@ -1204,7 +1228,7 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
     assert!(rows()[1].selected && !rows()[3].selected);
 }
 
-fn check_external_audio(session: &Session) {
+fn check_external_audio(session: &Session) -> Duration {
     use okp_session::protocol::TrackKind;
     let audio = || {
         let QueryResult::Tracks { tracks } = session.query(&Query::Tracks {}) else {
@@ -1225,6 +1249,7 @@ fn check_external_audio(session: &Session) {
             id,
         })
     };
+    let started = Instant::now();
     assert!(matches!(
         select(menu[1].id),
         DispatchResult::Accepted { .. }
@@ -1241,11 +1266,13 @@ fn check_external_audio(session: &Session) {
         "{:?}",
         session.snapshot().tracks
     );
+    let elapsed = started.elapsed();
     assert_eq!(audio().len(), 2);
     select(menu[0].id);
     assert!(wait_for(|| audio()[0].selected));
     select(audio()[1].id);
     assert!(wait_for(|| audio().len() == 2 && audio()[1].selected));
+    elapsed
 }
 
 /// #1760: the row of a library film opens again, by each way there is.

@@ -370,7 +370,9 @@ def exercise_loopback(name, video, port):
     elif name == "unified-series":
         for i, number in enumerate((4, 4, 5)):
             item, source = fixture["EPISODES"][number], fixture["EDITIONS"][number]
-            request(f"Videos/{item}/stream?mediaSourceId={source}", Range="bytes=0-0")
+            # The player opens a film with one byte, or with the whole first range when it knows the size.
+            last = video.stat().st_size - 1 if i else 0
+            request(f"Videos/{item}/stream?mediaSourceId={source}", Range=f"bytes=0-{last}")
             request(f"Shows/{fixture['SHOW']}/Episodes?startItemId={item}&limit=2&isMissing=false")
             if not i:
                 request("Items?searchTerm=Midnight+Line")

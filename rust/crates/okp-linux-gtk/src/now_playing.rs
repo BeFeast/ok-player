@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::music_view::MusicChip;
+use okp_session::history::disk::DiskQuestions;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Details {
@@ -15,10 +16,68 @@ pub(crate) struct Details {
 #[derive(Default)]
 pub(crate) struct NowPlaying {
     pub(crate) details: Details,
-    source_generation: u64,
-    /// The found poster of the open link, kept so it is looked up once.
-    link_poster: Option<PathBuf>,
+    link_poster: LinkPoster,
+    link_poster_changed: bool,
     cover: CoverFile,
+}
+
+struct LinkPoster {
+    questions: DiskQuestions<String, Option<PathBuf>>,
+    source: Option<(u64, String)>,
+    serial: u64,
+    found: Option<PathBuf>,
+}
+
+impl Default for LinkPoster {
+    fn default() -> Self {
+        Self::new(|url| {
+            okp_core::url_poster::cached_url_poster(&thumbnails::poster_cache_dir(), url)
+        })
+    }
+}
+
+impl LinkPoster {
+    fn new(find: impl Fn(&str) -> Option<PathBuf> + Send + Sync + 'static) -> Self {
+        Self {
+            questions: DiskQuestions::new(move |url: &String| find(url)),
+            source: None,
+            serial: 0,
+            found: None,
+        }
+    }
+
+    fn resolve(&mut self, generation: u64, url: Option<&str>, changed: bool) -> Option<&Path> {
+        let source = url.map(|url| (generation, url.to_owned()));
+        if self.source != source {
+            self.found = None;
+            self.source = source;
+            self.invalidate();
+        } else if changed && self.found.is_none() {
+            self.invalidate();
+        }
+        let serial = self.serial.to_string();
+        for (key, found) in self.questions.take() {
+            if key == serial {
+                self.found = found;
+            }
+        }
+        self.found.as_deref()
+    }
+
+    fn invalidate(&mut self) {
+        self.questions.retain(|_| false);
+        self.serial += 1;
+        if let Some((_, url)) = &self.source {
+            self.questions
+                .ask([(self.serial.to_string(), None, url.clone())]);
+        }
+    }
+}
+
+impl NowPlaying {
+    pub(crate) fn invalidate_link_poster(&mut self) {
+        self.link_poster_changed = true;
+    }
 }
 
 /// Called from the state poll. `song` is the track the Music lane plays, `poster` the picture
@@ -31,11 +90,11 @@ pub(crate) fn refresh(
 ) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    if state.now_playing.source_generation != generation {
-        state.now_playing.source_generation = generation;
-        state.now_playing.link_poster = None;
-    }
     if !has_media || names_nothing(&state) {
+        state
+            .now_playing
+            .link_poster
+            .resolve(generation, None, false);
         state.now_playing.details = Details::default();
         return;
     }
@@ -60,21 +119,20 @@ pub(crate) fn refresh(
         (None, Some((credit, texture))) => (credit, texture),
         (None, None) => (None, None),
     };
-    if state.now_playing.link_poster.is_none()
-        && let Some(url) = url.as_deref()
-        && !okp_core::jellyfin::is_direct_play(url)
-    {
-        state.now_playing.link_poster =
-            okp_core::url_poster::cached_url_poster(&thumbnails::poster_cache_dir(), url);
-    }
+    let changed = std::mem::take(&mut state.now_playing.link_poster_changed);
+    let link_art = state
+        .now_playing
+        .link_poster
+        .resolve(
+            generation,
+            url.as_deref()
+                .filter(|url| !okp_core::jellyfin::is_direct_play(url)),
+            changed,
+        )
+        .map(local_file_uri);
     let art_url = match texture {
         Some(texture) => state.now_playing.cover.uri(&texture),
-        None => state
-            .now_playing
-            .link_poster
-            .as_deref()
-            .or(poster.map(Path::new))
-            .map(local_file_uri),
+        None => link_art.or_else(|| poster.map(Path::new).map(local_file_uri)),
     };
     state.now_playing.details = Details {
         // A song's own performer before its album's.
@@ -178,6 +236,54 @@ mod tests {
         metadata
             .get(key)
             .map(|value| String::try_from(value.clone()).expect("a string"))
+    }
+
+    #[test]
+    fn desktop_media_panel_refresh_does_not_wait_for_an_old_link_poster() {
+        let (_dir, state) = playing("https://example.invalid/first");
+        let (started, lookups) = std::sync::mpsc::channel();
+        let (release, answers) = std::sync::mpsc::channel();
+        let answers = std::sync::Mutex::new(answers);
+        let patience = std::time::Duration::from_secs(5);
+        state.borrow_mut().now_playing.link_poster = LinkPoster::new(move |url| {
+            started.send(url.to_owned()).unwrap();
+            answers.lock().unwrap().recv_timeout(patience).ok()
+        });
+        refresh(&state, true, None, None);
+        assert_eq!(
+            lookups.recv_timeout(patience).unwrap(),
+            "https://example.invalid/first"
+        );
+
+        {
+            let mut player = state.borrow_mut();
+            player.source_generation += 1;
+            player.current_url = Some("https://example.invalid/second".into());
+        }
+        refresh(&state, true, None, None);
+        assert_eq!(state.borrow().now_playing.details.art_url, None);
+        release.send(PathBuf::from("/cache/first.jpg")).unwrap();
+        assert_eq!(
+            lookups.recv_timeout(patience).unwrap(),
+            "https://example.invalid/second"
+        );
+        refresh(&state, true, None, None);
+        assert_eq!(state.borrow().now_playing.details.art_url, None);
+        let second = PathBuf::from("/cache/second.jpg");
+        release.send(second.clone()).unwrap();
+        assert!(
+            state
+                .borrow()
+                .now_playing
+                .link_poster
+                .questions
+                .settle(patience)
+        );
+        refresh(&state, true, None, None);
+        assert_eq!(
+            state.borrow().now_playing.details.art_url,
+            Some(local_file_uri(&second))
+        );
     }
 
     #[test]

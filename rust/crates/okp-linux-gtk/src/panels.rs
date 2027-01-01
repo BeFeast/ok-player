@@ -316,15 +316,14 @@ pub(crate) fn render_chapters_panel(
     actions: &mut Vec<SidePanelAction>,
 ) {
     let mut view = snapshot.chapters_view.clone();
-    let folder = pictures_folder(&state.borrow()).filter(|_| snapshot.current_file.is_some());
-    if let Some(folder) = &folder {
-        // The cached frame lookup is platform I/O; the session view only carries the result.
+    let player = state.borrow();
+    if snapshot.current_file.is_some() {
         view.attach_thumbnails(|row| {
-            snapshot
-                .chapters
-                .get(row.index)
-                .and_then(|chapter| thumbnails::existing_thumbnail_path(folder, chapter))
-                .map(|thumbnail| thumbnail.to_string_lossy().into_owned())
+            player
+                .chapter_thumbnails
+                .get(&row.index)
+                .and_then(|(path, _)| path.as_ref())
+                .map(|path| path.to_string_lossy().into_owned())
         });
     }
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
@@ -339,19 +338,21 @@ pub(crate) fn render_chapters_panel(
         actions.push(SidePanelAction::None);
 
         for row in &view.chapters {
-            let player = state.borrow();
             let has_board = player.storyboard.is_some() && !player.private_session;
-            let jpeg = if row.thumbnail.is_some() {
-                None
-            } else {
-                chapter_frame(&player, row.time)
-            };
-            controls
-                .up_next_list
-                .append(&chapter_row(row, jpeg, has_board));
+            let local = player
+                .chapter_thumbnails
+                .get(&row.index)
+                .map(|(_, texture)| texture);
+            let remote = chapter_frame(&player, row.time).and_then(jpeg_texture);
+            controls.up_next_list.append(&chapter_row_with_texture(
+                row,
+                local.or(remote.as_ref()),
+                has_board,
+            ));
             actions.push(SidePanelAction::Chapter(row.time));
         }
     }
+    drop(player);
     // The explicit detection action sits above the interval list so it remains visible at
     // the initial scroll position even when the fallback reaches its marker cap.
     render_detect_chapters_section(controls, &view, actions);
@@ -581,23 +582,27 @@ fn chapter_frame(state: &PlayerState, time: f64) -> Option<&[u8]> {
         .flatten()
 }
 
-/// Where the pictures of the open file are, once its disk has said so.
-fn pictures_folder(state: &PlayerState) -> Option<PathBuf> {
-    let (generation, folder) = state.pictures_folder.as_ref()?;
-    (*generation == state.source_generation).then(|| folder.clone())
-}
-
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
     let mut dirty = false;
     let events: Vec<_> = controls.thumbnail_events.borrow().try_iter().collect();
     for event in events {
         match event {
-            thumbnails::ThumbnailEvent::Folder { generation, folder } => {
-                state.borrow_mut().pictures_folder = Some((generation, folder));
-                dirty = true;
-            }
-            thumbnails::ThumbnailEvent::ChapterReady => {
-                dirty = true;
+            thumbnails::ThumbnailEvent::ChapterReady {
+                generation,
+                request,
+                index,
+                cached,
+                jpeg,
+            } => {
+                let mut player = state.borrow_mut();
+                if player.source_generation == generation
+                    && player.chapter_thumbnail_request == request
+                    && player.thumbnail_request_key.is_some()
+                    && let Some(texture) = jpeg_texture(&jpeg)
+                {
+                    player.chapter_thumbnails.insert(index, (cached, texture));
+                    dirty = true;
+                }
             }
             thumbnails::ThumbnailEvent::StoryboardBatch { generation, frames } => {
                 let mut state = state.borrow_mut();
@@ -712,18 +717,23 @@ pub(crate) fn request_chapter_thumbnail_warm(
 
     if should_start {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let generation = {
+        let job = {
             let mut state = state.borrow_mut();
             if let Some(last) = state.storyboard_cancel.replace(Arc::clone(&cancel)) {
                 last.store(true, std::sync::atomic::Ordering::Release);
             }
-            state.source_generation
+            state.chapter_thumbnails.clear();
+            state.chapter_thumbnail_request += 1;
+            thumbnails::ChapterThumbnailJob {
+                generation: state.source_generation,
+                request: state.chapter_thumbnail_request,
+                cancel,
+            }
         };
         thumbnails::warm_chapter_thumbnails(
             media_path.clone(),
             snapshot.chapters.clone(),
-            generation,
-            cancel,
+            job,
             controls.thumbnail_sender.clone(),
         );
     }
@@ -980,9 +990,23 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
 pub(crate) const CHAPTER_THUMB_WIDTH: i32 = 112;
 pub(crate) const CHAPTER_THUMB_HEIGHT: i32 = 63;
 
-pub(crate) fn chapter_row(
+fn jpeg_texture(bytes: &[u8]) -> Option<gdk::Texture> {
+    gdk::Texture::from_bytes(&glib::Bytes::from(bytes)).ok()
+}
+
+#[cfg(test)]
+fn chapter_row(
     chapter: &ChapterRow,
     storyboard_jpeg: Option<&[u8]>,
+    reserve_thumbnail: bool,
+) -> gtk::ListBoxRow {
+    let texture = storyboard_jpeg.and_then(jpeg_texture);
+    chapter_row_with_texture(chapter, texture.as_ref(), reserve_thumbnail)
+}
+
+fn chapter_row_with_texture(
+    chapter: &ChapterRow,
+    texture: Option<&gdk::Texture>,
     reserve_thumbnail: bool,
 ) -> gtk::ListBoxRow {
     let is_current = chapter.is_current;
@@ -998,13 +1022,8 @@ pub(crate) fn chapter_row(
     let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row_box.set_hexpand(true);
 
-    let picture = if let Some(thumbnail) = chapter.thumbnail.as_deref() {
-        let pic = gtk::Picture::for_filename(thumbnail);
-        Some(pic)
-    } else if let Some(bytes) = storyboard_jpeg {
-        gdk::Texture::from_bytes(&glib::Bytes::from(bytes))
-            .ok()
-            .map(|texture| gtk::Picture::for_paintable(&texture))
+    let picture = if let Some(texture) = texture {
+        Some(gtk::Picture::for_paintable(texture))
     } else if reserve_thumbnail {
         // Keep the viewport stable while JPEGs arrive and older frames are evicted.
         Some(gtk::Picture::new())
@@ -1586,6 +1605,7 @@ mod tests {
                     .unwrap();
             pixels.fill(0x4488aaff);
             pixels.savev(&path, "png", &[]).unwrap();
+            let picture = fs::read(&path).unwrap();
             let long = "An unusually long chapter title for checking text wrapping in the \
                         player with ContinuousUnbrokenWordsAcrossTheView and a little more";
             let row = |index: usize, title: &str| {
@@ -1598,7 +1618,7 @@ mod tests {
                         is_current: index == 0,
                         thumbnail: Some(path.to_string_lossy().into_owned()),
                     },
-                    None,
+                    Some(&picture),
                     false,
                 )
             };
