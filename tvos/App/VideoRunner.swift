@@ -57,11 +57,12 @@ private final class PlayerTransport: TVTransport {
 @MainActor
 private final class CaptionInteraction: NSObject, AVPlayerViewControllerDelegate {
     var requested = false
+    var selected = false
     private var sawHiddenBar = false
 
     func playerViewController(_ playerViewController: AVPlayerViewController,
                               didSelect option: AVMediaSelectionOption?, in group: AVMediaSelectionGroup) {
-        if option?.mediaType == .subtitle { requested = true }
+        if option?.hasMediaCharacteristic(.legible) == true { selected = true }
     }
 
     func playerViewController(_ playerViewController: AVPlayerViewController,
@@ -160,7 +161,7 @@ private final class CaptionMenu {
         UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
             guard let self else { return }
             wanted = .some(at)
-            (controller.delegate as? CaptionInteraction)?.requested = true
+            (controller.delegate as? CaptionInteraction)?.selected = at != nil
             keep(at.map { self.names[$0] }.map(TVSubtitleChoice.track) ?? .off)
             look()
         }
@@ -363,6 +364,7 @@ final class VideoRunner {
                 if menu == nil, session.opening.picture != nil {
                     // Not before the picture, see `CaptionMenu.look`.
                     if asked != nil {
+                        watch.retrySelection()
                         await session.askAgainForCaptions(request)
                         guard !Task.isCancelled, controller.player === player else { break }
                         // What failed was the choice before.
@@ -388,6 +390,19 @@ final class VideoRunner {
                 menu?.showLoading(on: captions.loading ? at : nil)
                 if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
                 #if os(tvOS)
+                if interaction.selected {
+                    interaction.selected = false
+                    watch.retrySelection()
+                    if captions.failed, let option {
+                        // The report still describes the previous request.
+                        await session.askAgainForCaptions(request)
+                        guard !Task.isCancelled, controller.player === player else { break }
+                        guard item.currentMediaSelection.selectedMediaOption(in: group) == option else { continue }
+                        captions.failed = false
+                        item.select(nil, in: group)
+                        item.select(option, in: group)
+                    }
+                }
                 if interaction.requested {
                     interaction.requested = false
                     watch.showLoadingAgain()

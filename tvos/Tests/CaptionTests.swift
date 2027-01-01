@@ -68,6 +68,21 @@ final class CaptionTests: XCTestCase {
         XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(19)).note)
     }
 
+    func testChoosingTheFailedTrackAgainStartsANewAttemptButOpeningControlsDoesNot() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let failure = TVCaptions(tracks: 1, failed: true)
+        let pending = TVCaptions(tracks: 1, loading: true)
+        _ = watch.look(failure, chosen: true, shown: true, at: start)
+        watch.showLoadingAgain()
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(12)).note)
+        XCTAssertNil(watch.look(pending, chosen: true, shown: true, at: start + .seconds(13)).note)
+        watch.retrySelection()
+        XCTAssertEqual(watch.look(pending, chosen: true, shown: true, at: start + .seconds(14)).note, TVCaptionWatch.loading)
+        XCTAssertEqual(watch.look(failure, chosen: true, shown: true, at: start + .seconds(90)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failure, chosen: true, shown: true, at: start + .seconds(99)).note)
+    }
+
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
         XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)
