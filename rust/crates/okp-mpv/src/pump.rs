@@ -593,6 +593,8 @@ struct PumpShared {
     /// So many times nothing lets go of the end.
     #[cfg(test)]
     keeps_its_end: AtomicUsize,
+    #[cfg(test)]
+    let_go_attempts: AtomicUsize,
     is_utf_16: Mutex<fn(&Path) -> bool>,
     /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
     ab_loop_writes: AtomicU64,
@@ -705,6 +707,8 @@ impl EventPump {
             loads: Mutex::new(()),
             #[cfg(test)]
             keeps_its_end: AtomicUsize::new(0),
+            #[cfg(test)]
+            let_go_attempts: AtomicUsize::new(0),
             is_utf_16: Mutex::new(crate::subtitle_charset::is_utf_16),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
@@ -785,6 +789,11 @@ impl EventPump {
     #[cfg(test)]
     pub(crate) fn keep_its_end(&self, times: usize) {
         self.shared.keeps_its_end.store(times, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn let_go_attempts(&self) -> usize {
+        self.shared.let_go_attempts.load(Ordering::Acquire)
     }
 
     /// No file is stopped at its end while a load is on its way.
@@ -1358,6 +1367,7 @@ fn look_at_held_end(shared: &PumpShared) {
 fn let_go(shared: &PumpShared) {
     #[cfg(test)]
     {
+        shared.let_go_attempts.fetch_add(1, Ordering::AcqRel);
         let less = |times: usize| times.checked_sub(1);
         let kept = &shared.keeps_its_end;
         if kept
