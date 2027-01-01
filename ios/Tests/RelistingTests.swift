@@ -10,6 +10,8 @@ private final class Shelves {
     /// Titles whose picture the player does not have.
     var bare: Set<String> = []
     var pause: Duration = .zero
+    /// For lists only, on top of that.
+    var listPause: Duration = .zero
     /// How many lists it answers with a refusal, and with which.
     var notReady = 0
     /// How many titles it refuses because it has not signed in yet.
@@ -28,7 +30,7 @@ private final class Shelves {
 
     func browse(_ list: Relisting.List, _ cursor: String?) async throws -> BrowsePage {
         pages.append("\(Self.name(list)) \(cursor ?? "-")")
-        try await Task.sleep(for: pause)
+        try await Task.sleep(for: pause + listPause)
         if case .folder("season") = list, !listed.contains("season") { throw Self.refusal }
         try ready()
         switch list {
@@ -38,7 +40,10 @@ private final class Shelves {
         case .folder("season"): return offer([film(100)])
         case .folder, .search:
             let first = Int(cursor ?? "0")!
-            let films = (first..<first + Self.perPage).map(film)
+            // A search finds other films than the folder has.
+            var number = first
+            if case .search = list { number += 500 }
+            let films = (number..<number + Self.perPage).map(film)
             return offer(films, next: first + Self.perPage < 12 ? "\(first + Self.perPage)" : nil)
         }
     }
@@ -93,6 +98,16 @@ final class RelistingTests: XCTestCase {
         try await lists.listed(key, waits: waits, ask: { try await self.player.browse($0, $1) }) {
             try await self.turns.take { try await self.player.open(key) }
         }
+    }
+
+    /// Throws instead of waiting forever.
+    private func pagesAsked(_ count: Int) async throws {
+        for _ in 0..<2000 {
+            if player.pages.count >= count { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTFail("only \(player.pages) was asked for")
+        throw CancellationError()
     }
 
     /// The covers on the screen are asked for at once. Returns those that came.
@@ -185,7 +200,7 @@ final class RelistingTests: XCTestCase {
         player.startsAgain()
         player.notReady = .max
         let waiting = page.items.compactMap(\.artwork).map { path in Task { try? await self.open(path) } }
-        while player.pages.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+        try await pagesAsked(1)
         let other = await turns.take { "another screen" }
         XCTAssertEqual(other, "another screen")
         XCTAssertLessThan(player.pages.count, Relisting.waits.count + 1, "it waited for the others")
@@ -197,7 +212,7 @@ final class RelistingTests: XCTestCase {
         player.startsAgain()
         player.notReady = .max
         let waiting = page.items.compactMap(\.artwork).map { path in Task { try? await self.open(path) } }
-        while player.pages.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+        try await pagesAsked(1)
         waiting.forEach { $0.cancel() }
         for one in waiting { _ = await one.value }
         let asked = player.pages.count
@@ -276,10 +291,10 @@ final class RelistingTests: XCTestCase {
     func testALateAnswerOfTheFirstPlayerIsNotWrittenDownForTheSecond() async throws {
         let page = try await browse(.folder("movies"))
         player.startsAgain()
-        player.pause = .milliseconds(20)
+        player.listPause = .milliseconds(50)
         let listing = Task { try? await self.browse(.search(source: "jellyfin", text: "film")) }
         let cover = Task { try? await self.open(page.items[0].artwork!) }
-        while player.pages.count < 2 { try await Task.sleep(for: .milliseconds(1)) }
+        try await pagesAsked(2)
         lists.forget()
         _ = await (listing.value, cover.value)
         player.startsAgain()
