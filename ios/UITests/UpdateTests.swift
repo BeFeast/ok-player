@@ -45,6 +45,55 @@ final class UpdateTests: XCTestCase {
         XCTAssertGreaterThan(app.frame.width, app.frame.height)
     }
 
+    private func remotePosition() throws -> Int {
+        let slider = app.sliders["Position"]
+        XCTAssertTrue(slider.waitForExistence(timeout: 8))
+        let time = try XCTUnwrap(slider.value as? String)
+        let parts = try time.split(separator: ":").map { try XCTUnwrap(Int($0)) }
+        XCTAssertGreaterThanOrEqual(parts.count, 2)
+        return parts.reduce(0) { $0 * 60 + $1 }
+    }
+
+    func testRemotePlaybackSurvivesPhoneReplacement() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let address = environment["OKP_UPDATE_SERVER"], let player = environment["OKP_UPDATE_PLAYER"] else {
+            throw XCTSkip("Run verify-update.py with --phone-helper")
+        }
+        server = address
+        continueAfterFailure = false
+        defer { app.terminate() }
+        launch()
+        let add = app.buttons["add-by-address"]
+        XCTAssertTrue(add.waitForExistence(timeout: 15))
+        add.tap()
+        let field = app.textFields["address"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText(player + "\n")
+        let code = app.textFields["code"]
+        XCTAssertTrue(code.waitForExistence(timeout: 10))
+        code.typeText("KTWZBX")
+        let movie = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Northbound'")).firstMatch
+        XCTAssertTrue(movie.waitForExistence(timeout: 20))
+        movie.tap()
+        let before = try remotePosition()
+        let request = try await read("__request/" + suite)
+        let id = try XCTUnwrap(request.id)
+        let answer = try await wait(id, for: "go")
+        XCTAssertNil(answer.playOn)
+        app.terminate()
+        try await Task.sleep(for: .seconds(3))
+        app.launchEnvironment["OKP_UPDATE_ID"] = id
+        app.launchEnvironment["OKP_UPDATE_BUILD"] = "102"
+        app.launch()
+        let bar = app.buttons["mini-bar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 20))
+        XCTAssertTrue(bar.label.contains("Northbound"))
+        bar.tap()
+        XCTAssertGreaterThanOrEqual(try remotePosition(), before + 17)
+        XCTAssertEqual(app.buttons["play-pause"].label, "Pause")
+    }
+
     func testKeyboardLandscapeCancelAndRestore() async throws {
         guard let address = ProcessInfo.processInfo.environment["OKP_UPDATE_SERVER"] else {
             throw XCTSkip("Run verify-update.py")

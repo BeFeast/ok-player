@@ -1,4 +1,4 @@
-"""Run in a clean iPhone Simulator after ios/build.sh simulator: verify-update.py DEVICE"""
+"""Run in a clean iPhone Simulator after ios/build.sh simulator: verify-update.py DEVICE [--phone-helper PROGRAM]"""
 from http.server import ThreadingHTTPServer
 import importlib.util
 import json
@@ -44,6 +44,10 @@ class Jellyfin(subs.Jellyfin):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    args = sys.argv[2:]
+    helper = None
+    if args[:1] == ["--phone-helper"]:
+        helper, args = args[1], args[2:]
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
         server.device = sys.argv[1]
         server.daemon_threads = True
@@ -51,17 +55,28 @@ def main():
         server.fixture = (remote.fake.movie(remote.SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
         Thread(target=server.serve_forever, daemon=True).start()
+        player = None
+        env = dict(os.environ, TEST_RUNNER_OKP_UPDATE_SERVER=f"http://127.0.0.1:{server.server_port}")
         try:
+            if helper:
+                player = subprocess.Popen(
+                    [helper, "player", "--name", "Desk Mac", "--platform", "macos", "--code", "KTWZBX",
+                     "--exit-with-stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                port = json.loads(player.stdout.readline())["port"]
+                env["TEST_RUNNER_OKP_UPDATE_PLAYER"] = f"127.0.0.1:{port}"
+                Thread(target=lambda: player.stdout.read(), daemon=True).start()
             return subprocess.call([
                 "xcodebuild", "-project", "OKPlayerRemote.xcodeproj", "-scheme", "OKPlayerRemote",
                 "-configuration", "Debug", "-destination", f"id={server.device}",
                 "-only-testing:OKPlayerRemoteUITests/UpdateTests",
                 "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_UPDATE_TEST",
-                "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=IOS,
-                env=dict(os.environ, TEST_RUNNER_OKP_UPDATE_SERVER=f"http://127.0.0.1:{server.server_port}"))
+                "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *args, "test"], cwd=IOS, env=env)
         finally:
             server.film.stop()
             server.shutdown()
+            if player:
+                player.stdin.close()
+                player.wait(timeout=10)
 
 
 if __name__ == "__main__":
