@@ -325,6 +325,9 @@ final class VideoRunner {
             let playing = player.timeControlStatus == .playing
             #if OKP_INTRO_TEST && os(tvOS) && targetEnvironment(simulator)
             if shown && playing { introSample("playing", player) }
+            #if OKP_UPDATE_TEST
+            if shown && player.timeControlStatus == .paused { introSample("paused", player) }
+            #endif
             #endif
             session.keepPlaceInTurn(request, playing: playing)
             let paused = player.timeControlStatus == .paused && (visible || away)

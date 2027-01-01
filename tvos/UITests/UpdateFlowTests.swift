@@ -1,0 +1,148 @@
+import XCTest
+
+@MainActor
+final class UpdateFlowTests: XCTestCase {
+    private let app = XCUIApplication()
+    private var port = ""
+    private let remote = XCUIRemote.shared
+    private var cancel: XCUIElement { app.buttons["Отменить"].firstMatch }
+
+    private struct Message: Decodable {
+        var id: String?
+        var status: String?
+        var at: Int?
+        var retryAt: Int?
+        var playOn: Int?
+    }
+
+    private func read(_ route: String) async throws -> Data {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/\(route)"))
+        let (data, response) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        return data
+    }
+
+    private func ask() async throws -> String {
+        let data = try await read("__request")
+        return try XCTUnwrap(JSONDecoder().decode(Message.self, from: data).id)
+    }
+
+    private func response(_ id: String, _ status: String, timeout: Double = 8) async throws -> Message {
+        let end = Date().addingTimeInterval(timeout)
+        var reply = Message()
+        repeat {
+            try await Task.sleep(for: .milliseconds(200))
+            let data = try await read("__response")
+            reply = try JSONDecoder().decode(Message.self, from: data)
+            if reply.id == id && reply.status == status { return reply }
+        } while Date() < end
+        XCTFail("Expected \(status), received \(reply.status ?? "none")")
+        return reply
+    }
+
+    private func clock(_ event: String, after second: Double = 0) async throws -> Double {
+        let end = Date().addingTimeInterval(25)
+        repeat {
+            let data = try await read("__events")
+            let events = try JSONDecoder().decode([[String]].self, from: data)
+            if let time = events.last(where: { $0.first == event })?.last.flatMap(Double.init), time >= second {
+                return time
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        } while Date() < end
+        XCTFail("No \(event) sample after \(second)")
+        return 0
+    }
+
+    private enum Source { case idle, card, details, resume }
+
+    private func open(_ source: Source) async throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_UPDATE_PORT"] else {
+            throw XCTSkip("Run verify-update.py")
+        }
+        self.port = port
+        continueAfterFailure = false
+        addTeardownBlock { @MainActor [app] in app.terminate() }
+        _ = try await read(source == .resume ? "__case/resume" : "__case/zero")
+        app.launchEnvironment = ["OKP_INTRO_PORT": port, "OKP_UPDATE_SUITE": UUID().uuidString,
+                                 "OKP_UPDATE_BUILD": "101"]
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
+        app.launch()
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Last Local'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 25))
+        let end = Date().addingTimeInterval(5)
+        while !card.hasFocus && Date() < end { try await Task.sleep(for: .milliseconds(150)) }
+        XCTAssertTrue(card.hasFocus)
+        if source == .idle { return }
+        if source == .details {
+            remote.press(.select)
+            XCTAssertTrue(app.buttons["Play"].firstMatch.waitForExistence(timeout: 5))
+            remote.press(.select)
+        } else {
+            remote.press(.playPause)
+        }
+        _ = try await clock("playing", after: source == .resume ? 61 : 7)
+    }
+
+    private func decline(_ key: XCUIRemote.Button, source: Source) async throws {
+        try await open(source)
+        let id = try await ask()
+        _ = try await response(id, "shown")
+        XCTAssertTrue(cancel.waitForExistence(timeout: 3))
+        XCTAssertTrue(cancel.hasFocus)
+        remote.press(key)
+        let answer = try await response(id, "cancelled")
+        XCTAssertEqual(try XCTUnwrap(answer.retryAt) - XCTUnwrap(answer.at), 3600)
+        if source != .idle {
+            try await Task.sleep(for: .milliseconds(600))
+            remote.press(.select)
+            let jump = try await clock("jump")
+            XCTAssertEqual(jump, 24.375, accuracy: 0.5)
+            _ = try await clock("playing", after: 25)
+        }
+        let another = try await ask()
+        let deferred = try await response(another, "cancelled")
+        XCTAssertEqual(deferred.retryAt, answer.retryAt)
+        XCTAssertFalse(cancel.exists)
+    }
+
+    private func install(_ source: Source, paused: Bool) async throws {
+        try await open(source)
+        if paused {
+            remote.press(.playPause)
+            _ = try await clock("paused")
+        }
+        let id = try await ask()
+        let shown = try await response(id, "shown")
+        XCTAssertTrue(cancel.waitForExistence(timeout: 3))
+        let go = try await response(id, "go", timeout: 24)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(go.at) - XCTUnwrap(shown.at), 15)
+        XCTAssertEqual(go.playOn, paused ? nil : go.at)
+        let before = try await clock("paused")
+        app.terminate()
+        _ = try await read("__clear")
+        app.launchEnvironment["OKP_UPDATE_ID"] = id
+        app.launchEnvironment["OKP_UPDATE_BUILD"] = "102"
+        if let stamp = go.playOn { app.launchArguments.append("--play-on=\(stamp)") }
+        app.launch()
+        let after = try await clock(paused ? "paused" : "playing")
+        XCTAssertEqual(after, before, accuracy: 2)
+        if paused {
+            try await Task.sleep(for: .seconds(2))
+            let later = try await clock("paused")
+            XCTAssertEqual(later, after, accuracy: 0.5)
+            let data = try await read("__events")
+            XCTAssertFalse(try JSONDecoder().decode([[String]].self, from: data).contains { $0.first == "playing" })
+        } else {
+            _ = try await clock("playing", after: after + 2)
+        }
+    }
+
+    func testSelectDuringIntro() async throws { try await decline(.select, source: .card) }
+    func testMenuDuringIntro() async throws { try await decline(.menu, source: .card) }
+    func testMenuOnHome() async throws { try await decline(.menu, source: .idle) }
+    func testPlaying() async throws { try await install(.card, paused: false) }
+    func testFromDetails() async throws { try await install(.details, paused: false) }
+    func testFromResume() async throws { try await install(.resume, paused: false) }
+    func testPaused() async throws { try await install(.card, paused: true) }
+}

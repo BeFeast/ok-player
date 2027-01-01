@@ -7,10 +7,17 @@ import UIKit
 /// the video controller, its contextual actions, or the library's focus scope.
 @MainActor
 final class TVUpdateController {
+    #if OKP_UPDATE_TEST && targetEnvironment(simulator)
+    private let box = TVUpdateMailbox(
+        directory: URL.cachesDirectory.appendingPathComponent("Update", isDirectory: true),
+        defaults: UserDefaults(suiteName: ProcessInfo.processInfo.environment["OKP_UPDATE_SUITE"] ?? "UpdateTests") ?? .standard,
+        installed: Int(ProcessInfo.processInfo.environment["OKP_UPDATE_BUILD"] ?? "") ?? 0)
+    #else
     private let box = TVUpdateMailbox(
         directory: URL.cachesDirectory.appendingPathComponent("Update", isDirectory: true),
         defaults: .standard,
         installed: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0)
+    #endif
     private var window: UIWindow?
     private weak var previous: UIWindow?
     private var worker: Task<Void, Never>?

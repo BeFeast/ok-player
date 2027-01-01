@@ -1,0 +1,67 @@
+"""After tvos/build.sh simulator: python3 tvos/UITests/verify-update.py DEVICE"""
+from http.server import ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+from urllib.parse import parse_qs, urlsplit
+import uuid
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("intro", HERE / "verify-intro.py")
+intro = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(intro)
+remote = intro.remote
+
+
+class Jellyfin(intro.Jellyfin):
+    def do_GET(self):
+        uri = urlsplit(self.path)
+        if uri.path == "/Items" and parse_qs(uri.query).get("ids") == [remote.MOVIE]:
+            return self.rows(self.server.fixture[0])
+        if uri.path == "/__clear":
+            self.server.events = []
+            return self.reply({})
+        if uri.path == "/__request":
+            container = subprocess.check_output(
+                ["xcrun", "simctl", "get_app_container", self.server.device, "com.befeast.okplayer.tv", "data"],
+                text=True, timeout=10).strip()
+            self.server.directory = Path(container) / "Library/Caches/Update"
+            request = dict(version=1, id=str(uuid.uuid4()).upper(), build=102, createdAt=int(time.time()))
+            (self.server.directory / "request.json").write_text(json.dumps(request))
+            return self.reply(request)
+        if uri.path == "/__response":
+            try:
+                return self.reply(json.loads((self.server.directory / "response.json").read_text()))
+            except FileNotFoundError:
+                return self.reply({})
+        super().do_GET()
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
+        server.device = sys.argv[1]
+        server.film, server.text_delay = remote.Server("ffmpeg", Path(folder), "h264", 0), 0
+        server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            return subprocess.call([
+                "xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
+                "-destination", f"id={server.device}", "-only-testing:OKPlayerTVUITests/UpdateFlowTests",
+                "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) OKP_INTRO_TEST OKP_UPDATE_TEST",
+                "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=HERE.parent,
+                env=dict(os.environ, TEST_RUNNER_OKP_UPDATE_PORT=str(server.server_port)))
+        finally:
+            server.film.stop()
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
