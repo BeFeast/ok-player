@@ -1775,8 +1775,13 @@ impl Jellyfin {
                     }
                     Action::Similar { id } => {
                         self.catalogue.title(&id)?;
-                        let found = similar(server, visibility, &id, self.viewing.private)?;
-                        return self.catalogue.relate(&id, found, &self.viewing);
+                        return match similar(server, visibility, &id, self.viewing.private) {
+                            Ok(found) => self.catalogue.relate(&id, found, &self.viewing),
+                            Err(Failure::FoldersLoading) => {
+                                Ok(json!({"items":[],"foldersLoading":true}))
+                            }
+                            Err(error) => Err(error),
+                        };
                     }
                     Action::Row { id } => {
                         let mut page = json!({"items":[self.catalogue.row(&id)?]});
@@ -2222,6 +2227,7 @@ fn catalogue_of(
         "/Items"
     };
     let mut items = Vec::new();
+    let mut incomplete = false;
     let mut identities = std::collections::HashMap::new();
     // What a folder hides stays on the shelf, and is listed again when the folder does not hide it.
     let mut shown = 0;
@@ -2246,7 +2252,14 @@ fn catalogue_of(
         }
         for row in listed {
             let permitted = if verify_found {
-                visibility.release_found(row)?
+                match visibility.release_found(row) {
+                    Ok(permitted) => permitted,
+                    Err(Failure::FoldersLoading) => {
+                        incomplete = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             } else if query.is_some() {
                 visibility.permits_found(row)
             } else {
@@ -2285,7 +2298,14 @@ fn catalogue_of(
             break;
         }
     }
-    Ok((json!({"items":items}), identities))
+    if incomplete && items.is_empty() {
+        return Err(Failure::FoldersLoading);
+    }
+    let mut reply = json!({"items":items});
+    if incomplete {
+        reply["foldersLoading"] = true.into();
+    }
+    Ok((reply, identities))
 }
 
 type Listed = (

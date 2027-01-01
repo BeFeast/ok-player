@@ -2076,6 +2076,7 @@ fn title_reports_unchecked_ancestry(list: List) {
 
 fn similar_releases_verified_movies(list: List) {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.mark(LETTER, true);
     let mut client = fake.client(&dir);
     shelves(&mut client);
     request(&mut client, json!({"action":"opened","id":hex(OPEN_FILM)}));
@@ -2086,15 +2087,33 @@ fn similar_releases_verified_movies(list: List) {
     fake.world.films.lock().unwrap().push(row);
     let action = json!({"action":"similar","id":hex(OPEN_FILM)});
     let pending = request(&mut client, action.clone());
-    assert!(
-        !pending.to_string().contains(&hex(HIDDEN_FILM)),
-        "{pending}"
-    );
-    assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    assert_eq!(pending, json!({"items":[],"foldersLoading":true}));
     fake.world.films.lock().unwrap().last_mut().unwrap()["AncestorFailure"] = Value::Null;
     let ready = request(&mut client, action);
     assert!(ids(&ready["items"]).contains(&fresh), "{ready}");
     assert!(!ids(&ready["items"]).contains(&HIDDEN_FILM), "{ready}");
+}
+
+#[test]
+fn issue_2025_similar_keeps_proven_movies_when_folder_list_fails() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    shelves(&mut client);
+    request(&mut client, json!({"action":"opened","id":hex(OPEN_FILM)}));
+    incomplete_folders(&fake, &mut client, List::Fails);
+    let fresh = 0x110;
+    let mut unchecked = film(0x111, 0x41);
+    unchecked["AncestorFailure"] = 500.into();
+    fake.world
+        .films
+        .lock()
+        .unwrap()
+        .extend([film(fresh, 0x40), unchecked]);
+    let related = request(&mut client, json!({"action":"similar","id":hex(OPEN_FILM)}));
+    assert!(related["error"].is_null(), "{related}");
+    assert!(ids(&related["items"]).contains(&fresh), "{related}");
+    assert!(!ids(&related["items"]).contains(&HIDDEN_FILM), "{related}");
+    assert!(!ids(&related["items"]).contains(&0x111), "{related}");
 }
 
 fn borrowed_cover_requires_a_proven_member(list: List) {
@@ -2142,6 +2161,11 @@ fn actor_credits_release_verified_movies(list: List) {
     let _reader = DirectStream::open(stream).unwrap();
     incomplete_folders(&fake, &mut client, list);
     fake.world.films.lock().unwrap().push(film(0x110, 0x40));
+    if list == List::Fails {
+        let mut unchecked = film(0x111, 0x41);
+        unchecked["AncestorFailure"] = 500.into();
+        fake.world.films.lock().unwrap().push(unchecked);
+    }
     let credits = focus(stream, Some(0)).unwrap();
     assert_eq!(
         credits["otherMovies"],
@@ -2174,7 +2198,7 @@ fn following_checks_the_next_episode_before_returning(list: List) {
     fake.world.episodes.lock().unwrap()[1] = episode(next, 0x24, SHOW, false);
     fake.world.episodes.lock().unwrap()[1]["AncestorFailure"] = 500.into();
     let pending = request(&mut client, action.clone());
-    assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    assert_eq!(pending, json!({"items":[],"foldersLoading":true}));
     fake.world.episodes.lock().unwrap()[1]["AncestorFailure"] = Value::Null;
     let ready = request(&mut client, action);
     assert_eq!(ids(&ready["items"]), [next], "{ready}");
@@ -2183,6 +2207,7 @@ fn following_checks_the_next_episode_before_returning(list: List) {
 
 fn lookup_releases_verified_movies(list: List) {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.mark(LETTER, true);
     let mut client = fake.client(&dir);
     incomplete_folders(&fake, &mut client, list);
     fake.world.films.lock().unwrap()[0]["AncestorFailure"] = 500.into();
@@ -2193,10 +2218,16 @@ fn lookup_releases_verified_movies(list: List) {
         "{pending}"
     );
     assert_eq!(pending["error"], Failure::FoldersLoading.message());
+    let fresh = 0x110;
+    // The first film has no answer. A film from another folder can still be shown.
+    fake.world.films.lock().unwrap().push(film(fresh, 0x40));
+    let partial = request(&mut client, action.clone());
+    assert_eq!(ids(&partial["items"]), [fresh], "{partial}");
+    assert_eq!(partial["foldersLoading"], true, "{partial}");
     fake.world.films.lock().unwrap()[0]["AncestorFailure"] = Value::Null;
     let ready = request(&mut client, action);
-    assert!(ids(&ready["items"]).contains(&OPEN_FILM), "{ready}");
-    assert!(!ids(&ready["items"]).contains(&HIDDEN_FILM), "{ready}");
+    assert_eq!(ids(&ready["items"]), [OPEN_FILM, fresh], "{ready}");
+    assert!(ready["foldersLoading"].is_null(), "{ready}");
 }
 
 macro_rules! incomplete_folder_cases {

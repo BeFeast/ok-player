@@ -789,19 +789,32 @@ impl Visibility {
     }
 
     /// An on-demand list can check individual rows while the shared scan is
-    /// incomplete. Leave it retryable if any row still has no verdict.
+    /// incomplete. If the list has already failed, keep individually verified
+    /// titles even when some ancestry checks still have no verdict.
     pub(super) fn release_shelf<'a>(
         &self,
         server: &Server,
         rows: &'a [Value],
     ) -> Result<Vec<&'a Value>, Failure> {
         if self.folders.waiting() {
-            self.prepare_found(server, rows)?;
+            let fallback = self.folders.needs_proof();
+            match self.prepare_found(server, rows) {
+                Ok(()) => {}
+                Err(Failure::Unavailable | Failure::RateLimited) if fallback => {}
+                Err(error) => return Err(error),
+            }
             let mut open = Vec::new();
+            let mut incomplete = false;
             for row in rows {
-                if self.release_found(row)? {
-                    open.push(row);
+                match self.release_found(row) {
+                    Ok(true) => open.push(row),
+                    Ok(false) => {}
+                    Err(Failure::FoldersLoading) if fallback => incomplete = true,
+                    Err(error) => return Err(error),
                 }
+            }
+            if incomplete && open.is_empty() {
+                return Err(Failure::FoldersLoading);
             }
             return Ok(open);
         }
