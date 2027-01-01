@@ -498,8 +498,8 @@ impl SetCheck {
     }
 }
 
-/// A BoxSet has no physical library of its own. Read its members by page, without
-/// issuing grants, and stop at the first title whose ancestry permits display.
+/// Check the collection's own ancestry before reading its members by page.
+/// Stop at the first title whose ancestry permits display, without issuing grants.
 fn visible_set(
     server: &Server,
     visibility: &Visibility,
@@ -510,6 +510,16 @@ fn visible_set(
 ) -> Result<SetCheck, Failure> {
     if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
         return Err(Failure::InvalidReply);
+    }
+    if stopped.load(Ordering::Acquire) {
+        return Err(Failure::Unavailable);
+    }
+    let folders = visibility.folders();
+    if folders.waiting() || folders.hides_some() {
+        let ancestry = server.ancestors(set)?;
+        if !visibility.permits_collection_ancestry(set, &ancestry) {
+            return Ok(SetCheck::Empty);
+        }
     }
     let parent = set.simple().to_string();
     let mut offset = 0;

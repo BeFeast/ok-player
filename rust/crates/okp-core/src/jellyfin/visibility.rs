@@ -765,6 +765,23 @@ impl Visibility {
 
     /// Whether every folder up to the library is one that browsing shows.
     fn open_ancestry(&self, item: Uuid, reply: &Value) -> bool {
+        self.permits_ancestry(item, reply)
+            && reply
+                .as_array()
+                .is_some_and(|chain| chain.iter().any(|row| row["Type"] == "CollectionFolder"))
+    }
+
+    /// Collections can live outside a physical library. Their own ancestors
+    /// must still be visible before a member can supply their artwork.
+    pub(super) fn permits_collection_ancestry(&self, item: Uuid, reply: &Value) -> bool {
+        self.permits_ancestry(item, reply)
+            && (self.folders.waiting()
+                || reply
+                    .as_array()
+                    .is_some_and(|chain| !chain.iter().any(|row| self.folders.hides_row(row))))
+    }
+
+    fn permits_ancestry(&self, item: Uuid, reply: &Value) -> bool {
         let Some(chain) = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH) else {
             return false;
         };
@@ -772,7 +789,7 @@ impl Visibility {
         chain.iter().all(|row| {
             id(row).is_ok_and(|above| seen.insert(above) && self.not_denied(above))
                 && self.eligible_in(row, true)
-        }) && chain.iter().any(|row| row["Type"] == "CollectionFolder")
+        })
     }
 
     /// An ids query may include closed titles. Return only definite withdrawals.
