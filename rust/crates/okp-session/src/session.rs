@@ -4,7 +4,7 @@ mod dialogue;
 mod relaunch;
 pub use relaunch::JellyfinAuthorizer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
+use okp_core::file_subtitle_delays::{FileSubtitleDelays, Shown};
 use okp_core::hand_picked_tracks::{
     HandPickedTracks, Opens, PickedTracks, SubtitleWish, TrackSlot,
 };
@@ -205,6 +206,9 @@ struct State {
     subtitle_second_carried: Option<(u64, Option<i64>)>,
     defer_server_secondary_subtitle: bool,
     subtitle_again: bool,
+    file_delays: FileDelays,
+    /// The delay that each subtitle of an opening had when it was last on.
+    shown_delays: (u64, BTreeMap<i64, f64>),
     /// See `QueryResult::SceneSelection`.
     subtitle_run: u64,
     /// Selected external track, latest search hits and one-step sync undo.
@@ -318,6 +322,7 @@ struct State {
     pending_local_handoff: Option<PendingLocalHandoff>,
     /// Deferred external subtitle selection waiting on `sub-add` after handoff.
     pending_handoff_subtitles: Option<PendingHandoffSubtitles>,
+    handoff_files: local_handoff::AddedFiles,
     /// Preserved playback state queued across an online fallback after handoff failure.
     pending_rollback_restore: Option<PreservedPlaybackState>,
     /// Resolver metadata for the active online stream used to gate local handoff.
@@ -989,6 +994,8 @@ impl Session {
                 subtitle_second_carried: None,
                 defer_server_secondary_subtitle: false,
                 subtitle_again: false,
+                file_delays: FileDelays::default(),
+                shown_delays: Default::default(),
                 subtitle_run: 0,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
@@ -1067,6 +1074,7 @@ impl Session {
                 pending_replay_fallback: None,
                 pending_local_handoff: None,
                 pending_handoff_subtitles: None,
+                handoff_files: Default::default(),
                 pending_rollback_restore: None,
                 active_resolved_meta: None,
                 local_handoff_attempted: false,
@@ -2734,6 +2742,8 @@ impl Session {
                     }
                 }
                 if current_secondary == *id {
+                    // The engine has it so for this moment, and a handoff would still give its own back.
+                    state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                     if remembered {
                         let private = state.history.is_private() || state.playlist.is_guest();
                         state.hand_picked.remembered_second(*id, private);
@@ -2768,6 +2778,7 @@ impl Session {
                         };
                     }
                 }
+                state.handoff_remembers_subtitle(SubtitlePlace::Second, *id);
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
                 let private = state.history.is_private() || state.playlist.is_guest();
@@ -2778,6 +2789,8 @@ impl Session {
                         .hand_picked
                         .picked(TrackSlot::SecondarySubtitle, *id, private);
                     state.history.record_secondary_subtitle(*id, Instant::now());
+                    state.file_delays.chosen = true;
+                    state.follow_file_delays(engine, Instant::now());
                 }
                 if let Some(cached) = &mut state.cached_playback_state {
                     let sub_track = (*id).and_then(|sec_id| {
@@ -3636,7 +3649,7 @@ impl State {
         let (tracks, generation) = (&self.tracks, self.source_generation);
         let hold_playhead = self.place_before_private().is_some();
         let direction = &mut self.text_direction;
-        self.history.refresh(
+        let second_back = self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
@@ -3669,11 +3682,17 @@ impl State {
                 });
             },
         );
+        if let Some(id) = second_back {
+            self.tracks.set_asked_secondary(id);
+        }
         if loaded {
             self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);
             self.add_pending_subtitles(engine);
         }
+        // Not only now: an added file comes on by itself, some time later.
+        self.follow_file_delays(engine, now);
+        self.note_shown_delay();
         // After what the viewer had chosen: a track that the film turned on by itself may go again
         // at once, and must not change the layout on its way (#1809).
         if engine.offers_subtitle_text_direction() && is_loaded(self.machine.machine().status()) {
@@ -4671,6 +4690,7 @@ impl State {
         intent: HistoryOpenIntent,
         engine: &dyn Engine,
     ) {
+        self.history.own_delays = self.has_file_delays();
         self.history.dispatched(
             command,
             forwarded,
@@ -4679,6 +4699,9 @@ impl State {
             engine,
             &mut self.queue,
         );
+        if forwarded {
+            self.file_delays_dispatched(command, engine);
+        }
     }
 
     /// Turning off Private does not make a playing or still resolving queue
@@ -4771,6 +4794,88 @@ impl State {
             self.pending_local_handoff.as_ref().map(|h| &h.phase),
             Some(PendingLocalHandoffPhase::Switching { .. })
         )
+    }
+
+    /// What a handoff brings over was noted when it began, and it gives that back once the copy has loaded and
+    /// its files are there. The viewer has moved the subtitle since.
+    fn handoff_remembers_delay(&mut self, seconds: f64) {
+        if let Some(handoff) = &mut self.pending_local_handoff {
+            handoff.preserved.subtitle_delay = seconds;
+        }
+        if let Some(commit) = &mut self.pending_commit_handoff {
+            commit.preserved.subtitle_delay = seconds;
+        }
+        if let Some(files) = &mut self.pending_handoff_subtitles {
+            files.subtitle_delay = seconds;
+        }
+    }
+
+    /// The copy has loaded and waits for the files that were added. What the viewer chooses now goes to the
+    /// engine at once, and the choice from before the handoff is not to come back over it, nor with the stream
+    /// when the copy fails.
+    fn handoff_remembers_subtitle(&mut self, place: SubtitlePlace, id: Option<i64>) {
+        let intent = self.tracks.subtitle_intent(id);
+        if matches!(place, SubtitlePlace::First) {
+            self.handoff_files.chosen();
+        }
+        if let Some(files) = &mut self.pending_handoff_subtitles {
+            match place {
+                SubtitlePlace::First => {
+                    self.tracks
+                        .takes_from_second(id, &mut files.secondary_subtitle_intent);
+                    files.subtitle_intent = intent.clone();
+                }
+                SubtitlePlace::Second => files.secondary_subtitle_intent = intent.clone(),
+            }
+        }
+        if let Some(commit) = &mut self.pending_commit_handoff {
+            let kept = &mut commit.preserved;
+            match place {
+                SubtitlePlace::First => {
+                    self.tracks
+                        .takes_from_second(id, &mut kept.secondary_subtitle_intent);
+                    kept.subtitle_intent = intent;
+                }
+                SubtitlePlace::Second => kept.secondary_subtitle_intent = intent,
+            }
+        }
+    }
+
+    /// The files that the viewer added during an earlier handoff are nothing to this one.
+    fn handoff_waits_for(&mut self, files: Option<PendingHandoffSubtitles>) {
+        self.handoff_files = Default::default();
+        self.pending_handoff_subtitles = files;
+    }
+
+    /// The same for a file that is added now. It comes on by itself, unless the engine refuses it.
+    fn handoff_remembers_file(&mut self, path: &str, request_id: u64) {
+        let files = self.pending_handoff_subtitles.as_mut();
+        let commit = self.pending_commit_handoff.as_mut();
+        self.handoff_files.adds(
+            path,
+            request_id,
+            files.map(|it| &mut it.subtitle_intent),
+            commit.map(|it| {
+                let kept = &mut it.preserved;
+                (&mut kept.subtitle_intent, &mut kept.external_subtitles)
+            }),
+        );
+    }
+
+    /// The engine has answered for the file. After a refusal what was on before is on, and is what the handoff
+    /// gives back.
+    fn handoff_file_answered(&mut self, request_id: u64, refused: bool) {
+        let files = self.pending_handoff_subtitles.as_mut();
+        let commit = self.pending_commit_handoff.as_mut();
+        self.handoff_files.answered(
+            request_id,
+            refused,
+            files.map(|it| &mut it.subtitle_intent),
+            commit.map(|it| {
+                let kept = &mut it.preserved;
+                (&mut kept.subtitle_intent, &mut kept.external_subtitles)
+            }),
+        );
     }
 
     fn abort_staging_cleanly(&mut self, engine: &dyn Engine) {
@@ -7346,6 +7451,8 @@ impl State {
         }
     }
 
+    /// After a rollback the stream still waits for its files. What is sent here is newer than what comes back
+    /// with them.
     fn replay_switch_actions_and_seeks(
         &mut self,
         engine: &dyn Engine,
@@ -7389,11 +7496,30 @@ impl State {
                     }
                     let cmd = Command::SelectTrack { kind, id };
                     self.before_subtitle(engine, &cmd);
-                    match engine.forward(&cmd, request_id) {
+                    // The second subtitle becomes the first one.
+                    let second = self.tracks.wanted_secondary();
+                    let second = second.filter(|_| kind == TrackKind::Subtitle && second == id);
+                    let cleared = match second {
+                        Some(_) => engine.select_secondary_subtitle(None),
+                        None => Ok(()),
+                    };
+                    let sent = cleared.and_then(|()| {
+                        let sent = engine.forward(&cmd, request_id);
+                        if sent.is_err() && second.is_some() {
+                            let _ = engine.select_secondary_subtitle(second);
+                        }
+                        sent
+                    });
+                    match sent {
                         Ok(_) => {
                             self.tracks.forwarded(&cmd);
+                            if second.is_some() {
+                                self.tracks.set_asked_secondary(None);
+                                self.history.record_secondary_subtitle(None, Instant::now());
+                            }
                             if kind == TrackKind::Subtitle {
                                 self.cue_sync = None;
+                                self.handoff_remembers_subtitle(SubtitlePlace::First, id);
                                 self.queue.push_once(Event::SubtitlesChanged {});
                             }
                         }
@@ -7411,6 +7537,7 @@ impl State {
                         Ok(()) => {
                             self.tracks.set_asked_secondary(id);
                             self.history.record_secondary_subtitle(id, Instant::now());
+                            self.handoff_remembers_subtitle(SubtitlePlace::Second, id);
                             self.queue.push_once(Event::SubtitlesChanged {});
                         }
                         Err(err) => Self::emit_switch_action_err(
@@ -7422,7 +7549,7 @@ impl State {
                     }
                 }
                 PendingSwitchAction::AddSubtitle { path, request_id } => {
-                    let cmd = Command::AddSubtitle { path };
+                    let cmd = Command::AddSubtitle { path: path.clone() };
                     self.before_subtitle(engine, &cmd);
                     if let Err(err) = engine.forward(&cmd, request_id) {
                         Self::emit_switch_action_err(
@@ -7434,6 +7561,7 @@ impl State {
                     } else {
                         self.cue_sync = None;
                         self.tracks.forwarded(&cmd);
+                        self.handoff_remembers_file(&path, request_id);
                         self.queue.push_once(Event::SubtitlesChanged {});
                     }
                 }
@@ -7451,6 +7579,7 @@ impl State {
                         );
                     } else {
                         self.tracks.forwarded(&cmd);
+                        self.handoff_remembers_delay(seconds);
                         self.queue.push_once(Event::SubtitlesChanged {});
                     }
                 }
@@ -8955,6 +9084,29 @@ impl State {
                         cached.speed = clamped;
                     }
                 }
+                match &*command {
+                    Command::SetSubtitleDelay { seconds } => self.handoff_remembers_delay(*seconds),
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id,
+                    } => {
+                        self.handoff_remembers_subtitle(SubtitlePlace::First, *id);
+                        if cleared_secondary {
+                            self.handoff_remembers_subtitle(SubtitlePlace::Second, None);
+                        }
+                    }
+                    Command::AddSubtitle { path } => {
+                        if let CommandOutcome::Accepted { request_id } = outcome {
+                            self.handoff_remembers_file(path, request_id);
+                        }
+                    }
+                    Command::SetSubtitleScale { scale } => {
+                        if let Some(commit) = &mut self.pending_commit_handoff {
+                            commit.preserved.subtitle_scale = Some(*scale);
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(cached) = &mut self.cached_playback_state {
                     match &*command {
                         Command::SetPaused { paused } => cached.paused = *paused,
@@ -9062,6 +9214,12 @@ impl State {
         }
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
             self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
+        }
+        if let CommandOutcome::Accepted { request_id } = outcome
+            && matches!(*command, Command::AddSubtitle { .. })
+            && let Some(added) = &mut self.file_delays.added
+        {
+            added.request_id = Some(request_id);
         }
         if matches!(*command, Command::Open { .. }) {
             // For a load that did not come: the next one may be another film.
@@ -9794,16 +9952,7 @@ impl State {
         if !okp_core::jellyfin::is_direct_play(&source.location) {
             return None;
         }
-        let other = self.tracks.observed_secondary();
-        let subtitles = || {
-            snapshot
-                .tracks
-                .iter()
-                .filter(|track| track.kind == TrackKind::Subtitle)
-        };
-        let selected = subtitles()
-            .find(|track| track.selected && Some(track.id) != other)
-            .map(|track| track.id);
+        let (tracks, [selected, other]) = self.open_subtitles();
         let actual = actual.filter(|(opening, _, _)| *opening == self.source_generation);
         let carried_second = self
             .subtitle_second_carried
@@ -9815,23 +9964,7 @@ impl State {
             active: matches!(snapshot.status, Status::Playing | Status::Paused),
             run: self.subtitle_run,
             private_session: self.history.is_private() || self.playlist.is_guest(),
-            tracks: subtitles()
-                .map(|track| okp_core::jellyfin::OpenTrack {
-                    id: track.id,
-                    language: track.lang.clone(),
-                    rank: okp_core::subtitle_kind::SubtitleKind {
-                        forced: track.forced,
-                        hearing_impaired: track.hearing_impaired,
-                    }
-                    .rank(),
-                    file: track.external.then(|| {
-                        self.tracks
-                            .external_filename(track.id)
-                            .unwrap_or_default()
-                            .to_owned()
-                    }),
-                })
-                .collect(),
+            tracks,
             selected: actual.map_or(selected, |(_, [first, _], _)| *first),
             other: actual.map_or(other, |(_, [_, second], _)| *second),
             carried: self.subtitle_carried == Some(self.source_generation),
@@ -9841,6 +9974,232 @@ impl State {
             asked_delay: self.tracks.delay(snapshot.subtitle_delay),
             preferred: self.hand_picked.languages(),
         })
+    }
+
+    /// The subtitles that the engine has, and which of them is the first one and the second.
+    fn open_subtitles(&self) -> (Vec<okp_core::jellyfin::OpenTrack>, [Option<i64>; 2]) {
+        let second = self.tracks.observed_secondary();
+        let tracks = self.machine.machine().snapshot().tracks.iter();
+        let tracks = tracks.filter(|track| track.kind == CoreTrackKind::Subtitle);
+        let mut on = tracks.clone().filter(|track| track.selected);
+        let first = on.find(|track| Some(track.id) != second);
+        let first = first.map(|track| track.id);
+        let tracks = tracks.map(|track| okp_core::jellyfin::OpenTrack {
+            id: track.id,
+            language: track.lang.clone(),
+            rank: okp_core::subtitle_kind::SubtitleKind {
+                forced: track.forced,
+                hearing_impaired: track.hearing_impaired,
+            }
+            .rank(),
+            file: track.external.then(|| {
+                let file = self.tracks.external_filename(track.id);
+                file.unwrap_or_default().to_owned()
+            }),
+        });
+        (tracks.collect(), [first, second])
+    }
+
+    /// The delay that a subtitle will have when it comes on. That of a film of a server is known only
+    /// from when it was on in this opening: its rules are not here.
+    fn delay_of_subtitle(&mut self, id: i64) -> f64 {
+        if self.has_file_delays() {
+            return self.with_file_delays(|rules, shown| rules.delay_of(id, shown));
+        }
+        self.shown_delays.1.get(&id).copied().unwrap_or_default()
+    }
+
+    fn note_shown_delay(&mut self) {
+        let snapshot = self.machine.machine().snapshot();
+        // Those of a file are asked of their rules.
+        if !is_loaded(snapshot.status) || self.has_file_delays() {
+            return;
+        }
+        let delay = self.tracks.delay(snapshot.subtitle_delay);
+        if self.shown_delays.0 != self.source_generation {
+            self.shown_delays = (self.source_generation, BTreeMap::new());
+        }
+        if let (_, [Some(first), _]) = self.open_subtitles() {
+            self.shown_delays.1.insert(first, delay);
+        }
+    }
+
+    /// Whether the delays of the subtitles that are open are those of a file or a link. The film of
+    /// a server has rules of its own.
+    fn has_file_delays(&self) -> bool {
+        let snapshot = self.machine.machine().snapshot();
+        let source = snapshot.source.as_ref();
+        self.file_delays.opening == Some(self.source_generation)
+            && is_loaded(snapshot.status)
+            && source.is_some_and(|source| !is_server_film(source))
+    }
+
+    /// Ask the rules of the file about what is on now. `then` gets them and what is on.
+    fn with_file_delays<T>(
+        &mut self,
+        then: impl FnOnce(&mut FileSubtitleDelays, &Shown) -> T,
+    ) -> T {
+        let (tracks, [mut first, mut second]) = self.open_subtitles();
+        let mut is_off = false;
+        // The engine tells of what it was asked for a moment later.
+        if let Some((asked, at)) = self.file_delays.asked {
+            // Without any track, Off looks as if it had come already.
+            let has_come = asked == first && !tracks.is_empty();
+            if has_come || at.elapsed() > crate::tracks::ANSWERS {
+                self.file_delays.asked = None;
+            } else {
+                first = asked;
+                is_off = asked.is_none();
+            }
+        }
+        let wanted = self.tracks.wanted_secondary();
+        if wanted != second {
+            // The one that was the second is on no more, and is not the first one either.
+            second = wanted;
+        }
+        if second == first {
+            second = None;
+        }
+        let snapshot = self.machine.machine().snapshot();
+        let film = match &snapshot.source {
+            Some(PlaylistItem::Local(film)) => Some(film.as_path()),
+            _ => None,
+        };
+        let shown = Shown {
+            film,
+            tracks: &tracks,
+            first,
+            second,
+            is_off,
+            delay: self.tracks.delay(snapshot.subtitle_delay),
+            private: self.history.is_private() || self.playlist.is_guest(),
+        };
+        then(&mut self.file_delays.rules, &shown)
+    }
+
+    /// Give the subtitle that is on its own delay (#1880).
+    fn follow_file_delays(&mut self, engine: &dyn Engine, now: Instant) {
+        if self.is_handoff_switching() || self.is_handoff_staging() {
+            return;
+        }
+        let kept = self.history.take_loaded_choices();
+        // The state machine can have the tracks of the file before until the new one has loaded.
+        if self.file_delays.opening != Some(self.source_generation)
+            && is_loaded(self.machine.machine().status())
+        {
+            self.file_delays = FileDelays {
+                opening: Some(self.source_generation),
+                ..FileDelays::default()
+            };
+            let kept = kept.unwrap_or_default();
+            if self.has_file_delays() {
+                self.with_file_delays(|rules, shown| {
+                    *rules = FileSubtitleDelays::loaded(&kept, shown);
+                });
+            }
+        }
+        if !self.has_file_delays() {
+            return;
+        }
+        self.look_for_added_file(now);
+        let chosen = self.file_delays.chosen;
+        let answer = self.with_file_delays(|rules, shown| rules.look(shown, chosen));
+        if answer.keep.is_some() {
+            self.file_delays.chosen = false;
+        }
+        if let Some(keep) = answer.keep {
+            self.history.record_choice(keep, now);
+        }
+        if let Some(seconds) = answer.delay {
+            let command = Command::SetSubtitleDelay { seconds };
+            match engine.forward(&command, 0) {
+                Ok(_) => {
+                    self.tracks.forwarded(&command);
+                    if chosen {
+                        // A handoff that waits for its files would give back the delay of the one before.
+                        self.handoff_remembers_delay(seconds);
+                    }
+                    self.queue.push_once(Event::SubtitlesChanged {});
+                }
+                Err(message) => self.queue.push(Event::Error {
+                    kind: ErrorKind::CommandFailed,
+                    message,
+                    request_id: None,
+                }),
+            }
+        }
+    }
+
+    /// The file that was added is there, or it does not come: then the delay that was asked for meanwhile is
+    /// of what is on.
+    fn look_for_added_file(&mut self, now: Instant) {
+        let Some(added) = &self.file_delays.added else {
+            return;
+        };
+        let is_there = self.tracks.subtitle_from(&added.path).is_some();
+        if !is_there && now < added.until {
+            return;
+        }
+        let delay = added.delay.filter(|_| !is_there);
+        self.file_delays.added = None;
+        if let Some(seconds) = delay {
+            let keep = self.with_file_delays(|rules, shown| rules.moved(seconds, shown));
+            if let Some(keep) = keep {
+                self.history.record_choice(keep, now);
+            }
+        }
+    }
+
+    /// The engine has refused a command. The file of an earlier one says nothing of the last.
+    fn added_file_refused(&mut self, request_id: u64) {
+        let added = self.file_delays.added.as_mut();
+        if let Some(added) = added.filter(|it| it.request_id == Some(request_id)) {
+            added.until = Instant::now();
+        }
+    }
+
+    /// The viewer turned another subtitle on, or moved the one that is on.
+    fn file_delays_dispatched(&mut self, command: &Command, engine: &dyn Engine) {
+        if !self.has_file_delays() {
+            return;
+        }
+        match command {
+            Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } => {
+                self.look_for_added_file(Instant::now()); // it may be over already
+                self.file_delays.asked = Some((*id, Instant::now()));
+                self.file_delays.added = None;
+                self.file_delays.chosen = true;
+                self.follow_file_delays(engine, Instant::now());
+            }
+            Command::AddSubtitle { path } => {
+                self.file_delays.chosen = true;
+                let is_there = self.tracks.subtitle_from(path).is_some();
+                self.file_delays.added = (!is_there).then(|| AddedFile {
+                    path: path.clone(),
+                    delay: None,
+                    until: Instant::now() + ADDED_FILE_COMES,
+                    request_id: None,
+                });
+            }
+            Command::SetSubtitleDelay { seconds } => {
+                self.look_for_added_file(Instant::now());
+                let added = self.file_delays.added.as_mut().map(|added| {
+                    added.delay = Some(*seconds);
+                    added.path.clone()
+                });
+                let keep = self.with_file_delays(|rules, shown| match &added {
+                    Some(path) => rules.moved_for_added(path, *seconds, shown),
+                    None => rules.moved(*seconds, shown),
+                });
+                if let Some(keep) = keep {
+                    self.history.record_choice(keep, Instant::now());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The next entry of the queue has loaded: it gets the tracks the viewer picked by hand in an
@@ -10075,7 +10434,7 @@ impl State {
             self.explicit_audio_off =
                 matches!(preserved.audio_intent, Some(SelectedTrackIntent::Off));
             self.suppress_history_geometry_once = true;
-            self.pending_handoff_subtitles = local_handoff::apply_preserved_after_rollback(
+            let files = local_handoff::apply_preserved_after_rollback(
                 engine,
                 observation,
                 &preserved,
@@ -10083,6 +10442,7 @@ impl State {
                 &mut self.pending_speed,
                 &mut self.video_transform,
             );
+            self.handoff_waits_for(files);
             self.replay_switch_actions_and_seeks(
                 engine,
                 preserved.position,
@@ -10358,7 +10718,7 @@ impl State {
                         pending_actions,
                     };
                     if let Some(subs) = pending_subs {
-                        self.pending_handoff_subtitles = Some(subs);
+                        self.handoff_waits_for(Some(subs));
                         self.pending_commit_handoff = Some(commit);
                     } else {
                         self.finish_local_handoff_commit(engine, observation, commit);
@@ -10624,6 +10984,8 @@ impl State {
                         self.observed_paused = None;
                     }
                     self.dialogue.failed(request_id);
+                    self.added_file_refused(request_id);
+                    self.handoff_file_answered(request_id, true);
                     if self
                         .pending_subtitles
                         .as_ref()
@@ -10643,6 +11005,7 @@ impl State {
                     });
                     CommandResult::Failed(message)
                 } else {
+                    self.handoff_file_answered(request_id, false);
                     CommandResult::Ok
                 };
                 self.machine
@@ -10897,6 +11260,7 @@ impl State {
             match local_handoff::finish_pending_handoff_subtitles(
                 engine,
                 observation,
+                &self.handoff_files,
                 &mut self.pending_handoff_subtitles,
                 &mut self.tracks,
             ) {
@@ -11105,6 +11469,36 @@ fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
     source
         .url()
         .map_or((false, false), okp_core::jellyfin::names_tracks)
+}
+
+/// A file that the viewer added last, until the engine has it.
+struct AddedFile {
+    path: String,
+    /// The delay that was asked for meanwhile.
+    delay: Option<f64>,
+    until: Instant,
+    request_id: Option<u64>,
+}
+
+/// How long the engine may read a file that was added. A drive can be slow.
+const ADDED_FILE_COMES: Duration = Duration::from_secs(10);
+
+/// The delays of the subtitles of the file or the link that is open.
+#[derive(Default)]
+struct FileDelays {
+    /// The opening that `rules` are of.
+    opening: Option<u64>,
+    rules: FileSubtitleDelays,
+    /// The first subtitle that the engine was asked for, until it tells of it.
+    asked: Option<(Option<i64>, Instant)>,
+    added: Option<AddedFile>,
+    /// The viewer has asked for another one, and it is not seen yet.
+    chosen: bool,
+}
+
+/// The film of a server has rules of its own for its subtitles.
+pub(crate) fn is_server_film(source: &PlaylistItem) -> bool {
+    matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
 }
 
 fn is_loaded(status: PlaybackStatus) -> bool {
@@ -11352,6 +11746,7 @@ mod tests {
         loads: AtomicI64,
         listener: Mutex<Option<ChangeListener>>,
         refuse_with: Mutex<Option<String>>,
+        refuse_second: AtomicBool,
         observations: AtomicUsize,
         dropped: AtomicBool,
         /// The render side: the installed update callback, whether a frame is
@@ -11694,6 +12089,9 @@ mod tests {
         }
 
         fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+            if self.0.refuse_second.load(Ordering::Acquire) {
+                return Err("no second subtitle".to_owned());
+            }
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
             }

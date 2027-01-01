@@ -118,6 +118,8 @@ pub(crate) struct Snapshot {
     audio_output: crate::AudioOutput,
     pub(crate) media_info: Option<MediaInfo>,
     media_info_entry: Option<i64>,
+    /// The entry whose playback has begun: its first picture is out, if it has any.
+    begun: Option<i64>,
     audio_metadata: Option<AudioMetadata>,
     /// Since when the file stands still at its end: see `Mpv::hold_at_end`.
     end: Option<Instant>,
@@ -471,6 +473,7 @@ impl Default for Snapshot {
             audio_output: crate::AudioOutput::default(),
             media_info: None,
             media_info_entry: None,
+            begun: None,
             audio_metadata: None,
             end: None,
             location: None,
@@ -753,6 +756,16 @@ impl EventPump {
 
     pub(crate) fn end(&self) -> Option<Instant> {
         lock(&self.shared.snapshot).end
+    }
+
+    /// Whether the picture that is out is of `entry`, or of what it led to: the engine puts the parts
+    /// of a playlist in its place, with later numbers. A song has none.
+    pub(crate) fn shows_picture_since(&self, entry: Option<i64>) -> bool {
+        let snapshot = lock(&self.shared.snapshot);
+        snapshot
+            .begun
+            .is_some_and(|begun| entry.is_none_or(|entry| begun >= entry))
+            && snapshot.video_dimensions.is_some()
     }
 
     /// Where the engine itself is, whatever [`Self::playback_state`] tells.
@@ -1161,7 +1174,7 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 fn pump_loop(shared: &Arc<PumpShared>) {
     // Populate the snapshot once so observed reads return real data promptly.
     let mut imports = SubtitleImports::default();
-    recompute(shared, RecomputeFlags::all(), None, &imports);
+    let mut looks_again = !recompute(shared, RecomputeFlags::all(), None, &imports);
 
     // The playlist entry libmpv started most recently. Its `FileLoaded` can
     // arrive in a later pass than its `StartFile`.
@@ -1195,13 +1208,17 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         }
 
         let_go_at_last(shared);
-        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer, &mut imports);
+        let (lifecycle, mut flags) = drain_events(shared, started, loaded, renderer, &mut imports);
         started = lifecycle.started;
         loaded = lifecycle.loaded;
         renderer = lifecycle.renderer;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
-        recompute(shared, flags, loaded, &imports);
+        flags.tracks |= looks_again;
+        looks_again = !recompute(shared, flags, loaded, &imports);
+        if looks_again {
+            *lock(&shared.wake) = true; // no event needs to come for the next look
+        }
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
         }
@@ -1606,6 +1623,7 @@ fn drain_events(
                 {
                     let mut snapshot = lock(&shared.snapshot);
                     snapshot.media_info_entry = None;
+                    snapshot.begun = None;
                     snapshot.location = None;
                     snapshot.place = None;
                     snapshot.clock = None;
@@ -1680,6 +1698,7 @@ fn drain_events(
                     previous.mark("mpv restart-previous");
                     flags.restarted = true;
                 }
+                lock(&shared.snapshot).begun = lifecycle.loaded;
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
                 });
@@ -2113,13 +2132,14 @@ fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
 
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
-/// when a change flagged them, so playback ticks stay lightweight.
+/// when a change flagged them, so playback ticks stay lightweight. False when the tracks
+/// are to be read again.
 fn recompute(
     shared: &Arc<PumpShared>,
     flags: RecomputeFlags,
     loaded: Option<i64>,
     imports: &SubtitleImports,
-) {
+) -> bool {
     let reader = shared.reader;
 
     // Read the `reset-on-next-file` options before `time-pos`/`duration`.
@@ -2157,11 +2177,10 @@ fn recompute(
     let sized = web && (size.is_some() || is_still_open(shared, playback.duration));
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
-    let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
 
     // track-list can change before the command reply arrives. A pending
     // track must not become a candidate for a new file's explicit selection.
-    let tracks = flags.tracks.then(|| {
+    let read_tracks = || {
         reader
             .tracks_with_imports(|id, track| {
                 if let Some((path, _)) = imports.copies.get(&id) {
@@ -2170,7 +2189,13 @@ fn recompute(
                 !imports.pending.contains_key(&id)
             })
             .unwrap_or_default()
-    });
+    };
+    let subtitles = of_one_moment(
+        flags.tracks,
+        || reader.secondary_subtitle_id().unwrap_or_default(),
+        read_tracks,
+    );
+    let is_whole = subtitles.is_some() || !flags.tracks;
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
@@ -2209,8 +2234,9 @@ fn recompute(
         snapshot.audio_delay = audio_delay;
         snapshot.subtitle_scale = subtitle_scale;
         snapshot.speed = speed;
-        snapshot.secondary_subtitle_id = secondary_subtitle_id;
-        if let Some(tracks) = tracks {
+        // Never one without the other.
+        if let Some((second, tracks)) = subtitles {
+            snapshot.secondary_subtitle_id = second;
             snapshot.tracks = tracks;
         }
         if let Some(audio_metadata) = audio_metadata {
@@ -2289,6 +2315,7 @@ fn recompute(
     if inspect {
         shared.inspect_statistics.store(false, Ordering::Release);
     }
+    is_whole
 }
 
 unsafe fn audio_device_entries(
@@ -2483,12 +2510,73 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The second subtitle and the tracks as they were together. libmpv marks both subtitles as selected, so with the
+/// number of another moment a second one would pass for the first, and a delay that the viewer moves right then
+/// would be written down for the wrong one (#1880).
+///
+/// None leaves both as they were known: nothing has been said of the tracks (`told`), or the engine has changed
+/// them at every look, and then the pump looks again at once.
+fn of_one_moment<T>(
+    told: bool,
+    second: impl Fn() -> Option<i64>,
+    tracks: impl Fn() -> T,
+) -> Option<(Option<i64>, T)> {
+    if !told {
+        return None;
+    }
+    let mut before = second();
+    for _ in 0..4 {
+        let read = tracks();
+        let after = second();
+        if after == before {
+            return Some((after, read));
+        }
+        before = after;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
 
     use super::*;
     use crate::player::SeekUnderWay;
+
+    /// #1880. The engine changes the second subtitle between two looks.
+    #[test]
+    fn the_second_subtitle_never_passes_for_the_first() {
+        let looks = std::cell::Cell::new(0);
+        for changes_at in 0..8 {
+            looks.set(0);
+            // What the engine has at each look.
+            let now = || {
+                let look = looks.replace(looks.get() + 1);
+                if look < changes_at { Some(1) } else { Some(2) }
+            };
+            let (second, selected) = of_one_moment(true, now, now).unwrap();
+            assert_eq!(second, selected, "changed at look {changes_at}");
+        }
+        // It changes at every look. That ends, and what was known stays as a whole.
+        looks.set(0);
+        let now = || Some(looks.replace(looks.get() + 1));
+        assert_eq!(of_one_moment(true, now, now), None);
+        assert_eq!(looks.get(), 9);
+    }
+
+    /// The clock moves on after the engine has changed the second subtitle and before it tells of the tracks. The
+    /// new number does not come beside the old list.
+    #[test]
+    fn an_event_of_something_else_takes_no_half_of_the_subtitles() {
+        let asked = std::cell::Cell::new(false);
+        let now = || {
+            asked.set(true);
+            Some(2)
+        };
+        assert_eq!(of_one_moment(false, now, now), None);
+        assert!(!asked.get(), "nor is the engine asked");
+        assert_eq!(of_one_moment(true, now, now), Some((Some(2), Some(2))));
+    }
 
     #[test]
     fn the_search_for_a_last_picture_is_nobodys_place() {

@@ -670,6 +670,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         overlay.add_overlay(&preview);
         overlay.set_measure_overlay(&preview, !compact_preview);
     }
+    let picture_cover = picture_cover::PictureCover::new(&state);
+    overlay.add_overlay(picture_cover.widget());
+    state.borrow_mut().picture_cover = Some(picture_cover);
     overlay.add_overlay(empty_surface.widget());
     // The lyrics surface sits above the (audio-black) video plane but below the window chrome, the
     // OSC, and the side panel, so those stay on top and interactive while lyrics play underneath.
@@ -3525,6 +3528,7 @@ pub(crate) fn install_resize_frame(
     content.set_overflow(gtk::Overflow::Hidden);
     layer.set_child(Some(content));
     window_frame::add_outline(&layer);
+    layer.add_overlay(&window_frame::always_drawn());
     for grip in grips {
         layer.add_overlay(grip);
     }
