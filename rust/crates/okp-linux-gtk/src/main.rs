@@ -137,6 +137,7 @@ mod now_playing;
 mod osc_bar;
 mod palette;
 mod panels;
+mod picture_cover;
 mod playback;
 mod playlist_ops;
 mod presentation;
@@ -543,6 +544,8 @@ struct PlayerState {
     render_target_size: Option<okp_mpv::RenderTargetSize>,
     native_video_plane: Option<Arc<NativeVideoPlane>>,
     native_render_loop: Option<NativeRenderLoop>,
+    /// Lies over the video until the open source has a picture of its own.
+    picture_cover: Option<picture_cover::PictureCover>,
     /// Demand-driven redraw of the GtkGLArea / software video area (#1277).
     video_redraw: Option<video_redraw::VideoRedrawSignal>,
     presentation_recorder: Option<Arc<PresentationRecorder>>,

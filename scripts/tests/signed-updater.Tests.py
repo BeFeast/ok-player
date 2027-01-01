@@ -65,6 +65,7 @@ class SignedAppImage(unittest.TestCase):
         cls.player.write_text("""
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 int main(void) {
     const char *receipt = getenv("OKP_UPDATE_RESTART_RECEIPT");
@@ -80,7 +81,12 @@ int main(void) {
         if (fclose(out) || rename(part, record)) return 3;
     }
     if (!receipt) return 0;
-    if (!PUBLISH_RECEIPT) return 1;
+    if (!PUBLISH_RECEIPT) {
+        // Another updater publishes its build while this one fails to start.
+        const char *current = getenv("OKP_TEST_CURRENT"), *newer = getenv("OKP_TEST_NEWER");
+        if (newer && (unlink(current) || symlink(newer, current))) return 4;
+        return 1;
+    }
     FILE *file = fopen(receipt, "wx");
     if (!file) return 2;
     fprintf(file, "%d\\n%s\\n", BUILD, SOURCE);
@@ -169,11 +175,11 @@ int main(void) {
                 if player.poll() is None:
                     player.terminate()
 
-    def stage(self, release, reopen_record=None):
+    def stage(self, release, reopen_record=None, **extra):
         """Start a player and an updater, and wait until the updater holds the stage."""
         player = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: player.poll() is None and player.kill())
-        env = dict(os.environ)
+        env = {**os.environ, **extra}
         if reopen_record:
             env["OKP_TEST_REOPEN_RECORD"] = str(reopen_record)
         helper = subprocess.Popen(self.command("install", release["sha256"], str(player.pid)), env=env,
@@ -250,12 +256,13 @@ int main(void) {
                 for path in (self.feed / "ok-player").glob("linux/beta/manifests/*.sig"):
                     path.unlink()
 
-    def confirmed_then_quit(self, release, record, before_quit=lambda: None):
-        player, helper = self.stage(release, reopen_record=record)
+    def confirmed_then_quit(self, release, record, before_quit=lambda: None, **extra):
+        player, helper = self.stage(release, reopen_record=record, **extra)
         self.assertEqual(helper.stdout.readline(), "ready\n", "the updater refused")
         before_quit()
         helper.stdin.write("relaunch\n")
         helper.stdin.close()
+        helper.stderr.close()  # the player that read it is gone
         player.terminate()
         player.wait(timeout=5)
         self.assertNotEqual(helper.wait(timeout=35), 0)
@@ -269,7 +276,81 @@ int main(void) {
         build, error = self.opened(record)
         self.assertEqual(build, OLD_BUILD)
         self.assertIn("exited before confirming startup", error)
-        self.assertEqual(self.target.readlink(), link)
+        # The icon on the desktop opens the one that works as well.
+        self.assertNotEqual(link, self.previous)
+        self.assertEqual(self.target.readlink(), self.previous)
+
+    def damage(self, link):
+        """The image is no longer the one that was installed, in the same file."""
+        image = self.work / link
+        image.with_name("release.json").write_text(json.dumps({"sha256": sha(image.read_bytes())}))
+        with image.open("ab") as out:
+            out.write(b"more")
+
+    def test_a_build_damaged_before_the_restart_leaves_the_open_one(self):
+        for staged in (True, False):
+            with self.subTest(installed_before_staging=staged):
+                self.setUp()
+                release = self.release()
+                record = self.work / "opened"
+                link = self.install_while_open(NEW_BUILD) if staged else None
+                self.confirmed_then_quit(
+                    release, record, lambda: self.damage(link or self.install_while_open(NEW_BUILD + 1)))
+                build, error = self.opened(record)
+                self.assertEqual(build, OLD_BUILD)
+                self.assertNotEqual(error, "")
+                self.assertEqual(self.target.readlink(), self.previous)
+
+    def test_a_build_published_while_another_fails_to_start_is_kept(self):
+        release = self.release()
+        newer = self.install_while_open(NEW_BUILD + 1)
+        self.install_while_open(NEW_BUILD, publish_startup=False)
+        record = self.work / "opened"
+        self.confirmed_then_quit(release, record, OKP_TEST_CURRENT=str(self.target), OKP_TEST_NEWER=str(newer))
+        self.assertEqual(self.opened(record)[0], NEW_BUILD + 1)
+        self.assertEqual(self.target.readlink(), newer)
+
+    def test_a_player_damaged_during_an_update_that_does_not_start_opens_the_newest_whole_build(self):
+        whole = Path(f"builds/{OLD_BUILD - 1}/{name(OLD_BUILD - 1)}")
+        for build in (OLD_BUILD - 2, OLD_BUILD - 1):
+            self.image(build, self.work / f"builds/{build}/{name(build)}")
+        record = self.work / "opened"
+        self.confirmed_then_quit(self.release(publish_startup=False), record, lambda: self.damage(self.previous))
+        self.assertEqual(self.opened(record)[0], OLD_BUILD - 1)
+        self.assertEqual(self.target.readlink(), whole)
+
+    def desktop(self, **results):
+        """The programs that show a notification: what each was given is kept, and how each ends."""
+        tools = self.work / "tools"
+        tools.mkdir()
+        for tool, status in results.items():
+            path = tools / tool.replace("_", "-")
+            path.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.work}/said-{path.name}"\nexit {status}\n')
+            path.chmod(0o755)
+        return f"{tools}:{os.environ['PATH']}"
+
+    def test_when_no_whole_build_is_left_the_desktop_says_what_to_download(self):
+        path = self.desktop(notify_send=1, gdbus=0)
+        record = self.work / "opened"
+        self.confirmed_then_quit(self.release(publish_startup=False), record, lambda: self.damage(self.previous),
+                                 PATH=path)
+        self.assertFalse(record.exists())
+        for tool in ("notify-send", "gdbus"):  # the second one when the first does not show it
+            self.assertIn("Download OK Player again", (self.work / f"said-{tool}").read_text())
+
+    def test_when_the_last_build_does_not_open_the_desktop_says_what_to_download(self):
+        path = self.desktop(notify_send=0, gdbus=0)
+        lock = self.work / ".appimage.lock"
+
+        def close_lock():
+            lock.unlink(missing_ok=True)
+            lock.symlink_to("missing/lock")  # nobody can open it, root neither
+
+        record = self.work / "opened"
+        self.confirmed_then_quit(self.release(), record, close_lock, PATH=path)
+        self.assertFalse(record.exists())
+        self.assertIn("Download OK Player again", (self.work / "said-notify-send").read_text())
+        self.assertFalse((self.work / "said-gdbus").exists())
 
     def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
         release = self.release()
