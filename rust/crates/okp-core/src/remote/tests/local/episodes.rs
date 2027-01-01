@@ -198,6 +198,10 @@ fn the_same_tap_sent_twice_is_one_step() {
     assert!(first["episodes"].is_null(), "{first}");
     remote.commands(&tap);
     assert_eq!(remote.player.shell.plays.lock().unwrap().len(), 1);
+    // The reply was lost, and the phone sends it again when the episode plays already.
+    remote.settled(&server, SECOND);
+    remote.commands(&tap);
+    assert_eq!(remote.player.shell.plays.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -283,9 +287,13 @@ fn a_server_that_is_busy_is_asked_again_after_a_while() {
 fn an_episode_of_a_hidden_library_is_neither_named_nor_reached() {
     let mut there = titles_there();
     // The server gathers the show from two libraries.
-    let mut hidden = in_season(episode(THIRD + 1, SHOW, 2, "Hidden"), 2);
-    hidden["ParentId"] = hex(4).into();
-    there.push(hidden);
+    // Nobody asks about the second one, and what lies beside it says nothing for it.
+    for (number, name) in [(1, "Hidden"), (2, "Hidden too")] {
+        let item = THIRD + u128::from(number);
+        let mut hidden = in_season(episode(item, SHOW, number + 1, name), 2);
+        hidden["ParentId"] = hex(4).into();
+        there.push(hidden);
+    }
     let mut libraries = films();
     libraries.push(root(4, "Other shows", "tvshows"));
     let server = Server::start(libraries, there);
@@ -298,6 +306,9 @@ fn an_episode_of_a_hidden_library_is_neither_named_nor_reached() {
         .player
         .get(&format!("/v1/browse?node={node}"), &remote.token);
     assert_eq!(titles(&list.json()), ["Extra", "One", "Two", "Three"]);
+    for hidden in [THIRD + 1, THIRD + 2] {
+        assert!(!remote.plays(hidden));
+    }
 }
 
 #[test]
