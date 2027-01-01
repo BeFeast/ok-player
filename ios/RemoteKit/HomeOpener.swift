@@ -136,6 +136,12 @@ public enum TVOpening {
     /// A TV that was asleep takes a while until OK Player answers.
     public static let patience: TimeInterval = 25
 
+    /// The button tries every way. By itself the app leaves the screen for Shortcuts only if that has worked before, also
+    /// when the service has not opened the player.
+    @MainActor public static func ways(to id: String, byItself: Bool, hasHomeOpener: Bool, memory: OpeningMemory, at now: Date = Date()) -> [Way] {
+        (hasHomeOpener ? [.home] : []) + (!byItself || memory.usesShortcutByItself(id, at: now) ? [.shortcut] : [])
+    }
+
     /// A way that is nil is not there. `find` looks once at least. The way is the last one that said that it worked.
     @MainActor public static func open<Player>(
         home: (() async -> Bool)?, shortcut: (() async -> Bool)?, valid: () -> Bool, find: (TimeInterval) async -> Player?

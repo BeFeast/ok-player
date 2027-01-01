@@ -173,6 +173,31 @@ final class HomeOpenerTests: XCTestCase {
 
     // MARK: By itself
 
+    @MainActor func testAShortcutThatFailedInTheBuildBeforeIsNotTakenForOneThatWorks() {
+        let name = "HomeOpenerTests." + UUID().uuidString, then = Date(timeIntervalSince1970: 1_800_000_000)
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(["tv": "OK TV"], forKey: "tvShortcutNames")
+        defaults.set(true, forKey: "tvWakeHint.tv")
+        defaults.set(["tv": then - 60], forKey: "tvShortcutFailed")
+        defaults.set("11", forKey: "tvShortcutFailedIn")
+        let memory = OpeningMemory(defaults: defaults, build: "12")
+        XCTAssertFalse(memory.isBroken("tv", at: then), "the new build forgets the failure")
+        XCTAssertFalse(memory.usesShortcutByItself("tv", at: then), "but nothing has worked yet")
+        XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: then))
+        func ways(_ byItself: Bool, _ hasHomeOpener: Bool) -> [TVOpening.Way] {
+            TVOpening.ways(to: "tv", byItself: byItself, hasHomeOpener: hasHomeOpener, memory: memory, at: then)
+        }
+        XCTAssertEqual(ways(true, false), [])
+        XCTAssertEqual(ways(true, true), [.home], "a silent service does not lead to Shortcuts")
+        XCTAssertEqual(ways(false, false), [.shortcut])
+        XCTAssertEqual(ways(false, true), [.home, .shortcut], "the button tries both")
+        memory.note(.playerSilent, for: "tv", at: then)
+        XCTAssertEqual(ways(true, true), [.home], "a success of Shortcuts alone proves nothing")
+        memory.note(.playerAnswered, for: "tv", at: then)
+        XCTAssertEqual(ways(true, true), [.home, .shortcut])
+    }
+
     @MainActor func testByItselfItNeedsAServiceOrAShortcutThatHasWorked() {
         let name = "HomeOpenerTests." + UUID().uuidString, then = Date(timeIntervalSince1970: 1_800_000_000)
         let defaults = UserDefaults(suiteName: name)!
@@ -198,6 +223,7 @@ final class HomeOpenerTests: XCTestCase {
 
         memory.forget("tv")
         XCTAssertFalse(memory.opensItself("tv", hasHomeOpener: false, at: then))
+        XCTAssertFalse(memory.usesShortcutByItself("tv", at: then), "another pairing proves it anew")
         XCTAssertEqual(OpeningMemory(defaults: defaults, build: "12").shortcutName(for: "tv"), "OK TV")
     }
 }
