@@ -245,7 +245,7 @@ final class JellyfinDirectoryTests: XCTestCase {
         }
         look()
         wait(for: [asked], timeout: 20)
-        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep", "adult"], "it stays until the answer")
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film"], "one of them can be hidden now")
         try deliver(JellyfinReply(items: [try title("deep", "Sea")]))
         XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"])
     }

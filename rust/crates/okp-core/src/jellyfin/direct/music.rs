@@ -222,7 +222,7 @@ fn recording(source: Original, title: &str) -> Pending {
         leave: None,
         verified_scenes: false,
         source,
-        subtitles: Vec::new(),
+        subtitles: Default::default(),
         audio: Vec::new(),
         initial: options::Initial {
             // Embedded album art must not turn a song into a video window.

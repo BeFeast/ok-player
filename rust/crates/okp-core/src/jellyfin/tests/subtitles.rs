@@ -123,6 +123,60 @@ fn the_page_names_the_subtitles_as_the_player_does() {
     calls.join().unwrap();
 }
 
+/// The player counts the tracks inside the film, and the page has the numbers of the server.
+#[test]
+fn the_menu_has_the_words_of_the_page_for_the_tracks_inside() {
+    let row = |index: i32, external: bool, language: &str, more: Value| {
+        let mut row = json!({"Type":"Subtitle","Index":index,"IsExternal":external,
+            "IsTextSubtitleStream":true,"Codec":"subrip","Language":language});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let mut info: Value = serde_json::from_slice(&playback_info(VERSION)).unwrap();
+    info["MediaSources"][0]["MediaStreams"] = json!([
+        row(0, true, "eng", json!({"IsHearingImpaired":true})),
+        {"Type":"Video","Index":1,"Codec":"h264"},
+        // Not in the order of the file.
+        row(5, false, "ger", json!({"Codec":"PGSSUB","IsDefault":true})),
+        row(3, false, "eng", json!({"IsHearingImpaired":true})),
+        row(4, false, "eng", json!({"Title":"Full"})),
+    ]);
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, info.to_string().into_bytes(), ""),
+        (206, vec![7], PROBE),
+    ]);
+    let (_client, uri, reader) = open(&address);
+    let labels = |tracks: &[(i64, Option<&str>)]| {
+        let mut labels: Vec<_> = inside_subtitle_labels(&uri, tracks).into_iter().collect();
+        labels.sort();
+        labels
+    };
+    let named = [
+        (1, "English · SDH".to_owned()),
+        (2, "English".to_owned()),
+        (3, "Deutsch · PGS".to_owned()),
+    ];
+    assert_eq!(
+        labels(&[(1, Some("eng")), (2, Some("en")), (3, Some("deu"))]),
+        named
+    );
+    assert_eq!(labels(&[(3, None), (1, None), (2, None)]), named);
+    // Another number of tracks, or another language at one place: the file is not as the server says.
+    assert_eq!(labels(&[(1, Some("eng")), (2, Some("eng"))]), []);
+    assert_eq!(
+        labels(&[(1, Some("eng")), (2, Some("ger")), (3, Some("eng"))]),
+        []
+    );
+    assert!(inside_subtitle_labels("/films/film.mkv", &[(1, Some("eng"))]).is_empty());
+    drop(reader);
+    assert_eq!(labels(&[(1, None), (2, None), (3, None)]), []);
+    calls.join().unwrap();
+}
+
 #[test]
 fn empty_track_lists_are_distinct_from_invalid_or_closed_sources() {
     let (address, calls) = serve_with_headers(vec![
@@ -531,7 +585,7 @@ fn a_late_subtitle_response_cannot_follow_a_reopened_playlist_row() {
                 item,
                 VERSION,
                 None,
-                vec![],
+                Default::default(),
                 None,
             );
             resume.send(()).unwrap();
