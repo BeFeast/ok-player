@@ -112,6 +112,8 @@ public enum SecretKind: String, CaseIterable, Sendable {
     case key = ".key"
     /// Written before the player hears the last word of a pairing, next to what was there.
     case pending = ".pending"
+    /// The address and the token of a service that opens the player. It goes with the player like the others.
+    case opener = ".opener"
 }
 
 public protocol SecretItems: AnyObject {

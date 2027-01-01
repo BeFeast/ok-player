@@ -22,6 +22,9 @@ struct HomeView: View {
                 if !model.missing.isEmpty { missingSection }
                 if !model.link.isOwn { otherLibraries }
                 ownSection
+                if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {
+                    TVDestination()
+                }
                 if model.link.isOwn { otherLibraries }
                 Section {
                     NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
@@ -46,6 +49,8 @@ struct HomeView: View {
             }
             .navigationDestination(for: BrowseItem.self) { item in
                 FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
+                    .onAppear { model.homeFolders += 1 }
+                    .onDisappear { model.homeFolders -= 1 }
                     // Another player was chosen, or other libraries. This folder belongs to those before.
                     .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
             }
@@ -134,6 +139,7 @@ struct HomeView: View {
                 }
                 .swipeActions { forget(player) }
                 .contextMenu { forget(player) }
+                if player.platform == "tvos" { OpenTVButton(tv: player) }
             }
         } header: { Text("Remembered") } footer: { Text("Swipe left to forget a player.") }
         .listRowBackground(Color(.surface))
@@ -255,5 +261,73 @@ struct AddressView: View {
     private func submit() {
         guard let address = TypedAddress.parse(text) else { isWrong = true; return }
         add(address)
+    }
+}
+
+private struct TVDestination: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var launch = model.tvLaunch
+        let selected = model.link.isOwn ? model.playbackTV : model.link.player
+        Section {
+            if model.link.isOwn {
+                Picker("Play on", selection: $launch.destination) {
+                    Text("This iPhone").tag("")
+                    ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
+                }
+            }
+            if !model.link.isOwn, let tv = selected {
+                Toggle("Open automatically", isOn: Binding(get: { launch.memory.isWanted(tv.id) }, set: { launch.memory.want($0, for: tv.id) }))
+                    .accessibilityIdentifier("open-automatically")
+            }
+            if let tv = selected {
+                TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
+                                                          set: { launch.setName($0, for: tv.id) }))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                if let opener = launch.openers.opener(for: tv.id) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Opened by your service")
+                            Text(opener.place).font(.footnote).foregroundStyle(Color(.textMuted))
+                        }
+                        Spacer()
+                        Button("Remove", role: .destructive) {
+                            launch.cancel()
+                            launch.openers.remove(tv.id)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("remove-opener")
+                    }
+                }
+            }
+        } header: {
+            Text("Playback destination")
+        } footer: {
+            if let tv = selected {
+                if !model.link.isOwn, launch.memory.isWanted(tv.id), launch.openers.opener(for: tv.id) == nil, !launch.memory.usesShortcutByItself(tv.id) {
+                    Text(launch.memory.isBroken(tv.id)
+                         ? "The shortcut did not work last time. \(tv.name) opens by itself again tomorrow, or as soon as the button has worked once."
+                         : "Press Open on \(tv.name) once. When the shortcut has worked, \(tv.name) opens by itself.")
+                }
+                Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+            }
+        }
+        .listRowBackground(Color(.surface))
+    }
+}
+
+/// Wakes the TV and opens OK Player there. The phone connects by itself then.
+struct OpenTVButton: View {
+    @Environment(AppModel.self) private var model
+    let tv: RememberedPlayer
+
+    var body: some View {
+        Button("Open on \(tv.name)", systemImage: "appletv") {
+            model.tvLaunch.send(nil, from: .resume, to: tv, model: model)
+        }
+        .disabled(model.tvLaunch.status != nil)
+        .accessibilityIdentifier("open-on-tv")
     }
 }

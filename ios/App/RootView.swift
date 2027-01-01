@@ -8,7 +8,7 @@ struct RootView: View {
         @Bindable var model = model
         TabView(selection: $model.tab) {
             HomeView()
-                .modifier(TabChrome(namesPlayer: false))
+                .modifier(TabChrome(namesPlayer: model.homeFolders > 0))
                 .tabItem { Label("Home", systemImage: "house") }
                 .tag(AppModel.Tab.home)
             library(.movies).tabItem { Label("Movies", systemImage: "film") }.tag(AppModel.Tab.movies)
@@ -19,6 +19,26 @@ struct RootView: View {
             search.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
         }
         .background(Color(.canvas).ignoresSafeArea())
+        .safeAreaInset(edge: .top) {
+            if let status = model.tvLaunch.status {
+                TVBanner(text: status) { model.tvLaunch.cancel() }
+            } else if model.autoOpening.isAnnounced, let tv = model.link.player {
+                TVBanner(text: "Opening OK Player on \(tv.name)…") { model.autoOpening.cancel() }
+            }
+        }
+        .alert("Open \(model.tvLaunch.offer?.player.name ?? "Apple TV") with this service?",
+               isPresented: Binding(get: { model.tvLaunch.offer != nil }, set: { if !$0 { model.tvLaunch.offer = nil } }),
+               presenting: model.tvLaunch.offer) { offer in
+            Button("Allow") { model.accept(offer) }
+            Button("Cancel", role: .cancel) {}
+        } message: { offer in
+            Text("\(offer.opener.place)\n\nThis iPhone will ask it to wake \(offer.player.name) and open OK Player there. Allow it only if you set it up yourself.")
+        }
+        .alert("Apple TV", isPresented: Binding(get: { model.tvLaunch.problem != nil }, set: {
+            if !$0 { model.tvLaunch.problem = nil }
+        })) {
+            Button("OK") { model.tvLaunch.problem = nil }
+        } message: { Text(model.tvLaunch.problem ?? "") }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .nowPlaying: NowPlayingView()
@@ -57,6 +77,24 @@ struct RootView: View {
         } else {
             LibraryGate(isEmpty: isReady).modifier(TabChrome())
         }
+    }
+}
+
+/// The TV is being opened. It can be stopped from every tab.
+private struct TVBanner: View {
+    var text: String
+    var cancel: () -> Void
+
+    var body: some View {
+        HStack {
+            ProgressView()
+            Text(text).font(.subheadline)
+            Spacer()
+            Button("Cancel", action: cancel).frame(minHeight: 44).accessibilityIdentifier("cancel-opening")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .background(.regularMaterial)
     }
 }
 

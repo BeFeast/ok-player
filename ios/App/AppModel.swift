@@ -16,6 +16,18 @@ final class AppModel {
     /// The player inside this app.
     let own: OwnLibrary
     let discovery = PlayerDiscovery { BonjourBrowser() }
+    let tvLaunch = TVLaunch()
+    let autoOpening = AutoOpening()
+    var televisions: [RememberedPlayer] { remembered.filter { $0.platform == "tvos" } }
+    var playbackTV: RememberedPlayer? {
+        guard link.isOwn, !own.session.privateSession else { return nil }
+        return televisions.first { $0.id == tvLaunch.destination }
+    }
+    /// The chosen Apple TV while it does not answer. Every tab offers to open OK Player there.
+    var closedTV: RememberedPlayer? {
+        guard let tv = link.player, tv.platform == "tvos", case .lost(let problem) = link.phase, problem.mayBeClosed else { return nil }
+        return tv
+    }
     let artwork = ArtworkStore()
     let root: PagedList
     private(set) var remembered: [RememberedPlayer]
@@ -25,6 +37,8 @@ final class AppModel {
     /// The app starts at Home.
     var tab = Tab.home
     var homePath = NavigationPath()
+    /// Folders of Home on the screen. One gives way to the next, so for a moment there are two or none.
+    var homeFolders = 0
     /// The screen from which the viewer opened the feedback form.
     @ObservationIgnored private(set) var feedbackScreen: Data?
 
@@ -96,6 +110,44 @@ final class AppModel {
         own.video.enterForeground()
         discovery.start()
         link.resume()
+        openTV()
+    }
+
+    /// An answer from Shortcuts. It may have started this app anew, and that is no reason to go there again.
+    func receive(_ url: URL) {
+        if OpenerOffer.isOne(url) {
+            tvLaunch.receive(opener: url, players: remembered)
+            return
+        }
+        if active {
+            // Shortcuts answered without taking the screen, so no return is due.
+            autoOpening.staysHere()
+            autoOpening.cancel()
+        } else {
+            autoOpening.leavesForShortcuts()
+        }
+        tvLaunch.receive(url)
+    }
+
+    /// The viewer lets this service open the TV. It may do so at once.
+    func accept(_ offer: OpenerOffer) {
+        if tvLaunch.accept(offer), active { openTV() }
+    }
+
+    /// The chosen Apple TV opens without a tap, whatever tab is in front.
+    private func openTV() {
+        guard let tv = link.player else { return }
+        autoOpening.onAttempt = { [weak self] in self?.tvLaunch.memory.attempted(tv.id) }
+        autoOpening.appCameToFront(look: { [weak self] in
+            guard let self else { return .settled }
+            let (own, mask) = WiFi.address
+            return AutoOpening.Facts(phase: self.link.phase, isChosenTV: tv.platform == "tvos" && self.link.player?.id == tv.id, isPrivate: self.own.session.privateSession,
+                                     isAllowed: self.tvLaunch.memory.opensItself(tv.id, hasHomeOpener: self.tvLaunch.openers.opener(for: tv.id) != nil), isOpening: self.tvLaunch.status != nil,
+                                     isHome: HomeNetwork.holds(self.link.player?.addresses ?? [], own: own, mask: mask)).sight
+        }, open: { [weak self] in
+            guard let self else { return }
+            self.tvLaunch.send(nil, from: .resume, to: tv, byItself: true, model: self)
+        })
     }
 
     func enterBackground() {
@@ -104,6 +156,7 @@ final class AppModel {
         own.video.enterBackground()
         discovery.stop()
         link.suspend()
+        autoOpening.cancel()
     }
 
     /// What the player offers can change while the phone stays connected. The list stays until the answer.
@@ -156,7 +209,13 @@ final class AppModel {
         if !Task.isCancelled { answering = found }
     }
 
+    /// The TV answers now. Somebody who had chosen it stays on the same tab, and its lists are loaded again.
+    func arrive(at tv: RememberedPlayer) {
+        if link.player?.id == tv.id { link.resume() } else { use(tv) }
+    }
+
     func use(_ player: RememberedPlayer) {
+        tvLaunch.cancel()
         remembered = memory.players
         if link.player?.id != player.id { root.clear() }
         link.choose(player)
@@ -186,7 +245,9 @@ final class AppModel {
 
     /// What plays on another player goes on there, and nothing about its pairing changes.
     func useThisPhone() {
+        tvLaunch.cancel()
         if !link.isOwn {
+            tvLaunch.destination = ""
             root.clear()
             link.choose(own.player.player)
         }
@@ -197,11 +258,16 @@ final class AppModel {
     /// Other libraries may be shown now, or none. What is on the screen is from before that.
     func ownLibraryChanged() {
         guard link.isOwn else { return }
+        tvLaunch.cancel()
         root.clear()
         if own.session.isOpen { link.resume() }
     }
 
     func forget(_ player: RememberedPlayer) {
+        if tvLaunch.destination == player.id { tvLaunch.destination = "" }
+        tvLaunch.memory.forget(player.id)
+        tvLaunch.openers.remove(player.id)
+        tvLaunch.cancel()
         if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
             // Best effort: a player that is off keeps the phone in its list until it is removed there.
@@ -230,6 +296,15 @@ final class AppModel {
     // MARK: Playing
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        tvLaunch.cancel()
+        if let tv = playbackTV {
+            tvLaunch.send(item, from: start, to: tv, model: self)
+            return
+        }
+        if !link.isOwn, let tv = link.player, tv.platform == "tvos", link.phase != .connected {
+            tvLaunch.send(item, from: start, to: tv, model: self)
+            return
+        }
         link.play(item, from: start)
         // The film itself comes to the front here.
         sheet = link.isOwn ? nil : .nowPlaying

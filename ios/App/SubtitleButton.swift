@@ -61,9 +61,10 @@ final class SubtitleButton: UIButton {
 
     // MARK: Coming and going
 
-    /// `controlsShown`: AVKit shows its buttons. VoiceOver finds only what is there, so it stays then.
+    /// `controlsShown`: AVKit shows its buttons. VoiceOver and Switch Control find only what is there, so it stays then.
     func follow(controlsShown: Bool) {
-        let shows = controlsShown || isOpen || UIAccessibility.isVoiceOverRunning || -made.timeIntervalSinceNow < Self.greeting
+        let shows = controlsShown || isOpen || UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+            || -made.timeIntervalSinceNow < Self.greeting
         guard shows != isShown else { return }
         isShown = shows
         if shows { superview?.bringSubviewToFront(self) }

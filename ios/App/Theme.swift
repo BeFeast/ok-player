@@ -107,7 +107,13 @@ struct ProblemView: View {
             case .updateNeeded, .updatePlayer:
                 goHome
             default:
-                Button("Try again", action: retry).buttonStyle(FilledButton())
+                // With a library, the line above the tabs has this button on every page.
+                if problem.mayBeClosed, model.tabs.isEmpty, let tv = model.closedTV {
+                    OpenTVButton(tv: tv).buttonStyle(FilledButton())
+                    Button("Try again", action: retry).frame(minHeight: 44)
+                } else {
+                    Button("Try again", action: retry).buttonStyle(FilledButton())
+                }
                 goHome
             }
         }
