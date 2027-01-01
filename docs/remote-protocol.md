@@ -387,7 +387,9 @@ With `episodes` the state has the show while an episode plays, whoever began it 
 `node` lists all its episodes, and `current` is the `id` of the one that plays. An item of that list has its
 `season`, 0 for specials. `can.next` and `can.previous` then say whether there is an episode after
 or before it. They go over the end of a season and leave out specials. It takes a moment
-until the player has found them, and a film has none.
+until the player has found them, and a film has none. Both are false while an episode opens, and
+a step then does nothing. `next` and `previous` can carry `"from"` beside the action, the `id` of the episode
+that the phone shows: when another one is on by then, nothing happens.
 
 ## `POST /v1/command`
 

@@ -65,6 +65,39 @@ final class EpisodeTests: XCTestCase {
         XCTAssertEqual([sent["action"], sent["value"]], ["skip_intro", Self.button])
     }
 
+    func testAStepNamesTheEpisodeOnTheScreenAndNothingElseDoes() async throws {
+        // The first answer shows the next episode already, and the second tap was made before it.
+        let (link, transport) = await link(#"["episodes"]"#) {
+            $0.target == "/v1/command" ? Self.state(#""episodes":{"node":"list","current":"e3"}"#) : Self.all
+        }
+        defer { link.suspend() }
+        link.send(.next)
+        link.send(.next)
+        link.send(.pause)
+        func sent() -> [[String: String]] {
+            transport.requests.filter { $0.request.target == "/v1/command" }.compactMap {
+                $0.request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }
+            }
+        }
+        let all = await eventually { sent().count == 3 }
+        XCTAssertTrue(all)
+        XCTAssertEqual(sent().map { $0["from"] }, ["e2", "e2", nil])
+        link.send(.previous)
+        let last = await eventually { sent().count == 4 }
+        XCTAssertTrue(last)
+        XCTAssertEqual(sent().last?["from"], "e3")
+    }
+
+    func testAStepOnAPlayerWithoutEpisodesIsAsBefore() async throws {
+        let (link, transport) = await link(#"["transport"]"#) { _ in Self.all }
+        defer { link.suspend() }
+        link.send(.next)
+        let sent = await eventually { transport.requests.contains { $0.request.target == "/v1/command" } }
+        XCTAssertTrue(sent)
+        let body = try XCTUnwrap(transport.requests.last { $0.request.target == "/v1/command" }?.request.body)
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("from"))
+    }
+
     func testSeasonsKeepTheirOrderAndSpecialsComeLast() throws {
         let text = #"{"title":"Show","layout":"videos","items":[{"id":"s","type":"video","title":"Extra","season":0},"#
             + #"{"id":"a","type":"video","title":"One","season":1},{"id":"b","type":"video","title":"Two","season":1},"#

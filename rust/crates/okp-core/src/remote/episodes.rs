@@ -53,7 +53,7 @@ pub(super) struct Around {
 }
 
 #[derive(Default)]
-pub(super) struct Episodes(Arc<Mutex<Kept>>);
+pub(super) struct Episodes(Arc<Mutex<Kept>>, Mutex<()>);
 
 fn lock(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
     kept.lock().unwrap_or_else(PoisonError::into_inner)
@@ -82,6 +82,11 @@ impl Show {
 }
 
 impl Episodes {
+    /// Held during a step. Another one waits, and then finds that an episode opens.
+    pub(super) fn turn(&self) -> MutexGuard<'_, ()> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Nothing while it is not known.
     pub(super) fn around(&self, state: &HostState) -> Option<Around> {
         let watched = Watched::of(state)?;

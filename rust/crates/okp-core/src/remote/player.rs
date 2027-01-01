@@ -124,8 +124,10 @@ impl Player {
 
         let mut view = describe(state, catalogue);
         if let Some(around) = around {
-            view["can"]["next"] = around.next.is_some().into();
-            view["can"]["previous"] = around.previous.is_some().into();
+            // One step at a time: the next one counts from an episode that is there.
+            let stands = state.status != PlaybackStatus::Opening;
+            view["can"]["next"] = (stands && around.next.is_some()).into();
+            view["can"]["previous"] = (stands && around.previous.is_some()).into();
             if let Some(node) = around.node.as_ref().filter(|_| !view["item"].is_null()) {
                 view["episodes"] = json!({"node":node,"current":around.current});
             }

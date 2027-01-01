@@ -495,6 +495,9 @@ impl Playback {
 
     fn neighbour(&self, step: isize) -> Option<Value> {
         if self.television {
+            if self.status == "opening" {
+                return None;
+            }
             let (_, episodes) = self.show()?;
             let current = &self.item.as_ref()?["id"];
             let index = episodes.iter().position(|item| item["id"] == *current)?;
@@ -597,7 +600,9 @@ impl Playback {
             }
             "next" | "previous" => {
                 let step = if action == "next" { 1 } else { -1 };
-                if let Some(item) = self.neighbour(step) {
+                let current = self.item.as_ref().map(|item| item["id"].clone());
+                let same = body["from"].is_null() || Some(&body["from"]) == current.as_ref();
+                if let Some(item) = self.neighbour(step).filter(|_| same || !self.television) {
                     self.open(item, true, opening);
                 }
             }

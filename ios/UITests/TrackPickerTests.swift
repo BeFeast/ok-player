@@ -185,11 +185,18 @@ final class TrackPickerTests: XCTestCase {
             if result != .completed { keep("not \(name)") }
             XCTAssertEqual(result, .completed, "\(title.exists ? title.label : "nothing") plays and not \(name)", line: line)
         }
+        /// The buttons wait until the episode is open.
+        func step(_ button: XCUIElement, line: UInt = #line) {
+            let ready = expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: button)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed, "the episode is open", line: line)
+            button.tap()
+        }
+        func opened(_ other: XCUIElement) { XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: other)], timeout: 15), .completed) }
         plays("3. What the Tide Left")
         see(app.buttons["episodes"], "the way to the other episodes")
-        next.tap()
+        step(next)
         plays("4. Old Friends")
-        previous.tap()
+        step(previous)
         plays("3. What the Tide Left")
 
         app.buttons["episodes"].tap()
@@ -204,9 +211,9 @@ final class TrackPickerTests: XCTestCase {
         find(1, "7. Homecoming").tap()
         plays("7. Homecoming")
         // Over the end of the season.
-        next.tap()
+        step(next)
         plays("1. Arrivals")
-        previous.tap()
+        step(previous)
         plays("7. Homecoming")
 
         app.buttons["episodes"].tap()
@@ -215,6 +222,7 @@ final class TrackPickerTests: XCTestCase {
         find(3, "7. Homecoming").tap()
         sleep(2)
         plays("7. Homecoming")
+        opened(previous)
         XCTAssertFalse(next.isEnabled, "the last one of the show")
         keep("the last episode")
         app.buttons["episodes"].tap()
@@ -222,7 +230,7 @@ final class TrackPickerTests: XCTestCase {
         scrollBack(to: find(1, "1. Arrivals"), below: app.buttons["episodes-done"])
         find(1, "1. Arrivals").tap()
         plays("1. Arrivals")
-        sleep(2)
+        opened(next)
         XCTAssertFalse(previous.isEnabled, "the first one of the show")
     }
 

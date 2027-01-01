@@ -6,7 +6,7 @@ use super::pairing::Pairing;
 use super::player::Player;
 use super::signed::Session;
 use super::tls::Channel;
-use super::{DEFAULT_PORT, RemoteHost, RemoteProfile, api, net};
+use super::{DEFAULT_PORT, HostState, RemoteHost, RemoteProfile, api, net};
 use crate::youtube_browse::YoutubeBrowseClient;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -174,13 +174,18 @@ impl Shared {
     }
 
     pub(super) fn state(&self) -> Value {
-        let (state, now) = (self.host.state(), self.now());
+        self.view(&self.host.state())
+    }
+
+    /// What a phone sees when the shell says this.
+    pub(super) fn view(&self, state: &HostState) -> Value {
+        let now = self.now();
         let around = self.host.features().episodes.then(|| {
-            self.episodes.look(&self.host, &self.catalogue, &state, now);
-            self.episodes.around(&state).unwrap_or_default()
+            self.episodes.look(&self.host, &self.catalogue, state, now);
+            self.episodes.around(state).unwrap_or_default()
         });
         self.player
-            .state(&state, around.as_ref(), &self.catalogue, now)
+            .state(state, around.as_ref(), &self.catalogue, now)
     }
 
     /// A paired phone asked from this address.

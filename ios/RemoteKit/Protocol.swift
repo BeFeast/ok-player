@@ -328,17 +328,21 @@ public enum PlayerAction: Equatable, Sendable {
 public struct PlayerCommand: Encodable, Sendable {
     public let id: String
     public let action: PlayerAction
+    /// With a step: the episode on this screen. A player that is at another one by then does not move.
+    public let from: String?
 
-    public init(_ action: PlayerAction, id: String = UUID().uuidString.lowercased()) {
+    public init(_ action: PlayerAction, from: String? = nil, id: String = UUID().uuidString.lowercased()) {
         self.id = id
         self.action = action
+        self.from = from
     }
 
-    enum CodingKeys: String, CodingKey { case id, action, value }
+    enum CodingKeys: String, CodingKey { case id, action, value, from }
 
     public func encode(to encoder: Encoder) throws {
         var box = encoder.container(keyedBy: CodingKeys.self)
         try box.encode(id, forKey: .id)
+        try box.encodeIfPresent(from, forKey: .from)
         func put(_ name: String) throws { try box.encode(name, forKey: .action) }
         switch action {
         case .play: try put("play")

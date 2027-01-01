@@ -77,7 +77,13 @@ impl Remote {
     }
 
     fn steps(&self, action: &str) -> Option<String> {
-        self.commands(&json!({"id":Uuid::new_v4(),"action":action}));
+        self.steps_from(action, None)
+    }
+
+    /// `shown`: the episode on the screen of the phone.
+    fn steps_from(&self, action: &str, shown: Option<u128>) -> Option<String> {
+        let shown = shown.map(|item| format!("jellyfin.video.{}", hex(item)));
+        self.commands(&json!({"id":Uuid::new_v4(),"action":action,"from":shown}));
         let plays = std::mem::take(&mut *self.player.shell.plays.lock().unwrap());
         let play = plays.into_iter().next()?;
         assert!(play.resume, "it goes on where it was left");
@@ -107,6 +113,7 @@ fn a_phone_steps_through_a_show_that_it_has_never_listed() {
     assert_eq!(remote.steps("next"), Some(hex(SECOND)));
     assert_eq!(can(&remote.settled(&server, SECOND)), (true, true));
     assert_eq!(remote.steps("previous"), Some(hex(FIRST)));
+    remote.settled(&server, SECOND);
     assert_eq!(remote.steps("next"), Some(hex(THIRD)), "the next season");
     assert_eq!(can(&remote.settled(&server, THIRD)), (true, false));
     assert_eq!(remote.steps("next"), None, "it is the last one");
@@ -116,6 +123,66 @@ fn a_phone_steps_through_a_show_that_it_has_never_listed() {
     let lists = server.asked();
     let lists = lists.iter().filter(|line| line.contains("/Episodes"));
     assert_eq!(lists.count(), 1, "one list serves the whole show");
+}
+
+/// Each way with where it begins, and what comes after the second episode.
+const WAYS: [(&str, u128, u128); 2] = [("next", FIRST, THIRD), ("previous", THIRD, FIRST)];
+
+#[test]
+fn a_second_tap_while_an_episode_opens_does_not_jump_over_it() {
+    for (action, start, beyond) in WAYS {
+        let server = Server::start(films(), titles_there());
+        let remote = remote(&server);
+        remote.settled(&server, start);
+        assert_eq!(remote.steps(action), Some(hex(SECOND)));
+        assert_eq!(
+            remote.steps(action),
+            None,
+            "the player has not named it yet"
+        );
+        remote.shell_plays(SECOND);
+        remote.player.shell.state.lock().unwrap().status = PlaybackStatus::Opening;
+        for _ in 0..2 {
+            assert_eq!(remote.steps(action), None, "it has, and it opens");
+            assert_eq!(can(&remote.state()), (false, false));
+        }
+        remote.player.shell.state.lock().unwrap().status = PlaybackStatus::Playing;
+        assert_eq!(can(&remote.state()), (true, true));
+        assert_eq!(
+            remote.steps(action),
+            Some(hex(beyond)),
+            "one after the other"
+        );
+    }
+}
+
+#[test]
+fn a_tap_on_a_screen_that_shows_the_episode_before_does_nothing() {
+    for (action, start, beyond) in WAYS {
+        let server = Server::start(films(), titles_there());
+        let remote = remote(&server);
+        remote.settled(&server, start);
+        assert_eq!(remote.steps_from(action, Some(start)), Some(hex(SECOND)));
+        remote.settled(&server, SECOND);
+        assert_eq!(remote.steps_from(action, Some(start)), None);
+        let after = remote.steps_from(action, Some(SECOND));
+        assert_eq!(after, Some(hex(beyond)), "the screen has followed");
+    }
+}
+
+#[test]
+fn two_phones_at_once_take_one_step() {
+    let server = Server::start(films(), titles_there());
+    let remote = remote(&server);
+    remote.settled(&server, FIRST);
+    std::thread::scope(|scope| {
+        for id in ["one", "two"] {
+            let tap = json!({"id":id,"action":"next"});
+            let remote = &remote;
+            scope.spawn(move || assert_eq!(remote.commands(&tap).status, 200));
+        }
+    });
+    assert_eq!(remote.player.shell.plays.lock().unwrap().len(), 1);
 }
 
 #[test]

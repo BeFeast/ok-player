@@ -326,7 +326,8 @@ public final class PlayerLink {
                 clock = moved
             }
         }
-        let command = PlayerCommand(action)
+        // What the finger has seen, and not what is on when its turn comes.
+        let command = PlayerCommand(action, from: [.next, .previous].contains(action) ? show?.current : nil)
         enqueue(seeks: seeks) { try await $0.command(command) }
     }
 

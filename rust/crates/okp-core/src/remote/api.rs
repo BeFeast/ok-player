@@ -457,6 +457,9 @@ struct CommandBody {
     action: String,
     #[serde(default)]
     value: Value,
+    /// With `next` and `previous`: the episode that the phone shows.
+    #[serde(default)]
+    from: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -501,7 +504,7 @@ fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, Api
     let command = parse_command(&body.action, body.value).ok_or_else(ApiError::bad_request)?;
     let features = shared.host.features();
     if features.episodes && matches!(command, Command::Next | Command::Previous) {
-        to_neighbour(shared, phone, id, command)?;
+        to_neighbour(shared, phone, id, command, body.from.as_deref())?;
         return Ok(Reply::Json(200, users::state(shared, phone)));
     }
     // An app that does not read `capabilities` still offers its slider. It gets
@@ -572,19 +575,31 @@ fn open(shared: &Shared, host: &dyn RemoteHost, item: &str, resume: bool) -> Res
     Ok(())
 }
 
-/// To the episode before or after the one that plays, as if it had been chosen in the list. Without
-/// one nothing happens.
-fn to_neighbour(shared: &Shared, phone: &str, id: &str, command: Command) -> Result<(), ApiError> {
+/// To the episode before or after the one that plays, as if it had been chosen in the list. Nothing
+/// happens while a phone is told that it cannot, or when it still shows another episode: `from`.
+fn to_neighbour(
+    shared: &Shared,
+    phone: &str,
+    id: &str,
+    command: Command,
+    from: Option<&str>,
+) -> Result<(), ApiError> {
     let host = users::ForPhone::new(shared, phone)?;
+    let _turn = shared.episodes.turn();
     if !shared.player.begin(phone, id) {
         return Ok(());
     }
-    let around = shared.episodes.around(&host.state()).unwrap_or_default();
-    let target = if command == Command::Next {
-        around.next
+    let state = host.state();
+    let around = shared.episodes.around(&state).unwrap_or_default();
+    let (button, target) = if command == Command::Next {
+        ("next", around.next)
     } else {
-        around.previous
+        ("previous", around.previous)
     };
+    let allowed = shared.view(&state)["can"][button] == true;
+    if !allowed || from.is_some_and(|from| from != around.current) {
+        return Ok(());
+    }
     target.map_or(Ok(()), |target| {
         open(shared, &host, &target, true).inspect_err(|_| shared.player.forget(phone, id))
     })
