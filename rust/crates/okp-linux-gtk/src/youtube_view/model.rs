@@ -1,8 +1,10 @@
 //! The tab owns its query and navigation. Ranking, merging and triage belong to the core.
 use super::*;
+use okp_core::video_suggestions::{load_unwanted, save_unwanted};
 use okp_core::youtube_access::{WebCookie, has_youtube_browse_sign_in, parse_netscape_cookie_text};
 use okp_core::youtube_browse::{BrowseError, BrowseIdentity, BrowsePage, YoutubeBrowseClient};
 use okp_core::youtube_channel::{AccountChannel, is_mark_of, lists_mark, same_sign_in};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::sync::PoisonError;
 
@@ -149,6 +151,8 @@ pub(super) struct Model {
     pub private: bool,
     pub damaged: bool,
     pub(super) store: YoutubeManagerStore,
+    /// What the service of the viewer keeps away, as it said last.
+    unwanted: BTreeSet<String>,
 }
 
 impl Model {
@@ -175,6 +179,11 @@ impl Model {
             private,
             damaged,
             signed: false,
+            unwanted: store
+                .user_state_path()
+                .parent()
+                .map(load_unwanted)
+                .unwrap_or_default(),
             store,
         };
         if model.writable()
@@ -289,8 +298,29 @@ impl Model {
         }
         true
     }
+    /// The service has another word on what it keeps away. Returns whether the lists change. Not
+    /// written down, it counts until the player is closed.
+    pub fn keep_away(&mut self, ids: BTreeSet<String>) -> bool {
+        if self.unwanted == ids {
+            return false;
+        }
+        if let Some(directory) = self.store.user_state_path().parent() {
+            let _ = save_unwanted(directory, &ids);
+        }
+        self.unwanted = ids;
+        true
+    }
+    pub fn is_unwanted(&self, id: &str) -> bool {
+        self.unwanted.contains(id)
+    }
+    /// What the page asks for a list.
+    pub fn feed_query(&self, feed: FeedKind) -> FeedQuery {
+        let mut query = FeedQuery::new(feed, &self.prefs);
+        query.unwanted.clone_from(&self.unwanted);
+        query
+    }
     pub fn query(&self, feed: FeedKind, text: Option<String>) -> FeedResult {
-        let mut q = FeedQuery::new(feed, &self.prefs);
+        let mut q = self.feed_query(feed);
         q.text_filter = text;
         run_query(
             &q,

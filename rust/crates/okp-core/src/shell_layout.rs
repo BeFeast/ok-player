@@ -564,9 +564,8 @@ mod tests {
 
     #[test]
     fn a_wide_music_grid_shows_more_than_two_albums_per_row() {
-        let columns = |window, queue| {
-            music_grid_columns(music_grid_pane_width(window, queue), 16, 14)
-        };
+        let columns =
+            |window, queue| music_grid_columns(music_grid_pane_width(window, queue), 16, 14);
         assert_eq!(columns(1920, 0), 7);
         assert_eq!(columns(1536, 0), 5);
         assert_eq!(columns(1280, 0), 4);

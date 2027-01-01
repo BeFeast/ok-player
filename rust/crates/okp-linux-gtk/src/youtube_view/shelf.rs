@@ -4,6 +4,7 @@
 use super::fold::Fold;
 use super::*;
 use okp_core::video_suggestions::{self as suggestions, Service, Suggestion, Vote, Votes};
+use std::collections::BTreeSet;
 
 /// A suggestion is for now. After this it is asked for again, and gone if nobody answers.
 const FRESH: Duration = Duration::from_secs(6 * 60 * 60);
@@ -76,9 +77,18 @@ impl YoutubeView {
             shelf.suggestions.clear();
             shelf.asked = None;
         }
+        // It was the word of the service before. The one that is there now says its own.
+        self.keep_away(BTreeSet::new());
         self.render_shelf();
         if self.started.get() {
             self.ask_for_suggestions();
+        }
+    }
+    fn keep_away(self: &Rc<Self>, ids: BTreeSet<String>) {
+        let changes = self.data.borrow_mut().keep_away(ids);
+        if changes && (self.started.get() || self.prepared.get() >= 0) {
+            self.render_rail();
+            self.render_feed();
         }
     }
     /// A private session reads nothing of it, and nothing is asked or told in one.
@@ -139,6 +149,10 @@ impl YoutubeView {
             let Some(view) = weak.upgrade().filter(|view| view.is_asking(serial)) else {
                 return;
             };
+            let (reply, unwanted) = match reply {
+                Some(reply) => (Some(reply.suggestions), reply.unwanted),
+                None => (None, None),
+            };
             let seen = {
                 let mut shelf = view.shelf.borrow_mut();
                 shelf.asked = Some((Instant::now(), reply.is_some() || anew));
@@ -152,6 +166,9 @@ impl YoutubeView {
                 shelf.arrives = shelf.cards.is_empty();
                 view.seen_suggestions(&shelf.suggestions)
             };
+            if let Some(unwanted) = unwanted {
+                view.keep_away(unwanted);
+            }
             view.render_shelf();
             view.tell_votes();
             // Seen before this start of the player: the service has others for their places.
@@ -305,7 +322,8 @@ impl YoutubeView {
                 duration_seconds: suggestion.seconds,
                 ..FeedVideo::default()
             };
-            let hidden = state.hidden_videos.get(id).is_some_and(|mark| mark.hidden);
+            let hidden =
+                state.hidden_videos.get(id).is_some_and(|mark| mark.hidden) || data.is_unwanted(id);
             let seen = watch_status(&video, state) == WatchStatus::Viewed;
             let about = [
                 &suggestion.title,
@@ -793,8 +811,8 @@ pub(crate) fn settings_section(
             };
             save.set_sensitive(true);
             show(&match reply.ok().flatten() {
-                Some(list) if list.len() == 1 => "Connected: 1 suggestion".to_owned(),
-                Some(list) => format!("Connected: {} suggestions", list.len()),
+                Some(it) if it.suggestions.len() == 1 => "Connected: 1 suggestion".to_owned(),
+                Some(it) => format!("Connected: {} suggestions", it.suggestions.len()),
                 None => {
                     "Saved, but the service gave no suggestions. Check the address and the key."
                         .to_owned()
@@ -1037,6 +1055,40 @@ mod tests {
             let watched = PlaylistItem::Url("https://www.youtube.com/watch?v=offer000001".into());
             page.view().progress(&watched, 99., 100., true);
             assert_eq!(page.titles(&[]), [""; 0]);
+            page.window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn what_the_service_keeps_away_is_in_no_list_also_while_it_is_silent() {
+        on_gtk_thread(|| {
+            let feed_is = |page: &Page, wanted: &[&str]| {
+                let until = Instant::now() + Duration::from_secs(8);
+                while page.feed() != wanted && Instant::now() < until {
+                    settle_main_loop(3);
+                }
+                assert_eq!(page.feed(), wanted);
+            };
+            let there = answers(r#"{"v":1,"items":[],"hidden":["video000001","no id"]}"#);
+            let page = Page::with(service(&there));
+            feed_is(&page, &["video000000", "video000002"]);
+            // The next start of the player knows it before anybody is asked.
+            let data = page.view().data.borrow();
+            let again = Model::open(data.store.clone(), false);
+            assert!(again.is_unwanted("video000001") && !again.is_unwanted("video000002"));
+            drop(data);
+            // One that says nothing of it takes nothing back, and without a service all are there.
+            page.view().shelf.borrow_mut().service = None;
+            let silent = answers(r#"{"v":1,"items":[]}"#);
+            service(&silent).unwrap().save(page.folder.path()).unwrap();
+            page.view().ask_anew();
+            settle_main_loop(40);
+            assert!(!silent.asked.lock().unwrap().is_empty());
+            feed_is(&page, &["video000000", "video000002"]);
+            Service::remove(page.folder.path()).unwrap();
+            page.view().suggestions_changed();
+            feed_is(&page, &["video000000", "video000001", "video000002"]);
             page.window.close();
         });
     }

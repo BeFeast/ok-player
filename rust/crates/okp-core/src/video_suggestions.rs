@@ -11,7 +11,7 @@
 //! watched to the end, and the votes. Nothing else of what was watched. The caller keeps a private
 //! session away from here.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -26,6 +26,8 @@ use crate::youtube_browse::is_video_id;
 pub const SERVICE_FILE: &str = "video-suggestions.json";
 /// The votes, in the directory of the state.
 pub const VOTES_FILE: &str = "video-suggestion-votes.json";
+/// The videos that the service keeps away from every list, in the directory of the state.
+pub const UNWANTED_FILE: &str = "video-suggestion-unwanted.json";
 
 const VERSION: u64 = 1;
 /// For everything together, from the name of the server to the last byte.
@@ -37,6 +39,7 @@ const MAX_WATCHED: usize = 100;
 const MAX_TEXT: usize = 160;
 const MAX_TITLE: usize = 300;
 const MAX_VOTES: usize = 5_000;
+const MAX_UNWANTED: usize = 1_000;
 /// A week.
 const MAX_SECONDS: u64 = 604_800;
 const MAX_ADDRESS: usize = 512;
@@ -129,10 +132,19 @@ pub struct Suggestion {
     pub vote: Option<Vote>,
 }
 
-/// The suggestions of a reply, in its order. `None`: this is no reply of version 1. One that is broken
-/// is left out, and the others stay.
+/// What a service answers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Reply {
+    pub suggestions: Vec<Suggestion>,
+    /// Videos that the viewer wants to see in no list of the page. `None`: the service says nothing of
+    /// them, and what it said before stays.
+    pub unwanted: Option<BTreeSet<String>>,
+}
+
+/// A reply, with its suggestions in their order. `None`: this is no reply of version 1. A suggestion or
+/// an id that is broken is left out, and the others stay.
 #[must_use]
-pub fn parse(reply: &[u8]) -> Option<Vec<Suggestion>> {
+pub fn parse(reply: &[u8]) -> Option<Reply> {
     let reply: Value = serde_json::from_slice(reply).ok()?;
     if reply["v"].as_u64() != Some(VERSION) {
         return None;
@@ -140,12 +152,31 @@ pub fn parse(reply: &[u8]) -> Option<Vec<Suggestion>> {
     let items = reply["items"].as_array()?;
     let mut seen = HashSet::new();
     let suggestions = items.iter().filter_map(suggestion);
-    Some(
-        suggestions
+    Some(Reply {
+        suggestions: suggestions
             .filter(|it| seen.insert(it.id.clone()))
             .take(MAX_ITEMS)
             .collect(),
-    )
+        unwanted: reply["hidden"].as_array().map(|ids| {
+            let ids = ids.iter().filter_map(Value::as_str);
+            ids.filter(|id| is_video_id(id))
+                .take(MAX_UNWANTED)
+                .map(str::to_owned)
+                .collect()
+        }),
+    })
+}
+
+/// What the service kept away when it answered last.
+#[must_use]
+pub fn load_unwanted(directory: &Path) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = read(&directory.join(UNWANTED_FILE)).unwrap_or_default();
+    ids.retain(|id| is_video_id(id));
+    ids
+}
+
+pub fn save_unwanted(directory: &Path, ids: &BTreeSet<String>) -> io::Result<()> {
+    write(directory, UNWANTED_FILE, ids)
 }
 
 /// `new` after an answer of the viewer: what was there before stays in the order it had, and only what
@@ -202,7 +233,7 @@ fn text(value: &Value, most: usize) -> Option<String> {
 /// What the service suggests now. Blocking, for 0.8 seconds at most. `watched`: suggestions of its own
 /// that the viewer has seen to the end.
 #[must_use]
-pub fn ask(service: &Service, watched: &[String]) -> Option<Vec<Suggestion>> {
+pub fn ask(service: &Service, watched: &[String]) -> Option<Reply> {
     let watched = &watched[watched.len().saturating_sub(MAX_WATCHED)..];
     let mut body = json!({"v": VERSION, "limit": MAX_ITEMS});
     if !watched.is_empty() {

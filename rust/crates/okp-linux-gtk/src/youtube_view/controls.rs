@@ -300,7 +300,7 @@ impl YoutubeView {
         let m = self.data.borrow();
         let s = m.manager.state();
         let add = |title: &str, feed: FeedKind| {
-            let mut query = FeedQuery::new(feed.clone(), &m.prefs);
+            let mut query = m.feed_query(feed.clone());
             query.status = StatusFilter::Unwatched;
             let result = run_query(&query, &m.cache, s, context(), RankerHooks::default());
             self.nav(title, feed, result.items.len() + result.live.len())
