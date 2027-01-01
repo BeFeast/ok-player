@@ -1822,14 +1822,43 @@ fn unavailable_library_has_one_deadline_for_all_ancestor_requests() {
             .is_some_and(|message| message.contains("folders")),
         "{page}"
     );
+    // The workers visit folders in hash order. Any particular request may
+    // still be in flight at the deadline. Only finished checks can be reused.
+    let Session::Ready(server) = &client.session else {
+        panic!("the deadline signed the viewer out");
+    };
+    let visibility = server.visibility().unwrap();
+    let mut pending = Vec::new();
     for row in fake.world.films.lock().unwrap().iter_mut() {
         row["DelayMs"] = Value::Null;
+        let id = Uuid::parse_str(row["Id"].as_str().unwrap()).unwrap();
+        let path = format!("/Items/{}/Ancestors", id.simple());
+        let sent = fake.asked(&path);
+        assert!(sent <= 1, "duplicate in the first page: {path}");
+        if visibility.cached_ancestry(id, row, 0) == Some(true) {
+            assert_eq!(sent, 1, "missing proof: {path}");
+        } else {
+            pending.push(path);
+        }
     }
+    assert!(!pending.is_empty() && pending.len() < 36);
+    fake.world.log.lock().unwrap().clear();
     assert_eq!(
         ids(&request(&mut client, first_page())["entries"]).len(),
         36
     );
-    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(0x700))), 1);
+    let mut retried: Vec<_> = fake
+        .world
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.ends_with("/Ancestors"))
+        .cloned()
+        .collect();
+    pending.sort();
+    retried.sort();
+    assert_eq!(retried, pending, "retry exactly the unfinished checks");
 }
 
 #[test]
