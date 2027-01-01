@@ -217,6 +217,21 @@ final class PlaceTests: XCTestCase {
         XCTAssertEqual(actions("tvplay")[1]["start"] as? Double, 2400)
     }
 
+    /// It was begun again elsewhere: the last place is nearer than the one in the list.
+    func testAFilmGoesOnAtALaterPlaceThatIsNearer() async throws {
+        let session = makeSession()
+        await session.pair()
+        start = 1200
+        let (request, player) = try await film(session, from: 2400)
+        XCTAssertEqual((actions("tvplay")[0]["phoneResume"] as? [String: Any])?["position"] as? Double, 2400)
+        XCTAssertEqual(session.place, 1200)
+        XCTAssertEqual(player.position, 1200)
+        session.rememberPlace(request)
+        XCTAssertTrue(session.stop())
+        await session.placeIsKept()
+        XCTAssertEqual(actions("observe").last?["position"] as? Double, 1200, "and that one is kept")
+    }
+
     func testAFilmFromItsBeginningAsksForNoPlace() async throws {
         let session = makeSession()
         await session.pair()
