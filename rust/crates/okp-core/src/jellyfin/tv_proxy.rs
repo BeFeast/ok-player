@@ -221,6 +221,10 @@ impl Proxy {
     pub(super) fn subtitles(&self) -> Report {
         self.subtitles.report()
     }
+
+    pub(super) fn set_playback_seconds(&self, seconds: f64) {
+        self.subtitles.set_playback_seconds(seconds);
+    }
 }
 
 impl Proxy {
@@ -801,16 +805,6 @@ fn peer_open(stream: &TcpStream) -> bool {
     };
     let _ = stream.set_nonblocking(false);
     open
-}
-
-fn runtime_ticks_of(path: &str) -> Option<u64> {
-    let query = path.split_once('?')?.1;
-    query.split('&').find_map(|param| {
-        let (k, v) = param.split_once('=')?;
-        k.eq_ignore_ascii_case("runtimeTicks")
-            .then(|| v.parse().ok())
-            .flatten()
-    })
 }
 
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
@@ -1508,9 +1502,6 @@ impl Session {
     ) -> Result<Response<ureq::Body>, Failure> {
         let asked = Instant::now();
         let init = path.contains("/hls1/main/-1.");
-        if !init && let Some(ticks) = runtime_ticks_of(path) {
-            self.subtitles.set_playback_seconds(ticks as f64 / 1e7);
-        }
         if init {
             // The header alone makes Jellyfin encode or copy from 0:00 and begin again for
             // the segment that is wanted. Wait for an in-flight resume segment or ask for it

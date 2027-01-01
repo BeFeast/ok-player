@@ -436,12 +436,22 @@ final class VideoRunner {
                                isShown: { [session] in session.opening.picture != nil },
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
         session.showSubtitles = { [weak menu] in menu?.choose($0) }
+        let jumped = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main
+        ) { [session, request, weak player] _ in
+            MainActor.assumeIsolated {
+                guard let pos = player?.currentTime().seconds, pos.isFinite, pos >= 0 else { return }
+                Task { _ = await session.captions(request, at: pos) }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(jumped) }
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
         var settled: [Int] = []
         while !Task.isCancelled, controller.player === player {
             var waitingForFirstLine = false
-            if var captions = await session.captions(request), !Task.isCancelled, controller.player === player {
+            let nowPos = player.currentTime().seconds
+            if var captions = await session.captions(request, at: nowPos), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
                 menu?.look()
                 if menu == nil, session.opening.picture != nil {

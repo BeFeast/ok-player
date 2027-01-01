@@ -815,9 +815,13 @@ extension TVSession {
     }
 
     /// What the core knows about the subtitles of the video that plays.
-    func captions(_ request: TVPresentation) async -> TVCaptions? {
+    /// Passes the real player playback position (not prefetched video segments) so Range extraction
+    /// stays anchored to what the viewer is watching.
+    func captions(_ request: TVPresentation, at position: Double? = nil) async -> TVCaptions? {
         guard presentation?.id == request.id else { return nil }
-        let captions = await send(["action": "tvtimes"]).captions
+        var body: [String: Any] = ["action": "tvtimes"]
+        if let position, position.isFinite, position >= 0 { body["position"] = position }
+        let captions = await send(body).captions
         return presentation?.id == request.id ? captions : nil
     }
 

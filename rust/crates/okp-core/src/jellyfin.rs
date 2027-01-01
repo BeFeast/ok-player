@@ -260,7 +260,10 @@ enum Action {
         phone_resume: Option<tv_resume::PhoneResume>,
     },
     /// How long the server took for each part of the open TV stream.
-    TvTimes,
+    TvTimes {
+        #[serde(default)]
+        position: Option<f64>,
+    },
     /// The viewer has chosen a subtitle track.
     TvText,
     TvStop,
@@ -1294,7 +1297,10 @@ impl Jellyfin {
                         self.tv_place = place;
                         return Ok(reply);
                     }
-                    Action::TvTimes => {
+                    Action::TvTimes { position } => {
+                        if let (Some(pos), Some(stream)) = (position, self.tv_stream.as_ref()) {
+                            stream.proxy.set_playback_seconds(pos);
+                        }
                         return Ok(json!({
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
                             "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),

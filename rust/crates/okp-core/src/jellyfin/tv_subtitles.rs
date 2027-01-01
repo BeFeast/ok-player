@@ -727,6 +727,33 @@ impl Subtitles {
                     drop(loads);
                     return Some(self.vtt(&cues, part));
                 }
+                // Failed extract_window on a track that already showed Range subtitles:
+                // hold with loading state until full Stream.srt arrives instead of returning empty.
+                let mut loads = self.loads.lock().unwrap();
+                if loads.range_ready.contains(&track) {
+                    loads.budget_waiting.insert(track);
+                    loop {
+                        if let Text::Here(cues) = &loads.texts[track] {
+                            let cues = Arc::clone(cues);
+                            loads.budget_waiting.remove(&track);
+                            drop(loads);
+                            return Some(self.vtt(&cues, part));
+                        }
+                        if loads.cancelled || !wanted() {
+                            loads.budget_waiting.remove(&track);
+                            return None;
+                        }
+                        if !matches!(loads.texts[track], Text::Asked) {
+                            loads.budget_waiting.remove(&track);
+                            break;
+                        }
+                        let (next, _) = self
+                            .text_cv
+                            .wait_timeout(loads, Duration::from_millis(150))
+                            .unwrap();
+                        loads = next;
+                    }
+                }
             }
         }
 
@@ -1517,6 +1544,43 @@ mod tests {
         film.cancel();
         player.join().unwrap();
         assert!(bytes_read.load(Ordering::Relaxed) <= MAX_RANGE_BYTES_30S);
+    }
+
+    #[test]
+    fn video_prefetch_ahead_does_not_skip_subtitles_at_current_playback_position() {
+        // Real playback is at 60 s (part 10), even if AVPlayer has prefetched video segments
+        // 60 s ahead to 120 s (part 20): part 10 must still deliver its real cue, never empty.
+        let mkv = Arc::new(
+            super::super::tv_range_subtitles::tests::build_synthetic_mkv("S_TEXT/UTF8", false),
+        );
+        let mkv_ref = Arc::clone(&mkv);
+        let reader: RangeRead = Arc::new(move |from, to| {
+            mkv_ref
+                .get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        });
+        let source = json!({
+            "Container": "mkv",
+            "Size": mkv.len() as u64,
+            "RunTimeTicks": 1_800_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "eng", "IsExternal": false}
+            ]
+        });
+        let film = Subtitles::of(&source, "edition", Clock::Film, false)
+            .with_range_reader(&source, reader);
+        film.prefetch_index(&|| true);
+        assert!(film.wanted(uuid::Uuid::nil(), 0).is_some());
+
+        // Playback is reported by VideoRunner at 60 s (part 10); video proxy no longer overwrites
+        // playback_part from prefetched video segments.
+        film.set_playback_seconds(60.0);
+        let vtt10 = film.part_or_range(0, 10, &|| true).unwrap();
+        assert!(
+            vtt10.contains("00:01:01.250 --> 00:01:03.500\nMiddle line"),
+            "part 10 must not be skipped when real playback is at 60s: {vtt10}"
+        );
     }
 
     #[test]

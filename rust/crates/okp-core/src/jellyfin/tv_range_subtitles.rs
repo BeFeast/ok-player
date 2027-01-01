@@ -11,7 +11,7 @@ use super::Failure;
 use crate::{srt, subtitle_format, subtitle_sidecars::Language, subtitle_text};
 use flate2::read::ZlibDecoder;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -265,6 +265,13 @@ struct MkvSubTrack {
     compression: MkvCompression,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MkvSubCuePos {
+    time_s: f64,
+    cluster_offset: u64,
+    rel_pos: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct MkvIndex {
     scale_ns: u64,
@@ -272,6 +279,8 @@ pub(super) struct MkvIndex {
     sub_tracks: Vec<MkvSubTrack>,
     /// Sorted `(time_seconds, cluster_file_offset)`.
     points: Vec<(f64, u64)>,
+    /// Direct subtitle block positions (`CueTrack` + `CueRelativePosition`) when indexed by the muxer.
+    sub_cue_positions: HashMap<u64, Vec<MkvSubCuePos>>,
 }
 
 fn ebml_uint(bytes: &[u8]) -> Result<u64, Failure> {
@@ -441,8 +450,10 @@ fn parse_mkv_cues(
     seg_data: u64,
     seg_end: u64,
     scale_ns: u64,
-) -> Result<Vec<(f64, u64)>, Failure> {
+    sub_track_numbers: &HashSet<u64>,
+) -> Result<(Vec<(f64, u64)>, HashMap<u64, Vec<MkvSubCuePos>>), Failure> {
     let mut points = Vec::new();
+    let mut sub_cues: HashMap<u64, Vec<MkvSubCuePos>> = HashMap::new();
     let scale_s = scale_ns as f64 / 1e9;
     for entry in ebml_children(bytes) {
         let (id, cue) = entry?;
@@ -465,6 +476,22 @@ fn parse_mkv_cues(
                     .ok_or(Failure::InvalidReply)?;
                 if offset < seg_end {
                     best_off = Some(best_off.map_or(offset, |prev| prev.min(offset)));
+                    if let Some(ct_bytes) = ebml_field(pos_body, 0xf7)?
+                        && let Some(rel_bytes) = ebml_field(pos_body, 0xf0)?
+                    {
+                        let ct = ebml_uint(ct_bytes)?;
+                        let rel = ebml_uint(rel_bytes)?;
+                        if sub_track_numbers.contains(&ct) {
+                            let list = sub_cues.entry(ct).or_default();
+                            if list.len() < MAX_INDEX_ENTRIES {
+                                list.push(MkvSubCuePos {
+                                    time_s: time,
+                                    cluster_offset: offset,
+                                    rel_pos: rel,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -477,10 +504,18 @@ fn parse_mkv_cues(
     }
     points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     points.dedup_by(|a, b| a.1 == b.1);
+    for list in sub_cues.values_mut() {
+        list.sort_by(|a, b| {
+            a.time_s
+                .total_cmp(&b.time_s)
+                .then(a.cluster_offset.cmp(&b.cluster_offset))
+                .then(a.rel_pos.cmp(&b.rel_pos))
+        });
+    }
     if points.is_empty() {
         return Err(Failure::InvalidReply);
     }
-    Ok(points)
+    Ok((points, sub_cues))
 }
 
 fn parse_mkv_index(reader: &mut BufferedRange<'_>) -> Result<MkvIndex, Failure> {
@@ -605,12 +640,20 @@ fn parse_mkv_index(reader: &mut BufferedRange<'_>) -> Result<MkvIndex, Failure> 
 
     let sub_tracks = sub_tracks.ok_or(Failure::InvalidReply)?;
     let cues_bytes = cues_bytes.ok_or(Failure::InvalidReply)?;
-    let points = parse_mkv_cues(&cues_bytes, segment.data, segment.end, scale_ns)?;
+    let sub_track_numbers: HashSet<u64> = sub_tracks.iter().map(|t| t.number).collect();
+    let (points, sub_cue_positions) = parse_mkv_cues(
+        &cues_bytes,
+        segment.data,
+        segment.end,
+        scale_ns,
+        &sub_track_numbers,
+    )?;
     Ok(MkvIndex {
         scale_ns,
         seg_end: segment.end,
         sub_tracks,
         points,
+        sub_cue_positions,
     })
 }
 
@@ -641,6 +684,118 @@ fn decompress_mkv_payload(payload: &[u8], comp: &MkvCompression) -> Result<Vec<u
     }
 }
 
+fn extract_mkv_by_rel_pos(
+    idx: &MkvIndex,
+    track: &MkvSubTrack,
+    entries: &[MkvSubCuePos],
+    from_s: f64,
+    to_s: f64,
+    lookback_s: f64,
+    read: &RangeRead,
+    wanted: &dyn Fn() -> bool,
+) -> Result<(Vec<srt::SrtCue>, u64), Failure> {
+    let search_from = (from_s - lookback_s.max(0.0)).max(0.0);
+    let start_i = entries.partition_point(|e| e.time_s < search_from);
+    let end_i = entries.partition_point(|e| e.time_s < to_s);
+    if start_i >= end_i {
+        return Ok((Vec::new(), 0));
+    }
+    let scale_s = idx.scale_ns as f64 / 1e9;
+    let default_dur_s = track
+        .default_duration_ns
+        .map(|ns| ns as f64 / 1e9)
+        .unwrap_or(3.0);
+    let mut cluster_cache: HashMap<u64, (u64, i64)> = HashMap::new();
+    let mut cues = Vec::new();
+    let mut bytes_read: u64 = 0;
+
+    for e in &entries[start_i..end_i] {
+        if !wanted() {
+            return Err(Failure::Unavailable);
+        }
+        let (cluster_data_off, cluster_ts) =
+            if let Some(&cached) = cluster_cache.get(&e.cluster_offset) {
+                cached
+            } else {
+                let hdr_end = e.cluster_offset.saturating_add(48).min(idx.seg_end);
+                let hdr = (read)(e.cluster_offset, hdr_end)?;
+                bytes_read = bytes_read.saturating_add(hdr.len() as u64);
+                let celem = ebml_header(&hdr, e.cluster_offset, idx.seg_end)?;
+                if celem.id != CLUSTER {
+                    return Err(Failure::InvalidReply);
+                }
+                let rel_data = (celem.data - e.cluster_offset) as usize;
+                let ts_elem = ebml_header(&hdr[rel_data..], 0, (hdr.len() - rel_data) as u64)?;
+                if ts_elem.id != 0xe7 {
+                    return Err(Failure::InvalidReply);
+                }
+                let ts = ebml_uint(
+                    &hdr[rel_data + ts_elem.data as usize..rel_data + ts_elem.end as usize],
+                )? as i64;
+                cluster_cache.insert(e.cluster_offset, (celem.data, ts));
+                (celem.data, ts)
+            };
+
+        let block_off = cluster_data_off
+            .checked_add(e.rel_pos)
+            .ok_or(Failure::InvalidReply)?;
+        if block_off >= idx.seg_end {
+            return Err(Failure::InvalidReply);
+        }
+        let probe_end = block_off.saturating_add(4096).min(idx.seg_end);
+        let mut buf = (read)(block_off, probe_end)?;
+        bytes_read = bytes_read.saturating_add(buf.len() as u64);
+        let elem = ebml_header(&buf, block_off, idx.seg_end)?;
+        if elem.id != 0xa0 && elem.id != 0xa3 {
+            return Err(Failure::InvalidReply);
+        }
+        if elem.end > probe_end {
+            let total = elem.end - block_off;
+            if total > MAX_DECOMPRESSED_BLOCK {
+                return Err(Failure::InvalidReply);
+            }
+            let rest = (read)(probe_end, elem.end)?;
+            bytes_read = bytes_read.saturating_add(rest.len() as u64);
+            buf.extend_from_slice(&rest);
+        }
+        let body = &buf[(elem.data - block_off) as usize..(elem.end - block_off) as usize];
+        let parsed = match elem.id {
+            0xa3 => parse_mkv_block(body, track.number, cluster_ts, scale_s).and_then(
+                |(start_s, payload)| {
+                    let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
+                    build_mkv_cue(&track.codec, &raw, start_s, start_s + default_dur_s)
+                },
+            ),
+            0xa0 => {
+                let mut blk: Option<&[u8]> = None;
+                let mut dur_units: Option<u64> = None;
+                for entry in ebml_children(body) {
+                    let Ok((bid, bbody)) = entry else { break };
+                    match bid {
+                        0xa1 => blk = Some(bbody),
+                        0x9b => dur_units = ebml_uint(bbody).ok(),
+                        _ => {}
+                    }
+                }
+                blk.and_then(|blk| parse_mkv_block(blk, track.number, cluster_ts, scale_s))
+                    .and_then(|(start_s, payload)| {
+                        let raw = decompress_mkv_payload(payload, &track.compression).ok()?;
+                        let dur_s = dur_units
+                            .map(|d| d as f64 * scale_s)
+                            .unwrap_or(default_dur_s);
+                        build_mkv_cue(&track.codec, &raw, start_s, start_s + dur_s)
+                    })
+            }
+            _ => None,
+        };
+        if let Some(cue) = parsed {
+            cues.push(cue);
+        }
+    }
+    finalize_cues(&mut cues, from_s, to_s);
+    Ok((cues, bytes_read))
+}
+
 fn extract_mkv_window(
     idx: &MkvIndex,
     embedded_sub_ordinal: usize,
@@ -656,6 +811,15 @@ fn extract_mkv_window(
         .ok_or(Failure::InvalidReply)?;
     if track.codec == MkvSubCodec::Other || track.compression == MkvCompression::Unsupported {
         return Err(Failure::InvalidReply);
+    }
+    // Fast path: when Cues index this subtitle track with CueRelativePosition (10/11 real MKVs),
+    // read ONLY the subtitle blocks (kilobytes instead of tens of megabytes of video clusters).
+    if let Some(entries) = idx.sub_cue_positions.get(&track.number)
+        && !entries.is_empty()
+        && let Ok(res) =
+            extract_mkv_by_rel_pos(idx, track, entries, from_s, to_s, lookback_s, read, wanted)
+    {
+        return Ok(res);
     }
     let search_from = (from_s - lookback_s.max(0.0)).max(0.0);
     let lo_idx = idx
