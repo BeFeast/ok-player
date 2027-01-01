@@ -192,11 +192,24 @@ final class HomeOpenerTests: XCTestCase {
         XCTAssertEqual(ways(true, false), [])
         XCTAssertEqual(ways(true, true), [.home], "a silent service does not lead to Shortcuts")
         XCTAssertEqual(ways(false, false), [.shortcut])
-        XCTAssertEqual(ways(false, true), [.home, .shortcut], "the button tries both")
+        XCTAssertEqual(ways(false, true), [.home], "nor does the button, before the shortcut has worked")
         memory.note(.playerSilent, for: "tv", at: then)
         XCTAssertEqual(ways(true, true), [.home], "a success of Shortcuts alone proves nothing")
         memory.note(.playerAnswered, for: "tv", at: then)
         XCTAssertEqual(ways(true, true), [.home, .shortcut])
+        XCTAssertEqual(ways(false, true), [.home, .shortcut])
+        memory.note(.shortcutFailed, for: "tv", at: then)
+        XCTAssertEqual(ways(true, true), [.home])
+        XCTAssertEqual(ways(false, true), [.home, .shortcut], "it has worked once, and the viewer asks for it")
+    }
+
+    func testTheProblemNamesTheServiceOnlyWhenItWasTheLastWay() {
+        func problem(_ hasHomeOpener: Bool, _ way: TVOpener.Way?) -> String { TVOpener.problem(on: "Living Room", hasHomeOpener: hasHomeOpener, way: way) }
+        XCTAssertTrue(problem(true, nil).hasPrefix("The service in your home network did not answer."))
+        XCTAssertTrue(problem(true, .home).hasPrefix("The service in your home network answered, but OK Player on Living Room did not."))
+        for (hasHomeOpener, way) in [(true, TVOpener.Way.shortcut), (false, .shortcut), (false, nil)] as [(Bool, TVOpener.Way?)] {
+            XCTAssertTrue(problem(hasHomeOpener, way).hasPrefix("Living Room did not answer."))
+        }
     }
 
     @MainActor func testByItselfItNeedsAServiceOrAShortcutThatHasWorked() {

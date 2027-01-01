@@ -88,6 +88,7 @@ final class TVLaunch {
             var client = await connect()
             guard valid(), model.active else { return }
             let neededWake = client == nil
+            var silence = ""
             if neededWake {
                 memory.attempted(tv.id)
                 status = "Opening OK Player on \(tv.name)…"
@@ -107,13 +108,14 @@ final class TVLaunch {
                     return nil
                 }
                 client = opened.player
+                silence = TVOpener.problem(on: tv.name, hasHomeOpener: opener != nil, way: opened.way)
                 // Only what came after Shortcuts says something about the shortcut.
                 if valid(), opened.way == .shortcut { memory.note(client == nil ? .playerSilent : .playerAnswered, for: tv.id) }
             }
             guard valid(), model.active else { return }
             guard let client else {
                 // Shortcuts has told its own trouble already, and a Cancel there needs no words.
-                if problem == nil, !wasStopped { problem = "\(tv.name) did not answer. Check Wi-Fi and Phone Remote in OK Player on Apple TV." }
+                if problem == nil, !wasStopped { problem = silence }
                 return
             }
             do {
