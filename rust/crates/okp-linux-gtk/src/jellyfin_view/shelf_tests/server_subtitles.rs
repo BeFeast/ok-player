@@ -952,11 +952,11 @@ fn a_file_that_could_not_be_read_comes_after_a_private_session_with_a_retry() {
         let lines = server.host.lines.lock().unwrap();
         let files = lines.iter().filter(|line| line.contains("/Subtitles/"));
         let later: Vec<_> = files.skip(before).collect();
-        assert!(!later.is_empty());
-        assert!(
-            later.iter().all(|it| it.contains("/Subtitles/1/")),
-            "{later:?}"
-        );
+        // The film was closed with the private session, and its copies went with it. It opens anew, so it
+        // asks for its files as it does from its page: for each of them once.
+        let times = |file: &str| later.iter().filter(|it| it.contains(file)).count();
+        assert_eq!(times("/Subtitles/1/"), 1, "{later:?}");
+        assert!(times("/Subtitles/0/") <= 1, "{later:?}");
     });
 }
 
