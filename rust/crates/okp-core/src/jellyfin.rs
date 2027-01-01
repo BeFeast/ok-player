@@ -52,6 +52,7 @@ mod trickplay;
 mod tv_format;
 mod tv_parts;
 mod tv_proxy;
+mod tv_range_subtitles;
 mod tv_resume;
 mod tv_sounds;
 mod tv_subtitles;

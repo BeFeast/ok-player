@@ -174,6 +174,15 @@ impl Proxy {
         {
             cancel_session.cancel_primed_master(&master_for_cancel);
         }
+        if subtitles.can_prefetch_index() {
+            let sub_prefetch = Arc::clone(&subtitles);
+            let done_prefetch = Arc::clone(&done);
+            let _ = thread::Builder::new()
+                .name("tv-sub-index".into())
+                .spawn(move || {
+                    sub_prefetch.prefetch_index(&|| !done_prefetch.load(Ordering::Acquire));
+                });
+        }
         Ok(Self {
             times,
             subtitles,
@@ -229,6 +238,7 @@ impl Proxy {
     /// Closes the film. It does not wait for the server.
     pub(super) fn end(&self) {
         self.done.store(true, Ordering::Release);
+        self.subtitles.cancel();
         {
             let _guard = self.session.prime.lock().unwrap();
             self.session.prime_cv.notify_all();
@@ -1583,7 +1593,23 @@ impl Session {
                 self.subtitles.playlist(&directory, track),
             ),
             Some(_) if head => ("text/vtt", String::new()),
-            Some(part) => ("text/vtt", self.subtitles.part(track, part)),
+            Some(part) => {
+                let (vtt, next) = self
+                    .subtitles
+                    .part_or_range(track, part, &|| !self.done.load(Ordering::Acquire));
+                if let Some((next_track, next_part, generation)) = next {
+                    let sub_next = Arc::clone(&self.subtitles);
+                    let done_next = Arc::clone(&self.done);
+                    let _ = thread::Builder::new()
+                        .name("tv-sub-next".into())
+                        .spawn(move || {
+                            sub_next.prefetch_part(next_track, next_part, generation, &|| {
+                                !done_next.load(Ordering::Acquire)
+                            });
+                        });
+                }
+                ("text/vtt", vtt)
+            }
         };
         write!(
             stream,
@@ -2091,7 +2117,7 @@ mod tests {
         };
         assert!(!part(&lists[0], 0).contains("Привет"));
         until("it has come so far", || !proxy.subtitles().loading);
-        let second = part(&lists[0], 1);
+        let second = part(&lists[0], 10);
         assert!(
             second.ends_with("00:01:01.000 --> 00:01:02.500\nПривет\n\n"),
             "{second}"

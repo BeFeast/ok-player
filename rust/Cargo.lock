@@ -2562,6 +2562,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "encoding_rs",
+ "flate2",
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "image",

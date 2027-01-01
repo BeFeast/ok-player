@@ -440,6 +440,7 @@ final class VideoRunner {
         var memory = TVCaptionMemory()
         var settled: [Int] = []
         while !Task.isCancelled, controller.player === player {
+            var waitingForFirstLine = false
             if var captions = await session.captions(request), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
                 menu?.look()
@@ -507,6 +508,7 @@ final class VideoRunner {
                     : captions.failed ? "The subtitles did not load. Choose them again to retry."
                     : captions.silent == true ? "There are no lines in these subtitles." : nil
                 session.shows(TVSubtitlesOn(name: on.map { names[$0] }, loading: chosen && captions.loading, problem: problem), request)
+                waitingForFirstLine = chosen && captions.loading
                 #if !os(tvOS)
                 // A choice that came meanwhile is already in the menu, and the next round takes it.
                 if asked == nil, session.opening.picture != nil {
@@ -518,7 +520,7 @@ final class VideoRunner {
                 }
                 #endif
             }
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+            do { try await Task.sleep(for: .milliseconds(waitingForFirstLine ? 80 : 250)) } catch { break }
         }
     }
 

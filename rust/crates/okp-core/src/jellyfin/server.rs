@@ -935,7 +935,29 @@ impl Server {
         }
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
+            let range_owner = Arc::clone(self);
+            let range_source_id = id.to_owned();
+            let range_read: super::tv_range_subtitles::RangeRead =
+                Arc::new(move |from: u64, to: u64| {
+                    if to <= from {
+                        return Ok(Vec::new());
+                    }
+                    let reply = range_owner.media_range(
+                        item,
+                        &range_source_id,
+                        MediaRoute::Video,
+                        from,
+                        to - 1,
+                        None,
+                    )?;
+                    let mut bytes = Vec::with_capacity((to - from).min(1024 * 1024) as usize);
+                    let mut body = reply.into_body().into_reader().take(to - from + 1);
+                    body.read_to_end(&mut bytes)
+                        .map_err(|_| Failure::Unavailable)?;
+                    Ok(bytes)
+                });
             Subtitles::of(source, id, format.clock(), drawn.is_some())
+                .with_range_reader(source, range_read)
         } else {
             Subtitles::default()
         };

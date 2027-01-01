@@ -261,7 +261,7 @@ fn to_number(chars: &[char], start: usize, len: usize) -> u32 {
 
 /// Drop `<i>…</i>` HTML-ish tags and `{\an8}`-style ASS overrides for clean matching text —
 /// the C# `<[^>]+>|\{[^}]*\}` replaced with a space (note: `<>` is kept, `{}` is dropped).
-fn strip_markup(text: &str) -> String {
+pub(crate) fn strip_markup(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;

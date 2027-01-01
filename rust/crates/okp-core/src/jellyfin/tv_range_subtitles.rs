@@ -1,0 +1,1450 @@
+//! Fast HTTP Range subtitle extraction from indexed Matroska (MKV/WebM) and ISO BMFF (MP4/MOV)
+//! containers.
+//!
+//! When Jellyfin has not yet extracted an embedded subtitle track into its cache, requesting
+//! `/Subtitles/.../Stream.srt` makes Jellyfin scan the entire media file sequentially (minutes on
+//! large 4K MKVs). Reading only the container index (`SeekHead`/`Tracks`/`Cues` or `moov`) and
+//! the few clusters or subtitle samples around the current playback position delivers the first
+//! cues in well under a second while Jellyfin's full extraction runs in the background.
+
+use super::Failure;
+use crate::{srt, subtitle_text};
+use flate2::read::ZlibDecoder;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::sync::Arc;
+
+/// Fetches `[from, to_exclusive)` from the already-opened media source.
+pub(super) type RangeRead = Arc<dyn Fn(u64, u64) -> Result<Vec<u8>, Failure> + Send + Sync>;
+
+const READ_AHEAD: u64 = 128 * 1024;
+const MAX_METADATA: u64 = 4 * 1024 * 1024;
+const MAX_CUES_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_INDEX_ENTRIES: usize = 250_000;
+const MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_BLOCK: u64 = 256 * 1024;
+const MAX_MOOV: u64 = 32 * 1024 * 1024;
+const MAX_MP4_SAMPLES: usize = 250_000;
+const MAX_MP4_COALESCE_GAP: u64 = 64 * 1024;
+const MAX_MP4_SAMPLE_BYTES: u32 = 64 * 1024;
+const LOOKBACK_SECONDS: f64 = 2.0;
+
+// Matroska EBML element IDs
+const EBML: u64 = 0x1a45dfa3;
+const SEGMENT: u64 = 0x18538067;
+const SEEK_HEAD: u64 = 0x114d9b74;
+const INFO: u64 = 0x1549a966;
+const TRACKS: u64 = 0x1654ae6b;
+const CUES: u64 = 0x1c53bb6b;
+const CLUSTER: u64 = 0x1f43b675;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContainerKind {
+    Mkv,
+    Mp4,
+}
+
+impl ContainerKind {
+    pub(super) fn of(source: &Value) -> Option<Self> {
+        let names = source["Container"].as_str()?;
+        for name in names.split(',').map(str::trim) {
+            if name.eq_ignore_ascii_case("mkv")
+                || name.eq_ignore_ascii_case("matroska")
+                || name.eq_ignore_ascii_case("webm")
+            {
+                return Some(Self::Mkv);
+            }
+            if name.eq_ignore_ascii_case("mp4")
+                || name.eq_ignore_ascii_case("m4v")
+                || name.eq_ignore_ascii_case("mov")
+            {
+                return Some(Self::Mp4);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ContainerIndex {
+    Mkv(MkvIndex),
+    Mp4(Mp4Index),
+}
+
+impl ContainerIndex {
+    pub(super) fn load(
+        kind: ContainerKind,
+        file_size: u64,
+        read: &RangeRead,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Self, Failure> {
+        if file_size == 0 || file_size > i64::MAX as u64 {
+            return Err(Failure::InvalidReply);
+        }
+        let mut reader = BufferedRange::new(file_size, read, wanted);
+        match kind {
+            ContainerKind::Mkv => parse_mkv_index(&mut reader).map(Self::Mkv),
+            ContainerKind::Mp4 => parse_mp4_index(&mut reader).map(Self::Mp4),
+        }
+    }
+
+    pub(super) fn extract_window(
+        &self,
+        embedded_sub_ordinal: usize,
+        from_s: f64,
+        to_s: f64,
+        read: &RangeRead,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Vec<srt::SrtCue>, Failure> {
+        if !wanted() {
+            return Err(Failure::Unavailable);
+        }
+        match self {
+            Self::Mkv(idx) => {
+                extract_mkv_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)
+            }
+            Self::Mp4(idx) => {
+                extract_mp4_window(idx, embedded_sub_ordinal, from_s, to_s, read, wanted)
+            }
+        }
+    }
+}
+
+/// Small read-ahead wrapper over [`RangeRead`] to coalesce metadata reads into 1–2 HTTP requests.
+struct BufferedRange<'a> {
+    length: u64,
+    read: &'a RangeRead,
+    wanted: &'a dyn Fn() -> bool,
+    buf_off: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a> BufferedRange<'a> {
+    fn new(length: u64, read: &'a RangeRead, wanted: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            length,
+            read,
+            wanted,
+            buf_off: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn bytes(&mut self, from: u64, to: u64) -> Result<Vec<u8>, Failure> {
+        if from > to || to > self.length {
+            return Err(Failure::InvalidReply);
+        }
+        if from == to {
+            return Ok(Vec::new());
+        }
+        let buf_end = self.buf_off.saturating_add(self.buf.len() as u64);
+        if from >= self.buf_off && to <= buf_end {
+            let start = (from - self.buf_off) as usize;
+            let end = (to - self.buf_off) as usize;
+            return Ok(self.buf[start..end].to_vec());
+        }
+        if !(self.wanted)() {
+            return Err(Failure::Unavailable);
+        }
+        let need = to - from;
+        let fetch_len = need.max(READ_AHEAD).min(self.length - from);
+        let data = (self.read)(from, from + fetch_len)?;
+        if (data.len() as u64) < need {
+            return Err(Failure::InvalidReply);
+        }
+        let out = data[..need as usize].to_vec();
+        self.buf_off = from;
+        self.buf = data;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matroska (MKV / WebM)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MkvSubCodec {
+    Utf8,
+    Ass,
+    WebVtt,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MkvCompression {
+    None,
+    Zlib,
+    HeaderStrip(Vec<u8>),
+    Unsupported,
+}
+
+#[derive(Clone, Debug)]
+struct MkvSubTrack {
+    number: u64,
+    codec: MkvSubCodec,
+    default_duration_ns: Option<u64>,
+    compression: MkvCompression,
+}
+
+#[derive(Debug)]
+pub(super) struct MkvIndex {
+    scale_ns: u64,
+    seg_end: u64,
+    sub_tracks: Vec<MkvSubTrack>,
+    /// Sorted `(time_seconds, cluster_file_offset)`.
+    points: Vec<(f64, u64)>,
+}
+
+fn ebml_uint(bytes: &[u8]) -> Result<u64, Failure> {
+    if bytes.len() > 8 {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(bytes.iter().fold(0_u64, |n, &b| (n << 8) | u64::from(b)))
+}
+
+fn ebml_vint(bytes: &mut &[u8], is_id: bool) -> Result<u64, Failure> {
+    let first = *bytes.first().ok_or(Failure::InvalidReply)?;
+    if first == 0 {
+        return Err(Failure::InvalidReply);
+    }
+    let n = first.leading_zeros() as usize + 1;
+    if n > (if is_id { 4 } else { 8 }) || n > bytes.len() {
+        return Err(Failure::InvalidReply);
+    }
+    let value = ebml_uint(&bytes[..n])?;
+    *bytes = &bytes[n..];
+    if is_id {
+        return Ok(value);
+    }
+    let mask = if n == 8 {
+        (1_u64 << 56) - 1
+    } else {
+        (1_u64 << (7 * n)) - 1
+    };
+    Ok(if value & mask == mask {
+        u64::MAX
+    } else {
+        value & mask
+    })
+}
+
+#[derive(Clone, Copy)]
+struct EbmlElem {
+    id: u64,
+    data: u64,
+    end: u64,
+}
+
+fn ebml_header(bytes: &[u8], offset: u64, limit: u64) -> Result<EbmlElem, Failure> {
+    let mut rest = bytes;
+    let id = ebml_vint(&mut rest, true)?;
+    let size = ebml_vint(&mut rest, false)?;
+    let data = offset
+        .checked_add((bytes.len() - rest.len()) as u64)
+        .ok_or(Failure::InvalidReply)?;
+    let end = if size == u64::MAX && (id == SEGMENT || id == CLUSTER) {
+        limit
+    } else {
+        data.checked_add(size).ok_or(Failure::InvalidReply)?
+    };
+    if data > end || end > limit {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(EbmlElem { id, data, end })
+}
+
+fn ebml_children(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, &[u8]), Failure>> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let source = std::mem::take(&mut bytes);
+        Some(ebml_header(source, 0, source.len() as u64).map(|elem| {
+            bytes = &source[elem.end as usize..];
+            (elem.id, &source[elem.data as usize..elem.end as usize])
+        }))
+    })
+}
+
+fn ebml_field(bytes: &[u8], wanted: u64) -> Result<Option<&[u8]>, Failure> {
+    for entry in ebml_children(bytes) {
+        let (id, value) = entry?;
+        if id == wanted {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn read_elem_at(reader: &mut BufferedRange<'_>, pos: u64, limit: u64) -> Result<EbmlElem, Failure> {
+    let hdr = reader.bytes(pos, pos.saturating_add(16).min(limit))?;
+    ebml_header(&hdr, pos, limit)
+}
+
+fn parse_mkv_tracks(bytes: &[u8]) -> Result<Vec<MkvSubTrack>, Failure> {
+    let mut subs = Vec::new();
+    for entry in ebml_children(bytes) {
+        let (id, body) = entry?;
+        if id != 0xae {
+            continue;
+        }
+        let track_type = ebml_field(body, 0x83)?.map(ebml_uint).transpose()?;
+        if track_type != Some(0x11) {
+            continue;
+        }
+        let number = ebml_field(body, 0xd7)?
+            .map(ebml_uint)
+            .transpose()?
+            .filter(|&n| n > 0)
+            .ok_or(Failure::InvalidReply)?;
+        let codec_id = ebml_field(body, 0x86)?
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
+        let codec = match codec_id {
+            "S_TEXT/UTF8" => MkvSubCodec::Utf8,
+            "S_TEXT/ASS" | "S_TEXT/SSA" => MkvSubCodec::Ass,
+            "S_TEXT/WEBVTT" => MkvSubCodec::WebVtt,
+            _ => MkvSubCodec::Other,
+        };
+        let default_duration_ns = ebml_field(body, 0x23e383)?.map(ebml_uint).transpose()?;
+        let mut compression = MkvCompression::None;
+        if let Some(encs) = ebml_field(body, 0x6d80)? {
+            for enc in ebml_children(encs) {
+                let (eid, ebody) = enc?;
+                if eid != 0x6240 {
+                    continue;
+                }
+                // ContentEncodingType: 0 = compression (default), 1 = encryption.
+                let enc_type = ebml_field(ebody, 0x5033)?
+                    .map(ebml_uint)
+                    .transpose()?
+                    .unwrap_or(0);
+                if enc_type != 0 {
+                    compression = MkvCompression::Unsupported;
+                    break;
+                }
+                if let Some(comp) = ebml_field(ebody, 0x5034)? {
+                    let algo = ebml_field(comp, 0x4254)?
+                        .map(ebml_uint)
+                        .transpose()?
+                        .unwrap_or(0);
+                    compression = match algo {
+                        0 => MkvCompression::Zlib,
+                        3 => {
+                            let settings = ebml_field(comp, 0x4255)?.unwrap_or(&[]).to_vec();
+                            MkvCompression::HeaderStrip(settings)
+                        }
+                        _ => MkvCompression::Unsupported,
+                    };
+                }
+            }
+        }
+        subs.push(MkvSubTrack {
+            number,
+            codec,
+            default_duration_ns,
+            compression,
+        });
+    }
+    Ok(subs)
+}
+
+fn parse_mkv_cues(
+    bytes: &[u8],
+    seg_data: u64,
+    seg_end: u64,
+    scale_ns: u64,
+) -> Result<Vec<(f64, u64)>, Failure> {
+    let mut points = Vec::new();
+    let scale_s = scale_ns as f64 / 1e9;
+    for entry in ebml_children(bytes) {
+        let (id, cue) = entry?;
+        if id != 0xbb {
+            continue;
+        }
+        let Some(time_bytes) = ebml_field(cue, 0xb3)? else {
+            continue;
+        };
+        let time = ebml_uint(time_bytes)? as f64 * scale_s;
+        let mut best_off: Option<u64> = None;
+        for child in ebml_children(cue) {
+            let (cid, pos_body) = child?;
+            if cid != 0xb7 {
+                continue;
+            }
+            if let Some(cpos_bytes) = ebml_field(pos_body, 0xf1)? {
+                let offset = seg_data
+                    .checked_add(ebml_uint(cpos_bytes)?)
+                    .ok_or(Failure::InvalidReply)?;
+                if offset < seg_end {
+                    best_off = Some(best_off.map_or(offset, |prev| prev.min(offset)));
+                }
+            }
+        }
+        if let Some(offset) = best_off {
+            if points.len() >= MAX_INDEX_ENTRIES {
+                return Err(Failure::InvalidReply);
+            }
+            points.push((time, offset));
+        }
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    points.dedup_by(|a, b| a.1 == b.1);
+    if points.is_empty() {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(points)
+}
+
+fn parse_mkv_index(reader: &mut BufferedRange<'_>) -> Result<MkvIndex, Failure> {
+    let length = reader.length;
+    let ebml = read_elem_at(reader, 0, length)?;
+    if ebml.id != EBML || ebml.end > READ_AHEAD {
+        return Err(Failure::InvalidReply);
+    }
+    let doc = reader.bytes(ebml.data, ebml.end)?;
+    if let Some(doctype) = ebml_field(&doc, 0x4282)?
+        && !matches!(doctype, b"matroska" | b"webm")
+    {
+        return Err(Failure::InvalidReply);
+    }
+    let segment = read_elem_at(reader, ebml.end, length)?;
+    if segment.id != SEGMENT {
+        return Err(Failure::InvalidReply);
+    }
+
+    let mut pending: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut pos = segment.data;
+    let mut first_cluster: Option<u64> = None;
+    let mut metadata_bytes: u64 = 0;
+    let mut scale_ns: u64 = 1_000_000;
+    let mut sub_tracks: Option<Vec<MkvSubTrack>> = None;
+    let mut cues_bytes: Option<Vec<u8>> = None;
+
+    loop {
+        if first_cluster.is_some() {
+            let Some((next_pos, _)) = pending.pop_first() else {
+                break;
+            };
+            pos = next_pos;
+        }
+        if pos >= segment.end {
+            if first_cluster.is_none() {
+                break;
+            }
+            continue;
+        }
+        if !visited.insert(pos) {
+            if first_cluster.is_none() {
+                break;
+            }
+            continue;
+        }
+        if visited.len() > 128 {
+            return Err(Failure::InvalidReply);
+        }
+        let elem = read_elem_at(reader, pos, segment.end)?;
+        if elem.id == CLUSTER {
+            first_cluster = Some(pos);
+            continue;
+        }
+        let size = elem.end - elem.data;
+        match elem.id {
+            SEEK_HEAD => {
+                metadata_bytes = metadata_bytes.saturating_add(size);
+                if metadata_bytes > MAX_METADATA {
+                    return Err(Failure::InvalidReply);
+                }
+                let body = reader.bytes(elem.data, elem.end)?;
+                for entry in ebml_children(&body) {
+                    let (id, seek) = entry?;
+                    if id != 0x4dbb {
+                        continue;
+                    }
+                    let Some(tid_bytes) = ebml_field(seek, 0x53ab)? else {
+                        continue;
+                    };
+                    let Some(toff_bytes) = ebml_field(seek, 0x53ac)? else {
+                        continue;
+                    };
+                    let target_id = ebml_uint(tid_bytes)?;
+                    if matches!(target_id, SEEK_HEAD | INFO | TRACKS | CUES) {
+                        let target_off = segment
+                            .data
+                            .checked_add(ebml_uint(toff_bytes)?)
+                            .ok_or(Failure::InvalidReply)?;
+                        if target_off < segment.end
+                            && !visited.contains(&target_off)
+                            && pending.len() < 64
+                        {
+                            pending.insert(target_off, target_id);
+                        }
+                    }
+                }
+            }
+            INFO => {
+                metadata_bytes = metadata_bytes.saturating_add(size);
+                if metadata_bytes > MAX_METADATA {
+                    return Err(Failure::InvalidReply);
+                }
+                let body = reader.bytes(elem.data, elem.end)?;
+                if let Some(val) = ebml_field(&body, 0x2ad7b1)? {
+                    let v = ebml_uint(val)?;
+                    if v == 0 {
+                        return Err(Failure::InvalidReply);
+                    }
+                    scale_ns = v;
+                }
+            }
+            TRACKS if sub_tracks.is_none() => {
+                metadata_bytes = metadata_bytes.saturating_add(size);
+                if metadata_bytes > MAX_METADATA {
+                    return Err(Failure::InvalidReply);
+                }
+                let body = reader.bytes(elem.data, elem.end)?;
+                sub_tracks = Some(parse_mkv_tracks(&body)?);
+            }
+            CUES if cues_bytes.is_none() => {
+                if size > MAX_CUES_BYTES {
+                    return Err(Failure::InvalidReply);
+                }
+                cues_bytes = Some(reader.bytes(elem.data, elem.end)?);
+            }
+            _ => {}
+        }
+        pos = elem.end;
+    }
+
+    let sub_tracks = sub_tracks.ok_or(Failure::InvalidReply)?;
+    let cues_bytes = cues_bytes.ok_or(Failure::InvalidReply)?;
+    let points = parse_mkv_cues(&cues_bytes, segment.data, segment.end, scale_ns)?;
+    Ok(MkvIndex {
+        scale_ns,
+        seg_end: segment.end,
+        sub_tracks,
+        points,
+    })
+}
+
+fn decompress_mkv_payload(payload: &[u8], comp: &MkvCompression) -> Result<Vec<u8>, Failure> {
+    match comp {
+        MkvCompression::None => Ok(payload.to_vec()),
+        MkvCompression::HeaderStrip(prefix) => {
+            if prefix.len() + payload.len() > MAX_DECOMPRESSED_BLOCK as usize {
+                return Err(Failure::InvalidReply);
+            }
+            let mut out = Vec::with_capacity(prefix.len() + payload.len());
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(payload);
+            Ok(out)
+        }
+        MkvCompression::Zlib => {
+            let mut decoder = ZlibDecoder::new(payload).take(MAX_DECOMPRESSED_BLOCK + 1);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|_| Failure::InvalidReply)?;
+            if out.len() as u64 > MAX_DECOMPRESSED_BLOCK {
+                return Err(Failure::InvalidReply);
+            }
+            Ok(out)
+        }
+        MkvCompression::Unsupported => Err(Failure::InvalidReply),
+    }
+}
+
+fn extract_mkv_window(
+    idx: &MkvIndex,
+    embedded_sub_ordinal: usize,
+    from_s: f64,
+    to_s: f64,
+    read: &RangeRead,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Vec<srt::SrtCue>, Failure> {
+    let track = idx
+        .sub_tracks
+        .get(embedded_sub_ordinal)
+        .ok_or(Failure::InvalidReply)?;
+    if track.codec == MkvSubCodec::Other || track.compression == MkvCompression::Unsupported {
+        return Err(Failure::InvalidReply);
+    }
+    let search_from = (from_s - LOOKBACK_SECONDS).max(0.0);
+    let lo_idx = idx
+        .points
+        .partition_point(|&(t, _)| t <= search_from)
+        .saturating_sub(1);
+    let hi_idx = idx.points.partition_point(|&(t, _)| t < to_s);
+    let from_off = idx.points[lo_idx].1;
+    let to_off = idx.points.get(hi_idx).map_or(idx.seg_end, |&(_, off)| off);
+    if to_off <= from_off {
+        return Ok(Vec::new());
+    }
+    let read_end = to_off.min(from_off.saturating_add(MAX_WINDOW_BYTES));
+    if !wanted() {
+        return Err(Failure::Unavailable);
+    }
+    let buf = (read)(from_off, read_end)?;
+    if !wanted() {
+        return Err(Failure::Unavailable);
+    }
+
+    let scale_s = idx.scale_ns as f64 / 1e9;
+    let default_dur_s = track
+        .default_duration_ns
+        .map(|ns| ns as f64 / 1e9)
+        .unwrap_or(3.0);
+
+    let mut cues = Vec::new();
+    let mut pos: usize = 0;
+    while pos + 2 < buf.len() {
+        let Ok(elem) = ebml_header(&buf[pos..], pos as u64, buf.len() as u64) else {
+            break;
+        };
+        let cend = elem.end as usize;
+        if elem.id == CLUSTER {
+            let mut cluster_ts: i64 = 0;
+            let mut cpos = elem.data as usize;
+            while cpos + 2 < cend {
+                let Ok(child) = ebml_header(&buf[cpos..cend], cpos as u64, cend as u64) else {
+                    break;
+                };
+                let body = &buf[child.data as usize..child.end as usize];
+                match child.id {
+                    0xe7 => {
+                        if let Ok(ts) = ebml_uint(body) {
+                            cluster_ts = ts as i64;
+                        }
+                    }
+                    0xa3 => {
+                        // SimpleBlock
+                        if let Some((start_s, payload)) =
+                            parse_mkv_block(body, track.number, cluster_ts, scale_s)
+                            && let Ok(raw) = decompress_mkv_payload(payload, &track.compression)
+                            && let Some(cue) =
+                                build_mkv_cue(&track.codec, &raw, start_s, start_s + default_dur_s)
+                        {
+                            cues.push(cue);
+                        }
+                    }
+                    0xa0 => {
+                        // BlockGroup
+                        let mut blk: Option<&[u8]> = None;
+                        let mut dur_units: Option<u64> = None;
+                        for entry in ebml_children(body) {
+                            let Ok((bid, bbody)) = entry else { break };
+                            match bid {
+                                0xa1 => blk = Some(bbody),
+                                0x9b => dur_units = ebml_uint(bbody).ok(),
+                                _ => {}
+                            }
+                        }
+                        if let Some(blk) = blk
+                            && let Some((start_s, payload)) =
+                                parse_mkv_block(blk, track.number, cluster_ts, scale_s)
+                            && let Ok(raw) = decompress_mkv_payload(payload, &track.compression)
+                        {
+                            let dur_s = dur_units
+                                .map(|d| d as f64 * scale_s)
+                                .unwrap_or(default_dur_s);
+                            if let Some(cue) =
+                                build_mkv_cue(&track.codec, &raw, start_s, start_s + dur_s)
+                            {
+                                cues.push(cue);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                cpos = child.end as usize;
+            }
+        }
+        if cend <= pos {
+            break;
+        }
+        pos = cend;
+    }
+
+    finalize_cues(&mut cues, from_s, to_s);
+    Ok(cues)
+}
+
+fn parse_mkv_block(
+    body: &[u8],
+    target_track: u64,
+    cluster_ts: i64,
+    scale_s: f64,
+) -> Option<(f64, &[u8])> {
+    let mut rest = body;
+    let tnum = ebml_vint(&mut rest, false).ok()?;
+    if tnum != target_track || rest.len() < 3 {
+        return None;
+    }
+    let rel = i16::from_be_bytes([rest[0], rest[1]]);
+    let start_s = (cluster_ts + i64::from(rel)) as f64 * scale_s;
+    Some((start_s.max(0.0), &rest[3..]))
+}
+
+fn build_mkv_cue(
+    codec: &MkvSubCodec,
+    raw: &[u8],
+    start_seconds: f64,
+    end_seconds: f64,
+) -> Option<srt::SrtCue> {
+    let decoded = subtitle_text::decode(raw);
+    let body = match codec {
+        MkvSubCodec::Utf8 | MkvSubCodec::WebVtt => decoded,
+        MkvSubCodec::Ass => extract_ass_text(&decoded),
+        MkvSubCodec::Other => return None,
+    };
+    build_cue_from_text(&body, start_seconds, end_seconds)
+}
+
+/// Matroska stores ASS blocks as `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
+fn extract_ass_text(payload: &str) -> String {
+    let text = payload.splitn(9, ',').nth(8).unwrap_or(payload);
+    text.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
+}
+
+fn build_cue_from_text(raw: &str, start_seconds: f64, end_seconds: f64) -> Option<srt::SrtCue> {
+    let normalized = raw
+        .replace('\0', "")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let stripped = srt::strip_markup(&normalized);
+    let shown: Vec<String> = stripped
+        .lines()
+        .map(srt::normalize_spaces)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let cue = srt::SrtCue {
+        index: 0,
+        start_seconds,
+        end_seconds,
+        text: shown.join(" "),
+        lines: shown.join("\n"),
+    };
+    cue.has_time().then_some(cue)
+}
+
+fn finalize_cues(cues: &mut Vec<srt::SrtCue>, from_s: f64, to_s: f64) {
+    cues.retain(|c| c.start_seconds < to_s && c.end_seconds > from_s && c.has_time());
+    cues.sort_by(|a, b| {
+        a.start_seconds
+            .total_cmp(&b.start_seconds)
+            .then(a.end_seconds.total_cmp(&b.end_seconds))
+            .then(a.lines.cmp(&b.lines))
+    });
+    cues.dedup_by(|a, b| {
+        (a.start_seconds - b.start_seconds).abs() < 0.001
+            && (a.end_seconds - b.end_seconds).abs() < 0.001
+            && a.lines == b.lines
+    });
+}
+
+// ---------------------------------------------------------------------------
+// ISO BMFF (MP4 / M4V / MOV)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mp4SubCodec {
+    Tx3g,
+    Wvtt,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mp4Sample {
+    start_s: f64,
+    end_s: f64,
+    offset: u64,
+    size: u32,
+}
+
+#[derive(Debug)]
+struct Mp4SubTrack {
+    codec: Mp4SubCodec,
+    samples: Vec<Mp4Sample>,
+}
+
+#[derive(Debug)]
+pub(super) struct Mp4Index {
+    sub_tracks: Vec<Mp4SubTrack>,
+}
+
+fn be_u32(data: &[u8], at: usize) -> Result<u32, Failure> {
+    let bytes: [u8; 4] = data
+        .get(at..at + 4)
+        .ok_or(Failure::InvalidReply)?
+        .try_into()
+        .map_err(|_| Failure::InvalidReply)?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn be_u64(data: &[u8], at: usize) -> Result<u64, Failure> {
+    let bytes: [u8; 8] = data
+        .get(at..at + 8)
+        .ok_or(Failure::InvalidReply)?
+        .try_into()
+        .map_err(|_| Failure::InvalidReply)?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+fn iter_mp4_boxes(mut data: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), Failure>> {
+    std::iter::from_fn(move || {
+        if data.len() < 8 {
+            return None;
+        }
+        let source = std::mem::take(&mut data);
+        let size32 = u32::from_be_bytes(source[0..4].try_into().unwrap());
+        let kind: [u8; 4] = source[4..8].try_into().unwrap();
+        let (hdr, size) = match size32 {
+            0 => (8_u64, source.len() as u64),
+            1 => {
+                let Ok(s64) = be_u64(source, 8) else {
+                    return Some(Err(Failure::InvalidReply));
+                };
+                (16, s64)
+            }
+            n => (8, u64::from(n)),
+        };
+        if size < hdr || size > source.len() as u64 {
+            return Some(Err(Failure::InvalidReply));
+        }
+        data = &source[size as usize..];
+        Some(Ok((kind, &source[hdr as usize..size as usize])))
+    })
+}
+
+fn find_mp4_box<'a>(data: &'a [u8], wanted: &[u8; 4]) -> Result<Option<&'a [u8]>, Failure> {
+    for entry in iter_mp4_boxes(data) {
+        let (kind, body) = entry?;
+        if &kind == wanted {
+            return Ok(Some(body));
+        }
+    }
+    Ok(None)
+}
+
+fn mp4_timescale(header: &[u8]) -> Result<f64, Failure> {
+    let scale = match header.first() {
+        Some(0) => be_u32(header, 12)?,
+        Some(1) => be_u32(header, 20)?,
+        _ => return Err(Failure::InvalidReply),
+    };
+    if scale == 0 {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(f64::from(scale))
+}
+
+fn mp4_edit_offset(trak: &[u8], movie_scale: f64, track_scale: f64) -> f64 {
+    let Ok(Some(edts)) = find_mp4_box(trak, b"edts") else {
+        return 0.0;
+    };
+    let Ok(Some(elst)) = find_mp4_box(edts, b"elst") else {
+        return 0.0;
+    };
+    let width = match elst.first() {
+        Some(0) => 12_usize,
+        Some(1) => 20_usize,
+        _ => return 0.0,
+    };
+    let Ok(count) = be_u32(elst, 4) else {
+        return 0.0;
+    };
+    let count = count as usize;
+    if !(1..=2).contains(&count) || elst.len() < 8 + width * count {
+        return 0.0;
+    }
+    let mut offset = 0.0;
+    for (i, row) in elst[8..8 + width * count].chunks_exact(width).enumerate() {
+        let (dur, media_time) = if width == 12 {
+            let Ok(d) = be_u32(row, 0) else { return 0.0 };
+            let Ok(m) = be_u32(row, 4) else { return 0.0 };
+            (u64::from(d), i64::from(m as i32))
+        } else {
+            let Ok(d) = be_u64(row, 0) else { return 0.0 };
+            let Ok(m) = be_u64(row, 8) else { return 0.0 };
+            (d, m as i64)
+        };
+        if media_time == -1 && i == 0 && count == 2 {
+            offset = dur as f64 / movie_scale;
+        } else if media_time >= 0 && i + 1 == count {
+            offset -= media_time as f64 / track_scale;
+        }
+    }
+    offset
+}
+
+fn parse_mp4_index(reader: &mut BufferedRange<'_>) -> Result<Mp4Index, Failure> {
+    let mut pos: u64 = 0;
+    let mut moov: Option<Vec<u8>> = None;
+    let mut boxes_seen = 0_usize;
+    while pos + 8 <= reader.length {
+        boxes_seen += 1;
+        if boxes_seen > 128 {
+            return Err(Failure::InvalidReply);
+        }
+        let hdr = reader.bytes(pos, pos.saturating_add(16).min(reader.length))?;
+        let size32 = be_u32(&hdr, 0)?;
+        let kind = &hdr[4..8];
+        let (bhdr, size) = match size32 {
+            0 => (8_u64, reader.length - pos),
+            1 => (16, be_u64(&hdr, 8)?),
+            n => (8, u64::from(n)),
+        };
+        if size < bhdr || pos.checked_add(size).is_none_or(|e| e > reader.length) {
+            return Err(Failure::InvalidReply);
+        }
+        if kind == b"moov" {
+            let body_size = size - bhdr;
+            if body_size > MAX_MOOV {
+                return Err(Failure::InvalidReply);
+            }
+            moov = Some(reader.bytes(pos + bhdr, pos + size)?);
+            break;
+        }
+        pos += size;
+    }
+    let moov = moov.ok_or(Failure::InvalidReply)?;
+    let mvhd = find_mp4_box(&moov, b"mvhd")?.ok_or(Failure::InvalidReply)?;
+    let movie_scale = mp4_timescale(mvhd)?;
+
+    let mut sub_tracks = Vec::new();
+    for entry in iter_mp4_boxes(&moov) {
+        let (kind, trak) = entry?;
+        if &kind != b"trak" {
+            continue;
+        }
+        let Some(mdia) = find_mp4_box(trak, b"mdia")? else {
+            continue;
+        };
+        let Some(hdlr) = find_mp4_box(mdia, b"hdlr")? else {
+            continue;
+        };
+        let handler = hdlr.get(8..12).ok_or(Failure::InvalidReply)?;
+        if !matches!(handler, b"sbtl" | b"text") {
+            continue;
+        }
+        let mdhd = find_mp4_box(mdia, b"mdhd")?.ok_or(Failure::InvalidReply)?;
+        let scale = mp4_timescale(mdhd)?;
+        let edit_off = mp4_edit_offset(trak, movie_scale, scale);
+        let minf = find_mp4_box(mdia, b"minf")?.ok_or(Failure::InvalidReply)?;
+        let stbl = find_mp4_box(minf, b"stbl")?.ok_or(Failure::InvalidReply)?;
+
+        let stsd = find_mp4_box(stbl, b"stsd")?.ok_or(Failure::InvalidReply)?;
+        let codec = if stsd.len() >= 16 {
+            match &stsd[12..16] {
+                b"tx3g" | b"text" => Mp4SubCodec::Tx3g,
+                b"wvtt" => Mp4SubCodec::Wvtt,
+                _ => Mp4SubCodec::Other,
+            }
+        } else {
+            Mp4SubCodec::Other
+        };
+
+        let stts = find_mp4_box(stbl, b"stts")?.ok_or(Failure::InvalidReply)?;
+        let n_stts = be_u32(stts, 4)? as usize;
+        if stts.len() < 8 + n_stts.saturating_mul(8) {
+            return Err(Failure::InvalidReply);
+        }
+        let mut durations = Vec::new();
+        for i in 0..n_stts {
+            let cnt = be_u32(stts, 8 + i * 8)? as usize;
+            let delta = be_u32(stts, 12 + i * 8)?;
+            if durations.len().saturating_add(cnt) > MAX_MP4_SAMPLES {
+                return Err(Failure::InvalidReply);
+            }
+            durations.resize(durations.len() + cnt, delta);
+        }
+
+        let stsz = find_mp4_box(stbl, b"stsz")?.ok_or(Failure::InvalidReply)?;
+        let fixed_size = be_u32(stsz, 4)?;
+        let n_samples = be_u32(stsz, 8)? as usize;
+        if n_samples > MAX_MP4_SAMPLES {
+            return Err(Failure::InvalidReply);
+        }
+        let sizes: Vec<u32> = if fixed_size > 0 {
+            vec![fixed_size; n_samples]
+        } else {
+            if stsz.len() < 12 + n_samples.saturating_mul(4) {
+                return Err(Failure::InvalidReply);
+            }
+            (0..n_samples)
+                .map(|i| be_u32(stsz, 12 + i * 4))
+                .collect::<Result<_, _>>()?
+        };
+
+        let stsc = find_mp4_box(stbl, b"stsc")?.ok_or(Failure::InvalidReply)?;
+        let n_stsc = be_u32(stsc, 4)? as usize;
+        if n_stsc == 0 || stsc.len() < 8 + n_stsc.saturating_mul(12) {
+            return Err(Failure::InvalidReply);
+        }
+        let mut stsc_rows = Vec::with_capacity(n_stsc);
+        for i in 0..n_stsc {
+            let first_chunk = be_u32(stsc, 8 + i * 12)?;
+            let spc = be_u32(stsc, 12 + i * 12)?;
+            stsc_rows.push((first_chunk, spc));
+        }
+
+        let chunk_offsets: Vec<u64> = if let Some(stco) = find_mp4_box(stbl, b"stco")? {
+            let n = be_u32(stco, 4)? as usize;
+            if n > MAX_MP4_SAMPLES || stco.len() < 8 + n.saturating_mul(4) {
+                return Err(Failure::InvalidReply);
+            }
+            (0..n)
+                .map(|i| be_u32(stco, 8 + i * 4).map(u64::from))
+                .collect::<Result<_, _>>()?
+        } else if let Some(co64) = find_mp4_box(stbl, b"co64")? {
+            let n = be_u32(co64, 4)? as usize;
+            if n > MAX_MP4_SAMPLES || co64.len() < 8 + n.saturating_mul(8) {
+                return Err(Failure::InvalidReply);
+            }
+            (0..n)
+                .map(|i| be_u64(co64, 8 + i * 8))
+                .collect::<Result<_, _>>()?
+        } else {
+            return Err(Failure::InvalidReply);
+        };
+
+        let mut samples = Vec::with_capacity(n_samples);
+        let mut si = 0_usize;
+        let mut t: u64 = 0;
+        let mut stsc_idx = 0_usize;
+        for (ci, &coff) in chunk_offsets.iter().enumerate() {
+            let chunk_num = (ci + 1) as u32;
+            while stsc_idx + 1 < stsc_rows.len() && stsc_rows[stsc_idx + 1].0 <= chunk_num {
+                stsc_idx += 1;
+            }
+            let spc = stsc_rows[stsc_idx].1;
+            let mut off = coff;
+            for _ in 0..spc {
+                if si >= sizes.len() {
+                    break;
+                }
+                let dur = u64::from(durations.get(si).copied().unwrap_or(0));
+                let sz = sizes[si];
+                let start_s = (t as f64 / scale + edit_off).max(0.0);
+                let end_s = ((t + dur) as f64 / scale + edit_off).max(0.0);
+                if sz <= MAX_MP4_SAMPLE_BYTES
+                    && off
+                        .checked_add(u64::from(sz))
+                        .is_some_and(|e| e <= reader.length)
+                {
+                    samples.push(Mp4Sample {
+                        start_s,
+                        end_s,
+                        offset: off,
+                        size: sz,
+                    });
+                }
+                off = off.saturating_add(u64::from(sz));
+                t = t.saturating_add(dur);
+                si += 1;
+            }
+        }
+        sub_tracks.push(Mp4SubTrack { codec, samples });
+    }
+    Ok(Mp4Index { sub_tracks })
+}
+
+fn extract_mp4_window(
+    idx: &Mp4Index,
+    embedded_sub_ordinal: usize,
+    from_s: f64,
+    to_s: f64,
+    read: &RangeRead,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Vec<srt::SrtCue>, Failure> {
+    let track = idx
+        .sub_tracks
+        .get(embedded_sub_ordinal)
+        .ok_or(Failure::InvalidReply)?;
+    if track.codec == Mp4SubCodec::Other {
+        return Err(Failure::InvalidReply);
+    }
+    let matching: Vec<Mp4Sample> = track
+        .samples
+        .iter()
+        .copied()
+        .filter(|s| s.start_s < to_s && s.end_s > from_s && s.size > 2)
+        .collect();
+    if matching.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Coalesce nearby samples into a minimal number of HTTP Range requests.
+    let mut groups: Vec<(u64, u64, Vec<Mp4Sample>)> = Vec::new();
+    for s in matching {
+        let s_end = s.offset + u64::from(s.size);
+        if let Some(last) = groups.last_mut()
+            && s.offset >= last.0
+            && s.offset <= last.1.saturating_add(MAX_MP4_COALESCE_GAP)
+            && s_end.saturating_sub(last.0) <= 4 * 1024 * 1024
+        {
+            last.1 = last.1.max(s_end);
+            last.2.push(s);
+        } else {
+            groups.push((s.offset, s_end, vec![s]));
+        }
+    }
+
+    let mut cues = Vec::new();
+    for (g_start, g_end, samples) in groups {
+        if !wanted() {
+            return Err(Failure::Unavailable);
+        }
+        let buf = (read)(g_start, g_end)?;
+        for s in samples {
+            let rel = (s.offset - g_start) as usize;
+            let end = rel + s.size as usize;
+            let Some(payload) = buf.get(rel..end) else {
+                continue;
+            };
+            let text = match track.codec {
+                Mp4SubCodec::Tx3g => decode_tx3g(payload),
+                Mp4SubCodec::Wvtt => decode_wvtt(payload),
+                Mp4SubCodec::Other => None,
+            };
+            if let Some(text) = text
+                && let Some(cue) = build_cue_from_text(&text, s.start_s, s.end_s)
+            {
+                cues.push(cue);
+            }
+        }
+    }
+
+    finalize_cues(&mut cues, from_s, to_s);
+    Ok(cues)
+}
+
+fn decode_tx3g(payload: &[u8]) -> Option<String> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if len == 0 || 2 + len > payload.len() {
+        return None;
+    }
+    Some(subtitle_text::decode(&payload[2..2 + len]))
+}
+
+fn decode_wvtt(payload: &[u8]) -> Option<String> {
+    let mut parts = Vec::new();
+    for entry in iter_mp4_boxes(payload) {
+        let Ok((kind, body)) = entry else { break };
+        if &kind == b"vttc"
+            && let Ok(Some(payl)) = find_mp4_box(body, b"payl")
+        {
+            parts.push(subtitle_text::decode(payl));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    fn mkv_elem(id: u64, body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = id
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&b| b == 0)
+            .collect();
+        let len = body.len() as u64;
+        // 4-byte VINT size
+        out.extend_from_slice(&(0x1000_0000 | (len as u32)).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn mkv_block(track_num: u8, rel_ms: i16, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x80 | track_num];
+        out.extend_from_slice(&rel_ms.to_be_bytes());
+        out.push(0); // flags
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub(in crate::jellyfin) fn build_synthetic_mkv(codec_id: &str, compress_zlib: bool) -> Vec<u8> {
+        let ebml = mkv_elem(EBML, &mkv_elem(0x4282, b"matroska"));
+        let info = mkv_elem(INFO, &mkv_elem(0x2ad7b1, &1_000_000_u32.to_be_bytes()));
+
+        let mut track_body = Vec::new();
+        track_body.extend(mkv_elem(0xd7, &[2])); // TrackNumber = 2
+        track_body.extend(mkv_elem(0x83, &[0x11])); // TrackType = subtitle
+        track_body.extend(mkv_elem(0x86, codec_id.as_bytes()));
+        if compress_zlib {
+            let comp = mkv_elem(0x5034, &mkv_elem(0x4254, &[0]));
+            let enc = mkv_elem(0x6240, &comp);
+            track_body.extend(mkv_elem(0x6d80, &enc));
+        }
+        let tracks = mkv_elem(TRACKS, &mkv_elem(0xae, &track_body));
+
+        let encode_payload = |raw: &[u8]| -> Vec<u8> {
+            if compress_zlib {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(raw).unwrap();
+                enc.finish().unwrap()
+            } else {
+                raw.to_vec()
+            }
+        };
+
+        // Cluster 0 at t=0ms with a cue from 4.5s to 7.5s (spans across 6s boundary!)
+        let p1 = if codec_id == "S_TEXT/ASS" {
+            b"1,0,Default,,0,0,0,,{\\an8}Line one\\NLine two".as_slice()
+        } else {
+            b"<i>Line one</i>\nLine two".as_slice()
+        };
+        let bg1 = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 4500, &encode_payload(p1))),
+                mkv_elem(0x9b, &3000_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let c0 = mkv_elem(
+            CLUSTER,
+            &[mkv_elem(0xe7, &0_u16.to_be_bytes()), bg1].concat(),
+        );
+
+        // Cluster 1 at t=60000ms with a cue at 61.250s..63.500s
+        let p2 = if codec_id == "S_TEXT/ASS" {
+            b"2,0,Default,,0,0,0,,Middle line".as_slice()
+        } else {
+            b"Middle line".as_slice()
+        };
+        let bg2 = mkv_elem(
+            0xa0,
+            &[
+                mkv_elem(0xa1, &mkv_block(2, 1250, &encode_payload(p2))),
+                mkv_elem(0x9b, &2250_u16.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let c1 = mkv_elem(
+            CLUSTER,
+            &[mkv_elem(0xe7, &60000_u16.to_be_bytes()), bg2].concat(),
+        );
+
+        let c0_pos = (info.len() + tracks.len()) as u64;
+        let c1_pos = c0_pos + c0.len() as u64;
+        let cues_pos = c1_pos + c1.len() as u64;
+
+        let cue_pt = |t_ms: u32, pos: u64| {
+            mkv_elem(
+                0xbb,
+                &[
+                    mkv_elem(0xb3, &t_ms.to_be_bytes()),
+                    mkv_elem(0xb7, &mkv_elem(0xf1, &pos.to_be_bytes())),
+                ]
+                .concat(),
+            )
+        };
+
+        // Build SeekHead pointing to Cues at EOF
+        let seek_entry = |id: u64, off: u64| {
+            let id_bytes: Vec<u8> = id
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|&b| b == 0)
+                .collect();
+            mkv_elem(
+                0x4dbb,
+                &[
+                    mkv_elem(0x53ab, &id_bytes),
+                    mkv_elem(0x53ac, &off.to_be_bytes()),
+                ]
+                .concat(),
+            )
+        };
+        // Account for SeekHead length shifting c0/c1/cues
+        let dummy_sh = mkv_elem(SEEK_HEAD, &seek_entry(CUES, 0));
+        let sh_len = dummy_sh.len() as u64;
+        let sh = mkv_elem(SEEK_HEAD, &seek_entry(CUES, cues_pos + sh_len));
+        assert_eq!(sh.len() as u64, sh_len);
+
+        let cues = mkv_elem(
+            CUES,
+            &[cue_pt(0, c0_pos + sh_len), cue_pt(60000, c1_pos + sh_len)].concat(),
+        );
+        let seg_body = [sh, info, tracks, c0, c1, cues].concat();
+        let seg = mkv_elem(SEGMENT, &seg_body);
+        [ebml, seg].concat()
+    }
+
+    fn reader_for(data: Vec<u8>) -> RangeRead {
+        let data = Arc::new(data);
+        Arc::new(move |from, to| {
+            data.get(from as usize..to as usize)
+                .map(|s| s.to_vec())
+                .ok_or(Failure::InvalidReply)
+        })
+    }
+
+    #[test]
+    fn mkv_utf8_ass_and_zlib_extract_exact_boundary_and_middle_cues() {
+        for (codec, zlib) in [
+            ("S_TEXT/UTF8", false),
+            ("S_TEXT/UTF8", true),
+            ("S_TEXT/ASS", false),
+            ("S_TEXT/ASS", true),
+        ] {
+            let mkv = build_synthetic_mkv(codec, zlib);
+            let rr = reader_for(mkv.clone());
+            let idx = ContainerIndex::load(ContainerKind::Mkv, mkv.len() as u64, &rr, &|| true)
+                .expect("valid mkv");
+
+            // Window [0, 6) contains the boundary cue (4.5..7.5)
+            let p0 = idx.extract_window(0, 0.0, 6.0, &rr, &|| true).unwrap();
+            assert_eq!(p0.len(), 1, "{codec} zlib={zlib}");
+            assert!((p0[0].start_seconds - 4.5).abs() < 0.001);
+            assert!((p0[0].end_seconds - 7.5).abs() < 0.001);
+            assert_eq!(p0[0].lines, "Line one\nLine two");
+
+            // Window [6, 12) ALSO contains the boundary cue via lookback, with exact same timestamps
+            let p1 = idx.extract_window(0, 6.0, 12.0, &rr, &|| true).unwrap();
+            assert_eq!(p1.len(), 1, "boundary cue must appear in next part too");
+            assert_eq!(p1[0].lines, "Line one\nLine two");
+
+            // Middle window [60, 66) contains the middle cue (61.250..63.500)
+            let mid = idx.extract_window(0, 60.0, 66.0, &rr, &|| true).unwrap();
+            assert_eq!(mid.len(), 1);
+            assert!((mid[0].start_seconds - 61.25).abs() < 0.001);
+            assert!((mid[0].end_seconds - 63.5).abs() < 0.001);
+            assert_eq!(mid[0].lines, "Middle line");
+        }
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn mp4_tx3g_extracts_exact_cues_with_moov_at_eof() {
+        let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0");
+        let s1 = b"\x00\x0bHello MP4!!"; // 11 bytes + 2 len = 13 bytes
+        let s2 = b"\x00\x00"; // empty clearing sample
+        let s3 = b"\x00\x0aSecond cue"; // 10 bytes + 2 len = 12 bytes
+        let mdat_payload = [s1.as_slice(), s2.as_slice(), s3.as_slice()].concat();
+        let mdat = mp4_box(b"mdat", &mdat_payload);
+        let s1_off = (ftyp.len() + 8) as u32;
+
+        let mut mvhd = vec![0_u8; 16];
+        mvhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        let mut mdhd = vec![0_u8; 16];
+        mdhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        let mut hdlr = vec![0_u8; 12];
+        hdlr[8..12].copy_from_slice(b"sbtl");
+
+        // stsd with 1 tx3g entry
+        let mut stsd = vec![0_u8; 16];
+        stsd[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        stsd[8..12].copy_from_slice(&8_u32.to_be_bytes());
+        stsd[12..16].copy_from_slice(b"tx3g");
+
+        // stts: 3 samples: 2000ms, 58000ms (empty), 3000ms
+        let mut stts = vec![0_u8; 8 + 24];
+        stts[4..8].copy_from_slice(&3_u32.to_be_bytes());
+        stts[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        stts[12..16].copy_from_slice(&2000_u32.to_be_bytes());
+        stts[16..20].copy_from_slice(&1_u32.to_be_bytes());
+        stts[20..24].copy_from_slice(&58000_u32.to_be_bytes());
+        stts[24..28].copy_from_slice(&1_u32.to_be_bytes());
+        stts[28..32].copy_from_slice(&3000_u32.to_be_bytes());
+
+        let mut stsz = vec![0_u8; 12 + 12];
+        stsz[8..12].copy_from_slice(&3_u32.to_be_bytes());
+        stsz[12..16].copy_from_slice(&(s1.len() as u32).to_be_bytes());
+        stsz[16..20].copy_from_slice(&(s2.len() as u32).to_be_bytes());
+        stsz[20..24].copy_from_slice(&(s3.len() as u32).to_be_bytes());
+
+        let mut stsc = vec![0_u8; 8 + 12];
+        stsc[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        stsc[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        stsc[12..16].copy_from_slice(&3_u32.to_be_bytes());
+        stsc[16..20].copy_from_slice(&1_u32.to_be_bytes());
+
+        let mut stco = vec![0_u8; 8 + 4];
+        stco[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        stco[8..12].copy_from_slice(&s1_off.to_be_bytes());
+
+        let stbl = mp4_box(
+            b"stbl",
+            &[
+                mp4_box(b"stsd", &stsd),
+                mp4_box(b"stts", &stts),
+                mp4_box(b"stsz", &stsz),
+                mp4_box(b"stsc", &stsc),
+                mp4_box(b"stco", &stco),
+            ]
+            .concat(),
+        );
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(
+            b"mdia",
+            &[mp4_box(b"mdhd", &mdhd), mp4_box(b"hdlr", &hdlr), minf].concat(),
+        );
+        let trak = mp4_box(b"trak", &mdia);
+        let moov = mp4_box(b"moov", &[mp4_box(b"mvhd", &mvhd), trak].concat());
+        let mp4 = [ftyp, mdat, moov].concat();
+
+        let rr = reader_for(mp4.clone());
+        let idx = ContainerIndex::load(ContainerKind::Mp4, mp4.len() as u64, &rr, &|| true)
+            .expect("valid mp4");
+        let p0 = idx.extract_window(0, 0.0, 6.0, &rr, &|| true).unwrap();
+        assert_eq!(p0.len(), 1);
+        assert_eq!(p0[0].lines, "Hello MP4!!");
+        assert!((p0[0].start_seconds - 0.0).abs() < 0.001);
+        assert!((p0[0].end_seconds - 2.0).abs() < 0.001);
+
+        let mid = idx.extract_window(0, 60.0, 66.0, &rr, &|| true).unwrap();
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].lines, "Second cue");
+        assert!((mid[0].start_seconds - 60.0).abs() < 0.001);
+        assert!((mid[0].end_seconds - 63.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn corrupt_ebml_and_moov_fail_safely_without_panicking_or_oom() {
+        // 1. Corrupt EBML with absurd element size
+        let bad_ebml = vec![
+            0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let rr = reader_for(bad_ebml.clone());
+        assert!(
+            ContainerIndex::load(ContainerKind::Mkv, bad_ebml.len() as u64, &rr, &|| true).is_err()
+        );
+
+        // 2. Corrupt MP4 moov with zero timescale
+        let bad_moov = mp4_box(b"moov", &mp4_box(b"mvhd", &[0; 16]));
+        let rr2 = reader_for(bad_moov.clone());
+        assert!(
+            ContainerIndex::load(ContainerKind::Mp4, bad_moov.len() as u64, &rr2, &|| true)
+                .is_err()
+        );
+
+        // 3. Zip bomb in zlib decompression is rejected at MAX_DECOMPRESSED_BLOCK
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b'A'; (MAX_DECOMPRESSED_BLOCK as usize) + 1024])
+            .unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(decompress_mkv_payload(&bomb, &MkvCompression::Zlib).is_err());
+    }
+}
