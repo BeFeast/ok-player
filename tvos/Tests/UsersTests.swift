@@ -54,6 +54,8 @@ final class UsersTests: XCTestCase {
     }
 
     private func actions(_ name: String) -> [[String: Any]] { asked.filter { $0["action"] as? String == name } }
+    /// What a version that knows one sign-in finds.
+    private func older() -> TVGrant? { items.kept[TVUsers.single].flatMap { try? JSONDecoder().decode(TVGrant.self, from: $0) } }
     private func allowed() -> [String]? { actions("visibility").last?["allowed_libraries"] as? [String] }
 
     private func launch() -> (TVSession, TVUsers) {
@@ -121,7 +123,7 @@ final class UsersTests: XCTestCase {
         XCTAssertTrue(session.isOpen, "nobody has to choose the libraries again")
         XCTAssertEqual(allowed(), ["films"])
         XCTAssertEqual(users.list.map(\.name), ["Ada"], "the name comes from the server")
-        XCTAssertNil(items.kept[TVUsers.single])
+        XCTAssertEqual(older(), grant(ada, ["films"]))
 
         let (later, again) = launch()
         await later.start()
@@ -147,8 +149,33 @@ final class UsersTests: XCTestCase {
             XCTAssertEqual(later.user, "Ada", "after \(steps) steps")
             XCTAssertEqual(allowed(), ["films"])
             XCTAssertEqual(users.list.map(\.name), ["Ada"])
-            XCTAssertNil(items.kept[TVUsers.single])
+            XCTAssertEqual(older(), grant(ada, ["films"]))
         }
+    }
+
+    func testAnOlderVersionFindsTheOneInUseAndNobodyAfterASignOut() async {
+        let (session, users) = await both()
+        XCTAssertEqual(older(), grant(grace, ["lectures"]))
+        await session.use(users.list[0].id)
+        XCTAssertEqual(older(), grant(ada, ["films"]))
+        await session.show(["films", "lectures"])
+        XCTAssertEqual(older()?.allowedLibraries, ["films", "lectures"])
+        // Somebody who only looks at the form has not left.
+        await session.addUser()
+        XCTAssertEqual(older()?.allowedLibraries, ["films", "lectures"])
+        await session.cancelAdding()
+
+        await session.signOut()
+        XCTAssertNil(older(), "the other one was not in use")
+        XCTAssertEqual(users.list.map(\.name), ["Grace"])
+
+        // An older version was used in between. The list of everybody counts.
+        items.kept[TVUsers.single] = try? JSONEncoder().encode(grant(ada))
+        let (later, again) = launch()
+        await later.start()
+        XCTAssertNil(later.user)
+        XCTAssertEqual(again.list.map(\.name), ["Grace"])
+        XCTAssertNil(older())
     }
 
     func testALockedOrUnreadableStoreIsLeftAsItIs() async throws {

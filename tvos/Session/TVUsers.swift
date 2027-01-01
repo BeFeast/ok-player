@@ -18,7 +18,8 @@ protocol TVSecretItems {
 /// their own. The names and the grants are in the secure store only.
 @Observable
 final class TVUsers: TVStore {
-    /// Where a version that knew one sign-in kept it.
+    /// Where a version that knows one sign-in keeps it. That of `all` counts. This one stays beside it, so that
+    /// going back to such a version costs no sign-in.
     static let single = "current"
     static let all = "users"
 
@@ -193,9 +194,9 @@ final class TVUsers: TVStore {
             // One that cannot be read is never replaced.
             var book = try JSONDecoder().decode(Book.self, from: data)
             guard book.version == 1 else { throw TVFailure.storage }
-            // An update that was cut off after its copy leaves the first one behind.
-            try? items.delete(Self.single)
             if isShared { book.current = Self.primary(of: book) }
+            // An update that was cut off, or an older version in between, leaves another one there.
+            try? keepForOlderVersions(book)
             publish(book)
             return book
         }
@@ -217,9 +218,23 @@ final class TVUsers: TVStore {
         publish(book)
         let data = try JSONEncoder().encode(book)
         try items.write(data, Self.all)
-        // The only sign-in goes when its copy is really there.
+        // The sign-in from before is touched only when its copy is really there.
         guard try items.read(Self.all) == data else { throw TVFailure.storage }
-        try? items.delete(Self.single)
+        try keepForOlderVersions(book)
+    }
+
+    /// The one in use, and on a shared device that of the household: a guest must not stay there. Nobody
+    /// after a sign-out.
+    private func keepForOlderVersions(_ book: Book) throws {
+        let id = isShared ? Self.primary(of: book) : book.current
+        let wanted = book.users.first { $0.id == id }?.grant
+        let there = try items.read(Self.single)
+        guard let wanted else {
+            if there != nil { try items.delete(Self.single) }
+            return
+        }
+        if let there, (try? JSONDecoder().decode(TVGrant.self, from: there)) == wanted { return }
+        try items.write(JSONEncoder().encode(wanted), Self.single)
     }
 
     private func publish(_ book: Book) {

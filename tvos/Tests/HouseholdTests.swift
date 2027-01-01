@@ -299,6 +299,20 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(place("Living Room"), "{\"position\":1200.0}")
     }
 
+    /// Going back to an older version must not leave the library of a guest open to everybody.
+    func testAnOlderVersionFindsTheHouseholdAndNeverAGuest() async throws {
+        let older = { [self] in items.kept[TVUsers.single].flatMap { try? JSONDecoder().decode(TVGrant.self, from: $0) } }
+        let (session, users, household, ada) = try await home()
+        XCTAssertEqual(older(), grant("Living Room"))
+        await household.use(ada)
+        XCTAssertEqual(session.user, "Ada")
+        XCTAssertEqual(older(), grant("Living Room"))
+        household.viewerChose()
+        await session.use(users.list[0].id)
+        await session.signOut()
+        XCTAssertNil(older(), "Ada came with a phone")
+    }
+
     func testStopAndAFailureEndTheVisitToo() async throws {
         let (session, _, household, ada) = try await home()
         await household.use(ada)
