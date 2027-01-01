@@ -52,6 +52,8 @@ class Server:
         self.lock = threading.Lock()
         self.job, self.first, self.key, self.out = None, 0, None, None
         self.starts, self.encodes, self.at, self.asked = 0, 0, None, []
+        # The sounds that were asked for, and those that this server does not give.
+        self.sounds, self.refused = [], set()
         self.make()
         require_silent_audio(ffmpeg, self.source)
 
@@ -69,6 +71,7 @@ class Server:
         part = folder / "part.mkv"
         run(ffmpeg, "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=10", *video, part)
         run(ffmpeg, "-stream_loop", "-1", "-i", part, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-map", "0:v", "-map", "1:a", "-map", "1:a",
             "-t", SECONDS, "-c:v", "copy", "-c:a", "ac3" if film == "h264" else "flac", "-ac", "2", self.source)
 
     def streams(self):
@@ -78,10 +81,11 @@ class Server:
              "PixelFormat": "yuv420p10le" if hevc else "yuv420p", "BitDepth": 10 if hevc else 8, "IsAVC": not hevc,
              "Level": 120 if hevc else 40, "Width": 1920, "Height": 1080, "BitRate": self.rate,
              "VideoRangeType": "HDR10" if self.film == "hdr10" else "SDR"},
-            {"Type": "Audio", "Index": 1, "Codec": "flac" if hevc else "ac3", "Channels": 2},
+            {"Type": "Audio", "Index": 1, "Codec": "flac" if hevc else "ac3", "Channels": 2, "Language": "eng"},
             {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True},
             {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "heb", "IsTextSubtitleStream": True},
             {"Type": "Subtitle", "Index": 4, "Codec": "PGSSUB", "Language": "eng", "IsTextSubtitleStream": False},
+            {"Type": "Audio", "Index": 5, "Codec": "flac" if hevc else "ac3", "Channels": 2, "Language": "heb"},
         ]
 
     def text(self, index):
@@ -96,12 +100,17 @@ class Server:
             and int(query.get("VideoBitrate", self.rate)) >= self.rate \
             and query.get("AllowVideoStreamCopy") != "false"
 
+    def sound(self, query):
+        """The place of the asked sound among those of the file. An unknown number breaks the stream."""
+        sounds = [stream["Index"] for stream in self.streams() if stream["Type"] == "Audio"]
+        return sounds.index(int(query["AudioStreamIndex"])) if "AudioStreamIndex" in query else 0
+
     def length(self, query):
         return int(query["SegmentLength"])
 
     def segment(self, number, query):
         copy, ext = self.copies(query), query["SegmentContainer"]
-        key = (copy, ext)
+        key = (copy, ext, self.sound(query))
         with self.lock:
             if key != self.key:
                 self.stop()
@@ -143,7 +152,8 @@ class Server:
         kind = ["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "-1.mp4", "-hls_segment_options",
                 "movflags=+frag_discont+skip_sidx"] if ext == "mp4" else ["-hls_segment_type", "mpegts"]
         self.job = subprocess.Popen(
-            [self.ffmpeg, "-nostdin", "-loglevel", "error", *rate, *seek, "-i", str(self.source), *video, *audio,
+            [self.ffmpeg, "-nostdin", "-loglevel", "error", *rate, *seek, "-i", str(self.source),
+             "-map", "0:v:0", "-map", f"0:a:{self.sound(query)}", *video, *audio,
              "-copyts", "-avoid_negative_ts", "disabled", "-f", "hls", "-max_delay", "5000000",
              "-hls_time", str(length), *kind, "-start_number", str(number), "-hls_playlist_type", "vod",
              "-hls_list_size", "0", "-hls_segment_filename", str(self.out / f"%d.{ext}"), str(self.out / "list.m3u8")],
@@ -235,6 +245,10 @@ class Jellyfin(fake.Fixture):
                                           "MediaStreams": film.streams()}]})
         elif path == f"/Videos/{MOVIE}/master.m3u8":
             film.asked.append(query["VideoCodec"])
+            film.sounds.append(query.get("AudioStreamIndex"))
+            if query.get("AudioStreamIndex") in film.refused:
+                self.send_error(500)
+                return
             self.reply(film.master(query, uri.query).encode(), "application/vnd.apple.mpegurl")
         elif path == f"/Videos/{MOVIE}/main.m3u8":
             self.reply(film.playlist(query, uri.query).encode(), "application/vnd.apple.mpegurl")
@@ -344,7 +358,7 @@ def pair(phone, code_file):
 def flow(phone, code_file, server):
     info = wait_for_app(phone)
     check(info["platform"] == "tvos", "the player is an Apple TV")
-    check(info["capabilities"] == ["browse", "search", "play", "transport"], "it lists only what it can do")
+    check(info["capabilities"] == ["browse", "search", "play", "transport", "tracks"], "it lists only what it can do")
     pair(phone, code_file)
     check(phone.ask("/v1/state", signature="bearer")[0] == 401, "a bare key is refused")
     check(phone.ask("/v1/state", channel="plain")[0] == 401, "and so is its signature without TLS")
@@ -389,6 +403,7 @@ def flow(phone, code_file, server):
     check(abs(back - 60) < 4, f"skip back (now at {back:.1f})")
     phone.command("play")
     phone.wait("it plays on from there", lambda s: s["status"] == "playing" and 58 < s["position"] < 75)
+    tracks(phone, opened)
     before = phone.ask("/v1/state")[1]
     after = phone.command("volume", 20)
     check((after["volume"], after["status"]) == (before["volume"], "playing"), "volume changes nothing and is no error")
@@ -400,6 +415,43 @@ def flow(phone, code_file, server):
     phone.wait("nothing plays", lambda s: s["status"] == "idle" and s["item"] is None)
     time.sleep(1)
     check(server.stopped >= 2, "both streams were given back to the server")
+
+
+def tracks(phone, film):
+    """The film plays near 60 s, with its first sound."""
+    lists = phone.ask("/v1/state")[1]["tracks"]
+    audio, subtitles = ({row["name"]: row["id"] for row in lists[kind]} for kind in ("audio", "subtitles"))
+    check([*audio] == ["English", "Hebrew"], f"both sounds have a name: {[*audio]}")
+    check([*subtitles] == ["Off", "English", "Hebrew"], f"and the subtitles: {[*subtitles]}")
+    check(lists["audio_on"] == audio["English"], "the first sound is on")
+    phone.command("track", subtitles["Hebrew"])
+    phone.wait("the Hebrew subtitles are on", lambda s: s["tracks"]["subtitles_on"] == subtitles["Hebrew"]
+               and not s["tracks"]["pending"])
+    for name, paused in [("Hebrew", False), ("English", True)]:
+        if paused:
+            phone.command("pause")
+        place = phone.ask("/v1/state")[1]["position"]
+        phone.command("track", audio[name])
+        state = phone.wait(f"{name} is heard, {'paused' if paused else 'playing'} as before",
+                           lambda s: s["tracks"]["audio_on"] == audio[name] and not s["tracks"]["pending"]
+                           and s["status"] == ("paused" if paused else "playing"))
+        check(-0.5 < state["position"] - place < (0.5 if paused else 8), f"from {place:.2f} to {state['position']:.2f} s")
+        phone.wait("the subtitles stay", lambda s: s["tracks"]["subtitles_on"] == subtitles["Hebrew"])
+    check(film.sounds[-2:] == ["5", "1"], f"the server was asked for each (asked for {film.sounds})")
+    film.refused = {"5"}
+    phone.command("track", audio["Hebrew"])
+    state = phone.wait("a sound that does not open gives way to the one before",
+                       lambda s: s["status"] == "paused" and s["tracks"]["audio_on"] == audio["English"]
+                       and not s["tracks"]["pending"] and s["tracks"]["problem"], 90)
+    print(f"     {state['tracks']['problem']}", flush=True)
+    film.refused = set()
+    before = phone.ask("/v1/state")[1]
+    after = phone.command("track", "0" * 16)
+    check((after["tracks"], after["status"]) == (before["tracks"], "paused"), "a track of another film changes nothing")
+    phone.command("track", subtitles["Off"])
+    phone.wait("the subtitles are off", lambda s: s["tracks"]["subtitles_on"] == subtitles["Off"])
+    phone.command("play")
+    phone.wait("the film plays on", lambda s: s["status"] == "playing")
 
 
 def main():

@@ -68,6 +68,7 @@ final class SubtitlePlaceTests: XCTestCase {
         // The transport bar, the button of the subtitles above it, and the second track.
         press(.select)
         press(.up)
+        for way in [XCUIRemote.Button.left, .left, .right, .right] where !focused.hasPrefix("Subtitles") { press(way) }
         press(.select)
         for _ in 0..<5 where !focused.hasPrefix("English · Commentary") { press(.down) }
         XCTAssertTrue(focused.hasPrefix("English · Commentary"), "the focus is on \(focused)")

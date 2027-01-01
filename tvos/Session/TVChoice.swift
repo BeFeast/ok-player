@@ -11,12 +11,41 @@ protocol TVTransport: AnyObject {
     var duration: Double? { get }
     var paused: Bool { get }
     var seeking: Bool { get }
+    /// Also before the first picture, when a player can stand still by itself.
+    var pausedByViewer: Bool { get }
     func setPaused(_ paused: Bool)
     func seek(to seconds: Double)
 }
 
 extension TVTransport {
     var seeking: Bool { false }
+    var pausedByViewer: Bool { paused }
+}
+
+/// A sound or subtitles of the open film, by the id of the core. It belongs to this film alone.
+struct TVTrack: Decodable, Equatable {
+    let id: String
+    /// The language and the title.
+    let name: String
+}
+
+/// What the core says about the tracks of the stream that it has opened.
+struct TVTracks: Decodable, Equatable {
+    var audio: [TVTrack] = []
+    /// "Off" first. Empty: there is nothing to choose.
+    var subtitles: [TVTrack] = []
+    /// The sound in this stream.
+    var audioOn: String?
+    /// About subtitles that are not in the list.
+    var note: String?
+}
+
+/// The subtitles that the player has on, and not the ones that were asked for.
+struct TVSubtitlesOn: Equatable {
+    /// Nil: none.
+    var name: String?
+    var loading = false
+    var problem: String?
 }
 
 /// A library row as the core's `row` action returns it.
@@ -94,6 +123,8 @@ extension TVSession {
         // A pause to load more later on is still playing.
         guard let transport, playback.hasVideo || playback.phase != .loading else {
             now.status = .opening
+            // Another sound of the same film. It goes on where it was.
+            if let change = soundChange { (now.position, now.duration) = (place, change.length) }
             return now
         }
         now.status = transport.paused ? .paused : .playing

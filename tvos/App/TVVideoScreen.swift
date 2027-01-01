@@ -49,7 +49,7 @@ struct TVVideoScreen: View {
                     .padding(44)
                     .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 24))
                     .allowsHitTesting(false)
-                } else if let note = runner.note {
+                } else if let note = runner.note ?? session.trackProblem {
                     VStack {
                         Text(note)
                             .font(.callout)

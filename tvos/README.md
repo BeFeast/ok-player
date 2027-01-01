@@ -17,7 +17,14 @@ starts playback.
 AVKit receives a temporary loopback HLS URL for the selected video. The core
 keeps the Jellyfin token and server URLs out of the player. The server needs to
 allow remuxing or transcoding for the account and be able to process the source.
-The text subtitles of a video, inside its file or beside it, are in the menu of the player.
+The transport bar has two lists, **Subtitles** and **Audio**: show the bar and press Up.
+**Audio** has every sound of the file by language and title. The stream carries one of them, so
+another one opens the stream again, at the same second and paused if it was. If it does not
+open, the sound from before comes back and a note says so. Both choices are kept for the film
+until the app ends, the account signs out, or a private session begins or ends.
+
+**Subtitles** has Off and the text subtitles of a video, inside its file or beside it, and tells
+full, SDH and forced ones apart.
 The core turns them into WebVTT on the clock of the picture. The server may need a minute to
 take the text out of a large film for the first time; the film goes on, a note says that the
 subtitles are loading, and they appear by themselves. Subtitles that are pictures (PGS, VobSub)
@@ -71,6 +78,7 @@ while the app is on screen. Pairing shows a code of six letters over the whole s
 
 - A choice replaces what plays. **Resume** starts at the last place that the server or
   this Apple TV knows, and at the point of the phone's list if neither answers.
+- The phone gets the same two lists, and what is on.
 - There is no YouTube here, and the TV keeps its own volume. The app reports that in
   `capabilities`, and answers such a command with the unchanged state.
 - tvOS lets an app write files only to its caches, which it may empty. A copy of the
@@ -95,6 +103,7 @@ four minutes. CI does not run it, nor any other test of `tvos/`.
 `tvos/UITests/verify-lines.py DEVICE` chooses a track, lets the app sleep once and measures in a
 picture of the screen that the line stands at the bottom again. Its film is black, so the line is
 the only thing to see. It needs ffmpeg and takes about a minute and a half.
+`tvos/UITests/verify-tracks.py DEVICE` chooses from both lists with the buttons of the Siri Remote.
 
 ## Build
 

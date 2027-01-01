@@ -75,8 +75,9 @@ private final class CaptionInteraction: NSObject, AVPlayerViewControllerDelegate
 }
 #endif
 
-/// The subtitles of a video that has two of one language: every track by the name of the core.
-/// It stands in for the menu of AVKit, which leaves the second one out.
+/// The subtitles of a video on an Apple TV: Off and every track by the name of the core. It stands in
+/// for the menu of AVKit, which opens with On and Off, keeps the languages one level below, and
+/// leaves out the second track of a language.
 @MainActor
 private final class CaptionMenu {
     #if os(tvOS)
@@ -84,6 +85,9 @@ private final class CaptionMenu {
     private let group: AVMediaSelectionGroup
     private let names: [String]
     private let controller: AVPlayerViewController
+    /// Subtitles that are not in the list.
+    private let remark: String?
+    private let show: (UIMenu) -> Void
     private let isShown: () -> Bool
     private let keep: (TVSubtitleChoice) -> Void
     /// The place of the track that the viewer chose, or none for Off. Nil: the device decides.
@@ -93,16 +97,17 @@ private final class CaptionMenu {
     private var changes: NSObjectProtocol?
     #endif
 
-    /// Nil: the menu of AVKit has them all. `keep` hears every choice of the viewer. `isShown`: there
-    /// is a picture.
+    /// Nil on a phone, and where there is no track. `show` puts the menu on the screen. `keep` hears
+    /// every choice of the viewer. `isShown`: there is a picture.
     init?(_ item: AVPlayerItem, _ group: AVMediaSelectionGroup, _ names: [String], on controller: AVPlayerViewController,
-          kept: TVSubtitleChoice?, isShown: @escaping () -> Bool, keep: @escaping (TVSubtitleChoice) -> Void) {
+          kept: TVSubtitleChoice?, remark: String?, show: @escaping (UIMenu) -> Void,
+          isShown: @escaping () -> Bool, keep: @escaping (TVSubtitleChoice) -> Void) {
         #if os(tvOS)
-        let isOwn = TVCaptionMenu.isOwn(group.options.map { ($0.extendedLanguageTag, Self.isForced($0)) })
+        guard !group.options.isEmpty else { return nil }
         // Without a language to offer AVKit takes its button away.
-        controller.allowedSubtitleOptionLanguages = isOwn ? [] : nil
-        guard isOwn else { return nil }
+        controller.allowedSubtitleOptionLanguages = []
         (self.item, self.group, self.names, self.controller) = (item, group, names, controller)
+        (self.remark, self.show) = (remark, show)
         (self.isShown, self.keep) = (isShown, keep)
         switch kept {
         case .off: wanted = .some(nil)
@@ -143,17 +148,17 @@ private final class CaptionMenu {
             if isShown() { item.select(wanted.map { group.options[$0] }, in: group) }
             on = wanted
         }
-        let chosen = on.flatMap { Self.isForced(group.options[$0]) ? nil : $0 }
-        guard marked != .some(chosen) else { return }
-        marked = .some(chosen)
-        var rows = [row("Off", nil, isOn: chosen == nil)]
-        for (at, option) in group.options.enumerated() where !Self.isForced(option) {
-            let loading = at == chosen && at == loadingTrack
+        guard marked != .some(on) else { return }
+        marked = .some(on)
+        var rows = [row("Off", nil, isOn: on == nil)]
+        for at in group.options.indices {
+            let loading = at == on && at == loadingTrack
             let title = loading ? names[at] + " · Loading…" : names[at]
-            rows.append(row(title, at, isOn: at == chosen))
+            rows.append(row(title, at, isOn: at == on))
         }
+        if let remark { rows.append(UIAction(title: remark, attributes: .disabled) { _ in }) }
         let image = UIImage(systemName: "captions.bubble")
-        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+        show(UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows))
         #endif
     }
 
@@ -161,17 +166,37 @@ private final class CaptionMenu {
     private func row(_ title: String, _ at: Int?, isOn: Bool) -> UIAction {
         UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
             guard let self else { return }
-            wanted = .some(at)
-            (controller.delegate as? CaptionInteraction)?.selected = at != nil
             keep(at.map { self.names[$0] }.map(TVSubtitleChoice.track) ?? .off)
-            look()
+            turn(to: at)
         }
     }
 
-    private static func isForced(_ option: AVMediaSelectionOption) -> Bool {
-        option.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+    private func turn(to at: Int?) {
+        wanted = .some(at)
+        (controller.delegate as? CaptionInteraction)?.selected = at != nil
+        look()
     }
     #endif
+
+    /// From a phone, and kept already.
+    func choose(_ choice: TVSubtitleChoice) {
+        #if os(tvOS)
+        switch choice {
+        case .off: turn(to: nil)
+        case .track(let name): if let at = names.firstIndex(of: name) { turn(to: at) }
+        case .picture: break
+        }
+        #endif
+    }
+
+    /// The system shows a track with only the foreign lines by itself, and that is no choice.
+    func isAskedFor(_ at: Int) -> Bool {
+        #if os(tvOS)
+        return wanted == .some(at)
+        #else
+        return false
+        #endif
+    }
 }
 
 /// Plays one video of the session: asks for its stream, feeds the player, watches over it and gives
@@ -198,6 +223,13 @@ final class VideoRunner {
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
+    /// The same without another sound that the viewer chose. Nil: none was chosen.
+    @ObservationIgnored private var safeBeforeSound: Bool?
+    #if os(tvOS)
+    /// Beside the subtitles in the transport bar.
+    @ObservationIgnored private var soundMenu: UIMenu?
+    @ObservationIgnored private var subtitleMenu: UIMenu?
+    #endif
 
     // What a phone does differently. An Apple TV leaves all three as they are.
 
@@ -226,7 +258,7 @@ final class VideoRunner {
     func tryAgain() {
         session.release()
         failure = nil
-        safe = false
+        (safe, safeBeforeSound) = (false, nil)
         loading = true
         attempt += 1
     }
@@ -253,9 +285,17 @@ final class VideoRunner {
     func run() async {
         guard !session.asleep, failure == nil else { return }
         renewScreen()
-        let url = await session.stream(request, safe: safe)
-        guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
+        let mine = attempt
+        // A screen that is on its way out must not take the choices for the next film.
+        guard session.presentation?.id == request.id else { return }
+        session.openAnew = { [weak self] in self?.openWithSound() }
+        let url = await session.stream(request, safe: safe, current: { self.attempt == mine })
+        guard !Task.isCancelled, attempt == mine, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
+            if session.takeBackSound(request) {
+                openEarlierSound()
+                return
+            }
             failure = session.streamRefusal ?? TVPlayback.FailureStage.openStream.message(on: session.device.name)
             session.releaseStream(request)
             return
@@ -277,6 +317,7 @@ final class VideoRunner {
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         #if os(tvOS)
+        listSounds()
         var intro: IntroAction?
         defer { intro?.stop() }
         #endif
@@ -365,16 +406,18 @@ final class VideoRunner {
         }
         var names: [String] = []
         for option in group.options { names.append(await Self.name(of: option)) }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, session.presentation?.id == request.id else { return }
         var kept = session.subtitles(of: request)
         #if os(tvOS)
         let interaction = CaptionInteraction()
         controller.delegate = interaction
         defer { if controller.delegate === interaction { controller.delegate = nil } }
         #endif
-        let menu = CaptionMenu(item, group, names, on: controller, kept: kept,
+        let menu = CaptionMenu(item, group, names, on: controller, kept: kept, remark: session.tracks?.note,
+                               show: { [weak self] in self?.show(subtitles: $0) },
                                isShown: { [session] in session.opening.picture != nil },
                                keep: { [session, request] in session.keepSubtitles($0, of: request) })
+        session.showSubtitles = { [weak menu] in menu?.choose($0) }
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
         while !Task.isCancelled, controller.player === player {
@@ -405,7 +448,7 @@ final class VideoRunner {
                 let option = item.currentMediaSelection.selectedMediaOption(in: group)
                 let on = option.flatMap { group.options.firstIndex(of: $0) }
                 let isForced = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) ?? false
-                let at = on.flatMap { !isForced || memory.isAskedFor(names[$0]) ? $0 : nil }
+                let at = on.flatMap { !isForced || memory.isAskedFor(names[$0]) || menu?.isAskedFor($0) == true ? $0 : nil }
                 let chosen = at != nil
                 menu?.showLoading(on: captions.loading ? at : nil)
                 if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
@@ -434,6 +477,10 @@ final class VideoRunner {
                     item.select(option, in: group)
                 }
                 if self.note != note { self.note = note }
+                let problem = !chosen || captions.loading ? nil
+                    : captions.failed ? "The subtitles did not load. Choose them again to retry."
+                    : captions.silent == true ? "There are no lines in these subtitles." : nil
+                session.shows(TVSubtitlesOn(name: on.map { names[$0] }, loading: chosen && captions.loading, problem: problem), request)
                 #if !os(tvOS)
                 // A choice that came meanwhile is already in the menu, and the next round takes it.
                 if asked == nil, session.opening.picture != nil {
@@ -462,22 +509,45 @@ final class VideoRunner {
     private func tellAbsence(_ captions: TVCaptions) {
         #if os(tvOS)
         guard let absence = captions.absence else { return }
-        guard controller.transportBarCustomMenuItems.isEmpty else { return }
+        guard subtitleMenu == nil else { return }
         let image = UIImage(systemName: "captions.bubble")
         guard captions.drawable.isEmpty else {
             let chosen = session.subtitles(of: request)
             let isDrawn = captions.drawable.contains { chosen == .picture($0.index) }
             var rows = [drawing("Off", .off, isOn: !isDrawn)]
             rows += captions.drawable.map { drawing($0.name, .picture($0.index), isOn: chosen == .picture($0.index)) }
-            controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+            show(subtitles: UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows))
             return
         }
         let line = UIAction(title: absence, attributes: .disabled) { _ in }
-        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
+        show(subtitles: UIMenu(title: "Subtitles", image: image, children: [line]))
+        #endif
+    }
+
+    private func show(subtitles menu: UIMenu) {
+        #if os(tvOS)
+        subtitleMenu = menu
+        showMenus()
         #endif
     }
 
     #if os(tvOS)
+    private func showMenus() {
+        controller.transportBarCustomMenuItems = [subtitleMenu, soundMenu].compactMap { $0 }
+    }
+
+    /// Another sound is another stream, and its screen gets a list of its own.
+    private func listSounds() {
+        guard let tracks = session.tracks, !tracks.audio.isEmpty else { return }
+        let rows = tracks.audio.map { track in
+            UIAction(title: track.name, state: track.id == tracks.audioOn ? .on : .off) { [weak self] _ in
+                _ = self?.session.choose(track: track.id)
+            }
+        }
+        soundMenu = UIMenu(title: "Audio", image: UIImage(systemName: "waveform"), options: .singleSelection, children: rows)
+        showMenus()
+    }
+
     /// The server draws the subtitles into the film, so another choice is another stream. It opens
     /// at the same place.
     private func drawing(_ title: String, _ choice: TVSubtitleChoice, isOn: Bool) -> UIAction {
@@ -510,11 +580,28 @@ final class VideoRunner {
         attempt += 1
     }
 
+    /// The viewer chose another sound. A copy can fail because of a sound, so each one is asked for as
+    /// the film itself was.
+    private func openWithSound() {
+        safeBeforeSound = safeBeforeSound ?? safe
+        safe = safeBeforeSound ?? false
+        reopen()
+    }
+
+    private func openEarlierSound() {
+        releasePlayer()
+        session.releaseStream(request)
+        safe = safeBeforeSound ?? false
+        loading = true
+        attempt += 1
+    }
+
     private func releasePlayer() {
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
         #if os(tvOS)
         controller.contextualActions = []
+        (subtitleMenu, soundMenu) = (nil, nil)
         #endif
         controller.player = nil
         note = nil
@@ -536,6 +623,9 @@ final class VideoRunner {
             safe = true
             loading = true
             attempt += 1
+            return
+        case .earlierSound:
+            openEarlierSound()
             return
         case .tell: break
         }

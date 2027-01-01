@@ -1,6 +1,6 @@
 import Foundation
 
-/// The subtitles of the open video, as the core tells about them. AVKit has the menu.
+/// The subtitles of the open video, as the core tells about them.
 struct TVCaptions: Decodable, Equatable {
     /// Tracks to choose from, without those for only the foreign lines of a film.
     var tracks = 0
@@ -46,19 +46,6 @@ enum TVSubtitleChoice: Equatable {
     case track(String)
     /// The server draws it into the film.
     case picture(Int)
-}
-
-/// The menu of AVKit has one row for each language and shows the first track of it. The others,
-/// such as commentary or SDH, cannot be chosen there.
-enum TVCaptionMenu {
-    /// Whether the video needs a menu of its own, with a row for each track.
-    static func isOwn(_ tracks: [(language: String?, isForced: Bool)]) -> Bool {
-        let languages = tracks.filter { !$0.isForced }.map { track -> String in
-            let code = track.language?.split(separator: "-").first?.lowercased() ?? ""
-            return code == "und" ? "" : code
-        }
-        return Set(languages).count < languages.count
-    }
 }
 
 /// Decides, a few times in a second, what to tell the viewer and when to choose the track again.

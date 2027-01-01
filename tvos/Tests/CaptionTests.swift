@@ -122,19 +122,6 @@ final class CaptionTests: XCTestCase {
         XCTAssertEqual(TVCaptions(pictures: 1).drawable, [])
     }
 
-    func testTwoTracksOfALanguageNeedAMenuOfTheirOwn() {
-        func isOwn(_ languages: String?..., forced: String...) -> Bool {
-            TVCaptionMenu.isOwn(languages.map { ($0, false) } + forced.map { ($0, true) })
-        }
-        XCTAssertFalse(isOwn())
-        XCTAssertFalse(isOwn("en", "ru", "he", nil))
-        XCTAssertTrue(isOwn("ru", "en", "en"))
-        XCTAssertTrue(isOwn("en", "en-US"))
-        XCTAssertTrue(isOwn(nil, nil))
-        XCTAssertTrue(isOwn(nil, "und"))
-        XCTAssertFalse(isOwn("en", forced: "en"))
-    }
-
     func testOffInTheMenuOfTheAppIsKeptUntilATrackIsOn() {
         var memory = TVCaptionMemory()
         XCTAssertNil(memory.keep(nil), "the settings of the device decide")
@@ -149,19 +136,19 @@ final class CaptionTests: XCTestCase {
         memory.applied(.track("English"))
         XCTAssertNil(memory.keep(nil), "a track that is not there any more is not Off")
         XCTAssertTrue(memory.isAskedFor("English"))
-        XCTAssertFalse(memory.isAskedFor("English (Forced)"), "the system shows that one by itself")
-        memory.applied(.track("English (Forced)"))
-        XCTAssertTrue(memory.isAskedFor("English (Forced)"))
-        XCTAssertEqual(memory.keep("English (Forced)"), .track("English (Forced)"))
+        XCTAssertFalse(memory.isAskedFor("English · Forced"), "the system shows that one by itself")
+        memory.applied(.track("English · Forced"))
+        XCTAssertTrue(memory.isAskedFor("English · Forced"))
+        XCTAssertEqual(memory.keep("English · Forced"), .track("English · Forced"))
         XCTAssertEqual(memory.keep("Russian"), .track("Russian"), "chosen in the menu of AVKit")
-        XCTAssertFalse(memory.isAskedFor("English (Forced)"))
+        XCTAssertFalse(memory.isAskedFor("English · Forced"))
     }
 
     func testTheMenuOfAPhonePromisesOnlyWhatItCanShow() {
-        var rows = TVCaptionRows(names: ["English", "English (SDH)"], chosen: nil, failed: true)
+        var rows = TVCaptionRows(names: ["English", "English · SDH"], chosen: nil, failed: true)
         XCTAssertNil(rows.trouble, "nothing is on")
         XCTAssertNil(rows.remark)
-        rows.chosen = "English (SDH)"
+        rows.chosen = "English · SDH"
         XCTAssertEqual(rows.trouble, "Did not load. Choose it again to retry.")
         rows.failed = false
         XCTAssertNil(rows.trouble)

@@ -64,6 +64,7 @@ struct TVReply: Decodable {
     var start: Double?
     var captions: TVCaptions?
     var sounds: Int?
+    var tracks: TVTracks?
     /// The server may still copy a film that was closed.
     var ending: Bool?
     var folders: String?
@@ -144,6 +145,8 @@ final class TVSession {
             afterUpdate = nil
             resumed = false
             lacks = TVLacks()
+            (tracks, subtitlesOn, trackProblem, soundChange) = (nil, TVSubtitlesOn(), nil, nil)
+            (openAnew, showSubtitles) = (nil, nil)
             onPlaybackChange?()
         }
     }
@@ -196,6 +199,28 @@ final class TVSession {
     @ObservationIgnored private var stopping: Task<Void, Never>?
     /// Only in memory: until the app ends, somebody signs out or a private session begins or ends.
     @ObservationIgnored private var chosenSubtitles: [String: TVSubtitleChoice] = [:]
+    /// The sounds, by their ids and for as long as the subtitles.
+    @ObservationIgnored private var chosenSounds: [String: String] = [:]
+    /// The tracks of the stream that was opened last.
+    private(set) var tracks: TVTracks?
+    private(set) var subtitlesOn = TVSubtitlesOn() {
+        didSet { if subtitlesOn != oldValue { onPlaybackChange?() } }
+    }
+    /// One sentence for a while after a sound that did not open.
+    private(set) var trackProblem: String?
+    /// Another sound is another stream. This is there from the choice until the picture is back.
+    struct SoundChange: Equatable {
+        /// What was chosen before. Nil: nothing.
+        var before: String?
+        var length: Double?
+        /// The new one. Nil: it did not open, and the one from before comes back.
+        var wanted: String?
+    }
+    @ObservationIgnored private(set) var soundChange: SoundChange?
+    /// The screen of the video opens its stream once more, or changes its subtitles.
+    @ObservationIgnored var openAnew: (() -> Void)?
+    @ObservationIgnored var showSubtitles: ((TVSubtitleChoice) -> Void)?
+    @ObservationIgnored var problemTime = Duration.seconds(10)
     var address: String
     var allowHTTP = false
 
@@ -274,7 +299,7 @@ final class TVSession {
 
     func signOut() async {
         signOuts &+= 1
-        chosenSubtitles = [:]
+        (chosenSubtitles, chosenSounds) = ([:], [:])
         let current = begin("Signing out…")
         if device.own != nil || device.places != nil {
             close()
@@ -472,7 +497,7 @@ final class TVSession {
         // Nor does a report say how long such a film took.
         opening = TVOpening()
         privateSession = on
-        chosenSubtitles = [:]
+        (chosenSubtitles, chosenSounds) = ([:], [:])
         if user != nil { await refresh() }
     }
 
@@ -679,6 +704,7 @@ extension TVSession {
         case .picture:
             guard opening.picture == nil else { return }
             opening.picture = time
+            soundIsOn()
             Task { [send] in
                 let times = await send(["action": "tvtimes"]).times
                 guard presentation?.id == request.id else { return }
@@ -754,7 +780,7 @@ extension TVSession {
     func lostStream(_ request: TVPresentation) {
         guard presentation?.id == request.id else { return }
         rememberPlace(request)
-        holds = transport?.paused ?? holds
+        holds = (opening.picture == nil ? transport?.pausedByViewer : transport?.paused) ?? holds
         releaseStream(request)
         opening = TVOpening()
         countsAnew = true
@@ -837,13 +863,16 @@ extension TVSession {
         transport?.setPaused(false)
     }
 
-    enum FailureAnswer { case ignore, encode, tell }
+    enum FailureAnswer { case ignore, encode, earlierSound, tell }
 
     /// A copied stream that shows nothing is asked for once more, encoded. What the old
-    /// player still reports after the app has left the screen means nothing.
+    /// player still reports after the app has left the screen means nothing. A sound that does
+    /// not open gives way to the one before it.
     func answer(_ stage: TVPlayback.FailureStage, _ request: TVPresentation, safe: Bool) -> FailureAnswer {
         guard presentation?.id == request.id, !asleep else { return .ignore }
-        return opening.copied && opening.picture == nil && !safe && stage != .audioSession ? .encode : .tell
+        guard opening.picture == nil, stage != .audioSession else { return .tell }
+        if opening.copied, !safe { return .encode }
+        return takeBackSound(request) ? .earlierSound : .tell
     }
 
     /// Moves the player. The place is kept even if the video fails before it gets there.
@@ -860,11 +889,12 @@ extension TVSession {
         onPlaybackChange?()
     }
 
-    /// `safe` asks for the encoded stream after a copied one has failed.
-    func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
+    /// `safe` asks for the encoded stream after a copied one has failed. `current` turns false when
+    /// the screen has begun another attempt.
+    func stream(_ request: TVPresentation, safe: Bool = false, current: () -> Bool = { true }) async -> URL? {
         let begun = clock()
         await stopping?.value
-        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil,
+        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil, current(),
               let video = request.item.video else { return nil }
         streamOwner = request.id
         if countsAnew { (countsFrom, countsAnew) = (begun, false) }
@@ -874,6 +904,8 @@ extension TVSession {
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
         if case .picture(let index) = subtitles(of: request) { play["picture"] = index }
+        let sound = chosenSounds[request.item.id]
+        if let sound { play["audio"] = sound }
         if device.own != nil {
             play["iphone"] = true
             play["resume"] = request.resumes && !resumed
@@ -886,16 +918,17 @@ extension TVSession {
         await samples?.value
         // The network can take a while to return after sleep.
         streamRefusal = nil
-        let patient = holds
+        // A sound that does not open has another one to give way to, at once.
+        let patient = holds && soundChange?.wanted == nil
         let deadline = ContinuousClock.now + retryLimit
         var reply = await send(play)
         while patient, reply.error != nil, reply.expired != true, reply.accessDenied != true,
               reply.policyRefusal != true, .now + retryPause < deadline {
             do { try await Task.sleep(for: retryPause) } catch { return nil }
-            guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
+            guard presentation?.id == request.id, streamOwner == request.id, !asleep, current() else { return nil }
             reply = await send(play)
         }
-        guard presentation?.id == request.id, !asleep, !Task.isCancelled else { return nil }
+        guard presentation?.id == request.id, !asleep, !Task.isCancelled, current() else { return nil }
         if reply.expired == true || reply.accessDenied == true {
             reportFailure(request, at: .openStream)
             closeVideo(request, phase: .failed)
@@ -911,6 +944,13 @@ extension TVSession {
         opening.copied = reply.copied == true
         if let start = reply.start { place = start }
         resumed = true
+        tracks = reply.tracks
+        if let sound, let tracks, tracks.audioOn != sound {
+            // Another file plays than the one it was chosen in.
+            chosenSounds[request.item.id] = nil
+            soundChange?.wanted = nil
+            trackProblem = Self.soundIsGone
+        }
         keeper = device.own != nil || device.places != nil ? reply.place : nil
         if device.own != nil {
             lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
@@ -969,5 +1009,61 @@ extension TVSession {
         releaseStream(request, finished: phase == .ended)
         if playback.phase != .failed { playback.phase = phase }
         presentation = nil
+    }
+}
+
+// The tracks of the open film, for the menu on the screen and for a phone.
+extension TVSession {
+    static let soundIsGone = "This audio track is no longer there."
+    static let soundFailed = "The audio track did not open. The one from before plays on."
+
+    /// The choice of the viewer by the id of the track. An id of another film is not in the lists.
+    func choose(track id: String) -> Bool {
+        guard let presentation, !asleep, playback.phase != .failed, let tracks else { return false }
+        if let at = tracks.subtitles.firstIndex(where: { $0.id == id }) {
+            let choice = at == 0 ? TVSubtitleChoice.off : .track(tracks.subtitles[at].name)
+            keepSubtitles(choice, of: presentation)
+            showSubtitles?(choice)
+            return true
+        }
+        guard tracks.audio.contains(where: { $0.id == id }) else { return false }
+        trackProblem = nil
+        // The stream of a change that runs is not the one that `tracks` is about.
+        guard id != (soundChange == nil ? tracks.audioOn : soundChange?.wanted) else { return true }
+        let item = presentation.item.id
+        soundChange = SoundChange(before: soundChange == nil ? chosenSounds[item] : soundChange?.before,
+                                  length: soundChange?.length ?? transport?.duration, wanted: id)
+        chosenSounds[item] = id
+        onPlaybackChange?()
+        openAnew?()
+        return true
+    }
+
+    /// Whether there is a sound to go back to. The next stream has it.
+    func takeBackSound(_ request: TVPresentation) -> Bool {
+        guard presentation?.id == request.id, let change = soundChange, change.wanted != nil else { return false }
+        chosenSounds[request.item.id] = change.before
+        soundChange?.wanted = nil
+        trackProblem = Self.soundFailed
+        onPlaybackChange?()
+        return true
+    }
+
+    private func soundIsOn() {
+        soundChange = nil
+        guard let problem = trackProblem else { return }
+        // Only now is there somebody to read it.
+        Task { [problemTime, opens] in
+            try? await Task.sleep(for: problemTime)
+            guard trackProblem == problem, opens == self.opens else { return }
+            trackProblem = nil
+            onPlaybackChange?()
+        }
+    }
+
+    /// The player says what it has on.
+    func shows(_ subtitles: TVSubtitlesOn, _ request: TVPresentation) {
+        guard presentation?.id == request.id, subtitlesOn != subtitles else { return }
+        subtitlesOn = subtitles
     }
 }

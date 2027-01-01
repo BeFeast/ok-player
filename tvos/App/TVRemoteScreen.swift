@@ -46,7 +46,7 @@ final class TVRemoteModel {
         options.port = UInt16(clamping: UserDefaults.standard.integer(forKey: "OKPTestPort"))
         #endif
         options.platform = "tvos"
-        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false)
+        options.features = RemoteFeatures(youtube: false, volume: false, fullscreen: false, tracks: true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         control.connect(configDirectory: vault.directory, cacheDirectory: caches, version: version ?? "0.0.0",
                         options: options)

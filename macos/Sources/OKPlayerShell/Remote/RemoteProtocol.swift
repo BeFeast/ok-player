@@ -30,6 +30,8 @@ struct RemoteFeatures: Encodable, Equatable {
     var youtube = true
     var volume = true
     var fullscreen = true
+    /// It names its tracks in the state and changes them.
+    var tracks = false
 }
 
 /// What a phone asked the player to do.
@@ -43,6 +45,8 @@ enum PhoneCommand: Equatable {
     case volume(Double)
     case mute(Bool)
     case fullscreen(Bool)
+    /// The id of a sound or of subtitles, from `RemoteHostState.tracks`.
+    case track(String)
 }
 
 extension PhoneCommand: Decodable {
@@ -65,6 +69,7 @@ extension PhoneCommand: Decodable {
         case "volume": self = .volume(try number())
         case "mute": self = .mute(try flag())
         case "fullscreen": self = .fullscreen(try flag())
+        case "track": self = .track(try fields.decode(String.self, forKey: .value))
         default:
             throw DecodingError.dataCorruptedError(forKey: .action, in: fields, debugDescription: "Unknown action")
         }
@@ -159,6 +164,22 @@ struct RemoteHostState: Encodable, Equatable {
         var message: String
     }
 
+    /// `okp_core::playing_tracks::PlayingTracks`.
+    struct Tracks: Encodable, Equatable {
+        struct Track: Encodable, Equatable {
+            var id: String
+            var name: String
+        }
+        var audio: [Track] = []
+        /// "Off" first.
+        var subtitles: [Track] = []
+        var audioOn: String?
+        var subtitlesOn: String?
+        var pending: String?
+        var note: String?
+        var problem: String?
+    }
+
     var status = Status.idle
     var title: String?
     var media: String?
@@ -177,6 +198,7 @@ struct RemoteHostState: Encodable, Equatable {
     var canSeek = false
     var canNext = false
     var canPrevious = false
+    var tracks: Tracks?
     /// One plain sentence for `error`.
     var message: String?
     /// The last `PhonePlay` that failed before anything was opened.
