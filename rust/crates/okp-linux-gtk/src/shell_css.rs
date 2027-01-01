@@ -890,6 +890,7 @@ pub(crate) const SHELL_CSS: &str = "
         .yt-actions button.yt-button, .yt-actions menubutton.yt-menu > button { min-height: 25px; min-width: 12px; padding: 0 7px; font-size: 11.5px; }
         .yt-actions button.yt-button.yt-apart { margin-left: 14px; }
         .yt-button.is-selected, .yt-nav.is-selected .yt-name { font-weight: 650; }
+        .yt-offer .yt-button.is-selected { font-weight: 500; }
         .yt-page .yt-button:disabled { opacity: 0.48; }
         .is-light .yt-page { background: @okp_light_canvas; color: @okp_light_text; }
         .is-light .yt-rail, .is-light .yt-card, .is-light entry.yt-search { background: @okp_light_surface; border-color: @okp_light_border_subtle; color: @okp_light_text; }

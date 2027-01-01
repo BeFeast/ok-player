@@ -117,6 +117,11 @@ impl ReplayCacheRuntime {
         self.cache.open_replay(source_url, format_selector)
     }
 
+    /// See [`SessionReplayCache::take_damaged_open`].
+    fn take_damaged_open(&mut self) -> Option<PathBuf> {
+        self.cache.take_damaged_open()
+    }
+
     /// Drop the cached file the engine refused and stop re-caching that selection for the
     /// rest of the session.
     pub(crate) fn reject(&mut self, source_url: &str) {
@@ -185,7 +190,17 @@ fn report_replay_cache_status(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
+/// The saved copy that plays was read through meanwhile and is damaged: the page goes on from the
+/// network, as after a copy the engine refuses. Returns whether it does.
+pub(crate) fn leave_damaged_copy(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let damaged = state.borrow_mut().replay_cache.take_damaged_open();
+    damaged.is_some_and(|path| {
+        crate::playlist_ops::fallback_cached_replay_to_url(state, Some(&path.to_string_lossy()))
+    })
+}
+
 pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    leave_damaged_copy(state);
     {
         let mut st = state.borrow_mut();
         let yt_dlp = st
@@ -366,8 +381,11 @@ mod tests {
             .staging_directory
             .join("media.mp4");
         fs::write(&media, b"complete").unwrap();
+        // With its checksum, as the player saves it: without one nothing is read through.
+        let checksum = okp_core::replay_handoff::compute_content_fingerprint(&media).unwrap();
+        let media = DownloadedMedia::new(media, 8).unwrap();
         cache
-            .complete_download(staging, DownloadedMedia::new(media, 8).unwrap(), 1)
+            .complete_download_with_metadata(staging, media, 1, Some(checksum), None)
             .unwrap()
             .path
     }
@@ -482,6 +500,50 @@ mod tests {
         assert!(load_history_url(&state, url.into()));
         assert!(state.borrow().replay_engine_path.is_none());
         assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+    }
+
+    /// #2058: a click on a watched video read the whole copy, gigabytes of it, before the window
+    /// could draw again. What tells the order here is a copy whose contents are not what was
+    /// saved: it is handed to the player first, and given up when the worker has read it.
+    #[test]
+    fn a_history_click_does_not_wait_until_the_saved_copy_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.com/episode";
+        let path = complete(&root.path().join("replay-cache"), url, None);
+        // Other contents of the same size, time and identity.
+        let saved_at = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"damaged!").unwrap();
+        file.set_modified(saved_at).unwrap();
+        drop(file);
+        let mut settings = settings::SettingsStore::default();
+        settings.set_replay_cache_enabled(true);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: HistoryStore::open_test(root.path().join("history.json")),
+            settings,
+            replay_cache: ReplayCacheRuntime::without_tool_for_tests(root.path().to_path_buf()),
+            ..PlayerState::default()
+        }));
+
+        assert!(load_history_url(&state, url.into()));
+        assert_eq!(
+            state.borrow().replay_engine_path.as_ref(),
+            Some(&path),
+            "the click plays the copy before it is read"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !leave_damaged_copy(&state) {
+            assert!(Instant::now() < deadline, "nobody read the copy");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(state.borrow().replay_engine_path.is_none());
+        assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+        assert!(load_history_url(&state, url.into()));
+        assert!(
+            state.borrow().replay_engine_path.is_none(),
+            "a damaged copy is not offered again"
+        );
     }
 
     #[test]
