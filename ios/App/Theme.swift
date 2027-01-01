@@ -107,7 +107,12 @@ struct ProblemView: View {
             case .updateNeeded, .updatePlayer:
                 goHome
             default:
-                Button("Try again", action: retry).buttonStyle(FilledButton())
+                if problem.mayBeClosed, let tv = model.closedTV {
+                    OpenTVButton(tv: tv).buttonStyle(FilledButton())
+                    Button("Try again", action: retry).frame(minHeight: 44)
+                } else {
+                    Button("Try again", action: retry).buttonStyle(FilledButton())
+                }
                 goHome
             }
         }

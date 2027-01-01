@@ -22,6 +22,9 @@ struct HomeView: View {
                 if !model.missing.isEmpty { missingSection }
                 if !model.link.isOwn { otherLibraries }
                 ownSection
+                if (model.link.isOwn && !model.own.session.privateSession && !model.televisions.isEmpty) || model.link.player?.platform == "tvos" {
+                    TVDestination()
+                }
                 if model.link.isOwn { otherLibraries }
                 Section {
                     NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
@@ -136,6 +139,7 @@ struct HomeView: View {
                 }
                 .swipeActions { forget(player) }
                 .contextMenu { forget(player) }
+                if player.platform == "tvos" { OpenTVButton(tv: player) }
             }
         } header: { Text("Remembered") } footer: { Text("Swipe left to forget a player.") }
         .listRowBackground(Color(.surface))
@@ -257,5 +261,49 @@ struct AddressView: View {
     private func submit() {
         guard let address = TypedAddress.parse(text) else { isWrong = true; return }
         add(address)
+    }
+}
+
+private struct TVDestination: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var launch = model.tvLaunch
+        let selected = model.link.isOwn ? model.playbackTV : model.link.player
+        Section {
+            if model.link.isOwn {
+                Picker("Play on", selection: $launch.destination) {
+                    Text("This iPhone").tag("")
+                    ForEach(model.televisions) { tv in Text(tv.name).tag(tv.id) }
+                }
+            }
+            if let tv = selected {
+                TextField("Shortcut name", text: Binding(get: { launch.name(for: tv.id) },
+                                                          set: { launch.setName($0, for: tv.id) }))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+        } header: {
+            Text("Playback destination")
+        } footer: {
+            if let tv = selected {
+                Text("For a sleeping TV, create a shortcut with Wake Apple TV and Open App on Apple TV → OK Player, both for \(tv.name). Enter its name above. The TV uses its own library and resume position.")
+            }
+        }
+        .listRowBackground(Color(.surface))
+    }
+}
+
+/// Wakes the TV and opens OK Player there. The phone connects by itself then.
+struct OpenTVButton: View {
+    @Environment(AppModel.self) private var model
+    let tv: RememberedPlayer
+
+    var body: some View {
+        Button("Open on \(tv.name)", systemImage: "appletv") {
+            model.tvLaunch.send(nil, from: .resume, to: tv, model: model)
+        }
+        .disabled(model.tvLaunch.status != nil)
+        .accessibilityIdentifier("open-on-tv")
     }
 }
