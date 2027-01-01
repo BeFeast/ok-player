@@ -237,6 +237,10 @@ final class VideoRunner {
         prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
+        #if os(tvOS)
+        let intro = IntroAction(controller, player, url)
+        defer { intro.stop() }
+        #endif
         screenIsUsed = true
         session.attach(transport, for: request)
         let captions = Task { await watchCaptions(of: player) }
@@ -261,6 +265,9 @@ final class VideoRunner {
                 transport.opened()
                 session.reached(.ready, request)
             }
+            #if os(tvOS)
+            intro.refresh()
+            #endif
             let visible = controller.isReadyForDisplay
             let away = isAway()
             let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
@@ -427,6 +434,9 @@ final class VideoRunner {
     private func releasePlayer() {
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
+        #if os(tvOS)
+        controller.contextualActions = []
+        #endif
         controller.player = nil
         note = nil
         (captionRows, asked) = (nil, nil)
