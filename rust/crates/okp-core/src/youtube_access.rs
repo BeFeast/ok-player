@@ -899,21 +899,36 @@ pub fn is_vod_watch_target(url: &str) -> bool {
             .contains("/live/")
 }
 
-/// Original-audio rank for the YouTube player API. A localized default may
-/// be a dub. An unlabelled track is the legacy single-language representation.
-pub(crate) fn original_player_audio_rank(format: &serde_json::Value) -> Option<bool> {
+/// Resolution tier uses the short edge for portrait videos.
+pub(crate) fn player_video_resolution(format: &serde_json::Value) -> Option<u64> {
+    let height = format["height"].as_u64().filter(|&height| height > 0)?;
+    Some(
+        format["width"]
+            .as_u64()
+            .filter(|&width| width > 0)
+            .map_or(height, |width| width.min(height)),
+    )
+}
+
+/// Rank the direct player's audio by original, clean default, then availability.
+pub(crate) fn player_audio_rank(format: &serde_json::Value) -> u8 {
     let Some(track) = format.get("audioTrack") else {
-        return Some(false);
+        return 1;
     };
-    let name = track["displayName"].as_str().unwrap_or_default();
-    let name = name.to_ascii_lowercase();
-    if name.contains("descriptive") {
-        return None;
-    }
+    let name = track["displayName"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if track["audioIsOriginal"].as_bool() == Some(true) || name.contains("original") {
-        return Some(true);
+        return 2;
     }
-    (track["id"].as_str().is_none() && name.is_empty()).then_some(false)
+    if track["audioIsDefault"].as_bool() == Some(true)
+        && !name.contains("dub")
+        && !name.contains("descriptive")
+    {
+        return 1;
+    }
+    0
 }
 
 /// The `yt-dlp` arguments of the alternative-clients step.
@@ -1956,10 +1971,10 @@ pub fn resolve_with_recovery(
     };
     let plain = |extra: &[String], budget: Duration| plain_with_standby(extra, budget, false);
     let allow_probe_capture = material.capture_public_vod_probe
-        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && url_resolver::is_default_vod_format(format)
         && allow_persistent_cache;
     let allow_isolated_probe_capture = material.capture_isolated_vod_probe
-        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && url_resolver::is_default_vod_format(format)
         && material.cookies.is_some();
     let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
         let stream = result?;

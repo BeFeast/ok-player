@@ -44,46 +44,40 @@ use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 pub const DEFAULT_YTDL_FORMAT: &str =
     "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
-// yt-dlp's YouTube extractor marks original audio as language_preference=10.
-// A track marked merely "default" can be an automatic dub. Allow unlabelled
-// legacy formats and manifests, but reject any audio explicitly marked as a dub.
-macro_rules! youtube_original_audio {
-    ($kind:literal) => {
+macro_rules! youtube_audio_defaults {
+    ($video:literal, $muxed:literal) => {
         concat!(
-            $kind,
+            $video,
+            "+bestaudio[language_preference>=10]/",
+            $muxed,
             "[language_preference>=10]/",
-            $kind,
+            $video,
+            "+bestaudio[format_note~='(?i)\\(original\\)']/",
+            $muxed,
             "[format_note~='(?i)\\(original\\)']/",
-            $kind,
-            "[language!~=?'.+'][format_note!~=?'(?i)dub|descriptive|\\(default\\)']"
+            $video,
+            "+bestaudio[language_preference>=5][format_note!~=?'(?i)dub|descriptive']/",
+            $muxed,
+            "[language_preference>=5][format_note!~=?'(?i)dub|descriptive']/",
+            $video,
+            "+bestaudio[format_note~='(?i)\\(default\\)'][format_note!~=?'(?i)dub|descriptive']/",
+            $muxed,
+            "[format_note~='(?i)\\(default\\)'][format_note!~=?'(?i)dub|descriptive']/",
+            $video,
+            "+bestaudio/",
+            $muxed
         )
     };
 }
 
-/// Built-in selector for a YouTube video when the viewer has picked no language.
-/// The selector is also the cache identity, including the original-audio policy.
+/// Built-in YouTube VOD selector and cache identity.
 pub const YOUTUBE_ORIGINAL_VOD_FORMAT: &str = concat!(
-    "bestvideo[height=1080]+(",
-    youtube_original_audio!("bestaudio"),
-    ")/",
-    "(",
-    youtube_original_audio!("best[height=1080]"),
-    ")/",
-    "bestvideo[height<=1080]+(",
-    youtube_original_audio!("bestaudio"),
-    ")/",
-    "(",
-    youtube_original_audio!("best[height<=1080]"),
-    ")/",
-    "bestvideo+(",
-    youtube_original_audio!("bestaudio"),
-    ")/",
-    "(",
-    youtube_original_audio!("best"),
-    ")"
+    youtube_audio_defaults!("bestvideo[height<=1080]", "best[height<=1080]"),
+    "/",
+    youtube_audio_defaults!("bestvideo", "best")
 );
 
-/// Prefer the viewer's language for YouTube VOD, then fall back to original audio.
+/// Prefer the viewer's language for YouTube VOD, then use the built-in audio tiers.
 pub fn youtube_vod_format(language: &str) -> String {
     let Some(tag) = crate::settings_store::audio_language(language).filter(|tag| !tag.is_empty())
     else {
@@ -92,15 +86,16 @@ pub fn youtube_vod_format(language: &str) -> String {
     let (primary, region) = tag.split_once('-').unwrap_or((&tag, ""));
     let language = crate::subtitle_sidecars::Language::of_code(primary);
     let codes = language.map_or_else(|| primary.to_owned(), |language| language.codes().join("|"));
-    let suffix = if region.is_empty() {
-        "(?:-|$)".to_owned()
-    } else {
-        format!("-{region}(?:-|$)")
-    };
-    let filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$){suffix}']");
+    let primary_filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$)(?:-|$)']");
+    let mut tiers = String::new();
+    if !region.is_empty() {
+        let regional_filter = format!("[language~='(?i)^(?:{codes})(?!.*-desc$)-{region}(?:-|$)']");
+        tiers = format!(
+            "bestvideo[height<=1080]+bestaudio{regional_filter}/best[height<=1080]{regional_filter}/"
+        );
+    }
     format!(
-        "bestvideo[height=1080]+bestaudio{filter}/best[height=1080]{filter}/\
-         bestvideo[height<=1080]+bestaudio{filter}/best[height<=1080]{filter}/\
+        "{tiers}bestvideo[height<=1080]+bestaudio{primary_filter}/best[height<=1080]{primary_filter}/\
          {YOUTUBE_ORIGINAL_VOD_FORMAT}"
     )
 }

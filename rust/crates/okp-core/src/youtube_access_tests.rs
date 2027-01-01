@@ -2716,7 +2716,7 @@ esac
         let signed = resolve_with_recovery(
             &exe,
             watch_url,
-            url_resolver::DEFAULT_YTDL_FORMAT,
+            &url_resolver::youtube_vod_format("he"),
             Duration::from_secs(10),
             &Arc::new(ResolveControl::new()),
             AccessStep::SignedIn,
@@ -2734,6 +2734,28 @@ esac
             .expect("signed-in open must capture isolated probe");
         assert!(tracks.is_isolated());
         drop(tracks);
+
+        let public = resolve_with_recovery(
+            &exe,
+            watch_url,
+            url_resolver::YOUTUBE_ORIGINAL_VOD_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &AccessMaterial {
+                capture_public_vod_probe: true,
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(public.result.is_ok());
+        assert!(
+            !public
+                .probed_tracks
+                .expect("public open must capture a probe")
+                .is_isolated()
+        );
 
         // Private opens (cookies: None, no_cache: true) must NOT capture a probe even when the flag is set.
         let priv_open = resolve_with_recovery(
@@ -2780,10 +2802,10 @@ esac
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
         let seen = ranges.lock().unwrap().clone();
-        assert_eq!(seen.len(), 3, "{seen:?}");
-        assert_eq!(seen[0], "bytes=0-511");
-        assert_eq!(seen[1], "bytes=0-1023");
-        assert_eq!(seen[2], "bytes=0-511");
+        assert_eq!(
+            seen,
+            ["bytes=0-511", "bytes=0-511", "bytes=0-1023", "bytes=0-511"],
+        );
     }
 
     #[test]

@@ -88,10 +88,31 @@ impl Language {
     }
 
     pub(crate) fn codes(self) -> Vec<&'static str> {
-        [self.alpha2, self.alpha3, self.bibliographic]
-            .into_iter()
-            .filter(|code| !code.is_empty())
-            .collect()
+        [
+            self.alpha2,
+            self.alpha3,
+            self.bibliographic,
+            self.legacy_code(),
+        ]
+        .into_iter()
+        .filter(|code| !code.is_empty())
+        .collect()
+    }
+
+    // Deprecated ISO 639-1 spellings still present in media metadata.
+    const LEGACY_CODES: [(&'static str, &'static str); 5] = [
+        ("he", "iw"),
+        ("id", "in"),
+        ("yi", "ji"),
+        ("jv", "jw"),
+        ("ro", "mo"),
+    ];
+
+    fn legacy_code(self) -> &'static str {
+        Self::LEGACY_CODES
+            .iter()
+            .find_map(|&(current, legacy)| (self.alpha2 == current).then_some(legacy))
+            .unwrap_or_default()
     }
 
     /// One name for `en-US`, `en` and `eng`; None when no language is named.
@@ -106,11 +127,10 @@ impl Language {
 
     /// One name for `en`, `eng` and the older three-letter codes.
     pub(crate) fn name_of_code(code: &str) -> Option<&'static str> {
-        let code = if code.eq_ignore_ascii_case("iw") {
-            "he"
-        } else {
-            code
-        };
+        let code = Self::LEGACY_CODES
+            .iter()
+            .find_map(|&(current, legacy)| legacy.eq_ignore_ascii_case(code).then_some(current))
+            .unwrap_or(code);
         let mut rows = include_str!("subtitle_languages.txt").lines();
         rows.find_map(|row| {
             let mut fields = row.split('|');

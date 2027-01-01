@@ -372,6 +372,17 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
     let formats = reply
         .pointer("/streamingData/adaptiveFormats")?
         .as_array()?;
+    let resolution = crate::youtube_access::player_video_resolution;
+    let best_reported = formats
+        .iter()
+        .filter(|format| {
+            format["mimeType"]
+                .as_str()
+                .is_some_and(|mime| mime.starts_with("video/"))
+        })
+        .filter_map(resolution)
+        .filter(|tier| *tier <= 1080)
+        .max()?;
     let candidates = formats.iter().filter_map(|format| {
         if format.get("drmFamilies").is_some() || format.get("targetDurationSec").is_some() {
             return None;
@@ -388,7 +399,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         .clone()
         .filter(|(format, mime, _)| {
             matches!(mime.split(';').next(), Some("video/mp4" | "video/webm"))
-                && matches!(format.get("height").and_then(Value::as_u64), Some(1..=1080))
+                && resolution(format) == Some(best_reported)
         })
         .max_by_key(|(format, mime, _)| {
             (
@@ -411,14 +422,13 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         });
     let (audio_fmt, audio_mime, audio) = candidates
         .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
-        .filter_map(|(format, mime, url)| {
-            let original = crate::youtube_access::original_player_audio_rank(format)?;
-            let preferred_itag = matches!(format["itag"].as_u64(), Some(140 | 251));
-            let bitrate = format["bitrate"].as_u64();
-            Some(((original, preferred_itag, bitrate), (format, mime, url)))
-        })
-        .max_by_key(|(rank, _)| *rank)?
-        .1;
+        .max_by_key(|(format, _, _)| {
+            (
+                crate::youtube_access::player_audio_rank(format),
+                matches!(format["itag"].as_u64(), Some(140 | 251)),
+                format["bitrate"].as_u64(),
+            )
+        })?;
     let thumbnail_url = details
         .pointer("/thumbnail/thumbnails")
         .and_then(Value::as_array)
@@ -746,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn youtube_audio_policy_guest_rejects_a_localized_default_dub() {
+    fn youtube_audio_policy_guest_prefers_original_to_localized_default_dub() {
         let id = "fixture0001";
         let page = "https://youtu.be/fixture0001";
         let original = "https://v1.googlevideo.com/videoplayback?itag=140";
@@ -771,7 +781,30 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .remove(2);
-        assert!(parse_player_reply(&response, id, page).is_none());
+        let stream = parse_player_reply(&response, id, page).unwrap();
+        assert_eq!(stream.audio_url.as_deref(), Some(dub));
+    }
+
+    #[test]
+    fn youtube_fast_start_keeps_the_best_available_resolution() {
+        let id = "fixture0001";
+        let page = "https://youtu.be/fixture0001";
+        let video = "https://v1.googlevideo.com/videoplayback?itag=136";
+        for (width, height) in [(1280, 720), (1920, 804), (1080, 1920)] {
+            let response = json!({
+                "playabilityStatus": {"status": "OK"},
+                "videoDetails": {"videoId": id, "lengthSeconds": "30"},
+                "streamingData": {"adaptiveFormats": [
+                    {"mimeType": "video/mp4", "url": video, "width": width, "height": height},
+                    {"mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=135",
+                     "width": 854, "height": 480},
+                    {"mimeType": "audio/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=140"}
+                ]}
+            });
+            let stream = parse_player_reply(&response, id, page).unwrap();
+            assert_eq!(stream.video_height, Some(height));
+            assert_eq!(stream.media_url, video);
+        }
     }
 
     /// #1357: a direct guest start carries the page's storyboard for timeline

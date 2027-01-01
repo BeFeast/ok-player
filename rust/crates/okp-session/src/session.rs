@@ -5708,8 +5708,14 @@ impl State {
                     })
                     .flatten();
                 let history_title = self.history.title_for_url(&original_url);
-                let format_selector = url_resolver::needs_yt_dlp(&original_url)
-                    .then(|| self.url_resolver.select_format_for(&original_url));
+                let format_selector = url_resolver::needs_yt_dlp(&original_url).then(|| {
+                    self.url_resolver
+                        .playing_format_for(&original_url)
+                        .map_or_else(
+                            || self.url_resolver.select_format_for(&original_url),
+                            str::to_owned,
+                        )
+                });
                 let private_at_start = self.history.is_private();
                 let replay_cache_blocked =
                     private_at_start || self.is_replay_policy_isolated(Some(&original_url));
@@ -8980,14 +8986,14 @@ impl State {
                         let snapshot = self.machine.machine().snapshot();
                         if !in_private
                             && let Some(PlaylistItem::Url(url)) = snapshot.source.as_ref()
-                            && let Some(language) = snapshot.tracks.iter().find_map(|track| {
-                                (track.kind == CoreTrackKind::Audio && Some(track.id) == *id)
-                                    .then_some(track.lang.as_deref())
-                                    .flatten()
-                            })
                         {
+                            let audio = snapshot
+                                .tracks
+                                .iter()
+                                .filter(|track| track.kind == CoreTrackKind::Audio)
+                                .map(|track| (track.id, track.lang.as_deref()));
                             self.url_resolver
-                                .remember_youtube_audio_choice(url, language);
+                                .remember_youtube_audio_choice(url, *id, audio);
                         }
                         if let Some(cached) = &mut self.cached_playback_state
                             && id.is_none()

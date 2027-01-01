@@ -589,14 +589,10 @@ impl SessionUrlResolver {
         }
         let ephemeral = Arc::clone(&guest);
         self.resolve_guest_ephemeral = Some(Arc::new(move |url, control, refused| {
-            ephemeral
-                .resolve_ephemeral(url, control, refused)
-                .filter(|stream| stream.video_height == Some(1080))
+            ephemeral.resolve_ephemeral(url, control, refused)
         }));
         self.resolve_guest = Some(Arc::new(move |url, control, refused| {
-            guest
-                .resolve_recording_reply(url, control, refused)
-                .filter(|stream| stream.video_height == Some(1080))
+            guest.resolve_recording_reply(url, control, refused)
         }));
     }
 
@@ -1047,10 +1043,7 @@ impl SessionUrlResolver {
             && !self.account_connected
             && self.external_cookies.is_none()
             && !self.has_session_po_token()
-            && !self
-                .mpv_options
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"))
+            && !self.has_custom_ytdl_format()
     }
 
     fn public_yt_dlp_cache_dir(&self) -> Option<PathBuf> {
@@ -1417,13 +1410,32 @@ impl SessionUrlResolver {
     }
 
     /// Remember an explicit track selection for future YouTube opens in this session.
-    pub fn remember_youtube_audio_choice(&mut self, page: &str, language: &str) {
+    pub fn remember_youtube_audio_choice<'a>(
+        &mut self,
+        page: &str,
+        id: Option<i64>,
+        tracks: impl IntoIterator<Item = (i64, Option<&'a str>)>,
+    ) {
+        let tracks = tracks.into_iter();
         if !self.private
             && youtube_access::is_vod_watch_target(page)
-            && let Some(language) = okp_core::settings_store::audio_language(language)
-                .filter(|language| !language.is_empty())
+            && let Some(id) = id
         {
-            self.set_youtube_audio_language(&language);
+            let mut count = 0;
+            let mut chosen = None;
+            for (track_id, language) in tracks {
+                count += 1;
+                if track_id == id {
+                    chosen = language;
+                }
+            }
+            if count > 1
+                && let Some(language) = chosen
+                    .and_then(okp_core::settings_store::audio_language)
+                    .filter(|language| !language.is_empty())
+            {
+                self.set_youtube_audio_language(&language);
+            }
         }
     }
 
@@ -1431,15 +1443,29 @@ impl SessionUrlResolver {
     /// use this session's configured mpv options and the site defaults.
     #[must_use]
     pub fn select_format_for(&self, original_url: &str) -> String {
-        if youtube_access::is_vod_watch_target(original_url) {
-            return url_resolver::youtube_vod_format(&self.youtube_audio_language);
-        }
-        url_resolver::select_ytdl_format(
+        okp_core::network_media::url_load_options(
             original_url,
             self.mpv_options
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str())),
         )
+        .ytdl_format()
+        .map_or_else(
+            || {
+                if youtube_access::is_vod_watch_target(original_url) {
+                    url_resolver::youtube_vod_format(&self.youtube_audio_language)
+                } else {
+                    url_resolver::DEFAULT_YTDL_FORMAT.to_owned()
+                }
+            },
+            str::to_owned,
+        )
+    }
+
+    /// The selector used to open the stream currently served for this page.
+    #[must_use]
+    pub fn playing_format_for(&self, url: &str) -> Option<&str> {
+        self.serves(url).map(|served| served.format.as_str())
     }
 
     /// Format selector a replay of `url` is saved with: the one playback resolves a
@@ -2099,15 +2125,23 @@ impl SessionUrlResolver {
         );
     }
 
+    fn has_custom_ytdl_format(&self) -> bool {
+        okp_core::network_media::url_load_options(
+            "",
+            self.mpv_options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+        .ytdl_format()
+        .is_some()
+    }
+
     fn allow_guest(&self) -> bool {
         // The fast guest endpoint can omit alternate languages. Resolve
         // through the extractor before loading when the viewer chose one.
         self.config.mode == UrlResolverMode::System
             && self.youtube_audio_language.is_empty()
-            && self
-                .mpv_options
-                .iter()
-                .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
+            && !self.has_custom_ytdl_format()
     }
 
     pub(crate) fn checking_guest_start(&self) -> bool {
@@ -2217,10 +2251,7 @@ impl SessionUrlResolver {
             && external_cookies.is_none()
             && material.cookies.is_none()
             && material.po_token.is_none();
-        let default_format = !self
-            .mpv_options
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"));
+        let default_format = !self.has_custom_ytdl_format();
         let direct_vod_open = managed && public && default_format;
         let public_standby_safe =
             direct_vod_open && !self.account_connected && !self.has_session_po_token();
@@ -3900,6 +3931,59 @@ mod tests {
     use std::net::TcpListener;
 
     const ACCOUNT_PAGE: &str = "https://youtu.be/fixture0001";
+
+    #[test]
+    fn youtube_audio_policy_respects_custom_format_even_with_a_language() {
+        let mut resolver = SessionUrlResolver::new(
+            Arc::new(|| {}),
+            vec![("--ytdl-format".to_owned(), "18".to_owned())],
+        );
+        assert!(!resolver.allow_guest());
+        resolver.set_youtube_audio_language("heb");
+        assert_eq!(resolver.select_format_for(ACCOUNT_PAGE), "18");
+    }
+
+    #[test]
+    fn youtube_audio_policy_sole_track_does_not_override_the_viewer() {
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_youtube_audio_language("ru");
+        let before = resolver.select_format_for(ACCOUNT_PAGE);
+        for _ in 0..2 {
+            resolver.remember_youtube_audio_choice(ACCOUNT_PAGE, Some(1), [(1, Some("en-US"))]);
+        }
+        assert_eq!(resolver.select_format_for(ACCOUNT_PAGE), before);
+        resolver.remember_youtube_audio_choice(
+            ACCOUNT_PAGE,
+            Some(1),
+            [(1, Some("en-US")), (2, Some("ru"))],
+        );
+        assert_eq!(
+            resolver.select_format_for(ACCOUNT_PAGE),
+            url_resolver::youtube_vod_format("en-US"),
+        );
+    }
+
+    #[test]
+    fn youtube_audio_policy_save_keeps_the_selector_used_for_playback() {
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let initial = resolver.select_format_for(ACCOUNT_PAGE);
+        let stream = url_resolver::parse_yt_dlp_json(
+            r#"{"duration":30,"url":"http://127.0.0.1:9/video.mp4","height":720}"#,
+            ACCOUNT_PAGE,
+        )
+        .unwrap();
+        resolver.stage_guest_fallback(stream, 1, None);
+        resolver.set_youtube_audio_language("he");
+        assert_ne!(resolver.select_format_for(ACCOUNT_PAGE), initial);
+        assert_eq!(
+            resolver.playing_format_for(ACCOUNT_PAGE),
+            Some(initial.as_str())
+        );
+        assert_eq!(
+            resolver.playing_format_for("https://youtu.be/fixture0002"),
+            None
+        );
+    }
 
     fn connected_resolver(exe: &Path) -> SessionUrlResolver {
         okp_test_fixtures::write_executable(

@@ -494,10 +494,6 @@ impl DirectSignedPlayer {
             Ok(parsed) => parsed,
             Err(reason) => return DirectSignedOutcome::FallbackToYtDlp(reason),
         };
-        if parsed.video.height != Some(1080) {
-            // The account client can expose fewer resolutions than yt-dlp.
-            return DirectSignedOutcome::FallbackToYtDlp("no_direct_1080p");
-        }
 
         // TVHTML5 player replies often omit videoDetails.title and chapters;
         // the public `/next` endpoint supplies them. A reopened video reuses
@@ -968,7 +964,7 @@ fn parse_signed_player_reply(
     let mut has_blocked_high_drm = false;
 
     let mut video_candidates: Vec<(u64, u64, bool, bool, u8, u64, TrackCandidate)> = Vec::new();
-    let mut audio_candidates: Vec<(bool, bool, u64, TrackCandidate)> = Vec::new();
+    let mut audio_candidates: Vec<(u8, bool, u64, TrackCandidate)> = Vec::new();
 
     for format in adaptive {
         let Some(mime) = format.get("mimeType").and_then(Value::as_str) else {
@@ -977,11 +973,8 @@ fn parse_signed_player_reply(
         let major_mime = mime.split(';').next().unwrap_or("").trim();
         let is_video = matches!(major_mime, "video/mp4" | "video/webm");
         let is_audio = matches!(major_mime, "audio/mp4" | "audio/webm");
-        let height = format
-            .get("height")
-            .and_then(Value::as_u64)
-            .filter(|h| *h > 0);
-        let capped_height = height.filter(|h| *h <= 1080);
+        let capped_height =
+            crate::youtube_access::player_video_resolution(format).filter(|h| *h <= 1080);
 
         if is_video && let Some(h) = capped_height {
             if !is_hdr_format(format) {
@@ -1026,9 +1019,8 @@ fn parse_signed_player_reply(
                 bitrate,
                 candidate,
             ));
-        } else if is_audio
-            && let Some(original) = crate::youtube_access::original_player_audio_rank(format)
-        {
+        } else if is_audio {
+            let original = crate::youtube_access::player_audio_rank(format);
             let preferred_itag =
                 matches!(format.get("itag").and_then(Value::as_u64), Some(140 | 251));
             let bitrate = format.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
@@ -1053,7 +1045,7 @@ fn parse_signed_player_reply(
         })
         .max_by_key(|(_, _, _, _, _, bitrate, _)| *bitrate)
         .map(|(_, _, _, _, _, _, candidate)| candidate);
-    let chosen_height = video.height.unwrap_or(0);
+    let chosen_height = height;
 
     // Refuse silent quality downgrade if a higher <=1080p format existed without a playable URL,
     // or if manifests exist alongside sub-1080p selection.
@@ -1919,7 +1911,8 @@ for line in sys.stdin:
                                     {
                                         "itag": 299,
                                         "mimeType": "video/mp4; codecs=\"avc1.64002a\"",
-                                        "height": 1080,
+                                        "width": 1920,
+                                        "height": 804,
                                         "fps": 60,
                                         "bitrate": 4000000,
                                         "contentLength": video_payload.len().to_string(),
@@ -1928,7 +1921,8 @@ for line in sys.stdin:
                                     {
                                         "itag": 399,
                                         "mimeType": "video/mp4; codecs=\"av01.0.09M.08\"",
-                                        "height": 1080,
+                                        "width": 1920,
+                                        "height": 804,
                                         "fps": 60,
                                         "bitrate": 3000000,
                                         "url": format!("{origin_srv}/videoplayback?id={vid}&n=NAV1&mime=video")
@@ -2003,7 +1997,7 @@ for line in sys.stdin:
             else {
                 panic!("expected Resolved on 1st open, got {out1:?}");
             };
-            assert_eq!(s1.video_height, Some(1080));
+            assert_eq!(s1.video_height, Some(804));
             assert_eq!(s1.chapters.len(), 2);
             assert!(s1.media_url.contains("n=solved_n_NVID1"));
             assert!(s1.media_url.contains("sig=solved_sig_ENC_SIG_1"));

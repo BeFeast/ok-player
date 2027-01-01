@@ -500,15 +500,14 @@ pub(crate) fn pick_track(
                     .as_ref()
                     .map(Mpv::observed_tracks)
                     .unwrap_or_default();
-                let language = tracks.iter().find_map(|track| {
-                    (track.kind == TrackKind::Audio && Some(track.id) == id)
-                        .then_some(track.lang.as_deref())
-                        .flatten()
-                });
-                if let (Some(url), Some(language)) = (state.current_url.clone(), language) {
+                if let Some(url) = state.current_url.clone() {
+                    let audio = tracks
+                        .iter()
+                        .filter(|track| track.kind == TrackKind::Audio)
+                        .map(|track| (track.id, track.lang.as_deref()));
                     state
                         .url_resolver
-                        .remember_youtube_audio_choice(&url, language);
+                        .remember_youtube_audio_choice(&url, id, audio);
                 }
             }
             TrackSlot::Audio => {}

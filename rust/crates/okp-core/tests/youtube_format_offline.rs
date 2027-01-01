@@ -1,0 +1,130 @@
+use std::process::Command;
+
+use okp_core::url_resolver::youtube_vod_format;
+use serde_json::{Value, json};
+
+fn audio(id: &str, language: &str, preference: i64, note: &str) -> Value {
+    json!({
+        "format_id": id,
+        "url": format!("http://127.0.0.1:9/{id}.m4a"),
+        "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+        "language": language, "language_preference": preference, "format_note": note,
+    })
+}
+
+#[test]
+#[ignore = "requires an explicitly provided yt-dlp executable in an offline environment"]
+fn youtube_format_matrix() {
+    let executable = std::env::var_os("OKP_OFFLINE_YT_DLP").expect("set OKP_OFFLINE_YT_DLP");
+    let temp = tempfile::tempdir().unwrap();
+    let info = temp.path().join("info.json");
+    let video = json!({
+        "format_id": "137", "url": "http://127.0.0.1:9/video.mp4", "ext": "mp4",
+        "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080,
+    });
+    let muxed = json!({
+        "format_id": "95", "url": "http://127.0.0.1:9/video.m3u8", "protocol": "m3u8_native",
+        "ext": "mp4", "vcodec": "avc1.640028", "acodec": "mp4a.40.2",
+        "width": 1280, "height": 720, "language": "en",
+    });
+    let original = audio("140", "fr", 10, "French (Original)");
+    let dub = audio("140-1", "ru", 5, "Russian (default) (dubbed)");
+    let mut cases = vec![
+        (
+            "tagged default",
+            "",
+            vec![video.clone(), audio("140", "en", 5, "")],
+            "137+140",
+        ),
+        (
+            "tagged single",
+            "",
+            vec![video.clone(), audio("140", "en", -1, "")],
+            "137+140",
+        ),
+        ("muxed HLS", "", vec![muxed], "95"),
+        (
+            "original",
+            "",
+            vec![video.clone(), dub.clone(), original.clone()],
+            "137+140",
+        ),
+        (
+            "chosen dub",
+            "ru",
+            vec![video.clone(), dub.clone(), original.clone()],
+            "137+140-1",
+        ),
+        (
+            "only dub",
+            "",
+            vec![video.clone(), dub.clone()],
+            "137+140-1",
+        ),
+        (
+            "clean default",
+            "",
+            vec![
+                video.clone(),
+                dub,
+                audio("140-2", "de", 5, "German (default)"),
+            ],
+            "137+140-2",
+        ),
+    ];
+    for (preferred, available) in [
+        ("heb", "iw"),
+        ("iw", "he"),
+        ("id", "in"),
+        ("yi", "ji"),
+        ("jv", "jw"),
+        ("ro", "mo"),
+        ("en-US", "en"),
+        ("en", "en-US"),
+    ] {
+        cases.push((
+            available,
+            preferred,
+            vec![
+                video.clone(),
+                original.clone(),
+                audio("140-2", available, -1, ""),
+            ],
+            "137+140-2",
+        ));
+    }
+
+    let mut failed = Vec::new();
+    for (name, preference, formats, expected) in cases {
+        std::fs::write(
+            &info,
+            json!({"id": "fixture0001", "title": "Offline", "extractor": "generic",
+                   "duration": 30, "formats": formats})
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(&executable)
+            .args([
+                "--ignore-config",
+                "--no-cache-dir",
+                "--no-check-formats",
+                "--simulate",
+                "--print",
+                "format_id",
+                "--load-info-json",
+            ])
+            .arg(&info)
+            .arg("--format")
+            .arg(youtube_vod_format(preference))
+            .output()
+            .unwrap();
+        let selected = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || selected.trim() != expected {
+            failed.push(format!(
+                "{name}: expected {expected}, got {selected}{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

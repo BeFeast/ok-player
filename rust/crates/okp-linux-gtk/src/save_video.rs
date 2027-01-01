@@ -90,7 +90,11 @@ fn prepare_input(
     original_url: String,
     requested_title: Option<String>,
 ) -> PrepareInput {
-    let format_selector = crate::playlist_ops::replay_format(player, &original_url);
+    let format_selector = player
+        .url_resolver
+        .playing_format_for(&original_url)
+        .map(str::to_owned)
+        .or_else(|| crate::playlist_ops::replay_format(player, &original_url));
     let private_at_start = player.private_session;
     let current_title = (current_history_source(player)
         == Some(PlaylistItem::Url(original_url.clone())))
