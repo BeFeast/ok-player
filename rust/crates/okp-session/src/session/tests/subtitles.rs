@@ -1304,7 +1304,13 @@ fn what_was_done_during_a_failed_handoff_is_not_undone_by_the_files_of_the_strea
         }
         if case == "second refused" {
             // The engine keeps it, so it is to come back with the files too.
-            handle.publish(|obs| obs.secondary_subtitle_id = Some(2), vec![]);
+            handle.publish(
+                |obs| {
+                    obs.tracks[1].selected = true;
+                    obs.secondary_subtitle_id = Some(2);
+                },
+                vec![],
+            );
             handle.refuse_second.store(true, Ordering::Release);
             let off = SubtitleAction::SelectSecondary { id: None };
             let answer = subtitle_action(&session, off);
