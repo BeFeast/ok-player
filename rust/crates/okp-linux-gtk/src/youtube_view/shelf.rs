@@ -1136,7 +1136,12 @@ mod tests {
                 let places = || {
                     let feed = bounds(view.feed.upcast_ref());
                     let strip = bounds(strip.upcast_ref());
-                    (strip, feed, along.value(), view.scroller.vadjustment().value())
+                    (
+                        strip,
+                        feed,
+                        along.value(),
+                        view.scroller.vadjustment().value(),
+                    )
                 };
                 let before = places();
                 let buttons = || {
