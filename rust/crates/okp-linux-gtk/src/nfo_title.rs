@@ -74,7 +74,8 @@ pub(crate) fn apply_pending_nfo_titles(state: &Rc<RefCell<PlayerState>>) {
 
 /// The current source title with portable precedence:
 /// - For YouTube: resolved or observed video title, saved history title outside
-///   Private Session, then the queue title and display fallback.
+///   Private Session, then the queue title and display fallback. While loading,
+///   keep the known title of the queue row or its saved title.
 /// - For other URLs: Jellyfin direct-play title, playlist entry title, resolved
 ///   or observed title, saved history title, then the URL display fallback.
 /// - For local files: NFO sidecar title, observed engine title (including embedded
@@ -87,9 +88,22 @@ pub(crate) fn current_media_title(state: &PlayerState) -> String {
             return title;
         }
         let is_youtube = okp_core::youtube_open::is_youtube_url(url);
-        let entry_title = state.playlist.entry_title(&PlaylistItem::Url(url.clone()));
-        if !is_youtube && let Some(title) = &entry_title {
-            return title.to_owned();
+        let entry_title = state
+            .playlist
+            .entry_title(&PlaylistItem::Url(url.clone()))
+            .filter(|title| !is_youtube || okp_core::youtube_access::is_saved_video_title(title));
+        let history_title = (!state.private_session)
+            .then(|| state.history.saved_url_title(url))
+            .flatten();
+        let loading = state.media_load_state == okp_core::network_media::MediaLoadState::Loading;
+        if (!is_youtube || loading)
+            && let Some(title) = &entry_title
+        {
+            return if is_youtube {
+                history_title.unwrap_or(title).to_owned()
+            } else {
+                title.clone()
+            };
         }
         if let Some(title) = state
             .resolved_url_title
@@ -106,7 +120,8 @@ pub(crate) fn current_media_title(state: &PlayerState) -> String {
             return title.to_owned();
         }
         let engine_title = (state.replay_engine_path.is_none()
-            && !state.engine_title_is_display_only)
+            && !state.engine_title_is_display_only
+            && (!is_youtube || !loading))
             .then(|| {
                 state
                     .mpv
@@ -116,20 +131,15 @@ pub(crate) fn current_media_title(state: &PlayerState) -> String {
             })
             .flatten()
             .filter(|title| !is_youtube || okp_core::youtube_access::is_video_title(title));
-        let history_title = (!state.private_session)
-            .then(|| state.history.saved_url_title(url))
-            .flatten();
-        let fallback = entry_title
-            .filter(|title| !is_youtube || okp_core::youtube_access::is_saved_video_title(title))
-            .unwrap_or_else(|| {
-                if is_youtube
-                    && (state.replay_engine_path.is_some() || state.engine_title_is_display_only)
-                {
-                    "YouTube".to_owned()
-                } else {
-                    current_source_display_name(state)
-                }
-            });
+        let fallback = entry_title.unwrap_or_else(|| {
+            if is_youtube
+                && (state.replay_engine_path.is_some() || state.engine_title_is_display_only)
+            {
+                "YouTube".to_owned()
+            } else {
+                current_source_display_name(state)
+            }
+        });
         return okp_core::nfo_metadata::display_title(
             None,
             engine_title.as_deref().or(history_title),
