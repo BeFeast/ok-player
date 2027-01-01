@@ -148,6 +148,22 @@ pub fn parse(reply: &[u8]) -> Option<Vec<Suggestion>> {
     )
 }
 
+/// `new` after an answer of the viewer: what was there before stays in the order it had, and only what
+/// was not there comes in where the service put it. Nobody's card moves to another place by itself.
+#[must_use]
+pub fn in_place(old: &[Suggestion], mut new: Vec<Suggestion>) -> Vec<Suggestion> {
+    let stays = |it: &Suggestion| old.iter().any(|before| before.id == it.id);
+    let places: Vec<usize> = (0..new.len()).filter(|i| stays(&new[*i])).collect();
+    let in_order = old
+        .iter()
+        .filter_map(|it| new.iter().find(|next| next.id == it.id));
+    let in_order: Vec<Suggestion> = in_order.cloned().collect();
+    for (place, it) in places.into_iter().zip(in_order) {
+        new[place] = it;
+    }
+    new
+}
+
 fn suggestion(item: &Value) -> Option<Suggestion> {
     let id = item["id"].as_str().filter(|id| is_video_id(id))?;
     item["score"].as_u64().filter(|score| *score <= 100)?;
