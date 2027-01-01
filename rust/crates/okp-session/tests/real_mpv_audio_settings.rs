@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{engine_lock, headless_config, tone_fixture, wait_for, write_media_fixture};
+use common::{
+    engine_lock, headless_config, tone_fixture, wait_for, write_media_fixture, write_tone,
+};
 use okp_session::Session;
 use okp_session::protocol::{
     AudioSettingsAction, AudioSettingsView, Command, DispatchResult, MediaSource, Query,
@@ -86,17 +88,26 @@ fn audio_delay_resets_between_files_and_restores_after_relaunch() {
 fn live_audio_settings_are_read_back_and_reapplied_from_the_profile() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-audio-settings");
-    let media = write_media_fixture(root.path());
+    let media = tone_fixture(root.path());
+    // Leave audio for dynaudnorm after libmpv has buffered the paused start.
+    write_tone(&media, 30);
     let config = headless_config(root.path());
     {
         let session = Session::new(&config).unwrap();
         open(&session, &media);
-        assert!(wait_for(|| audio(&session).normalization == Some(false)));
+        assert!(wait_for(|| {
+            let view = audio(&session);
+            view.normalization == Some(false) && view.output_channels == Some(1)
+        }));
+        edit(&session, AudioSettingsAction::SetDownmix { enabled: true });
+        assert!(wait_for(|| {
+            let view = audio(&session);
+            view.downmix == Some(true) && view.output_channels == Some(2)
+        }));
         edit(
             &session,
             AudioSettingsAction::SetNormalization { enabled: true },
         );
-        edit(&session, AudioSettingsAction::SetDownmix { enabled: true });
         edit(
             &session,
             AudioSettingsAction::SetLanguage {
