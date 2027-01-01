@@ -210,13 +210,16 @@ struct Checkpoint {
 
 #[derive(Debug)]
 enum Publication {
-    Preparing { quit_deadline: Option<Instant> },
+    Preparing {
+        quit_deadline: Option<Instant>,
+        remember_viewers: bool,
+    },
     Published(Unshown),
     Cancelled,
 }
 
 impl Checkpoint {
-    // Serialize cancellation with the final rename only. A slow prepare or flush
+    // Serialize cancellation with publication. A slow prepare or flush
     // never holds this lock and cannot put the document back after cancellation.
     fn cancel(self) -> Publication {
         let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -394,7 +397,7 @@ impl ShellQueueResume {
             && let Some(profile) = self.profile.as_deref()
             && let Some(queue) = &queue
         {
-            match Self::checkpoint(profile, queue, sync) {
+            match Self::checkpoint(profile, queue, true, sync) {
                 Ok(checkpoint) => self.checkpoint = Some(checkpoint),
                 Err(error) => eprintln!("Could not checkpoint the queue: {}", error.kind()),
             }
@@ -415,6 +418,7 @@ impl ShellQueueResume {
     fn checkpoint(
         profile: &Path,
         queue: &ResumeQueue,
+        remember_viewers: bool,
         sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
     ) -> std::io::Result<Checkpoint> {
         let slot = queue.slot();
@@ -423,6 +427,7 @@ impl ShellQueueResume {
         let state = Arc::new((
             Mutex::new(Publication::Preparing {
                 quit_deadline: None,
+                remember_viewers,
             }),
             Condvar::new(),
         ));
@@ -441,11 +446,26 @@ impl ShellQueueResume {
                 .and_then(|prepared| {
                     let document = prepared.checkpoint_identity(slot)?;
                     let mut state = publication.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Publication::Preparing { quit_deadline } = *state
+                    if let Publication::Preparing {
+                        quit_deadline,
+                        remember_viewers,
+                    } = *state
                         && quit_deadline.is_none_or(|end| Instant::now() < end)
                     {
                         prepared.commit_if_absent()?;
                         *state = Publication::Published(document);
+                        if remember_viewers && copy.has_jellyfin() {
+                            let films = copy.jellyfin_refs();
+                            if let Err(error) = jellyfin::add_viewers(
+                                &folder,
+                                films.iter().map(|film| film.profile.as_str()),
+                            ) {
+                                eprintln!(
+                                    "Could not keep the Jellyfin queue viewers: {}",
+                                    error.kind()
+                                );
+                            }
+                        }
                     }
                     Ok(())
                 });
@@ -588,11 +608,20 @@ impl ShellQueueResume {
 
     /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
     pub fn forget_jellyfin_checkpoint(&mut self, explicit_sign_out: bool) {
-        if explicit_sign_out
-            && let Some(profile) = &self.profile
-            && let Err(error) = jellyfin::forget_viewers(profile)
-        {
-            eprintln!("Could not remove saved queue viewers: {}", error.kind());
+        if explicit_sign_out {
+            // A pending checkpoint can still finish, but must respect Sign Out.
+            if let Some(checkpoint) = &self.checkpoint
+                && let Publication::Preparing {
+                    remember_viewers, ..
+                } = &mut *lock(&checkpoint.state.0)
+            {
+                *remember_viewers = false;
+            }
+            if let Some(profile) = &self.profile
+                && let Err(error) = jellyfin::forget_viewers(profile)
+            {
+                eprintln!("Could not remove saved queue viewers: {}", error.kind());
+            }
         }
         let is_jellyfin = |row: &PlaylistItem| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url));
         let jellyfin = self
@@ -618,7 +647,7 @@ impl ShellQueueResume {
             // Cancel any in-flight write and remove the old document before publishing
             // the remaining public rows.
             self.drop_checkpoint();
-            self.write_public_checkpoint();
+            self.write_public_checkpoint(!explicit_sign_out);
         }
     }
 
@@ -768,7 +797,11 @@ impl ShellQueueResume {
             return;
         };
         match checkpoint.cancel() {
-            Publication::Preparing { .. } => self.write_public_checkpoint(),
+            Publication::Preparing {
+                remember_viewers, ..
+            } => {
+                self.write_public_checkpoint(remember_viewers);
+            }
             Publication::Published(document) => {
                 let left = document
                     .without_checkpoint_files(gone, tries)
@@ -786,15 +819,16 @@ impl ShellQueueResume {
         }
     }
 
-    fn write_public_checkpoint(&mut self) {
+    fn write_public_checkpoint(&mut self, remember_viewers: bool) {
         let queue = self.public_jellyfin.clone().or_else(|| {
             let public = self.public_local.as_ref()?;
             ResumeQueue::capture(&public.playlist, public.position)
         });
         if let (Some(profile), Some(queue)) = (&self.profile, queue) {
-            self.checkpoint = Self::checkpoint(profile, &queue, std::fs::File::sync_all)
-                .map_err(|error| eprintln!("Could not checkpoint the queue: {}", error.kind()))
-                .ok();
+            self.checkpoint =
+                Self::checkpoint(profile, &queue, remember_viewers, std::fs::File::sync_all)
+                    .map_err(|error| eprintln!("Could not checkpoint the queue: {}", error.kind()))
+                    .ok();
         }
     }
 
@@ -1185,7 +1219,7 @@ impl ShellQueueResume {
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Publication::Preparing { quit_deadline } = &mut *state {
+            if let Publication::Preparing { quit_deadline, .. } = &mut *state {
                 *quit_deadline = Some(deadline);
             }
             return checkpoint.writer.take();
@@ -2143,8 +2177,9 @@ mod tests {
             false,
         );
         let queue = ResumeQueue::capture_waiting(&list, 42.0).unwrap();
-        side.checkpoint =
-            Some(ShellQueueResume::checkpoint(profile, &queue, std::fs::File::sync_all).unwrap());
+        side.checkpoint = Some(
+            ShellQueueResume::checkpoint(profile, &queue, true, std::fs::File::sync_all).unwrap(),
+        );
         side.public_jellyfin = Some(queue);
         side.set_private(true);
         let front = FrontQueue {

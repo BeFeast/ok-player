@@ -2665,6 +2665,106 @@ fn expired_sign_in_keeps_saved_queue_ownership_across_restart() {
 }
 
 #[test]
+fn private_queue_checkpoint_preserves_only_authenticated_viewer_ownership() {
+    use crate::media_lanes::MediaLane;
+    use crate::playlist::{Playlist, PlaylistItem};
+    use crate::queue_handoff::{FrontQueue, ShellQueueResume};
+    use crate::queue_resume::{self, JellyfinRef};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = SavedFolderServer::start();
+    let mut client = Jellyfin::default();
+    login(&mut client, &server.url);
+    let original = request(&mut client, policy(&dir, false));
+    let profile = original["playlistProfile"].as_str().unwrap();
+    let mine = JellyfinRef {
+        profile: profile.to_owned(),
+        item: Uuid::from_u128(0x1971),
+        edition: "cut".into(),
+    };
+    let unknown = JellyfinRef {
+        profile: "7".repeat(64),
+        item: Uuid::from_u128(0x1972),
+        edition: "cut".into(),
+    };
+    let path = dir.path().join("local.mkv");
+    std::fs::write(&path, b"local video").unwrap();
+    let local = PlaylistItem::Local(path);
+    let list = Playlist::from_items(
+        vec![
+            local.clone(),
+            PlaylistItem::Url(mine.unavailable_row()),
+            PlaylistItem::Url(unknown.unavailable_row()),
+        ],
+        Some(&local),
+        false,
+    );
+    let mut handoff = ShellQueueResume::default();
+    handoff.launch(Some(dir.path()), true, false, true);
+    let front = FrontQueue {
+        playlist: Some(&list),
+        lane: MediaLane::Video,
+        source: Some(&local),
+        position: Some(42.0),
+        private_session: false,
+        resume_enabled: true,
+    };
+    assert!(!dir.path().join("queue-resume-viewers.json").exists());
+    assert!(handoff.hold_local(&front));
+    handoff.set_private(true);
+    let private = FrontQueue {
+        private_session: true,
+        ..front
+    };
+    handoff.quit(&private, SERVER_WAIT).unwrap().join().unwrap();
+
+    viewers::simulate_restart(profile);
+    learn_viewers(dir.path());
+    let slot = queue_resume::latest(dir.path()).unwrap();
+    let queue = queue_resume::waiting(dir.path(), slot)
+        .unwrap()
+        .unwrap()
+        .read()
+        .unwrap()
+        .unwrap();
+    assert_eq!(queue.position, 42.0);
+    assert_eq!(queue.current_source(&[]), Some(local));
+    assert_eq!(queue.jellyfin_refs(), [mine.clone(), unknown]);
+
+    let mut changed = policy(&dir, false);
+    changed["show_adult"] = false.into();
+    let current = request(&mut client, changed);
+    let current = current["playlistProfile"].as_str().unwrap();
+    assert_ne!(current, profile);
+    let mut restored = Playlist::default();
+    let rows = queue.unavailable_jellyfin_rows();
+    assert!(queue.restore_rows(&mut restored, rows));
+    let fresh = ShellQueueResume::default();
+    assert!(
+        fresh
+            .jellyfin_rows(&restored, Some(&"8".repeat(64)))
+            .is_empty()
+    );
+    let asked = fresh.jellyfin_rows(&restored, Some(current)).request();
+    let expected = JellyfinRef {
+        profile: current.to_owned(),
+        ..mine.clone()
+    };
+    assert_eq!(asked["sources"], json!([expected.to_playlist_source()]));
+
+    // A legacy checkpoint with no ownership file still works for the exact
+    // profile. Other scopes cannot claim its rows by guessing the viewer.
+    forget_viewers(dir.path()).unwrap();
+    viewers::simulate_restart(profile);
+    learn_viewers(dir.path());
+    assert!(fresh.jellyfin_rows(&restored, Some(current)).is_empty());
+    assert_eq!(
+        fresh.jellyfin_rows(&restored, Some(profile)).request()["sources"],
+        json!([mine.to_playlist_source()])
+    );
+}
+
+#[test]
 fn jellyfin_logout_removes_saved_viewers_from_the_viewing_folder() {
     let dir = tempfile::tempdir().unwrap();
     let server = SavedFolderServer::start();
