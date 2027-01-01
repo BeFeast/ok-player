@@ -114,3 +114,21 @@ struct TVShelves {
         return card.refreshed(with: entry, finished: removed.contains(card.id))
     }
 }
+
+/// A transient loss of focus, Back and Load More leave the last episode visible.
+struct TVEpisodeArtwork {
+    private(set) var row = 0
+    private var folder: String?
+
+    mutating func update(folder: String?, episodeIndex: Int?) {
+        if folder != self.folder {
+            self.folder = folder
+            row = 0
+        }
+        if let episodeIndex { row = episodeIndex / Self.columns }
+    }
+
+    static let columns = 3
+
+    func includes(_ candidate: Int) -> Bool { abs(candidate - row) <= 1 }
+}

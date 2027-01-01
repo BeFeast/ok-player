@@ -103,6 +103,10 @@ class Jellyfin(remote.Jellyfin):
                 return self.reply({"Items": rows, "TotalRecordCount": count, "StartIndex": start})
             episode = next((part for part in path.split("/") if part in EPISODES), None)
             if episode:
+                if path.endswith("/images/primary"):
+                    return self.reply(self.server.cover, "image/jpeg")
+                if "/images/backdrop" in path:
+                    return self.reply(self.server.backdrop, "image/jpeg")
                 if path.endswith("/ancestors"):
                     return self.reply([{"Id": SEASON, "Type": "Season"}, {"Id": IDS[0], "Type": "Series"},
                                        {"Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"}])
@@ -153,6 +157,13 @@ def main():
             server.movies = 9
             server.streamed = None
             server.text_delay = 0
+            def picture(color):
+                return subprocess.check_output([
+                    "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=320x180",
+                    "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
+                ], timeout=15)
+            server.cover = picture("0x00ff00")
+            server.backdrop = picture("0x202020")
             server.film = remote.Server("ffmpeg", Path(folder), "h264", 0)
         server.fixture[0].update(ParentId=remote.fake.hover.STORAGE,
                                  UserData={"ItemId": remote.MOVIE, "PlaybackPositionTicks": 0, "Played": False})

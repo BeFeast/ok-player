@@ -2,6 +2,25 @@ import XCTest
 @testable import TVSession
 
 final class ShelfTests: XCTestCase {
+    func testEpisodeArtworkSurvivesLoadMoreBackAndRestoration() {
+        var artwork = TVEpisodeArtwork()
+        artwork.update(folder: "season", episodeIndex: 35)
+        artwork.update(folder: "season", episodeIndex: nil) // Load More
+        XCTAssertTrue(artwork.includes(11))
+        XCTAssertTrue(artwork.includes(10))
+        XCTAssertFalse(artwork.includes(0))
+        artwork.update(folder: "season", episodeIndex: 18)
+        artwork.update(folder: "season", episodeIndex: nil) // Back
+        XCTAssertTrue(artwork.includes(6))
+        XCTAssertFalse(artwork.includes(11))
+        artwork.update(folder: "season", episodeIndex: 6) // restored E7
+        XCTAssertTrue(artwork.includes(2))
+        XCTAssertFalse(artwork.includes(6))
+        artwork.update(folder: "other season", episodeIndex: nil)
+        XCTAssertTrue(artwork.includes(0))
+        XCTAssertFalse(artwork.includes(2))
+    }
+
     func testContinueUsesTheCoreOrderAndTimeInSeconds() throws {
         let page = try JSONDecoder().decode(TVCard.ContinuePage.self, from: Data(#"""
         {"items":[{"id":"jellyfin.video.a","title":"High Tide","progress":0.25,"duration":3600,"artwork":"/v1/artwork?id=jellyfin.a"},

@@ -351,7 +351,14 @@ struct LibraryScreen: View {
         .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
+        .onChange(of: session.path.last?.id) { _, folder in
+            episodeArtwork.update(folder: folder, episodeIndex: nil)
+        }
         .onChange(of: focus) { old, focus in
+            if case let .row(id) = focus, episodes {
+                episodeArtwork.update(folder: session.path.last?.id,
+                                      episodeIndex: session.entries.firstIndex { $0.id == id })
+            }
             if focus == .more, case let .row(id) = old { beforeMore = id }
             if focus == left { arrived = true }
         }
@@ -396,11 +403,11 @@ struct LibraryScreen: View {
         scrollToEntry(id, using: proxy)
     }
 
-    private static let episodeColumns = 3
+    @State private var episodeArtwork = TVEpisodeArtwork()
 
     private func scrollToEntry(_ id: String, using proxy: ScrollViewProxy) {
         if episodes, let index = session.entries.firstIndex(where: { $0.id == id }) {
-            proxy.scrollTo(index / Self.episodeColumns, anchor: .center)
+            proxy.scrollTo(index / TVEpisodeArtwork.columns, anchor: .center)
         } else {
             proxy.scrollTo(id, anchor: .center)
         }
@@ -410,17 +417,15 @@ struct LibraryScreen: View {
     // Keep every focus target alive, but load artwork only around the active row.
     private var episodeRows: some View {
         let items = session.entries
-        let columns = Self.episodeColumns
+        let columns = TVEpisodeArtwork.columns
         let count = (items.count + columns - 1) / columns
-        let selected = activeEpisode?.id
-        let activeRow = (items.firstIndex { $0.id == selected } ?? 0) / columns
         return VStack(spacing: 32) {
             ForEach(0..<count, id: \.self) { row in
                 let start = row * columns
                 let end = min(start + columns, items.count)
                 HStack(spacing: 32) {
                     ForEach(items[start..<end]) { item in
-                        entryButton(item, height: 272, showArtwork: abs(row - activeRow) <= 1)
+                        entryButton(item, height: 272, showArtwork: episodeArtwork.includes(row))
                             .frame(maxWidth: .infinity)
                     }
                     ForEach(0..<(start + columns - end), id: \.self) { _ in

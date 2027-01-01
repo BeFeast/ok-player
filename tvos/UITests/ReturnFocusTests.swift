@@ -275,12 +275,38 @@ extension ReturnFocusTests {
         XCTAssertTrue(button(episode(n)).isHittable)
     }
 
+    // Only episode stills use bright green on the test server. Check the screen
+    // rather than the presence of a button, which also exists without its image.
+    private func assertArtwork(_ name: String) throws {
+        let shot = app.screenshot()
+        let attachment = XCTAttachment(screenshot: shot)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let image = try XCTUnwrap(shot.image.cgImage)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 160, height: 90, bitsPerComponent: 8,
+                                              bytesPerRow: 640, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 160, height: 90))
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let green = stride(from: 0, to: 160 * 90 * 4, by: 4).filter {
+            bytes[$0] < 80 && bytes[$0 + 1] > 160 && bytes[$0 + 2] < 80
+        }
+        XCTAssertGreaterThan(green.count, 200, name)
+    }
+
     private func reach(_ count: Int) throws {
         try season(count)
         for n in stride(from: 4, through: count, by: 3) {
+            if n == 37 {
+                press(.right, 2)
+                assertFocus(episode(36), "last card before Load More")
+                try assertArtwork("before-load-more")
+            }
             press(.down)
             if (n - 1).isMultiple(of: 36) {
                 assertFocus("Load More", "next page of episodes")
+                try assertArtwork("on-load-more-\(n - 1)")
                 press(.select)
             }
             assertFocus(episode(n), "first column of row \(n / 3 + 1)")
@@ -295,6 +321,11 @@ extension ReturnFocusTests {
         for n in stride(from: count - column - 3, through: 1, by: -3) {
             press(.up)
             assertFocus(episode(n), "back up the season")
+        }
+        if count == 25 {
+            press(.up)
+            assertFocus("Back", "above the season")
+            try assertArtwork("on-back")
         }
     }
 
