@@ -142,6 +142,7 @@ struct JellyfinView: View {
 
     @FocusState private var searching: Bool
 
+    @State private var gridPlace: String?
     @State private var sidebarHidden = false
     @State private var showingLibraries = false
     private var hasLibraries: Bool {
@@ -493,7 +494,12 @@ struct JellyfinView: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(WindowDragBackground())
         }
+        // A film that comes or goes above the first visible row does not move the grid.
+        .scrollPosition(id: $gridPlace, anchor: .top)
+        .onChange(of: library.gridOrder) { _, _ in gridPlace = nil }
         .id(library.searchTerm.isEmpty ? library.shelf.rawValue : "search-\(library.searchTerm)")
+        .onChange(of: library.shelf) { _, _ in gridPlace = nil }
+        .onChange(of: library.searchTerm) { _, _ in gridPlace = nil }
     }
 
     private func emptyState(home: Bool, tonight: Bool) -> some View {

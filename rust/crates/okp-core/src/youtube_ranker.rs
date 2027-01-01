@@ -945,7 +945,7 @@ pub fn run_query(
 ) -> FeedResult {
     let ranker = Ranker::new(state, ctx, hooks);
     let curated = query.feed.is_curated();
-    let hidden_keywords: Vec<&str> = state.hidden_keywords().collect();
+    let hidden_words = state.hidden_words();
     let text_filter = query
         .text_filter
         .as_deref()
@@ -976,7 +976,7 @@ pub fn run_query(
                 result.hidden.muted += 1;
                 continue;
             }
-            if hidden_keywords.iter().any(|k| text.contains(k)) {
+            if hidden_words.hide(&text) {
                 result.hidden.keyword += 1;
                 continue;
             }

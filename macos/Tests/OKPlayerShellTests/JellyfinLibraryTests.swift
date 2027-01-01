@@ -965,6 +965,8 @@ extension JellyfinLibraryTests {
         func allowScenes(_ allowed: Bool) { log.append(allowed ? "on" : "off") }
         func authorizeQueue(of session: OpaquePointer) {}
         func share(with server: OpaquePointer) {}
+        func news() -> UInt64 { 0 }
+        func networkChanged() {}
     }
 
     /// A private session leaves the account, and the saved sign-in comes back after it. That one is new to

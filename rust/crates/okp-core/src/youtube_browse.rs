@@ -487,7 +487,7 @@ impl YoutubeBrowseClient {
     }
 
     fn agent(&self) -> ureq::Agent {
-        ureq::Agent::new_with_config(
+        crate::web_agent::agent(
             ureq::Agent::config_builder()
                 .timeout_global(Some(self.timeout))
                 .timeout_connect(Some(self.timeout.min(Duration::from_secs(3))))

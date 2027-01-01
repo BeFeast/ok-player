@@ -1,5 +1,6 @@
 use super::*;
 use okp_core::hand_picked_tracks::TrackSlot;
+use std::collections::HashMap;
 
 pub(crate) const SPEED_POPOVER_WIDTH: i32 = 120;
 pub(crate) const SUBTITLE_POPOVER_WIDTH: i32 = 262;
@@ -76,7 +77,10 @@ pub(crate) fn populate_subtitle_popover(
     });
     content.append(&off_button);
 
-    for (track, label) in tracks.iter().zip(track_labels(&tracks)) {
+    for (track, label) in tracks
+        .iter()
+        .zip(track_labels(&tracks, &served_labels(&state, &tracks)))
+    {
         let selected = okp_core::subtitle_tracks::is_primary_subtitle(
             track.id,
             track.selected,
@@ -2437,10 +2441,34 @@ pub(crate) fn track_label(track: &Track) -> String {
     )
 }
 
+/// What the page of a film of a server says for the subtitles inside it, by their numbers. Empty for
+/// every other film. `tracks` has all subtitles of the film.
+pub(crate) fn served_labels(
+    state: &Rc<RefCell<PlayerState>>,
+    tracks: &[Track],
+) -> HashMap<i64, String> {
+    let inside: Vec<_> = tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Subtitle && !track.external)
+        .map(|track| (track.id, track.lang.as_deref()))
+        .collect();
+    let state = state.borrow();
+    let location = state.current_url.as_deref();
+    location
+        .map(|location| okp_core::jellyfin::inside_subtitle_labels(location, &inside))
+        .unwrap_or_default()
+}
+
 /// The descriptors of the rows of one list. Two that read the same are told apart by the number of
 /// their track, as two transcripts of one video are.
-pub(crate) fn track_labels(tracks: &[Track]) -> Vec<String> {
-    let labels: Vec<_> = tracks.iter().map(track_label).collect();
+pub(crate) fn track_labels(tracks: &[Track], served: &HashMap<i64, String>) -> Vec<String> {
+    let label = |track: &Track| {
+        let served = served
+            .get(&track.id)
+            .filter(|_| track.kind == TrackKind::Subtitle && !track.external);
+        served.cloned().unwrap_or_else(|| track_label(track))
+    };
+    let labels: Vec<_> = tracks.iter().map(label).collect();
     let rows: Vec<_> = tracks
         .iter()
         .map(|track| track.id)

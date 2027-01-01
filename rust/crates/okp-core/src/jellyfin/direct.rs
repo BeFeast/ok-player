@@ -173,7 +173,7 @@ struct Pending {
     first_range: Option<Vec<u8>>,
     audio: Vec<AudioChoice>,
     source: Original,
-    subtitles: Vec<subtitles::Track>,
+    subtitles: subtitles::Listed,
     title: String,
     created: Instant,
 }
@@ -508,7 +508,7 @@ pub(super) fn prepare(
         None => &versions[0],
     };
     let audio = audio::choices(selected.streams);
-    let mut subs = subtitles::tracks(selected.streams);
+    let mut subs = subtitles::Listed::of(selected.streams);
     let selected_source = sources
         .iter()
         .find(|s| s["Id"] == selected.id)
@@ -519,7 +519,7 @@ pub(super) fn prepare(
         options::Initial::default()
     };
     let page = initial.page.as_ref().map(|page| page.index);
-    subs.retain(|s| Some(s.index) != page);
+    subs.beside.retain(|s| Some(s.index) != page);
     // Ask for the decoder's first range when the server advertises a film-sized
     // file. Content-Range still determines the actual length. Without a size
     // hint keep the single-byte probe.

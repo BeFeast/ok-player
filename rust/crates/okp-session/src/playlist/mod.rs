@@ -202,6 +202,10 @@ pub struct PlaylistState {
     /// starts it at this second. The session fills it in: the playlist does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_at: Option<u64>,
+    /// Play was pressed for that item, which has no address yet: its server does not answer, or its
+    /// account is not signed in. It plays by itself as soon as it can, for a minute from the press.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub play_asked: bool,
 }
 
 /// One item of the playlist.
@@ -1059,6 +1063,7 @@ impl SessionPlaylist {
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),
             waiting_at: None,
+            play_asked: false,
         }
     }
 
