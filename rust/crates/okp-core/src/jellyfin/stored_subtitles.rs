@@ -435,14 +435,27 @@ impl SubtitleChoices {
         if total > budget || !current() {
             return Ok(None);
         }
-        // Commit the index before deleting anything. If interrupted, reconciliation removes
-        // unreferenced files and an opening discards entries whose payload never arrived.
-        persist_bounded(file, &mut films, |film| film == key)?;
-        for path in evictions {
-            absent_ok(fs::remove_file(path))?;
-        }
+        // The new file, then the index, then the removals: a failure costs no older file. What a stop leaves
+        // without an entry goes with the next reconciliation.
         let stored = asset.stored(&folder);
         write_private(&stored.path, &bytes)?;
+        if let Err(error) = persist_bounded(file, &mut films, |film| film == key) {
+            // It can also have failed after the index was written, and then the file belongs to it.
+            let kept = read_store(file, self.legacy.as_deref()).map(|films| {
+                let mut files = films.get(&key).into_iter().flat_map(assets);
+                files.any(|asset| asset.id == stored.id)
+            });
+            if matches!(kept, Ok(false)) {
+                let _ = fs::remove_file(&stored.path);
+            }
+            return Err(error);
+        }
+        for path in evictions {
+            // The new file is kept all the same, and nobody is offered this one any more.
+            if let Err(error) = absent_ok(fs::remove_file(path)) {
+                eprintln!("An older subtitle file is removed later: {error}");
+            }
+        }
         Ok(Some(stored))
     }
 
