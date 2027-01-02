@@ -6210,6 +6210,36 @@ mod tests {
         assert_eq!(home[0].id, "e");
     }
 
+    #[test]
+    fn the_covers_of_all_libraries_have_one_shape_and_only_music_is_square() {
+        let size = |entry: Value| {
+            let (width, height, _) = card_cover_size(&entry);
+            (width, height)
+        };
+        let poster = size(json!({"id":"m","kind":"Movie"}));
+        assert!(poster.0 < poster.1, "a film has a tall cover: {poster:?}");
+        for kind in [
+            "Series",
+            "Season",
+            "Episode",
+            "Video",
+            "MusicVideo",
+            "Photo",
+        ] {
+            assert_eq!(size(json!({"id":"x","kind":kind})), poster, "{kind}");
+            // The shelves of Overview keep the kind one level deeper.
+            assert_eq!(size(json!({"video":{"kind":kind}})), poster, "{kind}");
+        }
+        assert_eq!(
+            size(json!({"id":"f","kind":"Folder","folder":true})),
+            poster
+        );
+        for kind in ["MusicAlbum", "MusicArtist", "Audio"] {
+            let (width, height) = size(json!({"id":"a","kind":kind}));
+            assert_eq!(width, height, "{kind}");
+        }
+    }
+
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
     }
