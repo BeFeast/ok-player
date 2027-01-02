@@ -436,11 +436,6 @@ pub(crate) enum LibraryView {
     List,
 }
 
-/// Whether an entry has a poster the server can send.
-fn entry_has_artwork(entry: &Value) -> bool {
-    entry_cover(entry).is_some()
-}
-
 /// The item whose picture an entry shows, when the server has one: an episode on the overview
 /// page names the series here.
 fn entry_cover(entry: &Value) -> Option<&str> {
@@ -487,23 +482,6 @@ pub(crate) fn library_runtime(seconds: f64) -> Option<String> {
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     })
-}
-
-/// "1968 · 2 h 29 min", either part left out when the server does not know it.
-pub(crate) fn library_row_meta(entry: &Value) -> String {
-    let runtime = entry["video"]["duration"]
-        .as_f64()
-        .or_else(|| entry["duration"].as_f64())
-        .and_then(library_runtime);
-    let made = entry["episodeLabel"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| entry_year(entry).map(|year| year.to_string()));
-    [made, runtime]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// "Folder · 17 videos": what a place to open is, and how much is inside when the server
@@ -6246,7 +6224,6 @@ mod tests {
         let overview: Vec<_> = rows.map(|row| pages::shelf_entry(row, false)).collect();
         assert_eq!(entry_title(&overview[0]), "Space");
         assert_eq!(entry_cover(&overview[0]), Some("s"));
-        assert_eq!(library_row_meta(&overview[0]), "S2 E1 · 1 h 26 min");
         let (width, height, _) = card_cover_size(&overview[0]);
         assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
         // Without a cover of the series its own still is better than nothing, in the same shape.
@@ -6301,20 +6278,6 @@ mod tests {
 
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
-    }
-
-    #[test]
-    fn a_list_row_says_year_and_runtime_and_leaves_out_what_is_unknown() {
-        assert_eq!(library_runtime(8940.0).as_deref(), Some("2 h 29 min"));
-        assert_eq!(library_runtime(2880.0).as_deref(), Some("48 min"));
-        assert_eq!(library_runtime(7200.0).as_deref(), Some("2 h"));
-        assert_eq!(library_runtime(30.0), None);
-        assert_eq!(library_runtime(f64::NAN), None);
-        let both = json!({"id": "a", "year": 1968, "video": {"duration": 8940.0}});
-        assert_eq!(library_row_meta(&both), "1968 · 2 h 29 min");
-        let no_year = json!({"id": "b", "duration": 2880.0});
-        assert_eq!(library_row_meta(&no_year), "48 min");
-        assert_eq!(library_row_meta(&json!({"id": "c"})), "");
     }
 
     #[test]

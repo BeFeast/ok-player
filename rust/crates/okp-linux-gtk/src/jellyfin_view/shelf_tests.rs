@@ -523,6 +523,18 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     json!({"TotalRecordCount":rows.len(),"Items":rows})
 }
 
+impl LibrarySurface {
+    /// Press the card of this title, which was left at `place`.
+    fn open_details(&self, mut entry: Value, id: String, place: f64) {
+        if !entry["video"].is_object() {
+            entry["video"] = json!({"id":id,"title":entry["title"],"kind":"Movie",
+                "position":place,"duration":LENGTH});
+        }
+        entry["id"] = id.into();
+        self.open_title(&entry, None);
+    }
+}
+
 /// One start of the player with its library page signed in, and the history in `folder`.
 struct Player {
     state: Rc<RefCell<PlayerState>>,
@@ -646,9 +658,8 @@ impl Player {
         let home = self.on_home();
         let place = home.iter().find(|(film, _)| film == id);
         let place = place.map_or(0.0, |(_, at)| *at as f64);
-        let entry = json!({"id":id,"title":"A film","video":{"id":id,"title":"A film","kind":"Movie",
-            "position":place,"duration":LENGTH}});
-        self.library.open_title(&entry, None);
+        let entry = json!({"id":id,"title":"A film"});
+        self.library.open_details(entry, id.to_owned(), place);
         self.settle();
         let page = self.library.details_box.upcast_ref();
         let button = crate::tests::descendants_with_class(page, "okp-library-secondary-btn")

@@ -520,7 +520,7 @@ impl LibrarySurface {
         let tone = tone.unwrap_or([92, 94, 98]);
         let css = |[red, green, blue]: [u8; 3]| format!("rgb({red},{green},{blue})");
         let (wall, dark, light) = (css(tone), css(lit(tone, true)), css(lit(tone, false)));
-        self.cinema.wall.load_from_string(&format!(
+        self.cinema.wall.load_from_data(&format!(
             ".is-light .okp-library-page.is-lit {{ background-color: mix(#f3f3f1, {wall}, 0.16); }}\n\
              .is-dark .okp-library-page.is-lit {{ background-color: mix(#161514, {wall}, 0.17); }}\n\
              .is-lit .okp-library-stage {{ background-image: linear-gradient(to bottom, alpha({wall}, 0.34), alpha({wall}, 0) 420px); }}\n\
