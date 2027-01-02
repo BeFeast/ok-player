@@ -504,7 +504,11 @@ fn summary(row: &Value) -> Value {
         ("Tmdb", "TMDB", "https://www.themoviedb.org/movie/"),
         ("Tvdb", "TheTVDB", "https://thetvdb.com/dereferrer/movie/"),
     ] {
-        let Some(id) = row["ProviderIds"][key].as_str() else {
+        // These are addresses of films. An episode has another number on each of these sites.
+        let Some(id) = row["ProviderIds"][key]
+            .as_str()
+            .filter(|_| row["Type"] == "Movie")
+        else {
             continue;
         };
         let digits = if key == "Imdb" {

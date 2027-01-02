@@ -227,7 +227,8 @@ fn describe(sources: &[Value]) -> Result<(Vec<Value>, bool), Failure> {
         versions.push(json!({
             "id":v.id,"label":label,"name":text(source,"Name"),
             "revision":revision(source,multiple),
-            "audio":choices(source,"Audio"),"subtitles":choices(source,"Subtitle")
+            "audio":choices(source,"Audio"),"subtitles":choices(source,"Subtitle"),
+            "facts":crate::jellyfin::facts::video(source,&v.container)
         }));
     }
     Ok((versions, multiple))

@@ -66,6 +66,8 @@ mod karaoke;
 pub use karaoke::*;
 mod library_navigation;
 pub use library_navigation::*;
+mod library_shelves;
+pub use library_shelves::*;
 mod playlist_library;
 pub use playlist_library::*;
 mod poster_rules;
