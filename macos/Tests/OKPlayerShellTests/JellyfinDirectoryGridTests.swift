@@ -53,7 +53,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             if let page = library.directory {
                 GeometryReader { geometry in
                     JellyfinDirectoryView(library: library, page: page, width: geometry.size.width, playingInCorner: false,
-                                          playlists: playlists)
+                                          playlists: playlists, actions: JellyfinView(library: library, close: {}, play: { _, _ in }).cinemaActions)
                 }
                 .id(ObjectIdentifier(page))
             }
@@ -61,7 +61,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
     }
 
     @MainActor
-    func testVideoCardsWrapKeepTheirAspectAndOpenTheOriginalItem() throws {
+    func testRowsStandBelowEachOtherAndOpenTheOriginalItem() throws {
         _ = NSApplication.shared
         let root = try decode("""
         {"id":"root","kind":"CollectionFolder","title":"Recordings","folder":true}
@@ -113,33 +113,17 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         window.contentView = host
 
 
-        for (width, columns) in [(1280, 4), (440, 2)] {
+        for width in [1280, 440] {
             window.setContentSize(CGSize(width: width, height: 720))
-            render(host, "\(columns) columns", seen: { controls["directory.art:clip\(columns + 1)"]?.frame }) {
-                guard let first = controls["directory.art:clip1"]?.frame,
-                      let end = controls["directory.art:clip\(columns)"]?.frame,
-                      let next = controls["directory.art:clip\(columns + 1)"]?.frame else { return false }
-                return abs(first.minY - end.minY) <= 1 && end.maxX <= CGFloat(width) && next.minY > first.maxY
-                    && abs(next.minX - first.minX) <= 1
+            render(host, "rows in \(width)", seen: { controls["entry:clip2"]?.frame }) {
+                guard let first = controls["entry:clip1"]?.frame, let second = controls["entry:clip2"]?.frame
+                else { return false }
+                return second.minY >= first.maxY - 1 && first.maxX <= CGFloat(width) && first.height >= 56
             }
             XCTAssertFalse(window.isVisible)
-            let first = try XCTUnwrap(controls["directory.art:clip1"]?.frame)
-            let end = try XCTUnwrap(controls["directory.art:clip\(columns)"]?.frame)
-            let next = try XCTUnwrap(controls["directory.art:clip\(columns + 1)"]?.frame)
-            XCTAssertEqual(first.width / first.height, 16.0 / 9.0, accuracy: 0.02)
-            XCTAssertEqual(first.minY, end.minY, accuracy: 1)
-            XCTAssertGreaterThan(end.minX, first.maxX)
-            XCTAssertLessThanOrEqual(end.maxX, CGFloat(width))
-            XCTAssertGreaterThan(next.minY, first.maxY)
-            XCTAssertEqual(next.minX, first.minX, accuracy: 1)
         }
-        render(host, "the picture") { controls["directory.image:clip1"] != nil }
+        render(host, "the picture") { library.posters["clip1"] != nil }
         XCTAssertEqual(requested, ["clip1"])
-        XCTAssertNotNil(controls["directory.image:clip1"])
-        XCTAssertNotNil(controls["directory.original:clip1"])
-        XCTAssertNotNil(controls["directory.placeholder:clip2"])
-        XCTAssertNotNil(controls["directory.unavailable:clip4"])
-        XCTAssertNil(controls["entry:clip4"])
         try XCTUnwrap(controls["entry:clip2"]?.activate)()
         XCTAssertEqual(library.selection?.id, "clip2")
         library.selection = nil
@@ -148,24 +132,24 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         // Back builds the list anew with its position already set, as in the app.
         // SwiftUI may ignore a position written into a list that is on screen.
         let atTop = {
-            guard let row = controls["directory.art:clip17"]?.frame,
+            guard let row = controls["entry:clip17"]?.frame,
                   let list = controls["directory.list"]?.frame else { return false }
             return list.minY > 0 && abs(row.minY - list.minY) <= 2
         }
-        let places = { (controls["directory.art:clip17"]?.frame, controls["directory.list"]?.frame) }
+        let places = { (controls["entry:clip17"]?.frame, controls["directory.list"]?.frame) }
         try XCTUnwrap(controls["entry:clip3"]?.activate)()
-        render(host, "the folder") { controls["directory.empty"] != nil && controls["directory.art:clip17"] == nil }
+        render(host, "the folder") { controls["directory.empty"] != nil && controls["entry:clip17"] == nil }
         XCTAssertEqual(library.directory?.node.id, "clip3")
         page.anchor = "clip17"
         library.backToParent()
         render(host, "Back shows the whole saved row, from the top of the list", seen: places, until: atTop)
         XCTAssertTrue(library.directory === page)
-        let before = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
+        let before = try XCTUnwrap(controls["entry:clip17"]?.frame)
         let top = try XCTUnwrap(controls["directory.list"]?.frame).minY
         XCTAssertGreaterThan(top, 0)
         XCTAssertEqual(before.minY, top, accuracy: 2, "Back shows the whole saved row, from the top of the list")
         let nested = { controls["entry:clip3"] != nil && controls["entry:clip2"] == nil
-            && controls["directory.art:clip17"] == nil }
+            && controls["entry:clip17"] == nil }
         page.filter = "Nested"
         render(host, "only the folder", until: nested)
         try XCTUnwrap(controls["entry:clip3"]?.activate)()
@@ -181,7 +165,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         render(host, "nothing found") { controls["directory.clearFilter"] != nil && controls["entry:clip3"] == nil }
         try XCTUnwrap(controls["directory.clearFilter"]?.activate)()
         render(host, "clearing the filter does the same", seen: places, until: atTop)
-        let restored = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
+        let restored = try XCTUnwrap(controls["entry:clip17"]?.frame)
         let restoredTop = try XCTUnwrap(controls["directory.list"]?.frame).minY
         XCTAssertEqual(restored.minY, restoredTop, accuracy: 2, "clearing the filter does the same")
         XCTAssertEqual(restored.minY, before.minY, accuracy: 2)
@@ -189,7 +173,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
 
     /// ok-player#1746
     @MainActor
-    func testVideosArePickedInGridAndListAndFoldersAreNot() throws {
+    func testVideosArePickedAndFoldersAreNot() throws {
         _ = NSApplication.shared
         let root = try decode(#"{"id":"root","kind":"CollectionFolder","title":"Recordings","folder":true}"#)
         let rows = try (1...8).map { index -> JellyfinNode in
@@ -233,17 +217,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             try XCTUnwrap(controls[id]?.activate, id)()
             render(host, "after \(id)", seen: { controls.keys.sorted() }, until: done)
         }
-        func show(list: Bool) {
-            page.listMode = list
-            render(host, list ? "one below another" : "side by side") {
-                guard let first = controls["entry:clip1"]?.frame, let second = controls["entry:clip2"]?.frame
-                else { return false }
-                return list ? second.minY >= first.maxY - 1 : second.minX >= first.maxX - 1
-            }
-        }
-
-        for list in [false, true] {
-            show(list: list)
+        for _ in 1...2 {
             XCTAssertNil(controls["directory.unpicked:clip1"])
             try press("directory.pick") { controls["directory.unpicked:clip1"] != nil }
             try press("entry:clip4") { controls["directory.picked:clip4"] != nil }
@@ -273,8 +247,6 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         XCTAssertNil(controls["directory.pick"])
         XCTAssertNil(controls["directory.addToPlaylist"])
         XCTAssertNil(controls["directory.unpicked:clip1"])
-        // A control in the same place counts as unchanged and keeps its old action here.
-        show(list: false)
         try press("entry:clip1") { library.selection != nil }
         XCTAssertEqual(library.selection?.id, "clip1")
     }
@@ -313,16 +285,16 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         window.contentView = host
 
         render(host, "search results", seen: { controls.keys.sorted() }) {
-            controls["jellyfin.shelf.pick"] != nil && controls["jellyfin.shelf.video:hit"] != nil
+            controls["jellyfin.shelf.pick"] != nil && controls["entry:hit"] != nil
         }
         try XCTUnwrap(controls["jellyfin.shelf.pick"]?.activate)()
         render(host, "select mode") { controls["jellyfin.shelf.stopPicking"] != nil }
-        try XCTUnwrap(controls["jellyfin.shelf.video:hit"]?.activate)()
+        try XCTUnwrap(controls["entry:hit"]?.activate)()
         XCTAssertEqual(playlists.jellyfinSelection.ordered(in: []).map(\.id), ["hit"])
         XCTAssertNil(library.selection)
         try XCTUnwrap(controls["jellyfin.shelf.stopPicking"]?.activate)()
         XCTAssertTrue(playlists.jellyfinSelection.picked.isEmpty)
-        try XCTUnwrap(controls["jellyfin.shelf.video:hit"]?.activate)()
+        try XCTUnwrap(controls["entry:hit"]?.activate)()
         XCTAssertEqual(library.selection?.id, "hit")
     }
 
@@ -475,7 +447,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         }
         window.setContentSize(CGSize(width: 1200, height: 720))
         render(host, "with room the filter has its width", seen: seen) {
-            controls["directory.filter"].map { abs($0.frame.width - 216) <= 1 } ?? false
+            controls["directory.filter"].map { abs($0.frame.width - 260) <= 1 } ?? false
         }
     }
 

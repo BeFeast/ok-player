@@ -75,6 +75,7 @@ struct CinemaRowView: View {
                 .compactMap { $0 }.joined(separator: " · ")
         }
         if let why = row.why { return why }
+        if !opens { return row.node?.kind == "Photo" ? "Preview unavailable" : "Playback unavailable" }
         if let caption, caption.title != caption.original { return caption.original }
         if let node = row.node, node.video == nil {
             return [node.musicArtist, node.year.map { String($0) }].compactMap { $0 }.joined(separator: " · ")
@@ -83,6 +84,7 @@ struct CinemaRowView: View {
     }
     private var length: Double { row.video?.duration ?? row.node?.duration ?? 0 }
     private var left: Double? { row.video.flatMap { $0.localStart > 0 ? $0.remaining : nil } }
+    private var opens: Bool { row.node?.canOpenInDirectory != false }
     private var canPlay: Bool { row.video != nil || row.node?.kind == "MusicAlbum" }
 
     var body: some View {
@@ -124,7 +126,7 @@ struct CinemaRowView: View {
                         in: RoundedRectangle(cornerRadius: 4))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).disabled(!opens)
         .overlay(alignment: .trailing) {
             if canPlay && hovering && !pick.picking {
                 HistoryButton((row.node?.kind == "MusicAlbum" ? "music.play:" : "row.play:") + row.id,

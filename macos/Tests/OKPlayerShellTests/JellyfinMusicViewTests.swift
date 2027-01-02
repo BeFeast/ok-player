@@ -113,6 +113,7 @@ final class JellyfinMusicViewTests: XCTestCase {
             case "children":
                 reply(JellyfinReply(entries: request["parent"] as? String == root.id ? [album] : [track]))
             case "resume", "recent", "history", "discover", "search": reply(JellyfinReply(items: []))
+            case "wide": reply(JellyfinReply(images: [:]))
             default: XCTFail("Unexpected request while browsing albums")
             }
         }
@@ -165,6 +166,15 @@ final class JellyfinMusicViewTests: XCTestCase {
         session.window.setContentSize(CGSize(width: 1280, height: 720))
         session.settle()
         XCTAssertNil(visible["music.back"])
+        // Both looks show the open album beside the list, and one click leads from one to the other.
+        XCTAssertEqual(library.cinema.music, .cinema)
+        try XCTUnwrap(visible["music.look:collection"]?.activate)()
+        session.settle()
+        XCTAssertEqual(library.cinema.music, .collection)
+        XCTAssertNotNil(visible["music.track:song"]?.activate)
+        try XCTUnwrap(visible["music.look:cinema"]?.activate)()
+        session.settle()
+        XCTAssertNotNil(visible["music.track:song"]?.activate)
         try XCTUnwrap(visible["jellyfin.back"]?.activate)()
         XCTAssertTrue(library.directory === grid)
     }

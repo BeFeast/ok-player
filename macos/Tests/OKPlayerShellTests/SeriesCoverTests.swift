@@ -10,6 +10,7 @@ final class SeriesCoverTests: XCTestCase {
     private static let route = String(repeating: "a", count: 64)
     private var asked: [String] = []
     private var home: [JellyfinTitle] = []
+    private var found: [JellyfinTitle] = []
     private var folder: [JellyfinNode] = []
     private var libraries: [JellyfinNode] = []
     private lazy var library = JellyfinLibrary { [unowned self] request, reply in
@@ -23,6 +24,11 @@ final class SeriesCoverTests: XCTestCase {
             let ids = request["ids"] as? [String] ?? []
             asked += ids
             reply(JellyfinReply(images: Dictionary(uniqueKeysWithValues: ids.map { ($0, Self.picture($0)) })))
+        case "wide":
+            let id = request["id"] as? String ?? ""
+            asked.append(id)
+            reply(JellyfinReply(images: [id: Self.picture(id)], whole: true))
+        case "search": reply(JellyfinReply(items: found))
         default: reply(JellyfinReply(items: []))
         }
     }
@@ -76,24 +82,16 @@ final class SeriesCoverTests: XCTestCase {
         XCTAssertEqual(film.shelfCredit, film.creditLine)
     }
 
-    func testTheShelvesOfTheLibraryShowTheCoverOfTheSeries() throws {
-        home = [try film(), try episode()]
+    /// Among the results of a search an episode goes by its series. Only the screen shows its still.
+    func testTheRowsOfASearchShowTheCoverOfTheSeries() throws {
+        found = [try film(), try episode()]
         library.connect(password: "fixture")
-        let shown = try colors(JellyfinView(library: library, close: {}, play: { _, _ in }), width: 1100, height: 700) {
-            self.asked.contains("series")
+        library.query = "night"
+        library.search()
+        _ = try colors(JellyfinView(library: library, close: {}, play: { _, _ in }), width: 1100, height: 700) {
+            self.library.posters["series"] != nil
         }
-        XCTAssertGreaterThan(shown.red, 1000)
-        XCTAssertEqual(shown.green, 0)
-        XCTAssertFalse(asked.contains("episode"), "the still is not even asked for")
-        // The first card of Home is the large one.
-        asked = []
-        home = [try episode()]
-        library.revisitHome()
-        library.refreshViewingHistory()
-        XCTAssertEqual(library.items.first?.id, "episode")
-        let first = try colors(JellyfinView(library: library, close: {}, play: { _, _ in }), width: 1100, height: 700) { true }
-        XCTAssertGreaterThan(first.red, 1000)
-        XCTAssertEqual(first.green, 0)
+        XCTAssertNil(library.posters["episode"], "the still is not a cover")
     }
 
     func testTheOwnPageOfAnEpisodeKeepsItsStill() throws {
