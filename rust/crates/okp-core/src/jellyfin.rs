@@ -90,7 +90,7 @@ use discover::{Catalogue, Shelf};
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
-pub use focus::{ScenePermission, focus, focus_portrait};
+pub use focus::{ScenePermission, chapter_picture, focus, focus_portrait};
 use hidden_folders::Progress;
 pub use intro::skip_intro;
 use server::end_turn;

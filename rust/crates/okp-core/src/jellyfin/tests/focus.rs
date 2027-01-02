@@ -418,3 +418,51 @@ fn an_open_film_names_the_displayed_cast_member_and_says_why_it_cannot() {
     assert!(people_on_screen(&uri, 30.).is_none());
     calls.join().unwrap();
 }
+
+/// #2067: a picture is asked for by the place of the chapter in the list of the server, which is
+/// not the place on the page when the server lists them out of order or one is left out.
+#[test]
+fn a_film_page_shows_the_picture_the_server_keeps_of_each_chapter() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(32, 18))
+        .unwrap();
+    let mut movie = film();
+    movie["Chapters"] = json!([
+        {"Name":"Later","StartPositionTicks":50_000_000,"ImageTag":"b"},
+        {"StartPositionTicks":1_000_000,"ImageTag":"unnamed"},
+        {"Name":"Opening","StartPositionTicks":0,"ImageTag":"a"},
+        {"Name":"Bare","StartPositionTicks":20_000_000}
+    ]);
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info(EDITION), ""),
+        page(json!([movie])),
+        (200, jpeg.clone(), "Content-Type: image/jpeg\r\n"),
+        (200, jpeg.clone(), "Content-Type: image/jpeg\r\n"),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"details","id":ID}));
+    let details = &reply["details"];
+    let names: Vec<_> = details["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Opening", "Bare", "Later"]);
+    assert_eq!(details["chapterPictures"], true);
+    let key = details["key"].as_str().unwrap();
+    assert_eq!(chapter_picture(key, 0).unwrap(), jpeg);
+    assert!(chapter_picture(key, 1).is_none(), "the server has none");
+    assert_eq!(chapter_picture(key, 2).unwrap(), jpeg);
+    assert!(chapter_picture(key, 3).is_none());
+    drop(client);
+    assert!(chapter_picture(key, 0).is_none(), "nobody is signed in");
+    let calls = calls.join().unwrap();
+    for (call, place) in [(4, 2), (5, 0)] {
+        let wanted = format!("GET /jf/Items/{ID}/Images/Chapter/{place}?");
+        assert!(calls[call].line.starts_with(&wanted), "{}", calls[call].line);
+    }
+}

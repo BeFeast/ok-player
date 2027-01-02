@@ -124,6 +124,8 @@ struct Details {
     title: String,
     cast: Vec<Actor>,
     chapters: Vec<Value>,
+    /// Per chapter: its place in the server's own list, when the server has a picture of it.
+    chapter_pictures: Vec<Option<usize>>,
     summary: Value,
     crew: Vec<Actor>,
 }
@@ -278,6 +280,23 @@ pub fn focus_portrait(location: &str, actor: usize) -> Option<String> {
     })
 }
 
+/// Worker only. The JPEG the server keeps of a chapter. `chapter` indexes the chapters as they
+/// were told. None when the server has no picture of it.
+pub fn chapter_picture(location: &str, chapter: usize) -> Option<Vec<u8>> {
+    with_movie(location, false, |source, server, _, details| {
+        let place = details
+            .chapter_pictures
+            .get(chapter)
+            .copied()
+            .flatten()
+            .ok_or(Failure::InvalidRequest)?;
+        let path = format!("/Items/{}/Images/Chapter/{place}", source.item.simple());
+        let bytes = server.image(&path, false)?;
+        super::validate_artwork(&bytes, false)?;
+        Ok(bytes)
+    })
+}
+
 fn with_movie<T>(
     location: &str,
     load: bool,
@@ -364,17 +383,19 @@ impl Source {
             return Err(Failure::InvalidReply);
         }
         let cast = cast(row);
+        let (chapters, chapter_pictures) = if self.item_chapters {
+            chapters(row)
+        } else {
+            Default::default()
+        };
         Ok(Details {
             policy: Arc::downgrade(policy),
             title: label(row, "Name").ok_or(Failure::InvalidReply)?,
             cast,
             summary: summary(row),
             crew: crew(row),
-            chapters: if self.item_chapters {
-                chapters(row)
-            } else {
-                vec![]
-            },
+            chapters,
+            chapter_pictures,
         })
     }
 
@@ -445,12 +466,14 @@ pub(super) fn actors(row: &Value) -> Vec<Uuid> {
     cast(row).into_iter().filter_map(|actor| actor.id).collect()
 }
 
-fn chapters(row: &Value) -> Vec<Value> {
+/// The chapters as they are told, and where the picture of each one is.
+fn chapters(row: &Value) -> (Vec<Value>, Vec<Option<usize>>) {
     let mut markers: Vec<_> = row["Chapters"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|chapter| {
+        .enumerate()
+        .filter_map(|(place, chapter)| {
             let ticks = chapter["StartPositionTicks"].as_u64()?;
             if row["RunTimeTicks"]
                 .as_u64()
@@ -458,16 +481,20 @@ fn chapters(row: &Value) -> Vec<Value> {
             {
                 return None;
             }
-            Some((ticks, label(chapter, "Name")?))
+            let picture = field(chapter, "ImageTag").is_ok().then_some(place);
+            Some((ticks, label(chapter, "Name")?, picture))
         })
         .take(512)
         .collect();
-    markers.sort_by_key(|&(ticks, _)| ticks);
-    markers.dedup_by_key(|(ticks, _)| *ticks);
+    markers.sort_by_key(|&(ticks, ..)| ticks);
+    markers.dedup_by_key(|(ticks, ..)| *ticks);
     markers
         .into_iter()
-        .map(|(ticks, name)| json!({"name":name, "startSeconds":ticks as f64 / 10_000_000.0}))
-        .collect()
+        .map(|(ticks, name, picture)| {
+            let chapter = json!({"name":name, "startSeconds":ticks as f64 / 10_000_000.0});
+            (chapter, picture)
+        })
+        .unzip()
 }
 
 fn summary(row: &Value) -> Value {
@@ -565,6 +592,7 @@ pub(super) fn page(
             .map(|p| &p.name)
     );
     page["chapters"] = json!(details.chapters);
+    page["chapterPictures"] = json!(details.chapter_pictures.iter().any(Option::is_some));
     page["key"] = json!(key);
     *source.cache.lock().map_err(|_| Failure::Unavailable)? = Some(details);
     Ok((lease, json!({"details":page})))
