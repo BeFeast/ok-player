@@ -4422,28 +4422,23 @@ impl LibrarySurface {
                 hdr.add_css_class("okp-library-details-section");
                 hdr.set_xalign(0.0);
                 extra_box.append(&hdr);
-                let ch_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-                for ch in chapters.iter().take(24) {
-                    let cname = ch["name"].as_str().unwrap_or("Chapter");
-                    let start = ch["startSeconds"].as_f64().unwrap_or(0.0);
-                    let btn = gtk::Button::with_label(&format!(
-                        "{}   {}",
-                        okp_core::music_library::format_clock(start),
-                        cname
-                    ));
-                    btn.add_css_class("okp-library-secondary-btn");
-                    btn.set_has_frame(false);
-                    btn.set_halign(gtk::Align::Start);
-                    let me_ch = me.me.borrow().clone();
+                let pictures = detail_key
+                    .clone()
+                    .filter(|_| details["chapterPictures"] == true);
+                let play: Rc<dyn Fn(f64)> = {
+                    let me = me.me.borrow().clone();
                     let vid = vid_for_chapters.clone();
-                    btn.connect_clicked(move |_| {
-                        if let Some(me) = me_ch.upgrade() {
+                    Rc::new(move |start| {
+                        if let Some(me) = me.upgrade() {
                             me.open_from_folder(vid.clone(), VideoStart::Chapter(start));
                         }
-                    });
-                    ch_box.append(&btn);
-                }
-                extra_box.append(&ch_box);
+                    })
+                };
+                let shown = &chapters[..chapters.len().min(24)];
+                extra_box.append(&match pictures {
+                    Some(key) => chapter_cards(shown, key, &play),
+                    None => chapter_buttons(shown, &play),
+                });
             }
         });
     }
@@ -5466,6 +5461,130 @@ impl LibrarySurface {
     }
 }
 
+/// What a chapter is called and where it starts.
+fn chapter_label(chapter: &Value) -> (&str, f64) {
+    (
+        chapter["name"].as_str().unwrap_or("Chapter"),
+        chapter["startSeconds"].as_f64().unwrap_or(0.0),
+    )
+}
+
+/// The chapters of a film the server has no pictures of.
+fn chapter_buttons(chapters: &[Value], play: &Rc<dyn Fn(f64)>) -> gtk::Widget {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    for chapter in chapters {
+        let (name, start) = chapter_label(chapter);
+        let button = gtk::Button::with_label(&format!(
+            "{}   {name}",
+            okp_core::music_library::format_clock(start)
+        ));
+        button.add_css_class("okp-library-secondary-btn");
+        button.set_has_frame(false);
+        button.set_halign(gtk::Align::Start);
+        let play = Rc::clone(play);
+        button.connect_clicked(move |_| play(start));
+        list.append(&button);
+    }
+    list.upcast()
+}
+
+const CHAPTER_CARD_WIDTH: i32 = 208;
+const CHAPTER_CARD_HEIGHT: i32 = 117;
+
+/// The chapters as pictures with the time on them and the name below. The pictures arrive one
+/// after another; a chapter without one keeps its place empty.
+fn chapter_cards(chapters: &[Value], key: String, play: &Rc<dyn Fn(f64)>) -> gtk::Widget {
+    let flow = gtk::FlowBox::new();
+    flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.set_homogeneous(true);
+    flow.set_halign(gtk::Align::Start);
+    flow.set_column_spacing(8);
+    flow.set_row_spacing(8);
+    flow.set_min_children_per_line(1);
+    flow.set_max_children_per_line(6);
+    let mut pictures = Vec::new();
+    for chapter in chapters {
+        let (name, start) = chapter_label(chapter);
+        // The picture lies over an empty base, so its own size never changes the card.
+        let frame = gtk::Overlay::new();
+        frame.add_css_class("okp-chapter-thumb");
+        frame.set_overflow(gtk::Overflow::Hidden);
+        let base = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        base.set_size_request(CHAPTER_CARD_WIDTH, CHAPTER_CARD_HEIGHT);
+        frame.set_child(Some(&base));
+        let picture = gtk::Picture::new();
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        picture.set_can_shrink(true);
+        frame.add_overlay(&picture);
+        pictures.push(picture.downgrade());
+        let time = gtk::Label::new(Some(&okp_core::music_library::format_clock(start)));
+        time.add_css_class("okp-chapter-time-badge");
+        time.set_halign(gtk::Align::End);
+        time.set_valign(gtk::Align::End);
+        time.set_margin_end(6);
+        time.set_margin_bottom(6);
+        frame.add_overlay(&time);
+
+        let title = gtk::Label::new(Some(name));
+        title.add_css_class("okp-library-row-title");
+        title.set_xalign(0.0);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_max_width_chars(1);
+        title.set_hexpand(true);
+
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.append(&frame);
+        card.append(&title);
+        let button = gtk::Button::new();
+        button.add_css_class("okp-library-chapter-card");
+        button.set_has_frame(false);
+        button.set_tooltip_text(Some(name));
+        button.set_child(Some(&card));
+        let play = Rc::clone(play);
+        button.connect_clicked(move |_| play(start));
+        flow.insert(&button, -1);
+        if let Some(cell) = button.parent() {
+            cell.set_focusable(false); // the button inside takes the keyboard
+        }
+    }
+
+    let (sender, arrived) = std::sync::mpsc::channel();
+    let count = pictures.len();
+    std::thread::spawn(move || {
+        for index in 0..count {
+            let picture = okp_core::jellyfin::chapter_picture(&key, index);
+            // Nobody looks at the page any more.
+            if sender.send((index, picture)).is_err() {
+                return;
+            }
+        }
+    });
+    let page = flow.downgrade();
+    glib::timeout_add_local(Duration::from_millis(40), move || {
+        if page.upgrade().is_none() {
+            return glib::ControlFlow::Break;
+        }
+        loop {
+            match arrived.try_recv() {
+                Ok((index, Some(jpeg))) => {
+                    if let Some(picture) = pictures[index].upgrade()
+                        && let Ok(texture) =
+                            gdk::Texture::from_bytes(&glib::Bytes::from_owned(jpeg))
+                    {
+                        picture.set_paintable(Some(&texture));
+                    }
+                }
+                Ok((_, None)) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+    });
+    flow.upcast()
+}
+
 fn find_picture(widget: &gtk::Widget, id: &str) -> Option<gtk::Picture> {
     if let Some(picture) = widget.downcast_ref::<gtk::Picture>()
         && picture.widget_name() == id
@@ -6109,6 +6228,9 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-details-title { font-size: 24px; font-weight: 700; }
         .okp-library-details-overview { font-size: 14px; line-height: 1.45; }
         .okp-library-details-section { font-size: 14px; font-weight: 700; margin-top: 6px; }
+        button.okp-library-chapter-card { padding: 4px; border-radius: 10px; background: transparent; border: none; box-shadow: none; transition: background-color 140ms ease; }
+        .okp-idle-canvas.is-light button.okp-library-chapter-card:hover { background: alpha(@okp_light_text, 0.06); }
+        .okp-idle-canvas.is-dark button.okp-library-chapter-card:hover { background: alpha(@okp_dark_text, 0.09); }
         .okp-library-cast-card { padding: 6px 8px; border-radius: 10px; }
         .okp-idle-canvas.is-light .okp-library-cast-card { background: alpha(@okp_light_text, 0.04); }
         .okp-idle-canvas.is-dark .okp-library-cast-card { background: alpha(@okp_dark_text, 0.06); }
