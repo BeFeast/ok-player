@@ -466,6 +466,15 @@ fn entry_picture(entry: &Value) -> Option<&str> {
     entry_cover(entry).or_else(|| entry_without_picture(entry))
 }
 
+/// The show an episode belongs to.
+fn show_key(video: &Value) -> Option<&str> {
+    let known = [&video["seriesID"], &video["seriesPoster"]["id"]];
+    known
+        .into_iter()
+        .find_map(Value::as_str)
+        .filter(|_| video["kind"] == "Episode")
+}
+
 /// "S1 E3" for an episode.
 fn episode_label(video: &Value) -> Option<String> {
     (video["kind"] == "Episode").then(|| {
@@ -605,18 +614,39 @@ impl Shelves {
     }
 
     /// The overview page: what to continue, then what is new. A private session shows no
-    /// trace of what was watched.
+    /// trace of what was watched. A show has one card, however many episodes the shelves list: the
+    /// episode seen last, or for a show that is only new the first one that was not seen yet.
     fn overview(&self, private: bool) -> Vec<Value> {
         let mut seen = HashSet::new();
+        let mut shows = HashMap::new();
+        let mut cards: Vec<&Value> = Vec::new();
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
-        continuing
+        let first = |item: &Value| {
+            let number = |key: &str| item[key].as_u64().unwrap_or(u64::MAX);
+            let watched = !private && item["played"] == true;
+            (watched, number("season"), number("episode"))
+        };
+        for (is_new, item) in continuing
             .iter()
-            .chain(&self.recent)
-            .filter(|item| {
-                item["id"]
-                    .as_str()
-                    .is_some_and(|id| seen.insert(id.to_owned()))
-            })
+            .map(|item| (false, item))
+            .chain(self.recent.iter().map(|item| (true, item)))
+        {
+            if !item["id"].as_str().is_some_and(|id| seen.insert(id)) {
+                continue;
+            }
+            if let Some(show) = show_key(item) {
+                if let Some(&(was_new, card)) = shows.get(show) {
+                    if was_new && first(item) < first(cards[card]) {
+                        cards[card] = item;
+                    }
+                    continue;
+                }
+                shows.insert(show, (is_new, cards.len()));
+            }
+            cards.push(item);
+        }
+        cards
+            .into_iter()
             .map(|item| {
                 let mut item = item.clone();
                 if private && let Some(fields) = item.as_object_mut() {
@@ -6214,6 +6244,39 @@ mod tests {
         let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
         assert_eq!(covers, [Some("s"), Some("b")]);
         assert_eq!(home[0].id, "e");
+    }
+
+    #[test]
+    fn a_show_has_one_card_on_the_overview() {
+        let episode = |id: &str, show: &str, number: u64, played: bool| {
+            json!({"id":id,"title":id,"kind":"Episode","series":show,"seriesID":show,
+                "season":1,"episode":number,"played":played})
+        };
+        let shelves = Shelves {
+            continuing: vec![
+                episode("b2", "Beauty", 2, false),
+                json!({"id":"m","title":"Film","kind":"Movie"}),
+                episode("b7", "Beauty", 7, false),
+            ],
+            recent: vec![
+                episode("s8", "Sherlock", 8, false),
+                episode("b1", "Beauty", 1, false),
+                json!({"id":"v","title":"Clip","kind":"Video"}),
+                episode("s5", "Sherlock", 5, false),
+                episode("s4", "Sherlock", 4, true),
+            ],
+            ..Shelves::default()
+        };
+        let ids = |private| {
+            let cards = shelves.overview(private);
+            let ids = cards.iter().map(|card| card["id"].as_str().unwrap().to_owned());
+            ids.collect::<Vec<_>>()
+        };
+        // The episode seen last stands for a show that was begun. A new show starts with the
+        // first episode that was not seen, in the place of the newest one.
+        assert_eq!(ids(false), ["b2", "m", "s5", "v"]);
+        // A private session does not tell what was seen.
+        assert_eq!(ids(true), ["s4", "b1", "v"]);
     }
 
     fn film(id: &str, artwork: bool) -> Value {
