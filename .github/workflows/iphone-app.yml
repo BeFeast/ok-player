@@ -1,0 +1,46 @@
+name: iPhone app
+# Builds the app without a signature and tries YouTube in a Simulator. It has no secrets.
+on:
+  push:
+    branches: ['ios-ci/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          ls -d /Applications/Xcode*.app; xcodebuild -version
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+          rustup default stable
+          brew install --quiet xcodegen
+      - name: Library and Simulator app
+        run: cd ios && ./build.sh simulator
+      - name: App for a phone, not signed
+        run: |
+          cd ios
+          xcodebuild -quiet -project OKPlayerRemote.xcodeproj -scheme OKPlayerRemote -derivedDataPath .build-device -configuration Release \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO "OKP_SOURCE_SHA=$(git rev-parse HEAD^)" build
+          cd .build-device/Build/Products/Release-iphoneos && ditto -c -k --keepParent OKPlayerRemote.app "$GITHUB_WORKSPACE/OKPlayerRemote-unsigned.zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: iphone-unsigned, path: OKPlayerRemote-unsigned.zip, retention-days: 3 }
+      - name: YouTube in a Simulator
+        run: |
+          cd ios
+          device=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; l=[x for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone 17')]; print(l[-1]['udid'])")
+          xcrun simctl bootstatus "$device" -b
+          TEST_RUNNER_OKP_YOUTUBE="how bridges are built" xcodebuild -project OKPlayerRemote.xcodeproj -scheme OKPlayerRemote -configuration Debug \
+            -derivedDataPath .build-xcode -destination "id=$device" -only-testing:OKPlayerRemoteUITests/YouTubeTests -resultBundlePath "$GITHUB_WORKSPACE/youtube.xcresult" \
+            CODE_SIGN_IDENTITY=- ARCHS=arm64 test | tail -n 60
+      - name: Pictures
+        if: always()
+        run: |
+          mkdir -p pictures; xcrun xcresulttool export attachments --path youtube.xcresult --output-path pictures || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pictures, path: pictures, retention-days: 3, if-no-files-found: ignore }
