@@ -5,10 +5,6 @@
 use super::*;
 use okp_core::library_shelves::{self, LibraryShelf};
 
-/// From this width on the chosen title stands beside the shelves. Below it takes their place.
-const BESIDE_FROM: i32 = 960;
-/// Width of the panel of the chosen title.
-const PANEL_WIDTH: i32 = 380;
 /// A library with more rows than this is a plain grid that is read page by page.
 pub(super) const SHELVED_ROWS: u64 = 500;
 /// So many covers of a library are fetched before it is opened.
@@ -23,14 +19,16 @@ pub(super) struct Pages {
     places: RefCell<HashMap<String, f64>>,
     place_turn: Cell<u64>,
     /// The title in the panel, and its card.
-    chosen: RefCell<Option<String>>,
+    pub(super) chosen: RefCell<Option<String>>,
     chosen_card: RefCell<glib::WeakRef<gtk::Button>>,
-    width: Cell<i32>,
+    pub(super) width: Cell<i32>,
     /// The library and the folder in it that opens once the library is listed.
     pending_inside: RefCell<Option<(String, String)>>,
     /// Back from the folder leads to the overview, where its card was pressed.
     from_overview: Cell<bool>,
     read_ahead: Cell<bool>,
+    /// The title is put on the screen because it was pressed.
+    pub(super) whole: Cell<bool>,
 }
 
 fn section_title(title: &str) -> gtk::Label {
@@ -123,6 +121,7 @@ impl Model {
             Some("tvshows") => {
                 library_shelves::shows(&library.entries, continuing, next, private)
             }
+            Some("music") => library_shelves::albums(&library.entries),
             _ => return None,
         };
         // One shelf of everything says nothing that the grid does not.
@@ -136,7 +135,7 @@ impl Model {
 
     /// Whether this library is laid out in shelves, which takes all of its rows.
     pub(super) fn is_shelved(&self, root: &str) -> bool {
-        matches!(self.kind_of(root), Some("movies" | "tvshows"))
+        matches!(self.kind_of(root), Some("movies" | "tvshows" | "music"))
     }
 
     /// Keep the open library as it is, to show it at once when the viewer comes back.
@@ -165,7 +164,7 @@ impl LibrarySurface {
                 if let Some(me) = me.upgrade()
                     && me.pages.width.replace(width) != width
                 {
-                    me.lay_out_panel();
+                    me.width_changed();
                 }
             });
         });
@@ -196,7 +195,7 @@ impl LibrarySurface {
                     me.step_library(-1)
                 }
                 gdk::Key::Left if held == gdk::ModifierType::ALT_MASK => me.step_back(),
-                gdk::Key::Escape if held.is_empty() && !typing => me.close_panel(true),
+                gdk::Key::Escape if held.is_empty() && !typing => me.step_back(),
                 _ => false,
             };
             if done {
@@ -230,9 +229,6 @@ impl LibrarySurface {
     }
 
     fn step_back(&self) -> bool {
-        if self.close_panel(true) {
-            return true;
-        }
         let inside = self.model.borrow().path.len() > 1;
         if inside {
             self.back();
@@ -249,38 +245,26 @@ impl LibrarySurface {
         library.unwrap_or_default()
     }
 
-    // The panel.
+    // The title on the screen.
 
-    fn is_beside(&self) -> bool {
-        match self.pages.width.get() {
-            0 => !self.narrow.get(),
-            width => width >= BESIDE_FROM,
+    fn width_changed(&self) {
+        self.lay_out_stage();
+        // The cards of the overview have the width of their columns.
+        self.clear_shelves();
+        if self.model.borrow().user.is_some() {
+            self.render_changes();
         }
     }
 
-    fn lay_out_panel(&self) {
-        let open = self.pages.chosen.borrow().is_some();
-        let beside = self.is_beside();
-        self.panel.set_visible(open);
-        self.panel.set_hexpand(!beside);
-        self.panel
-            .set_size_request(if beside { PANEL_WIDTH } else { -1 }, -1);
-        self.browse_stack.set_visible(!open || beside);
-    }
-
-    /// Show the panel for this title. Its card stays in sight when the shelves make room.
-    pub(super) fn show_panel(&self, id: &str) {
-        let card = self.pages.chosen_card.borrow().upgrade();
-        self.pages.chosen.replace(Some(id.to_owned()));
-        self.panel.vadjustment().set_value(0.0);
-        self.lay_out_panel();
-        if let Some(card) = card {
-            let me = self.me.borrow().clone();
-            glib::timeout_add_local_once(Duration::from_millis(40), move || {
-                if let Some(me) = me.upgrade() {
-                    me.reveal(card.upcast_ref());
-                }
-            });
+    /// The viewer pressed a title: also its people and chapters are shown, and it is in sight.
+    pub(super) fn show_whole(&self, entry: &Value, card: Option<&gtk::Button>) {
+        self.pages.whole.set(true);
+        self.choose(entry, card, Duration::ZERO);
+        self.pages.whole.set(false);
+        if self.stand() == cinema::Stand::Page {
+            self.scroller.vadjustment().set_value(0.0);
+        } else if let Some(card) = card {
+            self.reveal(card.upcast_ref());
         }
     }
 
@@ -308,26 +292,7 @@ impl LibrarySurface {
         }
     }
 
-    pub(super) fn close_panel(&self, focus: bool) -> bool {
-        if self.pages.chosen.take().is_none() {
-            return false;
-        }
-        while let Some(child) = self.details_box.first_child() {
-            self.details_box.remove(&child);
-        }
-        self.epoch.set(self.epoch.get() + 1); // what was asked for the panel comes too late
-        self.lay_out_panel();
-        let card = self.pages.chosen_card.borrow().upgrade();
-        if let Some(card) = card {
-            card.remove_css_class("is-chosen");
-            if focus {
-                card.grab_focus();
-            }
-        }
-        true
-    }
-
-    /// The card that was pressed for the panel.
+    /// The card of the title on the screen.
     pub(super) fn choose_card(&self, card: &gtk::Button) {
         if let Some(before) = self.pages.chosen_card.borrow().upgrade() {
             before.remove_css_class("is-chosen");
@@ -336,7 +301,7 @@ impl LibrarySurface {
         self.pages.chosen_card.replace(card.downgrade());
     }
 
-    /// A card that is drawn anew for the title in the panel.
+    /// A card that is drawn anew for the title on the screen.
     pub(super) fn mark_chosen(&self, card: &gtk::Button, id: &str) {
         if self.pages.chosen.borrow().as_deref() == Some(id) {
             self.choose_card(card);
@@ -387,7 +352,6 @@ impl LibrarySurface {
     /// Open a show or an album from the overview or the panel: its library first, then the folder.
     pub(super) fn open_inside(&self, library: &str, folder: &str) {
         let from_overview = self.model.borrow().path.is_empty() && !self.showing_computer.get();
-        self.close_panel(false);
         let inside = {
             let model = self.model.borrow();
             matches!(&model.path[..], [open] if open.root == library)
@@ -457,7 +421,7 @@ impl LibrarySurface {
             let id = |root: &Value| root["id"].as_str().unwrap_or_default().to_owned();
             let wanted = |root: &&Value| {
                 let id = id(root);
-                model.is_shelved(&id) && !model.kept.contains_key(&id)
+                model.is_shelved(&id) && !is_music_collection(root) && !model.kept.contains_key(&id)
             };
             model.roots.iter().filter(wanted).cloned().collect()
         };
@@ -536,11 +500,24 @@ impl LibrarySurface {
     pub(super) fn render_shelves(&self, list: bool) -> bool {
         let private = self.state.borrow().private_session;
         let shelves = self.model.borrow().shelves_on_screen(private);
-        let Some(shelves) = shelves.filter(|_| !self.showing_computer.get()) else {
+        let Some(mut shelves) = shelves.filter(|_| !self.showing_computer.get()) else {
             self.clear_shelves();
             self.grid.set_visible(true);
             return false;
         };
+        // What to go on with is on the screen, and not among the cards.
+        shelves.retain(|shelf| !shelf.leads);
+        let overview = self.model.borrow().path.is_empty();
+        let columns = self.overview_columns(shelves.len());
+        let side_by_side = overview && columns > 1;
+        self.shelves_box.set_orientation(if side_by_side {
+            gtk::Orientation::Horizontal
+        } else {
+            gtk::Orientation::Vertical
+        });
+        self.shelves_box.set_homogeneous(side_by_side);
+        self.shelves_box.set_spacing(if side_by_side { 24 } else { 0 });
+        let card = overview.then(|| self.wide_card_width(columns));
         let before = self.pages.drawn.take();
         if before.is_empty() {
             self.clear_grid();
@@ -571,7 +548,7 @@ impl LibrarySurface {
                     widget
                 }
                 None => {
-                    let widget = self.shelf_widget(&shelf, list);
+                    let widget = self.shelf_widget(&shelf, list, card);
                     self.shelves_box.insert_child_after(&widget, above.as_ref());
                     widget
                 }
@@ -590,21 +567,17 @@ impl LibrarySurface {
         self.shelves_box.set_visible(false);
     }
 
-    fn shelf_widget(&self, shelf: &LibraryShelf, list: bool) -> gtk::Box {
+    /// `card`: the width of a card of the overview, whose shelves are columns of them.
+    fn shelf_widget(&self, shelf: &LibraryShelf, list: bool, card: Option<i32>) -> gtk::Box {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.add_css_class("okp-library-shelf");
         let title = section_title(shelf.title);
         if let Some(library) = shelf.library.clone() {
-            let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            face.append(&title);
-            let arrow = gtk::Image::from_icon_name("okp-go-next-symbolic");
-            arrow.set_pixel_size(12);
-            face.append(&arrow);
             let button = gtk::Button::new();
             button.add_css_class("okp-library-shelf-link");
             button.set_has_frame(false);
             button.set_halign(gtk::Align::Start);
-            button.set_child(Some(&face));
+            button.set_child(Some(&title));
             button.set_tooltip_text(Some("Open this library"));
             let me = self.me.borrow().clone();
             button.connect_clicked(move |_| {
@@ -614,36 +587,45 @@ impl LibrarySurface {
             });
             column.append(&button);
         } else {
-            column.append(&title);
-        }
-        if let [lead] = &shelf.rows[..]
-            && shelf.leads
-        {
-            column.append(&self.lead_card(lead));
-        } else {
-            let grid = gtk::FlowBox::new();
-            grid.add_css_class("okp-library-grid");
-            grid.set_selection_mode(gtk::SelectionMode::None);
-            grid.set_homogeneous(false);
-            grid.set_hexpand(true);
-            grid.set_valign(gtk::Align::Start);
-            grid.set_min_children_per_line(1);
-            grid.set_max_children_per_line(if list { 1 } else { 12 });
-            grid.set_column_spacing(GRID_COLUMN_SPACING);
-            grid.set_row_spacing(if list { 2 } else { 18 });
-            if list {
-                grid.add_css_class("is-list");
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            head.add_css_class("okp-library-shelf-head");
+            title.set_hexpand(true);
+            head.append(&title);
+            if let Some(ends) = self.ends_by(shelf.title, &shelf.rows) {
+                let ends = gtk::Label::new(Some(&ends));
+                ends.add_css_class("okp-library-row-meta");
+                head.append(&ends);
             }
+            column.append(&head);
+        }
+        if let Some(width) = card {
             for row in &shelf.rows {
-                let card = if list {
-                    self.entry_row(row)
-                } else {
-                    self.entry_card(row, false)
-                };
-                grid.insert(&card, -1);
+                column.append(&self.wide_card(row, width));
             }
-            column.append(&grid);
+            return column; // these cards ask for their own pictures
         }
+        let grid = gtk::FlowBox::new();
+        grid.add_css_class("okp-library-grid");
+        grid.set_selection_mode(gtk::SelectionMode::None);
+        grid.set_homogeneous(false);
+        grid.set_hexpand(true);
+        grid.set_valign(gtk::Align::Start);
+        grid.set_min_children_per_line(1);
+        grid.set_max_children_per_line(if list { 1 } else { 12 });
+        grid.set_column_spacing(GRID_COLUMN_SPACING);
+        grid.set_row_spacing(if list { 0 } else { 8 });
+        if list {
+            grid.add_css_class("is-list");
+        }
+        for row in &shelf.rows {
+            let card = if list {
+                self.cinema_row(row)
+            } else {
+                self.sleeve(row)
+            };
+            grid.insert(&card, -1);
+        }
+        column.append(&grid);
         let rows = shelf.rows.iter();
         self.fetch_artwork(
             rows.clone()
@@ -655,79 +637,6 @@ impl LibrarySurface {
                 .collect(),
         );
         column
-    }
-
-    /// The title to go on with: its cover, what is left of it, and Resume.
-    fn lead_card(&self, entry: &Value) -> gtk::Widget {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 18);
-        row.add_css_class("okp-library-lead");
-        let (width, height, _) = card_cover_size(entry);
-        let action = entry_action(entry, false);
-        let place = entry_place(entry);
-        let button = gtk::Button::new();
-        button.add_css_class("okp-music-card-button");
-        button.set_has_frame(false);
-        button.set_valign(gtk::Align::Start);
-        button.set_child(Some(&self.entry_cover_widget(entry, width, height)));
-        button.set_tooltip_text(Some(entry_title(entry)));
-        self.connect_entry(&button, entry.clone(), action.clone());
-        row.append(&button);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        text.set_valign(gtk::Align::Center);
-        text.set_hexpand(true);
-        let title = gtk::Label::new(Some(entry_title(entry)));
-        title.add_css_class("okp-library-details-title");
-        title.set_xalign(0.0);
-        title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::WordChar);
-        text.append(&title);
-        if let Some(why) = entry["why"].as_str() {
-            let why = gtk::Label::new(Some(why));
-            why.add_css_class("okp-library-row-meta");
-            why.set_xalign(0.0);
-            why.set_wrap(true);
-            text.append(&why);
-        }
-        if let EntryAction::Video(id) = action {
-            let resume = gtk::Button::with_label(&format!(
-                "Resume  {}",
-                okp_core::music_library::format_clock(place)
-            ));
-            resume.add_css_class("okp-library-primary-btn");
-            resume.set_has_frame(false);
-            resume.set_halign(gtk::Align::Start);
-            let me = self.me.borrow().clone();
-            resume.connect_clicked(move |_| {
-                if let Some(me) = me.upgrade() {
-                    me.open_from_folder(id.clone(), VideoStart::Resume(place));
-                }
-            });
-            text.append(&resume);
-        }
-        row.append(&text);
-        row.upcast()
-    }
-
-    /// The button that goes on with a title that was begun, without its page.
-    pub(super) fn resume_button(&self, entry: &Value) -> Option<gtk::Button> {
-        let EntryAction::Video(id) = entry_action(entry, false) else {
-            return None;
-        };
-        entry_progress(entry)?;
-        let place = entry_place(entry);
-        let button = gtk::Button::from_icon_name("okp-media-playback-start-symbolic");
-        button.add_css_class("okp-library-resume");
-        button.set_has_frame(false);
-        let tip = format!("Resume {}", entry_title(entry));
-        button.set_tooltip_text(Some(&tip));
-        button.update_property(&[gtk::accessible::Property::Label(&tip)]);
-        let me = self.me.borrow().clone();
-        button.connect_clicked(move |_| {
-            if let Some(me) = me.upgrade() {
-                me.open_from_folder(id.clone(), VideoStart::Resume(place));
-            }
-        });
-        Some(button)
     }
 
     /// What the panel offers beyond the title itself: all episodes of its show, or the other takes of

@@ -1108,6 +1108,18 @@ impl SettingsStore {
             .collect()
     }
 
+    /// Whether the library of music is a shelf of covers, and not a list.
+    pub fn music_as_collection(&self) -> bool {
+        self.data.jellyfin.music_as_collection
+    }
+
+    pub fn set_music_as_collection(&mut self, collection: bool) {
+        if self.data.jellyfin.music_as_collection != collection {
+            self.data.jellyfin.music_as_collection = collection;
+            self.dirty = true;
+        }
+    }
+
     /// Mark a library as adult, or take the mark away. False when it is no library id, or when
     /// there are too many marks.
     pub fn set_library_adult(&mut self, library: &str, adult: bool) -> bool {

@@ -729,7 +729,7 @@ fn the_picker_does_not_name_a_hidden_library() {
         player.settle();
         player.library.open_root("00000000000000000000000000000906");
         player.settle();
-        let named = || player.library.toolbar.picker_label.text();
+        let named = || player.library.toolbar.crumb_title.text();
         assert_eq!(named(), "Late Night");
         server.host.away.store(true, Ordering::SeqCst);
         player.library.set_show_adult(false);
@@ -750,7 +750,7 @@ fn the_picker_does_not_name_a_hidden_library() {
         let player = shown_all(&server, folder.path());
         player.library.open_root("00000000000000000000000000000906");
         player.settle();
-        let named = || player.library.toolbar.picker_label.text();
+        let named = || player.library.toolbar.crumb_title.text();
         assert_eq!(named(), "Late Night");
         player.library.set_show_adult(false);
         assert_eq!(named(), "Overview");

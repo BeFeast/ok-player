@@ -646,8 +646,9 @@ impl Player {
         let home = self.on_home();
         let place = home.iter().find(|(film, _)| film == id);
         let place = place.map_or(0.0, |(_, at)| *at as f64);
-        let entry = json!({"id":id,"title":"A film"});
-        self.library.open_details(entry, id.to_owned(), place);
+        let entry = json!({"id":id,"title":"A film","video":{"id":id,"title":"A film","kind":"Movie",
+            "position":place,"duration":LENGTH}});
+        self.library.open_title(&entry, None);
         self.settle();
         let page = self.library.details_box.upcast_ref();
         let button = crate::tests::descendants_with_class(page, "okp-library-secondary-btn")
@@ -1189,6 +1190,7 @@ fn open_on_page(player: &Player, films: &[&str]) {
         id: films[0].to_owned(),
         version: None,
         folder: films.iter().map(|&film| film.to_owned()).collect(),
+        picked: None,
     };
     player
         .library
@@ -1613,6 +1615,7 @@ fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
             id: FILM.to_owned(),
             version: None,
             folder: vec![FILM.to_owned(), OTHER.to_owned(), EPISODE.to_owned()],
+            picked: None,
         };
         let start = VideoStart::Resume(0.0);
         player.library.open_choice(film, start, None);
@@ -2220,6 +2223,7 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
             id: FILM.to_owned(),
             version: None,
             folder: vec![FILM.to_owned(), OTHER.to_owned()],
+            picked: None,
         };
         let start = VideoStart::Resume(0.0);
         player.library.open_choice(film, start, None);

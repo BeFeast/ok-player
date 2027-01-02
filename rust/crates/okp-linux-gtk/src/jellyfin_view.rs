@@ -6,6 +6,7 @@
 //! fits them: films and episodes in Video, songs in Music, so the two queues never mix.
 //! Where the viewer is in a film is kept by [`crate::jellyfin_viewing`].
 
+use self::cinema::{Cinema, Words, facts_of};
 use self::pages::{Pages, SHELVED_ROWS, entry_place, library_folder};
 use self::up_next::IncomingQueue;
 use super::*;
@@ -112,6 +113,8 @@ pub(crate) struct RemoteMusicTrack {
     pub(crate) number: Option<u32>,
     pub(crate) title: String,
     pub(crate) duration: Option<f64>,
+    /// What its file is made of, as names and values.
+    pub(crate) facts: Vec<(String, String)>,
 }
 
 type AlbumRead = (u64, String, String);
@@ -374,6 +377,8 @@ struct ChosenVideo {
     version: Option<String>,
     /// The videos it is queued with, itself among them. Empty when it opens alone.
     folder: Vec<String>,
+    /// The `version` and the `selection` that were picked on its page.
+    picked: Option<Value>,
 }
 
 /// The rows of a folder are right for no number: it could not be read again.
@@ -469,24 +474,6 @@ fn episode_label(video: &Value) -> Option<String> {
             _ => "Episode".to_owned(),
         }
     })
-}
-
-/// The view a collection opens in. A choice the user made for it wins; otherwise a
-/// collection where more than half of what has loaded has no poster is a list, because a
-/// grid of empty tiles shows nothing to choose between (GNOME HIG, grid views).
-pub(crate) fn library_view_for(entries: &[Value], chosen: Option<LibraryView>) -> LibraryView {
-    if let Some(view) = chosen {
-        return view;
-    }
-    let artless = entries
-        .iter()
-        .filter(|entry| !entry_has_artwork(entry))
-        .count();
-    if artless * 2 > entries.len() {
-        LibraryView::List
-    } else {
-        LibraryView::Grid
-    }
 }
 
 /// "2 h 29 min", "48 min": a runtime for a row's metadata line.
@@ -704,8 +691,6 @@ struct Model {
     hidden_set: u64,
     folder_status: Option<&'static str>,
     busy: bool,
-    /// Grid or List as the user chose it, per collection or folder, for this session.
-    chosen_views: HashMap<String, LibraryView>,
 }
 
 /// What the server found for the filter inside the page on screen.
@@ -998,7 +983,12 @@ pub(crate) struct LibrarySurface {
     details_box: gtk::Box,
     scroller: gtk::ScrolledWindow,
     shelves_box: gtk::Box,
+    /// The list beside the chosen title, in one line with it or under it.
+    body: gtk::Box,
+    /// Everything that rolls: on the overview the chosen title, then the shelves.
+    page_box: gtk::Box,
     pages: Pages,
+    cinema: Cinema,
     narrow: Cell<bool>,
     /// "This computer" is the page shown instead of a collection.
     showing_computer: Cell<bool>,
@@ -1197,7 +1187,13 @@ impl LibrarySurface {
         browser.set_hexpand(true);
         browser.set_vexpand(true);
         let toolbar = LibraryToolbar::new();
-        browser.append(&toolbar.side);
+        let cinema = Cinema::default();
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        side.add_css_class("okp-library-side");
+        side.set_hexpand(false);
+        side.append(&toolbar.side);
+        side.append(&cinema.lead);
+        browser.append(&side);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.set_hexpand(true);
         column.set_vexpand(true);
@@ -1256,6 +1252,7 @@ impl LibrarySurface {
         computer_page.append(&computer_card);
         let details_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
         details_box.add_css_class("okp-library-details");
+        details_box.add_css_class("okp-library-stage");
         let details_scroller = gtk::ScrolledWindow::new();
         details_scroller.add_css_class("okp-music-scroller");
         details_scroller.add_css_class("okp-library-panel");
@@ -1320,7 +1317,10 @@ impl LibrarySurface {
             details_box,
             scroller,
             shelves_box,
+            body,
+            page_box: grid_box,
             pages: Pages::default(),
+            cinema,
             narrow: Cell::new(false),
             showing_computer: Cell::new(false),
             on_open_music: RefCell::new(None),
@@ -1382,6 +1382,7 @@ impl LibrarySurface {
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
         surface.follow_news();
         surface.follow_network();
+        surface.wire_cinema();
         surface.wire_pages(&ruler);
         let me = Rc::downgrade(&surface);
         surface.viewing.set_notice(Rc::new(move |message: &str| {
@@ -1479,8 +1480,8 @@ impl LibrarySurface {
             });
         }
         for (view, button) in [
-            (LibraryView::Grid, &surface.toolbar.grid_tab),
             (LibraryView::List, &surface.toolbar.list_tab),
+            (LibraryView::Grid, &surface.toolbar.grid_tab),
         ] {
             let me = Rc::downgrade(&surface);
             button.connect_clicked(move |_| {
@@ -1839,6 +1840,7 @@ impl LibrarySurface {
                             number: row["number"].as_u64().and_then(|n| u32::try_from(n).ok()),
                             title: entry_title(row).to_owned(),
                             duration: row["duration"].as_f64(),
+                            facts: facts_of(row),
                         })
                     }),
             );
@@ -2566,7 +2568,7 @@ impl LibrarySurface {
         if in_library {
             self.show_filter("");
         }
-        self.close_panel(false);
+        self.clear_stage();
         self.close_title_windows();
         self.show_loading();
         self.render_collections();
@@ -2802,7 +2804,7 @@ impl LibrarySurface {
         self.content.set_visible_child_name("signin");
         self.set_notice(None);
         self.toolbar.set_collections(&[], &[], "");
-        self.close_panel(false);
+        self.forget_cinema();
         self.forget_pending_inside();
         self.forget_read_ahead();
         self.clear_shelves();
@@ -2816,6 +2818,14 @@ impl LibrarySurface {
         let active = self.active_library();
         if self.toolbar.set_collections(&roots, &marked, &active) {
             self.wire_collection_rows();
+        }
+        self.toolbar.show_new(&self.new_titles());
+        if self.model.borrow().path.len() < 2 {
+            let entries = toolbar_collections(&roots);
+            let shown = entries.iter().find(|(id, _, _)| *id == active);
+            if let Some((_, title, _)) = shown {
+                self.toolbar.crumb_title.set_text(title);
+            }
         }
         self.sync_toolbar();
     }
@@ -2964,7 +2974,6 @@ impl LibrarySurface {
     /// Another page follows: this one is kept as it is, and its title leaves the panel.
     fn leave_page(&self) {
         self.remember_place();
-        self.close_panel(false);
         self.forget_pending_inside();
         self.model.borrow_mut().keep_library();
     }
@@ -3269,6 +3278,8 @@ impl LibrarySurface {
                 bare,
             )
         };
+        self.toolbar.show_new(&self.new_titles());
+        self.show_lead();
         if overview {
             self.render_changes();
         }
@@ -3535,7 +3546,7 @@ impl LibrarySurface {
         };
         if left_page {
             self.epoch.set(self.epoch.get() + 1);
-            self.close_panel(false);
+            self.clear_stage();
             let error = reply["error"].as_str();
             self.set_notice(Some(
                 error.unwrap_or("This library is no longer available."),
@@ -3625,7 +3636,6 @@ impl LibrarySurface {
         };
         self.epoch.set(self.epoch.get() + 1);
         self.remember_place();
-        self.close_panel(false);
         self.forget_pending_inside();
         let text = self.toolbar.filter.text().to_string();
         {
@@ -3649,7 +3659,6 @@ impl LibrarySurface {
             self.open_root("");
             return;
         }
-        self.close_panel(false);
         let empty = {
             let mut model = self.model.borrow_mut();
             model.path.pop();
@@ -3771,7 +3780,7 @@ impl LibrarySurface {
             model.filtering_pages() && model.path.last().is_some_and(|folder| !folder.loading)
         };
         self.search_inside();
-        let (mut entries, heading, in_album, in_folder, more, view) = {
+        let (mut entries, heading, in_album, in_folder, more) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
                 Some(folder) => (
@@ -3787,7 +3796,6 @@ impl LibrarySurface {
                     false,
                 ),
             };
-            let view = library_view_for(source, model.chosen_views.get(&self.view_key()).copied());
             let found = model.found.as_ref().map_or(&[][..], |found| &found.rows);
             (
                 filtered_entries(source, &model.filter, found, model.sort),
@@ -3795,7 +3803,6 @@ impl LibrarySurface {
                 in_album,
                 !model.path.is_empty(),
                 more,
-                view,
             )
         };
         // Where a row stands is no part of its card: another one before it changes that.
@@ -3804,11 +3811,14 @@ impl LibrarySurface {
                 fields.remove("folderIndex");
             }
         }
-        let list = !in_album && view == LibraryView::List;
+        let collection = self.is_collection();
+        let list = !in_album && !collection;
         let shelved = self.render_shelves(list);
-        // The text of the filter can arrive after the viewer went to "This computer".
-        let laid_out = !in_album && !self.showing_computer.get();
-        self.toolbar.show_view(laid_out.then_some(view));
+        self.toolbar.show_view(self.is_music_page().then_some(if collection {
+            LibraryView::Grid
+        } else {
+            LibraryView::List
+        }));
         if list {
             self.grid.add_css_class("is-list");
         } else {
@@ -3912,7 +3922,7 @@ impl LibrarySurface {
             });
             self.status.set_visible(true);
         } else if !entries.is_empty()
-            && !(self.status.is_visible() && self.status.text() == "Loading…")
+            && !self.model.borrow().path.last().is_some_and(|f| f.loading)
         {
             // The rows of the page match, and what is deeper inside is not known.
             if let Some(error) = &search_error {
@@ -3920,8 +3930,10 @@ impl LibrarySurface {
             }
             self.status.set_visible(search_error.is_some());
         }
+        let loading = self.model.borrow().path.last().is_some_and(|f| f.loading);
         if shelved {
             self.filtered_page.take();
+            self.choose_on_page(&entries);
             return;
         }
         let local = {
@@ -3954,14 +3966,22 @@ impl LibrarySurface {
             if drawn.next_if_eq(&entry).is_some() {
                 continue;
             }
-            let card = if list {
-                self.entry_row(entry)
+            let card = if in_album {
+                self.song_row(entry)
+            } else if collection {
+                self.sleeve(entry)
             } else {
-                self.entry_card(entry, in_album)
+                self.cinema_row(entry)
             };
             self.grid.insert(&card, index as i32);
             wanted.extend(entry_cover(entry).map(str::to_owned));
             bare.extend(entry_without_picture(entry).map(str::to_owned));
+        }
+        // What was on the screen stays there until the next page has rows.
+        if in_album {
+            self.clear_stage();
+        } else if !(entries.is_empty() && loading) {
+            self.choose_on_page(&entries);
         }
         self.filtered_page.replace(Some(FilteredPage {
             folder,
@@ -3975,7 +3995,7 @@ impl LibrarySurface {
         }
     }
 
-    /// Which choice of Grid or List applies here: the open folder, or the overview.
+    /// The page on screen by name: the open folder, or the overview.
     fn view_key(&self) -> String {
         self.model
             .borrow()
@@ -3985,220 +4005,51 @@ impl LibrarySurface {
             .unwrap_or_else(|| "overview".to_owned())
     }
 
-    /// The user picked Grid or List: remember it for this collection and lay it out again.
+    /// The two looks of music. The choice is kept.
     fn choose_view(&self, view: LibraryView) {
-        let key = self.view_key();
-        self.model.borrow_mut().chosen_views.insert(key, view);
+        {
+            let settings = &mut self.state.borrow_mut().settings;
+            settings.set_music_as_collection(view == LibraryView::Grid);
+            if let Err(error) = settings.save() {
+                eprintln!("Could not keep the look of the music library: {error}");
+            }
+        }
+        self.clear_shelves();
         self.render_grid();
+        self.go_to_place(false);
     }
 
-    /// A 56 px row: a small poster or a quiet glyph tile, the title, "year · runtime",
-    /// and a slim progress bar when something is part watched.
-    fn entry_row(&self, entry: &Value) -> gtk::Widget {
-        let action = entry_action(entry, false);
-        let (cover_w, cover_h, glyph) = card_cover_size(entry);
-        let (thumb_w, thumb_h) = if cover_w == cover_h {
-            (42, 42)
-        } else {
-            (32, 48)
-        };
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.add_css_class("okp-library-row-content");
-
-        let thumb = gtk::Overlay::new();
-        thumb.add_css_class("okp-library-row-thumb");
-        thumb.set_size_request(thumb_w, thumb_h);
-        thumb.set_halign(gtk::Align::Center);
-        thumb.set_valign(gtk::Align::Center);
-        thumb.set_overflow(gtk::Overflow::Hidden);
-        let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        slot.set_size_request(56, thumb_h);
-        slot.set_valign(gtk::Align::Center);
-        slot.append(&thumb);
-        let icon = gtk::Image::from_icon_name(glyph);
-        icon.add_css_class("okp-library-cover-glyph");
-        icon.set_pixel_size(18);
-        icon.set_halign(gtk::Align::Center);
-        icon.set_valign(gtk::Align::Center);
-        thumb.set_child(Some(&icon));
-        if let Some(id) = entry_picture(entry) {
-            let picture = gtk::Picture::new();
-            picture.set_size_request(thumb_w, thumb_h);
-            picture.set_content_fit(gtk::ContentFit::Cover);
-            picture.set_can_shrink(true);
-            picture.set_widget_name(id);
-            if let Some(texture) = self.model.borrow().textures.get(id) {
-                picture.set_paintable(Some(texture));
-                icon.set_visible(false);
-            }
-            thumb.add_overlay(&picture);
-            thumb.set_measure_overlay(&picture, false);
-        }
-        row.append(&slot);
-
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_hexpand(true);
-        text.set_valign(gtk::Align::Center);
+    /// A song of a folder: number, name and length.
+    fn song_row(&self, entry: &Value) -> gtk::Widget {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let number = gtk::Label::new(Some(
+            &entry["number"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+        ));
+        number.add_css_class("okp-music-track-number");
+        row.append(&number);
         let title = gtk::Label::new(Some(entry_title(entry)));
-        title.add_css_class("okp-library-row-title");
+        title.add_css_class("okp-music-track-title");
+        title.set_tooltip_text(Some(entry_title(entry)));
         title.set_xalign(0.0);
-        title.set_width_chars(1);
-        title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::WordChar);
-        title.set_lines(if self.narrow.get() { 2 } else { 1 });
+        title.set_hexpand(true);
         title.set_ellipsize(pango::EllipsizeMode::End);
-        crate::home_view::break_without_hyphens(&title);
-        text.append(&title);
-        let meta = match (&action, library_row_meta(entry)) {
-            _ if entry["why"].is_string() => entry["why"].as_str().unwrap_or("").to_owned(),
-            (EntryAction::Open, meta) if meta.is_empty() => folder_caption(entry),
-            (_, meta) => meta,
-        };
-        if !meta.is_empty() {
-            let meta_label = gtk::Label::new(Some(&meta));
-            meta_label.add_css_class("okp-library-row-meta");
-            meta_label.set_xalign(0.0);
-            text.append(&meta_label);
+        row.append(&title);
+        if let Some(seconds) = entry["duration"].as_f64() {
+            let total = seconds.max(0.0) as u64;
+            let duration = gtk::Label::new(Some(&format!("{}:{:02}", total / 60, total % 60)));
+            duration.add_css_class("okp-music-track-duration");
+            row.append(&duration);
         }
-        row.append(&text);
-
-        if let Some(frac) = entry_progress(entry) {
-            let progress = gtk::ProgressBar::new();
-            progress.add_css_class("okp-library-row-progress");
-            progress.set_fraction(frac);
-            progress.set_valign(gtk::Align::Center);
-            progress.set_halign(gtk::Align::End);
-            progress.set_hexpand(false);
-            row.append(&progress);
-        }
-
         let button = gtk::Button::new();
-        button.add_css_class("okp-library-row");
+        button.add_css_class("okp-music-track");
         button.set_has_frame(false);
         button.set_hexpand(true);
         button.set_child(Some(&row));
-        button.set_tooltip_text(Some(entry_title(entry)));
-        if action == EntryAction::None {
-            button.set_sensitive(false);
-        }
-        self.connect_entry(&button, entry.clone(), action);
-        let Some(resume) = self.resume_button(entry) else {
-            return button.upcast();
-        };
-        resume.set_valign(gtk::Align::Center);
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        line.append(&button);
-        line.append(&resume);
-        line.upcast()
-    }
-
-    fn entry_card(&self, entry: &Value, in_album: bool) -> gtk::Widget {
-        let action = entry_action(entry, in_album);
-        if in_album {
-            // Songs: a track row, number, title and duration.
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let number = gtk::Label::new(Some(
-                &entry["number"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-            ));
-            number.add_css_class("okp-music-track-number");
-            row.append(&number);
-            let title = gtk::Label::new(Some(entry_title(entry)));
-            title.add_css_class("okp-music-track-title");
-            title.set_tooltip_text(Some(entry_title(entry)));
-            title.set_xalign(0.0);
-            title.set_hexpand(true);
-            title.set_ellipsize(pango::EllipsizeMode::End);
-            row.append(&title);
-            if let Some(seconds) = entry["duration"].as_f64() {
-                let total = seconds.max(0.0) as u64;
-                let duration = gtk::Label::new(Some(&format!("{}:{:02}", total / 60, total % 60)));
-                duration.add_css_class("okp-music-track-duration");
-                row.append(&duration);
-            }
-            let button = gtk::Button::new();
-            button.add_css_class("okp-music-track");
-            button.set_has_frame(false);
-            button.set_hexpand(true);
-            button.set_child(Some(&row));
-            self.connect_entry(&button, entry.clone(), action);
-            return button.upcast();
-        }
-        let (cover_w, cover_h, _) = card_cover_size(entry);
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        column.add_css_class("okp-music-card");
-        column.set_size_request(cover_w, -1);
-        column.set_halign(gtk::Align::Start);
-        column.set_valign(gtk::Align::Start);
-        let cover_overlay = self.entry_cover_widget(entry, cover_w, cover_h);
-        column.append(&cover_overlay);
-        // Two lines before an ellipsis; a name without spaces breaks between characters.
-        let title = gtk::Label::new(Some(entry_title(entry)));
-        title.add_css_class("okp-music-card-title");
-        title.add_css_class("okp-library-card-title");
-        title.set_xalign(0.0);
-        title.set_width_chars(1);
-        title.set_max_width_chars(1);
-        title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::WordChar);
-        title.set_lines(2);
-        title.set_ellipsize(pango::EllipsizeMode::End);
-        crate::home_view::break_without_hyphens(&title);
-        column.append(&title);
-        let byline = match (&action, entry_year(entry)) {
-            _ if entry["why"].is_string() => entry["why"].as_str().unwrap_or("").to_owned(),
-            (_, _) if entry["artists"].is_array() => entry["artists"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-            (EntryAction::Open, _) => folder_caption(entry),
-            (EntryAction::Photo, _) => "Photo".to_owned(),
-            _ if entry["episodeLabel"].is_string() => {
-                entry["episodeLabel"].as_str().unwrap_or("").to_owned()
-            }
-            (_, Some(year)) => year.to_string(),
-            _ => String::new(),
-        };
-        if !byline.is_empty() {
-            let byline_label = gtk::Label::new(Some(&byline));
-            byline_label.add_css_class("okp-music-card-byline");
-            byline_label.set_xalign(0.0);
-            byline_label.set_width_chars(1);
-            byline_label.set_max_width_chars(1);
-            byline_label.set_ellipsize(pango::EllipsizeMode::End);
-            column.append(&byline_label);
-        }
-        let button = gtk::Button::new();
-        button.add_css_class("okp-music-card-button");
-        button.set_has_frame(false);
-        button.set_halign(gtk::Align::Start);
-        button.set_valign(gtk::Align::Start);
-        button.set_hexpand(false);
-        button.set_child(Some(&column));
-        button.set_tooltip_text(Some(entry_title(entry)));
-        if action == EntryAction::None {
-            button.set_sensitive(false);
-        }
-        self.connect_entry(&button, entry.clone(), action);
-        let Some(resume) = self.resume_button(entry) else {
-            return button.upcast();
-        };
-        // On the cover, whose size does not depend on the length of the name.
-        resume.set_halign(gtk::Align::Start);
-        resume.set_valign(gtk::Align::Start);
-        resume.set_margin_start(cover_w - 42);
-        resume.set_margin_top(cover_h - 52);
-        let card = gtk::Overlay::new();
-        card.set_halign(gtk::Align::Start);
-        card.set_valign(gtk::Align::Start);
-        card.set_child(Some(&button));
-        card.add_overlay(&resume);
-        card.upcast()
+        self.connect_entry(&button, entry.clone(), entry_action(entry, true));
+        button.upcast()
     }
 
     /// The cover of a card, with a bar for what was watched of it.
@@ -4279,24 +4130,18 @@ impl LibrarySurface {
         // out from under the pointer on mouse-down before `clicked` fires.
         button.set_focus_on_click(false);
         let me = self.me.borrow().clone();
-        let resume_at = entry_place(&entry);
-        if let EntryAction::Video(id) = &action {
+        if let Some(id) = entry["id"].as_str() {
             self.mark_chosen(button, id);
         }
         button.connect_clicked(move |button| {
             let Some(me) = me.upgrade() else { return };
             match &action {
-                EntryAction::Open => match entry["library"].as_str() {
-                    // On the overview: it opens from its library.
-                    Some(library) => {
-                        me.open_inside(library, entry["id"].as_str().unwrap_or_default());
-                    }
-                    None => me.open_folder(&entry),
-                },
-                EntryAction::Video(id) => {
-                    me.choose_card(button);
-                    me.open_details(entry.clone(), id.clone(), resume_at);
+                // An album shows its songs beside the others.
+                EntryAction::Open if entry["kind"] == "MusicAlbum" => {
+                    me.open_title(&entry, Some(button));
                 }
+                EntryAction::Open => me.open_folder(&entry),
+                EntryAction::Video(_) => me.open_title(&entry, Some(button)),
                 EntryAction::Song => me.play_song(&entry),
                 EntryAction::Photo => me.open_photo(&entry),
                 EntryAction::None => {}
@@ -4304,332 +4149,147 @@ impl LibrarySurface {
         });
     }
 
-    fn open_details(&self, entry: Value, id: String, resume_at: f64) {
+    /// The viewer pressed a title: it is on the screen with everything there is about it.
+    fn open_title(&self, entry: &Value, card: Option<&gtk::Button>) {
         self.pending_collection.take(); // this choice is the later one
         self.set_notice(None);
-        while let Some(child) = self.details_box.first_child() {
-            self.details_box.remove(&child);
+        self.show_whole(entry, card);
+    }
+
+    /// People, links and chapters, as the server knows them.
+    fn draw_details(&self, words: &Words, details: &Value, meta: Vec<String>, id: &str) {
+        let mut full_meta = meta;
+        if let Some(cert) = details["certificate"].as_str().filter(|s| !s.is_empty()) {
+            full_meta.push(cert.to_owned());
         }
-        let epoch = self.epoch.get().wrapping_add(1);
-        self.epoch.set(epoch);
-        self.show_panel(&id);
-
-        let back_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        back_row.set_halign(gtk::Align::End);
-        let back_btn = gtk::Button::from_icon_name("okp-window-close-symbolic");
-        back_btn.add_css_class("okp-library-icon-btn");
-        back_btn.set_has_frame(false);
-        back_btn.set_tooltip_text(Some("Close (Esc)"));
-        let me_back = self.me.borrow().clone();
-        back_btn.connect_clicked(move |_| {
-            if let Some(me) = me_back.upgrade() {
-                me.close_panel(true);
-            }
-        });
-        back_row.append(&back_btn);
-        self.details_box.append(&back_row);
-
-        let hero = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        hero.add_css_class("okp-library-details-hero");
-        let bare = entry_without_picture(&entry);
-        // A frame of the video is shown whole; a cover has the shape of the cards.
-        let (cover_w, cover_h) = if bare.is_some() {
-            (332, 187)
-        } else {
-            (154, 231)
-        };
-        let poster = gtk::Picture::new();
-        poster.set_size_request(cover_w, cover_h);
-        poster.set_content_fit(gtk::ContentFit::Cover);
-        poster.set_can_shrink(true);
-        let entry_id = entry_cover(&entry).unwrap_or(&id);
-        poster.set_widget_name(entry_id);
-        let poster_tex = {
-            let model = self.model.borrow();
-            model
-                .textures
-                .get(entry_id)
-                .or_else(|| model.textures.get(&id))
-                .cloned()
-        };
-        poster.set_paintable(poster_tex.as_ref());
-        if poster_tex.is_some() && bare.is_none() {
-            poster.add_css_class("okp-library-cover");
-            poster.set_valign(gtk::Align::Start);
-            poster.set_halign(gtk::Align::Start);
-            hero.append(&poster);
-        } else {
-            // Until the picture is there, or when there is none: the tile and glyph of the cards.
-            let cover = gtk::Overlay::new();
-            cover.add_css_class("okp-library-cover");
-            cover.set_size_request(cover_w, cover_h);
-            cover.set_overflow(gtk::Overflow::Hidden);
-            cover.set_valign(gtk::Align::Start);
-            cover.set_halign(gtk::Align::Start);
-            let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            placeholder.add_css_class("okp-library-cover-placeholder");
-            let glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
-            glyph.add_css_class("okp-library-cover-glyph");
-            glyph.set_pixel_size(40);
-            glyph.set_vexpand(true);
-            glyph.set_visible(poster_tex.is_none());
-            placeholder.append(&glyph);
-            cover.set_child(Some(&placeholder));
-            cover.add_overlay(&poster);
-            cover.set_measure_overlay(&poster, false);
-            hero.append(&cover);
-            if let Some(id) = bare.filter(|_| poster_tex.is_none()) {
-                self.make_still_first(id);
-            }
+        if let Some(score) = details["community"].as_f64() {
+            full_meta.push(format!("★ {:.1}", score));
+        }
+        if let Some(critic) = details["critic"].as_f64() {
+            full_meta.push(format!("Critics {:.0}%", critic));
+        }
+        if let Some(dir) = details["director"].as_str().filter(|s| !s.is_empty()) {
+            full_meta.push(format!("Director: {dir}"));
+        }
+        words.show_meta(&full_meta);
+        let extra_box = &words.extra;
+        if extra_box.parent().is_none() {
+            return; // the overview has no room for the rest
         }
 
-        let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        info.set_hexpand(true);
-        info.set_valign(gtk::Align::Start);
-        let title = gtk::Label::new(Some(entry_title(&entry)));
-        title.add_css_class("okp-library-details-title");
-        title.set_xalign(0.0);
-        title.set_wrap(true);
-        title.set_selectable(true);
-        info.append(&title);
-
-        let mut meta_parts = Vec::new();
-        if let Some(label) = entry["episodeLabel"].as_str() {
-            meta_parts.push(label.to_owned());
-            meta_parts.extend(entry["video"]["title"].as_str().map(str::to_owned));
-        }
-        if let Some(year) = entry_year(&entry) {
-            meta_parts.push(year.to_string());
-        }
-        if let Some(dur) = entry["video"]["duration"]
-            .as_f64()
-            .or_else(|| entry["duration"].as_f64())
-            .filter(|d| *d > 0.0)
-        {
-            let mins = (dur / 60.0).round() as u64;
-            if mins >= 60 {
-                meta_parts.push(format!("{}h {}m", mins / 60, mins % 60));
-            } else if mins > 0 {
-                meta_parts.push(format!("{mins}m"));
-            }
-        }
-        let meta_label = gtk::Label::new(Some(&meta_parts.join("  ·  ")));
-        meta_label.add_css_class("okp-library-row-meta");
-        meta_label.set_xalign(0.0);
-        meta_label.set_wrap(true);
-        meta_label.set_visible(!meta_parts.is_empty());
-        info.append(&meta_label);
-
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let play_text = if resume_at > 1.0 {
-            format!(
-                "Resume  {}",
-                okp_core::music_library::format_clock(resume_at)
-            )
-        } else {
-            "Play".to_owned()
-        };
-        let play_btn = gtk::Button::with_label(&play_text);
-        play_btn.add_css_class("okp-library-primary-btn");
-        play_btn.set_has_frame(false);
-        {
-            let me_play = self.me.borrow().clone();
-            let vid = id.clone();
-            play_btn.connect_clicked(move |_| {
-                if let Some(me) = me_play.upgrade() {
-                    me.open_from_folder(vid.clone(), VideoStart::Resume(resume_at));
+        if let Some(links) = details["links"].as_array().filter(|a| !a.is_empty()) {
+            let link_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            for link in links {
+                if let (Some(name), Some(url)) = (link["name"].as_str(), link["url"].as_str()) {
+                    let btn = gtk::LinkButton::with_label(url, name);
+                    btn.add_css_class("okp-library-secondary-btn");
+                    link_row.append(&btn);
                 }
-            });
+            }
+            extra_box.append(&link_row);
         }
-        actions.append(&play_btn);
-        if resume_at > 1.0 {
-            let restart_btn = gtk::Button::with_label("Play from beginning");
-            restart_btn.add_css_class("okp-library-secondary-btn");
-            restart_btn.set_has_frame(false);
-            let me_restart = self.me.borrow().clone();
-            let vid = id.clone();
-            restart_btn.connect_clicked(move |_| {
-                if let Some(me) = me_restart.upgrade() {
-                    me.open_from_folder(vid.clone(), VideoStart::Beginning);
+
+        let detail_key = details["key"].as_str().map(str::to_owned);
+        if let Some(cast) = details["cast"].as_array().filter(|a| !a.is_empty()) {
+            let hdr = gtk::Label::new(Some("Cast"));
+            hdr.add_css_class("okp-library-details-section");
+            hdr.set_xalign(0.0);
+            extra_box.append(&hdr);
+
+            let flow = gtk::FlowBox::new();
+            flow.set_selection_mode(gtk::SelectionMode::None);
+            flow.set_column_spacing(12);
+            flow.set_row_spacing(10);
+            flow.set_min_children_per_line(1);
+            flow.set_max_children_per_line(6);
+            for (idx, actor) in cast.iter().take(12).enumerate() {
+                let name = actor["name"].as_str().unwrap_or("").trim();
+                if name.is_empty() {
+                    continue;
                 }
-            });
-            actions.append(&restart_btn);
-        }
-        info.append(&actions);
-        if let Some(relatives) = self.panel_relatives(&entry) {
-            info.append(&relatives);
-        }
-
-        let overview_text = entry["overview"]
-            .as_str()
-            .or_else(|| entry["video"]["overview"].as_str())
-            .unwrap_or("")
-            .trim();
-        if !overview_text.is_empty() {
-            let overview = gtk::Label::new(Some(overview_text));
-            overview.add_css_class("okp-library-details-overview");
-            overview.set_xalign(0.0);
-            overview.set_wrap(true);
-            overview.set_selectable(true);
-            overview.set_max_width_chars(78);
-            info.append(&overview);
-        }
-
-        let extra_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        let loading_lbl = gtk::Label::new(Some("Loading cast, ratings and chapters…"));
-        loading_lbl.add_css_class("okp-library-row-meta");
-        loading_lbl.set_xalign(0.0);
-        extra_box.append(&loading_lbl);
-        info.append(&extra_box);
-
-        hero.append(&info);
-        self.details_box.append(&hero);
-
-        let vid_for_chapters = id.clone();
-        let meta_for_reply = meta_label.clone();
-        let meta_base = meta_parts;
-        self.send(json!({"action":"details","id":id}), move |me, reply| {
-            if me.epoch.get() != epoch {
-                return;
-            }
-            while let Some(child) = extra_box.first_child() {
-                extra_box.remove(&child);
-            }
-            let Some(details) = reply.get("details").filter(|v| v.is_object()) else {
-                return;
-            };
-            let mut full_meta = meta_base.clone();
-            if let Some(cert) = details["certificate"].as_str().filter(|s| !s.is_empty()) {
-                full_meta.push(cert.to_owned());
-            }
-            if let Some(score) = details["community"].as_f64() {
-                full_meta.push(format!("★ {:.1}", score));
-            }
-            if let Some(critic) = details["critic"].as_f64() {
-                full_meta.push(format!("Critics {:.0}%", critic));
-            }
-            if let Some(dir) = details["director"].as_str().filter(|s| !s.is_empty()) {
-                full_meta.push(format!("Director: {dir}"));
-            }
-            if !full_meta.is_empty() {
-                meta_for_reply.set_text(&full_meta.join("  ·  "));
-                meta_for_reply.set_visible(true);
-            }
-
-            if let Some(links) = details["links"].as_array().filter(|a| !a.is_empty()) {
-                let link_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                for link in links {
-                    if let (Some(name), Some(url)) = (link["name"].as_str(), link["url"].as_str()) {
-                        let btn = gtk::LinkButton::with_label(url, name);
-                        btn.add_css_class("okp-library-secondary-btn");
-                        link_row.append(&btn);
-                    }
+                let role = actor["role"].as_str().unwrap_or("").trim();
+                let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                card.add_css_class("okp-library-cast-card");
+                card.set_size_request(190, -1);
+                let pic = gtk::Picture::new();
+                pic.add_css_class("okp-library-cast-avatar");
+                pic.set_size_request(44, 44);
+                pic.set_content_fit(gtk::ContentFit::Cover);
+                pic.set_can_shrink(true);
+                card.append(&pic);
+                let txt = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                txt.set_valign(gtk::Align::Center);
+                txt.set_hexpand(true);
+                let n_lbl = gtk::Label::new(Some(name));
+                n_lbl.add_css_class("okp-library-row-title");
+                n_lbl.set_xalign(0.0);
+                n_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                txt.append(&n_lbl);
+                if !role.is_empty() {
+                    let r_lbl = gtk::Label::new(Some(role));
+                    r_lbl.add_css_class("okp-library-row-meta");
+                    r_lbl.set_xalign(0.0);
+                    r_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    txt.append(&r_lbl);
                 }
-                extra_box.append(&link_row);
-            }
+                card.append(&txt);
+                flow.insert(&card, -1);
 
-            let detail_key = details["key"].as_str().map(str::to_owned);
-            if let Some(cast) = details["cast"].as_array().filter(|a| !a.is_empty()) {
-                let hdr = gtk::Label::new(Some("Cast"));
-                hdr.add_css_class("okp-library-details-section");
-                hdr.set_xalign(0.0);
-                extra_box.append(&hdr);
-
-                let flow = gtk::FlowBox::new();
-                flow.set_selection_mode(gtk::SelectionMode::None);
-                flow.set_column_spacing(12);
-                flow.set_row_spacing(10);
-                flow.set_min_children_per_line(1);
-                flow.set_max_children_per_line(6);
-                for (idx, actor) in cast.iter().take(12).enumerate() {
-                    let name = actor["name"].as_str().unwrap_or("").trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let role = actor["role"].as_str().unwrap_or("").trim();
-                    let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                    card.add_css_class("okp-library-cast-card");
-                    card.set_size_request(190, -1);
-                    let pic = gtk::Picture::new();
-                    pic.add_css_class("okp-library-cast-avatar");
-                    pic.set_size_request(44, 44);
-                    pic.set_content_fit(gtk::ContentFit::Cover);
-                    pic.set_can_shrink(true);
-                    card.append(&pic);
-                    let txt = gtk::Box::new(gtk::Orientation::Vertical, 1);
-                    txt.set_valign(gtk::Align::Center);
-                    txt.set_hexpand(true);
-                    let n_lbl = gtk::Label::new(Some(name));
-                    n_lbl.add_css_class("okp-library-row-title");
-                    n_lbl.set_xalign(0.0);
-                    n_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                    txt.append(&n_lbl);
-                    if !role.is_empty() {
-                        let r_lbl = gtk::Label::new(Some(role));
-                        r_lbl.add_css_class("okp-library-row-meta");
-                        r_lbl.set_xalign(0.0);
-                        r_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                        txt.append(&r_lbl);
-                    }
-                    card.append(&txt);
-                    flow.insert(&card, -1);
-
-                    if let Some(key) = detail_key.clone() {
-                        let (ptx, prx) = std::sync::mpsc::channel::<Option<String>>();
-                        std::thread::spawn(move || {
-                            let _ = ptx.send(okp_core::jellyfin::focus_portrait(&key, idx));
-                        });
-                        let pic_weak = pic.downgrade();
-                        glib::timeout_add_local(Duration::from_millis(40), move || {
-                            match prx.try_recv() {
-                                Ok(Some(encoded)) => {
-                                    if let Some(p) = pic_weak.upgrade() {
-                                        let bytes = glib::base64_decode(&encoded);
-                                        if let Ok(tex) = gdk::Texture::from_bytes(
-                                            &glib::Bytes::from_owned(bytes),
-                                        ) {
-                                            p.set_paintable(Some(&tex));
-                                        }
+                if let Some(key) = detail_key.clone() {
+                    let (ptx, prx) = std::sync::mpsc::channel::<Option<String>>();
+                    std::thread::spawn(move || {
+                        let _ = ptx.send(okp_core::jellyfin::focus_portrait(&key, idx));
+                    });
+                    let pic_weak = pic.downgrade();
+                    glib::timeout_add_local(Duration::from_millis(40), move || {
+                        match prx.try_recv() {
+                            Ok(Some(encoded)) => {
+                                if let Some(p) = pic_weak.upgrade() {
+                                    let bytes = glib::base64_decode(&encoded);
+                                    if let Ok(tex) = gdk::Texture::from_bytes(
+                                        &glib::Bytes::from_owned(bytes),
+                                    ) {
+                                        p.set_paintable(Some(&tex));
                                     }
-                                    glib::ControlFlow::Break
                                 }
-                                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                    glib::ControlFlow::Break
-                                }
-                                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                    glib::ControlFlow::Continue
-                                }
+                                glib::ControlFlow::Break
                             }
-                        });
-                    }
-                }
-                extra_box.append(&flow);
-            }
-
-            if let Some(chapters) = details["chapters"].as_array().filter(|a| !a.is_empty()) {
-                let hdr = gtk::Label::new(Some("Chapters"));
-                hdr.add_css_class("okp-library-details-section");
-                hdr.set_xalign(0.0);
-                extra_box.append(&hdr);
-                let pictures = detail_key
-                    .clone()
-                    .filter(|_| details["chapterPictures"] == true);
-                let play: Rc<dyn Fn(f64)> = {
-                    let me = me.me.borrow().clone();
-                    let vid = vid_for_chapters.clone();
-                    Rc::new(move |start| {
-                        if let Some(me) = me.upgrade() {
-                            me.open_from_folder(vid.clone(), VideoStart::Chapter(start));
+                            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                glib::ControlFlow::Break
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                glib::ControlFlow::Continue
+                            }
                         }
-                    })
-                };
-                let shown = &chapters[..chapters.len().min(24)];
-                extra_box.append(&match pictures {
-                    Some(key) => chapter_cards(shown, key, &play),
-                    None => chapter_buttons(shown, &play),
-                });
+                    });
+                }
             }
-        });
+            extra_box.append(&flow);
+        }
+
+        if let Some(chapters) = details["chapters"].as_array().filter(|a| !a.is_empty()) {
+            let hdr = gtk::Label::new(Some("Chapters"));
+            hdr.add_css_class("okp-library-details-section");
+            hdr.set_xalign(0.0);
+            extra_box.append(&hdr);
+            let pictures = detail_key
+                .clone()
+                .filter(|_| details["chapterPictures"] == true);
+            let play: Rc<dyn Fn(f64)> = {
+                let me = self.me.borrow().clone();
+                let vid = id.to_owned();
+                Rc::new(move |start| {
+                    if let Some(me) = me.upgrade() {
+                        me.open_from_folder(vid.clone(), VideoStart::Chapter(start));
+                    }
+                })
+            };
+            let shown = &chapters[..chapters.len().min(24)];
+            extra_box.append(&match pictures {
+                Some(key) => chapter_cards(shown, key, &play),
+                None => chapter_buttons(shown, &play),
+            });
+        }
     }
 
     fn open_photo(&self, entry: &Value) {
@@ -4835,6 +4495,7 @@ impl LibrarySurface {
             })
         };
         let film = ChosenVideo {
+            picked: self.picked_tracks(&id),
             id,
             version: None,
             folder,
@@ -4853,6 +4514,7 @@ impl LibrarySurface {
             id,
             version,
             folder: Vec::new(),
+            picked: None,
         };
         self.open_choice(film, start, phone);
     }
@@ -4887,6 +4549,7 @@ impl LibrarySurface {
             id,
             version,
             folder,
+            picked,
         } = film;
         // The later choice wins over a film that is still coming back.
         self.returning.take();
@@ -4896,7 +4559,13 @@ impl LibrarySurface {
         }
         // A new policy drops what was listed before it, and the choice was made from that.
         let mut request = json!({"action":"play","id":id,"lookup":true});
-        if let Some(version) = &version {
+        if let Some(picked) = picked.as_ref().filter(|_| version.is_none()) {
+            for key in ["version", "selection"] {
+                if !picked[key].is_null() {
+                    request[key] = picked[key].clone();
+                }
+            }
+        } else if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
         // Started over here, a film stays in the edition its place was kept in.
         } else if (phone.is_none() || matches!(start, VideoStart::Resume(_))) && !private {
@@ -4941,6 +4610,7 @@ impl LibrarySurface {
                     id,
                     version,
                     folder,
+                    picked,
                 };
                 me.open_chosen_video(film, start, phone, private, choice);
                 return;
@@ -4965,6 +4635,7 @@ impl LibrarySurface {
                     id: id.clone(),
                     version: Some(first.to_owned()),
                     folder,
+                    picked: None,
                 };
                 me.open_chosen_video(film, start, phone, private, choice);
                 return;
@@ -5441,8 +5112,9 @@ impl LibrarySurface {
             else {
                 return;
             };
-            me.model.borrow_mut().textures.insert(key, texture);
+            me.model.borrow_mut().textures.insert(key.clone(), texture);
             me.notify_home_movies();
+            me.face_came(&key);
         });
     }
 
@@ -5626,7 +5298,8 @@ impl LibrarySurface {
     fn apply_texture(&self, id: &str, texture: &gdk::Texture) {
         self.apply_texture_in(self.grid.first_child(), id, texture);
         self.apply_texture_in(self.shelves_box.first_child(), id, texture);
-        self.apply_texture_in(self.details_box.first_child(), id, texture);
+        self.colour_spines(id, texture);
+        self.face_came(id);
     }
 
     fn apply_texture_in(&self, first: Option<gtk::Widget>, id: &str, texture: &gdk::Texture) {
@@ -5855,7 +5528,7 @@ pub(crate) struct LibraryToolbar {
     pub(crate) sort_button: gtk::MenuButton,
     sort_face: gtk::Box,
     sort_label: gtk::Label,
-    /// Grid / List: two underlined tabs wide, one icon button narrow.
+    /// Cinema / Collection, the two looks of music: two underlined tabs wide, one icon button narrow.
     view_tabs: gtk::Box,
     pub(crate) grid_tab: gtk::Button,
     pub(crate) list_tab: gtk::Button,
@@ -5881,11 +5554,11 @@ impl LibraryToolbar {
         let libraries = gtk::Box::new(gtk::Orientation::Vertical, 2);
         libraries.add_css_class("okp-library-side-list");
         let side = gtk::ScrolledWindow::new();
-        side.add_css_class("okp-library-side");
         side.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         side.set_vexpand(true);
         side.set_child(Some(&libraries));
         side.set_size_request(SIDE_WIDTH, -1);
+        side.set_hexpand(false);
 
         let crumb = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         crumb.add_css_class("okp-library-crumb");
@@ -5925,9 +5598,9 @@ impl LibraryToolbar {
         let view_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         view_tabs.add_css_class("okp-library-view-tabs");
         view_tabs.set_valign(gtk::Align::Center);
-        let grid_tab = gtk::Button::with_label("Grid");
-        let list_tab = gtk::Button::with_label("List");
-        for tab in [&grid_tab, &list_tab] {
+        let grid_tab = gtk::Button::with_label("Collection");
+        let list_tab = gtk::Button::with_label("Cinema");
+        for tab in [&list_tab, &grid_tab] {
             tab.add_css_class("okp-view-tab");
             tab.set_has_frame(false);
             view_tabs.append(tab);
@@ -6069,8 +5742,8 @@ impl LibraryToolbar {
             }
         }
         let (icon, tip) = match view {
-            Some(LibraryView::List) => ("okp-view-grid-symbolic", "Show as grid"),
-            _ => ("okp-view-list-symbolic", "Show as list"),
+            Some(LibraryView::List) => ("okp-view-grid-symbolic", "Show as collection"),
+            _ => ("okp-view-list-symbolic", "Show as cinema"),
         };
         self.view_toggle.set_icon_name(icon);
         self.view_toggle.set_tooltip_text(Some(tip));
@@ -6121,6 +5794,11 @@ impl LibraryToolbar {
                 name.set_width_chars(1);
                 name.set_ellipsize(pango::EllipsizeMode::End);
                 face.append(&name);
+                let new = gtk::Label::new(None);
+                new.add_css_class("okp-library-new");
+                new.set_visible(false);
+                new.set_tooltip_text(Some("New in the last 30 days"));
+                face.append(&new);
                 let button = gtk::Button::new();
                 button.add_css_class("okp-library-side-row");
                 button.set_has_frame(false);
@@ -6140,6 +5818,19 @@ impl LibraryToolbar {
             }
         }
         anew
+    }
+
+    /// How many titles came to each library lately, beside its name.
+    fn show_new(&self, counts: &HashMap<String, usize>) {
+        for (id, button) in self.buttons.borrow().iter() {
+            let face = button.child();
+            let label = face.and_then(|face| face.last_child());
+            if let Some(label) = label.and_downcast::<gtk::Label>() {
+                let count = counts.get(id).copied().unwrap_or(0);
+                label.set_text(&count.to_string());
+                label.set_visible(count > 0);
+            }
+        }
     }
 
     fn collection_buttons(&self) -> Vec<(String, gtk::Button)> {
@@ -6315,6 +6006,59 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-dark button.okp-library-side-row.is-selected { background: @okp_dark_selected; font-weight: 650; }
         .okp-library-side-list separator { margin: 8px 4px; }
         .okp-library-shelves { padding: 6px 0 24px 0; }
+        .okp-library-page { transition: background-color 700ms linear; }
+        .okp-library-stage { padding: 12px 24px 24px 24px; }
+        .okp-library-stage.is-above { padding: 8px 12px 8px 12px; }
+        .okp-library-screen { background: #0a0a0a; border-radius: 4px; }
+        .okp-library-screen-title { font-size: 34px; font-weight: 500; letter-spacing: -0.02em; color: #f2eee4; background: #181818; padding: 24px; }
+        .is-above .okp-library-screen-title { font-size: 20px; }
+        .okp-library-words { margin-top: 2px; }
+        .okp-library-stage .okp-library-details-title { font-size: 32px; font-weight: 500; letter-spacing: -0.03em; }
+        .okp-library-stage.is-above .okp-library-details-title { font-size: 20px; }
+        .okp-library-page.is-collection .okp-library-stage .okp-library-details-title { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+        .okp-library-fact { font-size: 13px; font-feature-settings: 'tnum'; }
+        .is-light .okp-library-fact, .is-light .okp-library-track-title { color: @okp_light_text; }
+        .is-dark .okp-library-fact, .is-dark .okp-library-track-title { color: @okp_dark_text; }
+        .okp-library-track-title { font-size: 13.5px; }
+        dropdown.okp-library-track-picker > button { min-height: 30px; padding: 0 10px; border-radius: 6px; font-size: 13px; font-weight: 500; box-shadow: none; }
+        .is-light dropdown.okp-library-track-picker > button { background: alpha(@okp_light_text, 0.06); border: 1px solid transparent; color: @okp_light_text; }
+        .is-dark dropdown.okp-library-track-picker > button { background: alpha(@okp_dark_text, 0.08); border: 1px solid transparent; color: @okp_dark_text; }
+        .is-light dropdown.okp-library-track-picker > button:hover { background: alpha(@okp_light_text, 0.11); }
+        .is-dark dropdown.okp-library-track-picker > button:hover { background: alpha(@okp_dark_text, 0.14); }
+        .okp-library-new { font-size: 12px; font-weight: 650; font-feature-settings: 'tnum'; }
+        button.okp-library-lead-button { margin: 6px 10px 12px 14px; padding: 8px 10px; border: none; border-radius: 8px; background: transparent; box-shadow: none; }
+        .is-light button.okp-library-lead-button { color: @okp_light_text; }
+        .is-dark button.okp-library-lead-button { color: @okp_dark_text; }
+        .is-light button.okp-library-lead-button:hover { background: alpha(@okp_light_text, 0.07); }
+        .is-dark button.okp-library-lead-button:hover { background: alpha(@okp_dark_text, 0.09); }
+        progressbar.okp-library-reel { margin-top: 4px; }
+        progressbar.okp-library-reel trough, progressbar.okp-library-reel progress { min-height: 3px; min-width: 0; border: none; border-radius: 0; }
+        .is-light progressbar.okp-library-reel trough { background: alpha(@okp_light_text, 0.16); }
+        .is-dark progressbar.okp-library-reel trough { background: alpha(@okp_dark_text, 0.18); }
+        .okp-library-row-end { min-width: 84px; margin-right: 10px; transition: opacity 140ms linear; }
+        button.okp-library-wide-card, button.okp-library-edition { padding: 0; margin-bottom: 14px; border: none; border-radius: 0; background: transparent; box-shadow: none; }
+        .okp-library-still { background: #181818; border-radius: 4px; }
+        .okp-library-still-title { font-size: 15px; font-weight: 500; color: #f2eee4; padding: 12px; }
+        .okp-library-mark { min-height: 3px; opacity: 0; }
+        .is-chosen .okp-library-mark { opacity: 1; }
+        .okp-library-sleeve { border-radius: 4px; }
+        .okp-library-sleeve .okp-library-cover { border-radius: 0; border: none; box-shadow: none; }
+        .is-light .okp-library-sleeve { border: 1px solid alpha(@okp_light_text, 0.14); }
+        .is-dark .okp-library-sleeve { border: 1px solid alpha(@okp_dark_text, 0.16); }
+        button.okp-library-edition { transition: transform 220ms ease; }
+        button.okp-library-edition:hover, button.okp-library-edition.is-chosen { transform: translateY(-4px); }
+        .okp-library-page.is-collection .okp-library-shelf { margin: 0 24px 18px 24px; }
+        .is-light .okp-library-page.is-collection .okp-library-shelf { border-bottom: 6px solid alpha(@okp_light_text, 0.12); }
+        .is-dark .okp-library-page.is-collection .okp-library-shelf { border-bottom: 6px solid alpha(@okp_dark_text, 0.14); }
+        .okp-library-page.is-collection .okp-library-shelf > .okp-library-shelf-head { margin: 14px 0 0 0; }
+        .okp-library-page.is-collection .okp-library-shelf flowbox.okp-library-grid { padding: 12px 0 0 0; }
+        .okp-library-shelf > .okp-library-shelf-head { margin: 16px 16px 0 24px; }
+        .okp-library-holder > .okp-library-resume { opacity: 0; transition: opacity 120ms linear; }
+        .okp-library-holder:hover > .okp-library-resume, .okp-library-holder:focus-within > .okp-library-resume { opacity: 1; }
+        .okp-library-holder:hover .okp-library-row-end, .okp-library-holder:focus-within .okp-library-row-end { opacity: 0; }
+        .okp-library-page.is-page .okp-library-shelves { padding: 6px 24px 24px 24px; }
+        .okp-library-page.is-page.is-narrow .okp-library-shelves { padding: 6px 12px 24px 12px; }
+        .okp-library-page.is-page .okp-library-shelf > button.okp-library-shelf-link { margin: 6px 0 2px -8px; }
         .okp-library-shelf-title { font-size: 16px; font-weight: 700; }
         .okp-library-shelf > .okp-library-shelf-title { margin: 18px 24px 0 24px; }
         button.okp-library-shelf-link { margin: 12px 16px -6px 16px; padding: 4px 8px; min-height: 26px; border: none; border-radius: 8px; background: transparent; box-shadow: none; }
@@ -6326,18 +6070,12 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-page.is-narrow .okp-library-shelf > .okp-library-shelf-title { margin: 14px 12px 0 12px; }
         .okp-library-page.is-narrow button.okp-library-shelf-link { margin: 10px 4px -6px 4px; }
         .okp-library-page.is-narrow .okp-library-shelf flowbox.okp-library-grid { padding: 10px 12px 4px 12px; }
-        .okp-library-lead { padding: 12px 24px 6px 24px; }
-        .okp-library-page.is-narrow .okp-library-lead { padding: 10px 12px 4px 12px; }
-        button.okp-library-resume { min-width: 32px; min-height: 32px; padding: 0; border: none; border-radius: 16px; background: rgba(0, 0, 0, 0.62); color: #ffffff; box-shadow: none; transition: background-color 140ms ease; }
-        button.okp-library-resume:hover { background: rgba(0, 0, 0, 0.82); }
+        button.okp-library-resume { min-width: 32px; min-height: 32px; padding: 0; border: none; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #ffffff; box-shadow: none; transition: background-color 140ms ease; }
+        button.okp-library-resume:hover { background: #000000; }
         .is-light button.okp-library-resume:focus-visible, .is-light button.okp-library-side-row:focus-visible, .is-light button.okp-library-shelf-link:focus-visible { outline: 2px solid alpha(@okp_light_focus, 0.85); outline-offset: -2px; }
         .is-dark button.okp-library-resume:focus-visible, .is-dark button.okp-library-side-row:focus-visible, .is-dark button.okp-library-shelf-link:focus-visible { outline: 2px solid alpha(@okp_dark_focus, 0.85); outline-offset: -2px; }
-        .is-light .is-chosen .okp-library-cover { outline: 2px solid @okp_light_accent; outline-offset: 2px; }
-        .is-dark .is-chosen .okp-library-cover { outline: 2px solid @okp_dark_accent; outline-offset: 2px; }
         .is-light button.okp-library-row.is-chosen { background: @okp_light_selected; }
         .is-dark button.okp-library-row.is-chosen { background: @okp_dark_selected; }
-        .is-light .okp-library-panel { border-left: 1px solid @okp_light_border_subtle; }
-        .is-dark .okp-library-panel { border-left: 1px solid @okp_dark_border_subtle; }
         .okp-library-crumb-title { font-size: 15px; font-weight: 650; }
         .is-light .okp-library-crumb-title { color: @okp_light_text; }
         .is-dark .okp-library-crumb-title { color: @okp_dark_text; }
@@ -6466,6 +6204,7 @@ pub(crate) fn visibility_request(
     request
 }
 
+mod cinema;
 mod live;
 mod pages;
 mod resumed_queue;
@@ -6562,36 +6301,6 @@ mod tests {
 
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
-    }
-
-    #[test]
-    fn a_collection_mostly_without_posters_opens_as_a_list() {
-        // 12 of 14 without a poster, as on the real library R5 captured.
-        let sparse: Vec<Value> = (0..14).map(|i| film(&format!("m{i}"), i < 2)).collect();
-        assert_eq!(library_view_for(&sparse, None), LibraryView::List);
-        // Posters for most: a grid.
-        let rich: Vec<Value> = (0..14).map(|i| film(&format!("m{i}"), i != 3)).collect();
-        assert_eq!(library_view_for(&rich, None), LibraryView::Grid);
-        // Exactly half: still a grid; the rule is "more than half missing".
-        let half: Vec<Value> = (0..4).map(|i| film(&format!("m{i}"), i < 2)).collect();
-        assert_eq!(library_view_for(&half, None), LibraryView::Grid);
-        // A poster on the video object counts too.
-        let nested = vec![json!({"id": "e", "video": {"artwork": true}})];
-        assert_eq!(library_view_for(&nested, None), LibraryView::Grid);
-    }
-
-    #[test]
-    fn the_users_choice_of_grid_or_list_wins_over_the_default() {
-        let sparse: Vec<Value> = (0..5).map(|i| film(&format!("m{i}"), false)).collect();
-        assert_eq!(
-            library_view_for(&sparse, Some(LibraryView::Grid)),
-            LibraryView::Grid
-        );
-        let rich: Vec<Value> = (0..5).map(|i| film(&format!("m{i}"), true)).collect();
-        assert_eq!(
-            library_view_for(&rich, Some(LibraryView::List)),
-            LibraryView::List
-        );
     }
 
     #[test]
