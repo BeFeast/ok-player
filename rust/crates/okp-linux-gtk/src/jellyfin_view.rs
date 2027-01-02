@@ -3747,9 +3747,9 @@ impl LibrarySurface {
 
     /// Cards whose rows stay are not drawn anew, so they do not flicker and keep the focus.
     fn render_changes(&self) {
-        self.live.patching.set(true);
+        let before = self.live.patching.replace(true); // the news may be half way through
         self.render_grid();
-        self.live.patching.set(false);
+        self.live.patching.set(before);
     }
 
     fn render_grid(&self) {
@@ -3895,7 +3895,7 @@ impl LibrarySurface {
                 if self.model.borrow().shelves.fresh_read {
                     "Nothing new in the last 30 days. Pick a library on the left."
                 } else {
-                    "Loading…"
+                    "Pick a library on the left."
                 }
             });
             self.status.set_visible(true);
@@ -4133,6 +4133,7 @@ impl LibrarySurface {
     /// The viewer pressed a title: it is on the screen with everything there is about it.
     fn open_title(&self, entry: &Value, card: Option<&gtk::Button>) {
         self.pending_collection.take(); // this choice is the later one
+        self.epoch.set(self.epoch.get() + 1); // a policy on its way leaves the page as it is
         self.set_notice(None);
         self.show_whole(entry, card);
     }

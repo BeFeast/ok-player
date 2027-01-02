@@ -6,7 +6,7 @@ use super::*;
 use okp_core::library_shelves::{self, LibraryShelf};
 
 /// A library with more rows than this is a plain grid that is read page by page.
-pub(super) const SHELVED_ROWS: u64 = 500;
+pub(super) const SHELVED_ROWS: u64 = if cfg!(test) { 36 } else { 500 };
 /// So many covers of a library are fetched before it is opened.
 const COVERS_AHEAD: usize = 24;
 
@@ -696,7 +696,12 @@ impl LibrarySurface {
         self.shelves_box.set_visible(true);
         let (mut stays, mut gone): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
         for drawn in before {
-            if drawn.1 == list && shelves.contains(&drawn.0) {
+            // A shelf of the overview is drawn anew when it changes. In a library only what came or
+            // went is, so the place and the focus stay.
+            let same = |shelf: &LibraryShelf| {
+                drawn.0 == *shelf || !overview && drawn.0.title == shelf.title
+            };
+            if drawn.1 == list && shelves.iter().any(same) {
                 stays.push(drawn);
             } else {
                 gone.push(drawn);
@@ -708,10 +713,16 @@ impl LibrarySurface {
         let mut drawn = Vec::new();
         let mut above: Option<gtk::Box> = None;
         for shelf in shelves {
-            let known = stays.iter().position(|(known, _, _)| *known == shelf);
+            let same = |known: &LibraryShelf| {
+                *known == shelf || !overview && known.title == shelf.title
+            };
+            let known = stays.iter().position(|(known, _, _)| same(known));
             let widget = match known {
                 Some(at) => {
-                    let (_, _, widget) = stays.swap_remove(at);
+                    let (before, _, widget) = stays.swap_remove(at);
+                    if before != shelf {
+                        self.patch_shelf(&widget, &before, &shelf, list);
+                    }
                     self.shelves_box
                         .reorder_child_after(&widget, above.as_ref());
                     widget
@@ -727,6 +738,81 @@ impl LibrarySurface {
         }
         self.pages.drawn.replace(drawn);
         true
+    }
+
+    /// Change only the cards whose rows came, went or are others now.
+    fn patch_shelf(
+        &self,
+        widget: &gtk::Box,
+        before: &LibraryShelf,
+        shelf: &LibraryShelf,
+        list: bool,
+    ) {
+        let Some(grid) = widget.last_child().and_downcast::<gtk::FlowBox>() else {
+            return;
+        };
+        if let Some(head) = widget.first_child() {
+            widget.remove(&head);
+        }
+        widget.prepend(&self.shelf_head(shelf));
+        let mut index = 0;
+        let mut stays = Vec::new();
+        for row in &before.rows {
+            if shelf.rows.contains(row) {
+                stays.push(row);
+                index += 1;
+            } else if let Some(card) = grid.child_at_index(index) {
+                grid.remove(&card);
+            }
+        }
+        // What stays in another order is put anew from there on.
+        let mut wanted = shelf.rows.iter().filter(|row| stays.contains(row));
+        let kept = stays.iter().zip(wanted.by_ref());
+        let kept = kept.take_while(|(old, new)| *old == new).count();
+        while let Some(card) = grid.child_at_index(kept as i32) {
+            grid.remove(&card);
+        }
+        stays.truncate(kept);
+        let mut drawn = stays.into_iter().peekable();
+        let mut fresh = Vec::new();
+        for (index, row) in shelf.rows.iter().enumerate() {
+            if drawn.next_if(|known| *known == row).is_some() {
+                continue;
+            }
+            grid.insert(&self.shelf_card(row, list), index as i32);
+            fresh.push(row);
+        }
+        self.fetch_covers(&fresh);
+    }
+
+    fn shelf_card(&self, row: &Value, list: bool) -> gtk::Widget {
+        if list {
+            self.cinema_row(row)
+        } else {
+            self.sleeve(row)
+        }
+    }
+
+    fn fetch_covers(&self, rows: &[&Value]) {
+        let covers = rows.iter().filter_map(|row| entry_cover(row));
+        self.fetch_artwork(covers.map(str::to_owned).collect());
+        let bare = rows.iter().filter_map(|row| entry_without_picture(row));
+        self.make_stills(bare.map(str::to_owned).collect());
+    }
+
+    /// The name of a shelf, and when its longest title ends.
+    fn shelf_head(&self, shelf: &LibraryShelf) -> gtk::Box {
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.add_css_class("okp-library-shelf-head");
+        let title = section_title(shelf.title);
+        title.set_hexpand(true);
+        head.append(&title);
+        if let Some(ends) = self.ends_by(shelf.title, &shelf.rows) {
+            let ends = gtk::Label::new(Some(&ends));
+            ends.add_css_class("okp-library-row-meta");
+            head.append(&ends);
+        }
+        head
     }
 
     /// The rows of all shelves on the page, the title to go on with first.
@@ -767,16 +853,7 @@ impl LibrarySurface {
             });
             column.append(&button);
         } else {
-            let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            head.add_css_class("okp-library-shelf-head");
-            title.set_hexpand(true);
-            head.append(&title);
-            if let Some(ends) = self.ends_by(shelf.title, &shelf.rows) {
-                let ends = gtk::Label::new(Some(&ends));
-                ends.add_css_class("okp-library-row-meta");
-                head.append(&ends);
-            }
-            column.append(&head);
+            column.append(&self.shelf_head(shelf));
         }
         if let Some(width) = card {
             for row in &shelf.rows {
@@ -798,24 +875,10 @@ impl LibrarySurface {
             grid.add_css_class("is-list");
         }
         for row in &shelf.rows {
-            let card = if list {
-                self.cinema_row(row)
-            } else {
-                self.sleeve(row)
-            };
-            grid.insert(&card, -1);
+            grid.insert(&self.shelf_card(row, list), -1);
         }
         column.append(&grid);
-        let rows = shelf.rows.iter();
-        self.fetch_artwork(
-            rows.clone()
-                .filter_map(|row| entry_cover(row).map(str::to_owned))
-                .collect(),
-        );
-        self.make_stills(
-            rows.filter_map(|row| entry_without_picture(row).map(str::to_owned))
-                .collect(),
-        );
+        self.fetch_covers(&shelf.rows.iter().collect::<Vec<_>>());
         column
     }
 

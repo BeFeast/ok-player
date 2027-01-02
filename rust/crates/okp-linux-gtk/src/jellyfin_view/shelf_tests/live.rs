@@ -50,10 +50,21 @@ impl Server {
 }
 
 fn cards(player: &Player) -> Vec<gtk::FlowBoxChild> {
-    let grid = &player.library.grid;
-    (0..)
-        .map_while(|index| grid.child_at_index(index))
-        .collect()
+    fn collect(widget: &gtk::Widget, found: &mut Vec<gtk::FlowBoxChild>) {
+        if let Some(card) = widget.downcast_ref::<gtk::FlowBoxChild>() {
+            found.push(card.clone());
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            collect(&widget, found);
+            child = widget.next_sibling();
+        }
+    }
+    let mut found = Vec::new();
+    collect(player.library.shelves_box.upcast_ref(), &mut found);
+    collect(player.library.grid.upcast_ref(), &mut found);
+    found
 }
 
 fn names(player: &Player) -> Vec<String> {

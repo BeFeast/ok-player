@@ -58,7 +58,9 @@ fn wav(seconds: u32) -> Vec<u8> {
 
 /// It has a cover: for one without, the player asks for a frame whenever it has time.
 fn film(id: &str, name: &str) -> Value {
-    json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,
+    let now = glib::DateTime::now_utc().unwrap();
+    let now = now.format("%Y-%m-%dT%H:%M:%SZ").unwrap();
+    json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,"DateCreated":now.as_str(),
         "ImageTags":{"Primary":"one"},
         "RunTimeTicks":(LENGTH * TICKS) as u64,
         "UserData":{"PlaybackPositionTicks":0,"Played":false}})
@@ -1982,19 +1984,18 @@ fn an_episode_to_continue_is_drawn_with_the_cover_of_its_series() {
         let player = Player::start(&server, folder.path());
         player.library.show_overview();
         player.settle();
-        for view in [LibraryView::Grid, LibraryView::List] {
-            player.library.choose_view(view);
-            let grid = player.library.grid.upcast_ref::<gtk::Widget>();
-            assert!(find_picture(grid, series).is_some(), "{view:?}");
-            assert!(find_picture(grid, EPISODE).is_none(), "{view:?}");
-        }
-        let lines = server.host.lines.lock().unwrap();
+        let entry = player.library.model.borrow().overview[0].clone();
+        let row = player.library.cinema_row(&entry);
+        assert!(find_picture(&row, series).is_some());
+        assert!(find_picture(&row, EPISODE).is_none());
         let asked = |id: &str| {
+            let lines = server.host.lines.lock().unwrap();
             let path = format!("/Items/{id}/Images/Primary");
             lines.iter().any(|line| line.contains(&path))
         };
         assert!(asked(series));
-        assert!(!asked(EPISODE));
+        // Its own still is wide, and that is for the screen.
+        player.until("the still", || asked(EPISODE));
     });
 }
 

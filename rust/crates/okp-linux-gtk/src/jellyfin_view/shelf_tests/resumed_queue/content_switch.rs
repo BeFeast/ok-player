@@ -877,6 +877,8 @@ fn a_page_that_loads_belongs_to_its_folder() {
             assert!(library.more_button.is_sensitive(), "{step}");
         };
         for step in ["back at once", "back later", "a film"] {
+            library.open_root("");
+            library.model.borrow_mut().kept.clear(); // read from its start each time
             library.open_root(MOVIES);
             player.settle();
             assert_eq!(listed(), 36);
@@ -1316,6 +1318,8 @@ fn a_right_click_on_a_library_opens_its_menu() {
             right_click.emit_by_name::<()>("pressed", &[&1_i32, &1.0_f64, &1.0_f64]);
             settle_main_loop(5);
             assert!(menu.is_mapped() && menu.width() > 50, "{narrow}");
+            menu.downcast_ref::<gtk::Popover>().unwrap().popdown();
+            settle_main_loop(5);
             for other in ["", COMPUTER_ID] {
                 let (_, button) = buttons.iter().find(|(id, _)| id == other).unwrap();
                 assert!(menu_of(button).is_none(), "{other:?} is no library");

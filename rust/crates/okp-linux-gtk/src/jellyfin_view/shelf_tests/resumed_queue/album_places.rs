@@ -93,6 +93,8 @@ fn a_page_of_albums_that_did_not_come_is_asked_for_when_the_viewer_looks() {
                 let pages = lines.iter().filter(|line| line.contains(&start));
                 pages
                     .filter(|line| line.contains(&format!("parentId={MUSIC}")))
+                    // What is new there is asked for by itself.
+                    .filter(|line| !line.contains("DateCreated"))
                     .count()
             };
             assert_eq!(of_albums(), tries, "{status} {page}");
@@ -581,8 +583,7 @@ fn a_click_that_waits_for_the_policy_gives_way_to_a_later_one() {
                 assert_eq!(player.listed(), 72, "{by}: its rows are not dead");
             }
             let page = player.library.browse_stack.visible_child_name();
-            let expected = if by == "a page" { "details" } else { "grid" };
-            assert_eq!(page.as_deref(), Some(expected), "{by}");
+            assert_eq!(page.as_deref(), Some("grid"), "{by}");
         }
     });
 }
