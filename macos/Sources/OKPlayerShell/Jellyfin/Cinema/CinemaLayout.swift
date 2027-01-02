@@ -14,6 +14,8 @@ struct CinemaLayout: Equatable {
     let details: CGRect?
     let style: Caption
     let narrow: Bool
+    /// The picture is upright or square, so the words stand beside it.
+    var tall: Bool { details.map { $0.minY < screen.maxY } ?? false }
 
     static let inset: CGFloat = 24
     static let foldedHeight: CGFloat = 184
@@ -40,7 +42,7 @@ struct CinemaLayout: Equatable {
                 let high = min(height * 0.6, area * 0.46 / aspect)
                 screen = CGRect(x: x, y: 4, width: high * aspect, height: high)
                 caption = .zero
-                details = CGRect(x: x + high * aspect + 4, y: 0, width: area - high * aspect - 4 + inset, height: height)
+                details = CGRect(x: x + high * aspect + 20, y: 0, width: area - high * aspect - 20 + inset, height: height)
             }
             return
         }

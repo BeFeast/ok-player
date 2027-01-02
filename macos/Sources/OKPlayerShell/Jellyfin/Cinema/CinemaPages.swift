@@ -113,7 +113,7 @@ extension JellyfinView {
                    caption: { cinemaCaption($0, row: row).buttonStyle(.plain) },
                    list: { layout in
                        switch page {
-                       case .overview: cinemaOverview(shelves, width: layout.list.width)
+                       case .overview: cinemaHome(shelves, width: layout.list.width)
                        case .library: cinemaList(layout)
                        case .title: cinemaTitle(layout)
                        }
@@ -135,7 +135,7 @@ extension JellyfinView {
         CinemaRoll(cinema: cinema) {
             VStack(alignment: .leading, spacing: 18) {
                 if let item = library.selection {
-                    if layout.narrow, let text = item.overview, !text.isEmpty {
+                    if layout.narrow, let text = cinemaOverview(item), !text.isEmpty {
                         Text(text).font(.system(size: 15)).lineSpacing(4).textSelection(.enabled)
                     }
                     cinemaMore(item, width: layout.list.width - 2 * CinemaLayout.inset)
@@ -183,7 +183,7 @@ extension JellyfinView {
         }
     }
 
-    private func cinemaOverview(_ shelves: [CinemaShelf], width: CGFloat) -> some View {
+    private func cinemaHome(_ shelves: [CinemaShelf], width: CGFloat) -> some View {
         let wide = width >= 665
         let others = shelves.filter { !$0.leads }
         let rows = others.flatMap(\.rows)
@@ -351,9 +351,10 @@ struct CinemaMusicList: View {
             CinemaRoll(cinema: library.cinema) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(shelves) { shelf in
-                        if !shelf.title.isEmpty { CinemaShelfHeading(shelf: shelf) }
                         ForEach(shelf.rows) { row in
-                            CinemaRowView(library: library, row: row, actions: actions).id(row.id)
+                            CinemaShelfStart(shelf: shelf, row: row) {
+                                CinemaRowView(library: library, row: row, actions: actions)
+                            }.id(row.id)
                                 .onAppear {
                                     if row.id == rows.last?.id, page.error == nil { library.loadMore(page) }
                                 }

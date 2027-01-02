@@ -17,9 +17,10 @@ final class CinemaTests: XCTestCase {
         let page = try JSONDecoder().decode(JellyfinReply.self, from: Data(#"""
         {"details":{"key":"page","cast":[],"crew":[],"links":[],"chapters":[]},"multiple":false,
          "versions":[{"id":"file","revision":"r1","label":"MKV",
-                      "audio":[{"index":1,"label":"English"},{"index":2,"label":"Russian"}],
+                      "audio":[{"index":1,"label":"English"},{"index":2,"label":"Russian","sound":"AAC · Stereo"}],
                       "subtitles":[{"index":5,"label":"English"}],
-                      "facts":[{"name":"Video","value":"3840 × 2160 · HEVC · HDR10"}]}]}
+                      "facts":[{"name":"Video","value":"3840 × 2160 · HEVC · HDR10"},
+                               {"name":"Audio","value":"Dolby TrueHD · 7.1"}]}]}
         """#.utf8))
         let library = JellyfinLibrary { request, reply in
             sent(request)
@@ -59,9 +60,11 @@ final class CinemaTests: XCTestCase {
         let library = try library(films) { if $0["action"] as? String == "play" { played = $0 } }
         library.glance(films[0])
         library.loadDetails(films[0])
-        XCTAssertEqual(library.chosen?.facts, [MediaFact(name: "Video", value: "3840 × 2160 · HEVC · HDR10")])
+        XCTAssertEqual(library.chosen?.facts?.map(\.value), ["3840 × 2160 · HEVC · HDR10", "Dolby TrueHD · 7.1"])
         library.audioIndex = 2
         library.subtitleIndex = 5
+        XCTAssertEqual(library.chosen?.told(withSound: library.audioIndex).last?.value, "AAC · Stereo",
+                       "the line for the sound tells of the one that was chosen")
         var source: MediaSource?
         library.play(films[0]) { opened, _ in source = opened }
         XCTAssertNotNil(source)

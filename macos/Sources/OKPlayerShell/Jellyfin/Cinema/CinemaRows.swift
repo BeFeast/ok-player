@@ -74,7 +74,10 @@ struct CinemaRowView: View {
             return [video.year.map { String($0) }, video.rating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) }]
                 .compactMap { $0 }.joined(separator: " · ")
         }
-        if let why = row.why { return why }
+        if let why = row.why {
+            // The time that is left stands at the end of the row.
+            return left == nil ? why : why.components(separatedBy: " · ").filter { !$0.hasSuffix(" left") }.joined(separator: " · ")
+        }
         if !opens { return row.node?.kind == "Photo" ? "Preview unavailable" : "Playback unavailable" }
         if let caption, caption.title != caption.original { return caption.original }
         if let node = row.node, node.video == nil {
@@ -193,6 +196,20 @@ struct CinemaPlayMark: View {
     }
 }
 
+/// The first row of a shelf brings the name of the shelf along, so that a list which goes to that row shows both.
+struct CinemaShelfStart<Row: View>: View {
+    let shelf: CinemaShelf
+    let row: CinemaRow
+    @ViewBuilder let content: () -> Row
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !shelf.title.isEmpty, shelf.rows.first?.id == row.id { CinemaShelfHeading(shelf: shelf) }
+            content()
+        }
+    }
+}
+
 /// The name of a shelf, and when the last title of it would end.
 struct CinemaShelfHeading: View {
     let shelf: CinemaShelf
@@ -263,7 +280,7 @@ struct CinemaCard: View {
             let light = library.cinema.covers[album.id] ?? CinemaLight.dim
             HStack(spacing: 0) {
                 if let image = library.posters[album.id] {
-                    Image(nsImage: image).resizable().aspectRatio(1, contentMode: .fit)
+                    Image(nsImage: image).resizable().aspectRatio(1, contentMode: .fit).layoutPriority(1)
                 }
                 Text(album.musicArtist ?? album.title).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                     .lineLimit(3).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -276,7 +293,7 @@ struct CinemaCard: View {
             if tile.aspect >= 1.3 { CinemaFrame(picture: tile) }
             else {
                 HStack(spacing: 0) {
-                    Image(decorative: tile.image, scale: 1).resizable().aspectRatio(tile.aspect, contentMode: .fit)
+                    Image(decorative: tile.image, scale: 1).resizable().aspectRatio(tile.aspect, contentMode: .fit).layoutPriority(1)
                     Text(name).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                         .lineLimit(4).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }

@@ -3,6 +3,8 @@ import SwiftUI
 struct MovieStream: Decodable {
     let index: Int
     let label: String
+    /// Codec and channels of a sound.
+    var sound: String? = nil
 }
 
 struct MovieDetails: Decodable {
@@ -12,6 +14,7 @@ struct MovieDetails: Decodable {
     var trailers: [Trailer]?
     var studios: [String]?
     let director, certificate: String?
+    var overview: String? = nil
     let community, critic: Double?
     let links: [Reference]
     let cast, crew: [FocusMovie.Person]

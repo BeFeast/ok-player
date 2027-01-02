@@ -128,7 +128,13 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
                 parts.push(label.into());
             }
         }
-        result.push(json!({"index":index,"label":parts.join(" · "),"external":external}));
+        let mut choice = json!({"index":index,"label":parts.join(" · "),"external":external});
+        if kind == "Audio"
+            && let Some(sound) = crate::jellyfin::facts::sound(row)
+        {
+            choice["sound"] = sound.into();
+        }
+        result.push(choice);
     }
     result.sort_by_key(|r| r["index"].as_i64());
     result

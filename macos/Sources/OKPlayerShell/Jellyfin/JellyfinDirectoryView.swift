@@ -139,7 +139,7 @@ struct JellyfinDirectoryView: View {
         let shelves = layout == .tracks ? [] : CinemaShelves.list(library, page: page, entries: items)
         let rows = shelves.flatMap(\.rows)
         VStack(alignment: .leading, spacing: 10) {
-            heading
+            heading.padding(.horizontal, layout == .tracks ? 0 : 8)
             ScrollViewReader { proxy in
                 ScrollView {
                     if layout == .tracks {
@@ -157,19 +157,19 @@ struct JellyfinDirectoryView: View {
                     } else {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(shelves) { shelf in
-                                if !shelf.title.isEmpty { CinemaShelfHeading(shelf: shelf) }
                                 ForEach(shelf.rows) { row in
-                                    CinemaRowView(library: library, row: row, actions: actions,
-                                                  copies: row.node.flatMap(\.video).map { page.files(of: $0).count } ?? 1,
-                                                  pick: pick(row, among: rows))
-                                        .contextMenu { pick(row, among: rows).menu }
+                                    CinemaShelfStart(shelf: shelf, row: row) {
+                                        CinemaRowView(library: library, row: row, actions: actions,
+                                                      copies: row.node.flatMap(\.video).map { page.files(of: $0).count } ?? 1,
+                                                      pick: pick(row, among: rows))
+                                            .contextMenu { pick(row, among: rows).menu }
+                                    }
                                         .id(row.id)
                                         .onAppear { if let node = row.node { loadAfter(node, in: items) } }
                                 }
                             }
                         }
                         .scrollTargetLayout()
-                        .padding(.horizontal, -8)
                         .background(WindowDragBackground())
                     }
                     status(empty: items.isEmpty)
@@ -196,7 +196,7 @@ struct JellyfinDirectoryView: View {
                 }
             }
         }
-        .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
+        .padding(.horizontal, layout == .tracks ? (width < 665 ? 14 : 24) : 16).padding(.top, 6)
         .onChange(of: library.playlistProfile) { _, _ in page.stopPicking() }
     }
 
@@ -249,7 +249,7 @@ struct JellyfinDirectoryView: View {
             }
         }
         .padding(.horizontal, 10).frame(minWidth: picksBelow ? 80 : 110, maxWidth: size).frame(height: 31)
-        .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
+        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
         .historyBounds("directory.filter")
     }
 

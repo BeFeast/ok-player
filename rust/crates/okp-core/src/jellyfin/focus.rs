@@ -367,7 +367,7 @@ impl Source {
                 ("ids", &self.item.simple().to_string()),
                 (
                     "fields",
-                    "People,Chapters,Tags,Genres,CustomRating,ProviderIds,RemoteTrailers,Studios",
+                    "Overview,People,Chapters,Tags,Genres,CustomRating,ProviderIds,RemoteTrailers,Studios",
                 ),
                 ("enableImages", "false"),
                 ("enableUserData", "false"),
@@ -528,7 +528,8 @@ fn summary(row: &Value) -> Value {
         .filter_map(|studio| label(studio, "Name"))
         .take(3)
         .collect();
-    json!({"links":links,"studios":studios,"trailers":trailers(row),"certificate":label(row,"OfficialRating"),
+    json!({"overview":row["Overview"].as_str().map(str::trim).filter(|text| !text.is_empty()),
+        "links":links,"studios":studios,"trailers":trailers(row),"certificate":label(row,"OfficialRating"),
         "community":score("CommunityRating",10.),"critic":score("CriticRating",100.)})
 }
 

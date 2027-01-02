@@ -121,6 +121,11 @@ fn lines(rows: impl IntoIterator<Item = (&'static str, Option<String>)>) -> Vec<
         .collect()
 }
 
+/// What a sound is: "Dolby TrueHD · 7.1".
+pub(super) fn sound(audio: &Value) -> Option<String> {
+    joined([codec(audio), channels(audio)])
+}
+
 /// One version of a film, an episode or another video. `container` is its name in the player.
 pub(super) fn video(source: &Value, container: &str) -> Vec<Value> {
     let picture = stream(source, "Video").and_then(|video| {
@@ -133,7 +138,7 @@ pub(super) fn video(source: &Value, container: &str) -> Vec<Value> {
             rate.map(|rate| format!("{} fps", short(rate, 3))),
         ])
     });
-    let sound = stream(source, "Audio").and_then(|audio| joined([codec(audio), channels(audio)]));
+    let sound = stream(source, "Audio").and_then(sound);
     lines([
         ("Video", picture),
         ("Audio", sound),

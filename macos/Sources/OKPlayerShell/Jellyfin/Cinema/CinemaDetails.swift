@@ -5,7 +5,7 @@ struct CinemaFacts: View {
     let facts: [MediaFact]
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 18, alignment: .topLeading)],
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 18, alignment: .topLeading)],
                   alignment: .leading, spacing: 10) {
             ForEach(facts, id: \.self) { fact in
                 VStack(alignment: .leading, spacing: 1) {
@@ -21,14 +21,19 @@ struct CinemaFacts: View {
 }
 
 extension JellyfinView {
-    /// Year, length, certificate and scores.
-    func cinemaLine(_ item: JellyfinTitle) -> String {
+    /// What the title is about. A begun one comes without it, and its details have it.
+    func cinemaOverview(_ item: JellyfinTitle) -> String? {
+        item.overview ?? (library.selection?.id == item.id ? library.details?.overview : nil)
+    }
+
+    /// Year, length, certificate and scores. `underSeries`: the series stands above, so the episode has its name here.
+    func cinemaLine(_ item: JellyfinTitle, underSeries: Bool = false) -> String {
         let page = library.selection?.id == item.id ? library.details : nil
         let score = page?.community ?? item.rating
         var parts: [String?]
         if item.kind == "Episode" {
-            parts = [item.series]
-            if let season = item.season, let episode = item.episode { parts.append("S\(season) E\(episode)") }
+            let number = item.season.flatMap { season in item.episode.map { "S\(season) E\($0)" } }
+            parts = underSeries ? [number, item.title] : [item.series, number]
         } else { parts = [item.year.map { String($0) }] }
         parts += [CinemaText.span(item.duration), page?.certificate]
         if let score { parts.append("★ " + score.formatted(.number.precision(.fractionLength(1)))) }
@@ -55,7 +60,7 @@ extension JellyfinView {
     }
 
     /// Play, and from the beginning when it was begun. An unanswered question for the version comes first.
-    @ViewBuilder func cinemaPlay(_ item: JellyfinTitle) -> some View {
+    @ViewBuilder func cinemaPlay(_ item: JellyfinTitle, narrow: Bool = false) -> some View {
         let here = library.selection?.id == item.id
         let retry = library.failedPlay == item.id
         let asks = here && library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty
@@ -67,8 +72,12 @@ extension JellyfinView {
             }
             .disabled(library.busy).help(library.reportingSummary)
             if item.localStart > 0 && !(here && library.multipleSources) {
-                Button { start(item, fromBeginning: true) } label: { Text("Play from beginning").cinemaPlate() }
-                    .disabled(library.busy)
+                Button { start(item, fromBeginning: true) } label: {
+                    Group {
+                        if narrow { Image(systemName: "arrow.counterclockwise") } else { Text("Play from beginning") }
+                    }.cinemaPlate()
+                }
+                .disabled(library.busy).help("Play from Beginning").accessibilityLabel("Play from Beginning")
             }
         }
         if library.busy && here { ProgressView().controlSize(.small) }
@@ -81,45 +90,40 @@ extension JellyfinView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 18, alignment: .topLeading)],
                           alignment: .leading, spacing: 10) {
                     if library.movieVersions.count > 1 {
-                        cinemaChoice("Version") {
+                        CinemaMenu(name: "Version", value: library.chosen.map { $0.name ?? $0.label } ?? "Choose a version") {
                             Picker("Version", selection: $library.selectedVersion) {
-                                if library.chosen == nil { Text("Choose a version").tag(nil as String?) }
                                 ForEach(library.movieVersions) { version in
                                     Text(version.name ?? version.label).tag(Optional(version.id))
                                 }
-                            }.help("Each version keeps its own place.")
+                            }.pickerStyle(.inline).labelsHidden()
                         }
                     }
                     if let version = library.chosen {
                         if let audio = version.audio, !audio.isEmpty {
-                            cinemaChoice("Audio track") {
+                            CinemaMenu(name: "Audio track", value: audio.count == 1 ? audio[0].label
+                                       : audio.first { $0.index == library.audioIndex }?.label ?? "Automatic") {
                                 Picker("Audio track", selection: $library.audioIndex) {
                                     Text(audio.count == 1 ? audio[0].label : "Automatic").tag(nil as Int?)
                                     if audio.count > 1 {
                                         ForEach(audio, id: \.index) { Text($0.label).tag(Optional($0.index)) }
                                     }
-                                }
+                                }.pickerStyle(.inline).labelsHidden()
                             }
                         }
-                        cinemaChoice("Subtitles") {
+                        let subtitles = version.subtitles ?? []
+                        CinemaMenu(name: "Subtitles", value: library.subtitleIndex == -1 ? "Off"
+                                   : subtitles.first { $0.index == library.subtitleIndex }?.label ?? "Automatic") {
                             Picker("Subtitles", selection: $library.subtitleIndex) {
                                 Text("Automatic").tag(nil as Int?)
                                 Text("Off").tag(Optional(-1))
-                                ForEach(version.subtitles ?? [], id: \.index) { Text($0.label).tag(Optional($0.index)) }
-                            }
+                                ForEach(subtitles, id: \.index) { Text($0.label).tag(Optional($0.index)) }
+                            }.pickerStyle(.inline).labelsHidden()
                         }
                     }
                 }
-                .pickerStyle(.menu).disabled(library.busy)
-                if let facts = library.chosen?.facts, !facts.isEmpty { CinemaFacts(facts: facts) }
+                .disabled(library.busy)
+                if let facts = library.chosen?.told(withSound: library.audioIndex), !facts.isEmpty { CinemaFacts(facts: facts) }
             }
-        }
-    }
-
-    private func cinemaChoice(_ name: String, @ViewBuilder _ picker: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(name).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)
-            picker().labelsHidden().fixedSize(horizontal: false, vertical: true).frame(maxWidth: 300, alignment: .leading)
         }
     }
 
@@ -133,12 +137,13 @@ extension JellyfinView {
                 }
                 cinemaName(row?.name ?? (library.isOpen ? item.title : item.shelfTitle),
                            size: layout.style == .beside ? 22 : layout.narrow ? 24 : 36)
-                Text(cinemaLine(item)).font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                Text(cinemaLine(item, underSeries: !library.isOpen)).font(.system(size: 14))
+                    .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
             }
             if layout.style == .under && !layout.narrow {
                 HStack(alignment: .top, spacing: 28) {
                     heading.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-                    Text(item.overview ?? "").font(.system(size: 14)).lineSpacing(3)
+                    Text(cinemaOverview(item) ?? "").font(.system(size: 14)).lineSpacing(3)
                         .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(5)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 3)
                     VStack(alignment: .trailing, spacing: 8) {
@@ -149,7 +154,7 @@ extension JellyfinView {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     heading
-                    HStack(spacing: 6) { cinemaPlay(item) }
+                    HStack(spacing: 6) { cinemaPlay(item, narrow: layout.narrow) }
                     if !layout.narrow { cinemaEnd(item) }
                 }
             }
@@ -191,7 +196,7 @@ extension JellyfinView {
                             cinemaEnd(item)
                         }
                     }
-                    cinemaStory(item.overview)
+                    cinemaStory(cinemaOverview(item))
                     cinemaMore(item, width: layout.details?.width ?? 400)
                 } else if let node = cinema.node {
                     VStack(alignment: .leading, spacing: 4) {
@@ -209,7 +214,7 @@ extension JellyfinView {
                 }
             }
             .buttonStyle(.plain)
-            .padding(.leading, 4).padding(.trailing, CinemaLayout.inset).padding(.top, 14)
+            .padding(.leading, 4).padding(.trailing, CinemaLayout.inset).padding(.top, layout.tall ? 4 : 14)
             .padding(.bottom, playingInCorner ? 236 : 32)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(WindowDragBackground())
@@ -294,6 +299,40 @@ extension JellyfinView {
         if !common.isEmpty { CinemaFacts(facts: common) }
         cinemaStory(node.overview)
         MusicSongs(library: library, album: album, common: common)
+    }
+}
+
+extension JellyfinVersion {
+    /// The line for the sound tells of the one that was chosen.
+    func told(withSound index: Int?) -> [MediaFact] {
+        guard let index, let sound = audio?.first(where: { $0.index == index })?.sound else { return facts ?? [] }
+        return (facts ?? []).map { $0.name == "Audio" ? MediaFact(name: $0.name, value: sound) : $0 }
+    }
+}
+
+/// A choice that looks like one: what is chosen on a plate, and a menu under it.
+private struct CinemaMenu<Choices: View>: View {
+    let name, value: String
+    @ViewBuilder let choices: () -> Choices
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+            Menu { choices() } label: {
+                HStack(spacing: 8) {
+                    Text(value).font(.system(size: 14)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                }
+                .padding(.horizontal, 10).frame(height: 30)
+                .background(PaletteRole.text.swiftUI.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .accessibilityLabel(name).accessibilityValue(value).help(value)
+        }
+        .frame(maxWidth: 340, alignment: .leading)
     }
 }
 

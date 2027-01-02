@@ -74,17 +74,17 @@ struct CinemaRoom<Caption: View, List: View, Details: View>: View {
         let screen = layout.screen
         ZStack(alignment: .topLeading) {
             Color.clear
-            if let spill = face?.picture?.spill, !(folds && cinema.folded) {
+            if let spill = face?.picture?.spill, layout.style == .under || layout.details != nil && !layout.tall {
                 Image(decorative: spill, scale: 1).resizable().interpolation(.high)
-                    .frame(width: screen.width * 1.2, height: min(260, screen.height * 0.6))
+                    .frame(width: min(size.width, screen.width + 2 * CinemaLayout.inset), height: min(260, screen.height * 0.6))
                     .mask {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.09),
-                                                         .init(color: .black, location: 0.91), .init(color: .clear, location: 1)],
+                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+                                                         .init(color: .black, location: 0.95), .init(color: .clear, location: 1)],
                                                  startPoint: .leading, endPoint: .trailing))
                     }
                     .opacity(scheme == .dark ? 0.34 : 0.2)
-                    .offset(x: screen.minX - screen.width * 0.1, y: screen.maxY)
+                    .offset(x: max(0, screen.minX - CinemaLayout.inset), y: screen.maxY)
                     .allowsHitTesting(false).accessibilityHidden(true)
                     .id(face?.id).transition(.opacity)
             }

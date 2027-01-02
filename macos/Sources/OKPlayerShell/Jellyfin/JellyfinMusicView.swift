@@ -8,7 +8,7 @@ struct JellyfinMusicLayout {
     var hideGrid: Bool { hasAlbum && !split }
     var gridWidth: CGFloat { split ? (width * 0.42).rounded() : width }
     var detailWidth: CGFloat { hasAlbum ? width - (split ? gridWidth : 0) : 0 }
-    var inset: CGFloat { split || width < 665 ? 16 : min(34, width * 0.026) }
+    var inset: CGFloat { split || width < 665 ? 24 : min(34, width * 0.026) }
     var gap: CGFloat { split || width < 665 ? 14 : 21 }
     var columns: Int {
         let minimum: CGFloat = split ? 143 : (width >= 940 ? 176 : 145)
@@ -66,7 +66,7 @@ struct MusicHeading: View {
     let width: CGFloat
 
     var body: some View {
-        let inset: CGFloat = width < 665 ? 16 : min(34, width * 0.026)
+        let inset: CGFloat = width < 665 ? 24 : min(34, width * 0.026)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text(page.node.title).font(.system(size: width < 665 ? 22 : 28, weight: .semibold))
@@ -412,10 +412,7 @@ private struct MusicAlbumView: View {
                     Text(caption).font(.system(size: 13)).foregroundStyle(PaletteRole.textMuted.swiftUI)
                         .lineLimit(2)
                     HistoryButton("music.album:" + album.node.id, action: { library.playMusic(album.node, from: nil) }) {
-                        Label("Play album", systemImage: "play.fill").font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1).padding(.horizontal, 14).frame(height: 34)
-                            .foregroundStyle(PaletteRole.onAccent.swiftUI)
-                            .background(PaletteRole.accent.swiftUI, in: RoundedRectangle(cornerRadius: 4))
+                        Label("Play album", systemImage: "play.fill").cinemaPlate(primary: true)
                     }
                     .padding(.top, 6)
                     .disabled(album.entries.isEmpty && !album.loading && album.nextOffset == nil)
