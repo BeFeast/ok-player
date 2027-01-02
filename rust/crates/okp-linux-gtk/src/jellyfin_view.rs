@@ -916,11 +916,11 @@ impl Model {
     }
 }
 
-/// An album was asked for, and then "Show adult content" was turned off.
-const CHOOSE_ALBUM_AGAIN: &str = "“Show adult content” was turned off. Choose the album again.";
+/// An album was asked for, and then "Show adult content" was turned off or a library was marked.
+const CHOOSE_ALBUM_AGAIN: &str = "Adult content is hidden now. Choose the album again.";
 
 /// The same for a film that was on its way back from under a song.
-const CHOOSE_FILM_AGAIN: &str = "“Show adult content” was turned off. Choose the video again.";
+const CHOOSE_FILM_AGAIN: &str = "Adult content is hidden now. Choose the video again.";
 
 /// Where a film starts.
 #[derive(Clone, Copy)]
@@ -1052,8 +1052,8 @@ pub(crate) struct LibrarySurface {
     closed_libraries: RefCell<HashSet<String>>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
     policy_sent: Cell<Option<bool>>,
-    /// How often "Show adult content" was turned off. What was asked for before that is answered
-    /// under a policy that is over.
+    /// How often adult content was hidden: the switch was turned off, or a library marked. What
+    /// was asked for before that is answered under a policy that is over.
     hidings: Cell<u64>,
     search_turn: Cell<u64>,
     /// The filter gets the text of the page that comes, and not from the viewer.
@@ -2497,18 +2497,64 @@ impl LibrarySurface {
             return;
         }
         if was && !enabled {
-            let film = self.returning.borrow().as_ref().map(|f| f.stream.clone());
-            let returns = film.is_some_and(|film| self.still_returns(&film));
-            crate::queue_resume::wait_again(&self.state, true);
-            crate::music_lane::retire_jellyfin(&self.state);
-            self.hidings.set(self.hidings.get() + 1);
-            self.hide_catalogue();
-            self.forget_songs(okp_core::jellyfin::is_direct_play);
-            self.returning.take();
-            if returns {
-                self.tell(CHOOSE_FILM_AGAIN);
-            }
+            self.hide_at_once();
         }
+        self.send_new_policy();
+    }
+
+    /// Mark a library as adult, or take the mark away. A marked one is hidden like all adult
+    /// content: everywhere, until "Show adult content" is turned on.
+    fn set_library_adult(&self, id: &str, title: &str, adult: bool) {
+        let (marked, saved) = {
+            let settings = &mut self.state.borrow_mut().settings;
+            let marked = settings.set_library_adult(id, adult);
+            (marked, settings.save())
+        };
+        if !marked {
+            self.show_toast("Couldn’t mark this library.");
+            return;
+        }
+        if adult {
+            self.plain_roots.borrow_mut().remove(id);
+        }
+        if self.show_adult.get() {
+            self.render_collections(); // nothing is hidden now, and its menu offers the other
+        } else {
+            if adult {
+                self.hide_at_once();
+            }
+            self.send_new_policy();
+        }
+        if let Err(error) = saved {
+            eprintln!("Failed to save the adult libraries: {error}");
+            self.show_toast("Changed until OK Player closes. Couldn’t save the setting.");
+        } else if !adult {
+            self.show_toast(&format!("“{title}” is not an adult library any more"));
+        } else if self.show_adult.get() {
+            self.show_toast(&format!(
+                "“{title}” is an adult library. It hides when “Show adult content” is off"
+            ));
+        } else {
+            self.show_toast("The library is hidden. “Show adult content” brings it back");
+        }
+    }
+
+    /// What was listed or chosen so far may be adult content, which is hidden from now on.
+    fn hide_at_once(&self) {
+        let film = self.returning.borrow().as_ref().map(|f| f.stream.clone());
+        let returns = film.is_some_and(|film| self.still_returns(&film));
+        crate::queue_resume::wait_again(&self.state, true);
+        crate::music_lane::retire_jellyfin(&self.state);
+        self.hidings.set(self.hidings.get() + 1);
+        self.hide_catalogue();
+        self.forget_songs(okp_core::jellyfin::is_direct_play);
+        self.returning.take();
+        if returns {
+            self.tell(CHOOSE_FILM_AGAIN);
+        }
+    }
+
+    fn send_new_policy(&self) {
         let user = self.model.borrow().user.clone();
         if let Some(user) = user {
             self.epoch.set(self.epoch.get() + 1);
@@ -2570,7 +2616,9 @@ impl LibrarySurface {
         self.policy_owed.set(true); // also when the viewer goes elsewhere and the answer is void
         self.new_shelf_turn();
         let show_adult = self.show_adult.get();
-        let request = visibility_request(show_adult, private, self.viewing_place().as_ref());
+        let adult_libraries = self.state.borrow().settings.adult_libraries();
+        let viewing = self.viewing_place();
+        let request = visibility_request(show_adult, adult_libraries, private, viewing.as_ref());
         let epoch = self.epoch.get();
         let turn = self.policy_turn.get() + 1;
         self.policy_turn.set(turn);
@@ -2803,6 +2851,66 @@ impl LibrarySurface {
                 }
             });
         }
+        let roots = self.model.borrow().roots.clone();
+        let marked = self.state.borrow().settings.adult_libraries();
+        for (id, button) in self.toolbar.collection_buttons() {
+            // Not the overview, and not this computer.
+            if let Some(root) = roots.iter().find(|root| root["id"] == *id) {
+                let title = root["title"].as_str().unwrap_or("Library");
+                self.add_library_menu(&button, &id, title, marked.contains(&id));
+            }
+        }
+    }
+
+    /// A right click on a library offers to mark it as adult, or to take the mark away.
+    fn add_library_menu(&self, button: &gtk::Button, id: &str, title: &str, adult: bool) {
+        let menu = gtk::Popover::new();
+        menu.add_css_class("okp-browse-popover");
+        menu.add_css_class("okp-library-adult-menu");
+        menu.set_has_arrow(false);
+        menu.set_position(gtk::PositionType::Bottom);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.add_css_class("okp-topbar-menu");
+        let label = if adult {
+            "Remove adult mark"
+        } else {
+            "Mark as adult"
+        };
+        let (row, _) = crate::top_bar::menu_row(label, "", false);
+        list.append(&row);
+        menu.set_child(Some(&list));
+        menu.set_parent(button);
+        button.connect_destroy({
+            let menu = menu.clone();
+            move |_| menu.unparent()
+        });
+        let secondary = gtk::GestureClick::new();
+        secondary.set_button(gdk::BUTTON_SECONDARY);
+        secondary.connect_pressed({
+            let menu = menu.downgrade();
+            move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(menu) = menu.upgrade() {
+                    menu.popup();
+                }
+            }
+        });
+        button.add_controller(secondary);
+        let (me, menu) = (self.me.borrow().clone(), menu.downgrade());
+        let (id, title) = (id.to_owned(), title.to_owned());
+        row.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+            let (me, id, title) = (me.clone(), id.clone(), title.clone());
+            // Afterwards: this rebuilds the row that the menu belongs to.
+            glib::idle_add_local_once(move || {
+                if let Some(me) = me.upgrade() {
+                    me.toolbar.picker.popdown();
+                    me.set_library_adult(&id, &title, !adult);
+                }
+            });
+        });
     }
 
     /// The client opens nothing until the policy that is due gets through. The viewer does not wait
@@ -6135,6 +6243,7 @@ pub(crate) const LIBRARY_CSS: &str = "
 
 pub(crate) fn visibility_request(
     show_adult: bool,
+    adult_libraries: Vec<String>,
     private: bool,
     viewing: Option<&ViewingPlace>,
 ) -> Value {
@@ -6142,7 +6251,7 @@ pub(crate) fn visibility_request(
         "action": "visibility",
         "show_adult": show_adult,
         "check_folders": true,
-        "private_libraries": [],
+        "private_libraries": adult_libraries,
         "libraries": true,
         "live": true,
     });
@@ -6530,7 +6639,7 @@ mod tests {
 
     #[test]
     fn visibility_request_carries_adult_and_private_flags() {
-        let default = visibility_request(false, false, None);
+        let default = visibility_request(false, Vec::new(), false, None);
         assert_eq!(default["action"], "visibility");
         assert_eq!(default["show_adult"], false);
         assert_eq!(default["libraries"], true);
@@ -6541,14 +6650,16 @@ mod tests {
             directory: PathBuf::from("/state/ok-player"),
             retention_days: 30,
         };
-        let kept = visibility_request(false, false, Some(&place));
+        let kept = visibility_request(false, Vec::new(), false, Some(&place));
         assert_eq!(
             kept["viewing"],
             json!({"directory":"/state/ok-player","retention_days":30})
         );
 
         // A private session names no folder: the core opens no file for it.
-        let adult_private = visibility_request(true, true, Some(&place));
+        let marked = vec!["00000000000000000000000000000906".to_owned()];
+        let adult_private = visibility_request(true, marked.clone(), true, Some(&place));
+        assert_eq!(adult_private["private_libraries"], json!(marked));
         assert_eq!(adult_private["show_adult"], true);
         assert_eq!(adult_private["private_session"], true);
         assert!(adult_private.get("viewing").is_none());

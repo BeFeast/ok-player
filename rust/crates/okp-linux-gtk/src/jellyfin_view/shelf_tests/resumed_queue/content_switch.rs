@@ -1201,3 +1201,132 @@ fn an_album_without_songs_replaces_no_film() {
         assert_eq!(film.as_deref(), Some(FILM));
     });
 }
+
+/// The library that the viewer marks as adult. Nothing on the server says what it is.
+const LATE_NIGHT: &str = "00000000000000000000000000000906";
+
+impl Player {
+    /// Choose the one entry of the menu that a right click on this library opens.
+    fn library_menu(&self, title: &str, entry: &str) {
+        let id = {
+            let model = self.library.model.borrow();
+            let mut roots = model.roots.iter();
+            let root = roots.find(|root| root["title"] == title).expect("listed");
+            root["id"].as_str().unwrap().to_owned()
+        };
+        let buttons = self.library.toolbar.collection_buttons();
+        let (_, button) = buttons.iter().find(|(known, _)| *known == id).unwrap();
+        let menus =
+            crate::tests::descendants_with_class(button.upcast_ref(), "okp-library-adult-menu");
+        let [menu] = &menus[..] else {
+            panic!("one menu, not {}", menus.len());
+        };
+        let rows = crate::tests::descendants_with_class(menu, "okp-topbar-menu-row");
+        let row = rows[0].downcast_ref::<gtk::Button>().unwrap();
+        let text = row.child().unwrap().first_child().unwrap().next_sibling();
+        let text = text.and_downcast::<gtk::Label>().unwrap().text();
+        assert_eq!(text, entry);
+        row.emit_clicked();
+        settle_main_loop(1); // the choice is carried out once the click is over
+        self.settle();
+    }
+}
+
+/// #2066: a library that has no label on the server is marked as adult in the player.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_that_is_marked_as_adult_is_hidden_everywhere_until_the_switch_is_on() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        two_libraries(&server);
+        if let Some(view) = server.host.more_views.lock().unwrap().last_mut() {
+            view["Tags"] = json!([]);
+        }
+        server.change(OTHER, |item| item["ParentId"] = json!(LATE_NIGHT));
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let hidden = |player: &Player| {
+            assert_eq!(player.collections(), ["Movies"]);
+            assert_eq!(player.lists_on_home(), [FILM]);
+            assert_eq!(player.lists_in_library(), [FILM]);
+        };
+        let shown = |player: &Player| {
+            assert_eq!(player.collections(), ["Movies", "Late Night"]);
+            assert_eq!(player.lists_on_home(), [FILM, OTHER]);
+            assert_eq!(player.lists_in_library(), [FILM, OTHER]);
+        };
+        shown(&player);
+
+        player.library_menu("Late Night", "Mark as adult");
+        hidden(&player);
+        player.library.set_show_adult(true);
+        player.settle();
+        shown(&player);
+        player.library.set_show_adult(false);
+        player.settle();
+        hidden(&player);
+        drop(player);
+
+        // The next start knows it, and there the mark is taken away.
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        hidden(&player);
+        player.library.set_show_adult(true);
+        player.settle();
+        player.library_menu("Late Night", "Remove adult mark");
+        player.library.set_show_adult(false);
+        player.settle();
+        shown(&player);
+    });
+}
+
+/// #2066: the menu comes with a right click, on a tab and on a row of the picker.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_right_click_on_a_library_opens_its_menu() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        two_libraries(&server);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let toolbar = &player.library.toolbar;
+        for fold in [false, true] {
+            let roots = player.library.model.borrow().roots.clone();
+            toolbar.set_collections(&roots, "", fold);
+            player.library.wire_collection_rows();
+            let list = if fold {
+                &toolbar.picker_rows
+            } else {
+                &toolbar.tabs
+            };
+            let holder = gtk::Window::new();
+            list.unparent();
+            holder.set_child(Some(list));
+            holder.present();
+            settle_main_loop(5);
+            let buttons = toolbar.collection_buttons();
+            let menu_of = |button: &gtk::Button| {
+                crate::tests::descendants_with_class(button.upcast_ref(), "okp-library-adult-menu")
+                    .pop()
+            };
+            let (_, library) = buttons.iter().find(|(id, _)| id == MOVIES).unwrap();
+            let menu = menu_of(library).expect("a library has a menu");
+            assert!(!menu.is_mapped());
+            let controllers = library.observe_controllers();
+            let right_click = (0..controllers.n_items())
+                .filter_map(|at| controllers.item(at).and_downcast::<gtk::GestureClick>())
+                .find(|click| click.button() == gdk::BUTTON_SECONDARY)
+                .expect("a library listens for a right click");
+            right_click.emit_by_name::<()>("pressed", &[&1_i32, &1.0_f64, &1.0_f64]);
+            settle_main_loop(5);
+            assert!(menu.is_mapped() && menu.width() > 50, "{fold}");
+            for other in ["", COMPUTER_ID] {
+                let (_, button) = buttons.iter().find(|(id, _)| id == other).unwrap();
+                assert!(menu_of(button).is_none(), "{other:?} is no library");
+            }
+            holder.destroy();
+        }
+    });
+}

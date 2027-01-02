@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const MAX_ROOTS: usize = 256;
+pub const MAX_ROOTS: usize = 256;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_PROBES: usize = 72;
 const MAX_DEPTH: usize = 64;

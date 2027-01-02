@@ -205,7 +205,12 @@ impl Player {
         let login = player.ask(json!({"action":"login","server":server.url,
             "username":"Viewer","password":"a secret"}));
         assert!(login["user"].is_string(), "{login}");
-        let policy = player.ask(visibility_request(true, private, Some(&player.place)));
+        let policy = player.ask(visibility_request(
+            true,
+            Vec::new(),
+            private,
+            Some(&player.place),
+        ));
         assert!(policy["error"].is_null(), "{policy}");
         player.keeps = keeps_places(&policy, private);
         // Home lists the film, as the shell's overview does after every sign-in.
@@ -262,8 +267,13 @@ impl Player {
 
     /// The film as a restored queue has it: a stream of a saved row, which no `play` opened.
     fn saved_film(&self) -> String {
-        let profile =
-            self.ask(visibility_request(true, false, Some(&self.place)))["playlistProfile"].clone();
+        let profile = self.ask(visibility_request(
+            true,
+            Vec::new(),
+            false,
+            Some(&self.place),
+        ))["playlistProfile"]
+            .clone();
         let batch = self.ask(json!({"action":"prepareplaylist","sources":[
             {"kind":"jellyfin","profile":profile,"item":ID,"edition":"edit"}]}));
         self.ask(json!({"action":"activateplaylist","batch":batch["playlistBatch"]}));
@@ -593,7 +603,12 @@ impl Player {
     /// The viewer switches the content policy over what is `open`, as the library does it.
     fn new_policy(&self, open: Option<&str>) {
         self.on_loop(|| self.viewing.hold(open));
-        let reply = self.ask(visibility_request(false, false, Some(&self.place)));
+        let reply = self.ask(visibility_request(
+            false,
+            Vec::new(),
+            false,
+            Some(&self.place),
+        ));
         assert!(keeps_places(&reply, false), "{reply}");
         self.viewing.go_on();
     }
