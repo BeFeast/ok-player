@@ -391,6 +391,8 @@ extension CinemaShelves {
     static func list(_ library: JellyfinLibrary, page: JellyfinDirectory, entries: [JellyfinNode]) -> [CinemaShelf] {
         let plain = { [CinemaShelf(title: "", library: nil, leads: false, rows: entries.map { CinemaRow($0) })] }
         guard library.cinema.byLength, page.term.isEmpty, CinemaOrder.hasShelves(library, page) else { return plain() }
+        // A title moves from shelf to shelf while the library is read, and would leave from under the pointer.
+        if page.nextOffset != nil, page.error == nil { return [] }
         var from = Hasher()
         for entry in entries { from.combine(ObjectIdentifier(entry)) }
         mark(&from, library.continuing + library.next)
