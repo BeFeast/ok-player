@@ -19,21 +19,21 @@ extension JellyfinTitle {
         if kind == "Episode", let seriesPoster { return (seriesPoster.id, seriesPoster.artworkTag, true) }
         return (id, artworkTag, artwork)
     }
-    private var show: String? { kind == "Episode" && series?.isEmpty == false ? series : nil }
+    private var seriesName: String? { kind == "Episode" && series?.isEmpty == false ? series : nil }
     private var number: String {
         guard let season, let episode else { return "Episode" }
         return "S\(season) E\(episode)"
     }
-    var shelfTitle: String { show ?? title }
+    var shelfTitle: String { seriesName ?? title }
     /// What a card says under the title: which episode, or the year.
     var shelfLine: String {
-        show == nil ? compactLine : [number, lengthLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+        seriesName == nil ? compactLine : [number, lengthLabel].filter { !$0.isEmpty }.joined(separator: " · ")
     }
     /// The episode's own name as well, where there is room for it.
     var shelfCredit: String {
-        show == nil ? creditLine : [number, title, lengthLabel].filter { !$0.isEmpty }.joined(separator: "   ·   ")
+        seriesName == nil ? creditLine : [number, title, lengthLabel].filter { !$0.isEmpty }.joined(separator: "   ·   ")
     }
-    var shelfHelp: String { show.map { "\($0) · \(number) · \(title)" } ?? title }
+    var shelfHelp: String { seriesName.map { "\($0) · \(number) · \(title)" } ?? title }
     var creditLine: String {
         let first = kind == "Movie" ? year.map { String($0) } ?? "" : caption
         return [first, lengthLabel, genres?.prefix(2).joined(separator: " / ") ?? ""]
