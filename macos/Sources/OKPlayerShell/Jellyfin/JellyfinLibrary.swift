@@ -1866,6 +1866,9 @@ final class JellyfinLibrary {
         let index: Int?
     }
 
+    /// Says over whatever page is open that the saved queue has come back shorter, or not at all.
+    @ObservationIgnored var queueChanged: (String) -> Void = { _ in }
+
     private func readAlbum(_ album: AlbumReturn, path: [JellyfinDirectory], turn: Int) {
         guard let root = path.first, let page = path.last, let offset = page.nextOffset else { return }
         var request: [String: Any] = ["action": "children", "root": root.node.id,
@@ -1894,12 +1897,19 @@ final class JellyfinLibrary {
                       let restored = try? JSONDecoder().decode(RestoredQueue.self, from: data) else { return }
                 guard let index = restored.index else {
                     forgetAlbum()
-                    albumRecoveryProblem = "The saved song is no longer available in this album."
+                    let message = "The saved song is no longer available in this album."
+                    albumRecoveryProblem = message
+                    queueChanged(message)
                     return
                 }
                 let queue = JellyfinDirectory(page.node)
                 queue.entries = restored.slots.compactMap { saved[$0] }
                 queue.nextOffset = nil
+                let gone = saved.filter { $0 == nil }.count
+                if gone > 0 {
+                    queueChanged(gone == 1 ? "1 song of “\(page.node.title)” is no longer on the server. The others are back."
+                                 : "\(gone) songs of “\(page.node.title)” are no longer on the server. The others are back.")
+                }
                 trackLists[ObjectIdentifier(page.node)] = path
                 musicSession.restore(album, index: index, root: root, page: queue, library: self, turn: turn)
             }

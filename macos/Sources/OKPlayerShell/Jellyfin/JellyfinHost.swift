@@ -43,6 +43,9 @@ extension PlayerApp {
             guard let self else { return false }
             return navigation.section == .library && browser.chrome.librarySource == .jellyfin
         }
+        jellyfinLibrary.queueChanged = { [weak self] message in
+            MainActor.assumeIsolated { self?.statusLayer.show(toast: message, dwell: 6) }
+        }
         jellyfinLibrary.playNext = { [weak self] row in self?.queueNext(fromLibrary: row) }
         jellyfinLibrary.stopDirectPlay = { [weak self] in
             // A profile change can follow a new Open before its batch drains.

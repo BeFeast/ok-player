@@ -363,6 +363,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         var removedID: String?
         var pendingAlbumReply: (() -> Void)?
         var listRequests = 0
+        var told: [String] = []
         func signedIn(_ client: SessionClient) throws -> JellyfinLibrary {
             let library = try recoveryLibrary(client, folder: folder, ids: ids, decoder: decoder,
                                               profile: { profile }, removedID: { removedID },
@@ -373,6 +374,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                     answer()
                 }
             }, onListRequest: { listRequests += 1 })
+            library.queueChanged = { told.append($0) }
             library.connect(password: "fixture")
             return library
         }
@@ -439,6 +441,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
                 XCTAssertNil(library.musicTrack)
                 XCTAssertNil(library.pendingAlbum())
                 XCTAssertEqual(library.problem, "The saved song is no longer available in this album.")
+                XCTAssertEqual(told, ["The saved song is no longer available in this album."], "said on any page")
                 if userSearch {
                     let listRequestsBeforeSearch = listRequests
                     library.query = "another album"
@@ -467,6 +470,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
             XCTAssertEqual(decoder.returns.last?.1, expected.count)
             XCTAssertEqual(decoder.returns.last?.2, 17.25)
             XCTAssertNil(library.pendingAlbum())
+            XCTAssertEqual(told.count, missing == nil ? 0 : 1, "a queue that came back shorter says so")
             if missing != nil { return }
         }
     }

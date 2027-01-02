@@ -8,7 +8,7 @@ struct JellyfinMusicLayout {
     var hideGrid: Bool { hasAlbum && !split }
     var gridWidth: CGFloat { split ? (width * 0.42).rounded() : width }
     var detailWidth: CGFloat { hasAlbum ? width - (split ? gridWidth : 0) : 0 }
-    var inset: CGFloat { split || width < 665 ? 24 : min(34, width * 0.026) }
+    var inset: CGFloat { 24 }
     var gap: CGFloat { split || width < 665 ? 14 : 21 }
     var columns: Int {
         let minimum: CGFloat = split ? 143 : (width >= 940 ? 176 : 145)
@@ -66,7 +66,6 @@ struct MusicHeading: View {
     let width: CGFloat
 
     var body: some View {
-        let inset: CGFloat = width < 665 ? 24 : min(34, width * 0.026)
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 14) {
                 MusicLooks(cinema: library.cinema)
@@ -78,7 +77,7 @@ struct MusicHeading: View {
             }
             CinemaOrder(library: library, page: page)
         }
-        .padding(.top, 6).padding(.bottom, 10).padding(.horizontal, inset)
+        .padding(.top, 6).padding(.bottom, 10).padding(.horizontal, 24)
         .background(WindowDragBackground())
     }
 

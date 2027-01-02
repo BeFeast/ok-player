@@ -5,7 +5,7 @@ struct CinemaFacts: View {
     let facts: [MediaFact]
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 18, alignment: .topLeading)],
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: facts.count > 4 ? 218 : 120), spacing: 18, alignment: .topLeading)],
                   alignment: .leading, spacing: 10) {
             ForEach(facts, id: \.self) { fact in
                 VStack(alignment: .leading, spacing: 1) {
@@ -92,7 +92,7 @@ extension JellyfinView {
     @ViewBuilder func cinemaTracks(_ item: JellyfinTitle) -> some View {
         if library.selection?.id == item.id, !library.movieVersions.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 18, alignment: .topLeading)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 18, alignment: .topLeading)],
                           alignment: .leading, spacing: 10) {
                     if library.movieVersions.count > 1 {
                         CinemaMenu(name: "Version", value: library.chosen.map { $0.name ?? $0.label } ?? "Choose a version") {
@@ -151,10 +151,11 @@ extension JellyfinView {
             }
             if layout.style == .under && !layout.narrow {
                 HStack(alignment: .top, spacing: 28) {
-                    heading.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+                    heading.frame(width: layout.caption.width * 0.42, alignment: .leading)
                     Text(cinemaOverview(item) ?? "").font(.system(size: 14)).lineSpacing(3)
                         .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(5)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 3)
+                        .frame(maxWidth: 560, alignment: .leading).padding(.top, 3)
+                    Spacer(minLength: 0)
                     VStack(alignment: .trailing, spacing: 8) {
                         HStack(spacing: 4) { cinemaPlay(item, mirrored: true) }
                         cinemaEnd(item)
