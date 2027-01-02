@@ -13,6 +13,9 @@ final class JellyfinNode: Decodable, Identifiable {
     let artwork: Bool?
     let artworkTag: String?
     let duration: Double?
+    let overview: String?
+    /// Format, bitrate and sample rate of a song.
+    let facts: [MediaFact]?
     let video: JellyfinTitle?
 
     /// A song or audiobook chapter that the core can hand to the music player.
@@ -26,6 +29,7 @@ final class JellyfinNode: Decodable, Identifiable {
         folderIndex = nil
         year = video.year
         (artwork, artworkTag, duration) = (video.artwork, video.artworkTag, video.duration)
+        (overview, facts) = (video.overview, nil)
         self.video = video
     }
 
@@ -165,7 +169,6 @@ final class JellyfinDirectory {
     var found: JellyfinFound?
     /// The same when it is about the text that the filter has now.
     var currentFound: JellyfinFound? { found.flatMap { $0.query == term ? $0 : nil } }
-    var listMode = false
     var photo: JellyfinNode?
     let playlistSelection = PlaylistVideoSelection()
     var picking: Bool { playlistSelection.picking }

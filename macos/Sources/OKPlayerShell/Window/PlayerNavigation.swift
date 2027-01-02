@@ -111,7 +111,7 @@ final class BrowserChrome {
         navigate(to: .jellyfin)
         guard library.user != nil else { return }
         library.navigator.query = ""
-        if library.directory != nil || library.selection != nil || library.shelf != .home
+        if library.directory != nil || library.isOpen || library.shelf != .home
             || !library.searchTerm.isEmpty || !library.query.isEmpty {
             library.show(.home)
         }
@@ -501,7 +501,7 @@ extension PlayerApp {
                 browser.chrome.select(navigation.origin)
             } else if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
-            } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
+            } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.isOpen {
                 jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
@@ -619,7 +619,7 @@ extension PlayerApp {
             }
             if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
-            } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
+            } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.isOpen {
                 jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin,
                       jellyfinLibrary.directory?.playlistSelection.stop() == true {

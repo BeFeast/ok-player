@@ -12,7 +12,7 @@ struct JellyfinSidebarLayout {
     // scroll just the destinations instead of shrinking their hit targets.
     var rowHeight: CGFloat {
         if compact { return 36 }
-        return max(24, min(34, floor((height - 138) / CGFloat(max(count, 1)))))
+        return max(24, min(34, floor((height - 250) / CGFloat(max(count, 1)))))
     }
 }
 
@@ -20,6 +20,8 @@ struct JellyfinSidebar: View {
     let library: JellyfinLibrary
     let layout: JellyfinSidebarLayout
     let close: () -> Void
+    /// Goes on with the last title that was begun.
+    var resume: (JellyfinTitle) -> Void = { _ in }
     @FocusState private var focused: Bool
 
     private var navigator: JellyfinNavigator { library.navigator }
@@ -54,26 +56,26 @@ struct JellyfinSidebar: View {
             }
             .foregroundStyle(PaletteRole.textMuted.swiftUI)
             .padding(.horizontal, 9).frame(height: 30)
-            .background(PaletteRole.canvas.swiftUI, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(
-                focused ? PaletteRole.focus.swiftUI : PaletteRole.borderSubtle.swiftUI))
+            .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(focused ? PaletteRole.focus.swiftUI : .clear))
             .historyBounds("library.find")
             .padding(.top, 10).padding(.bottom, 6)
 
-            let overview = active == nil && library.shelf == .home && library.selection == nil && library.searchTerm.isEmpty
-            HistoryButton("library.overview", action: {
-                navigator.query = ""
-                library.show(.home)
-                focused = false
-                close()
-            }) {
-                Label("Overview", systemImage: "rectangle.grid.2x2")
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .padding(.horizontal, 9)
-                    .background(overview ? PaletteRole.selected.swiftUI : .clear, in: RoundedRectangle(cornerRadius: 6))
-                    .contentShape(Rectangle())
+            ForEach(JellyfinLibrary.Shelf.allCases, id: \.self) { shelf in
+                let current = active == nil && library.shelf == shelf && library.searchTerm.isEmpty
+                HistoryButton(shelf == .home ? "library.overview" : "shelf:" + shelf.rawValue, action: {
+                    navigator.query = ""
+                    library.show(shelf)
+                    focused = false
+                    close()
+                }) {
+                    JellyfinSidebarLabel(library: library, title: shelf.label, symbol: shelf.symbol, current: current)
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                        .background(PaletteRole.text.swiftUI.opacity(current ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(current ? .isSelected : [])
             }
-            .accessibilityAddTraits(overview ? .isSelected : [])
             ScrollViewReader { proxy in
                 GeometryReader { viewport in
                     ScrollView {
@@ -101,16 +103,31 @@ struct JellyfinSidebar: View {
                     if let id = active?.id { proxy.scrollTo(id) }
                 }
             }
+            if let last = library.begun, library.selection?.id != last.id { goOn(last) }
         }
         .buttonStyle(.plain)
         .font(.system(size: 13, weight: .medium))
         .padding(.horizontal, 10).padding(.bottom, 6)
         .frame(width: layout.sidebarWidth, height: layout.height, alignment: .top)
         .background(WindowDragBackground())
-        .background(PaletteRole.surface.swiftUI)
-        .overlay(alignment: .trailing) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(width: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Jellyfin libraries")
+    }
+
+    private func goOn(_ title: JellyfinTitle) -> some View {
+        HistoryButton("library.resume", action: { resume(title) }) {
+            HStack(spacing: 9) {
+                Image(systemName: "play.fill").font(.system(size: 12)).frame(width: 17)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title.shelfTitle).fontWeight(.semibold).lineLimit(1)
+                    Text((CinemaText.span(title.remaining) ?? "") + " left").font(.system(size: 12))
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 7).contentShape(Rectangle())
+        }
+        .help("Resume " + title.shelfTitle).accessibilityLabel("Resume " + title.shelfTitle)
     }
 
     private func group(_ name: String, _ items: [JellyfinNode]) -> some View {
@@ -120,7 +137,7 @@ struct JellyfinSidebar: View {
                 .padding(.leading, 9).frame(height: 29)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: layout.columns), spacing: 0) {
                 ForEach(items) { item in
-                    JellyfinSidebarRow(navigator: navigator, item: item, current: active === item,
+                    JellyfinSidebarRow(library: library, item: item, current: active === item,
                                        height: layout.rowHeight, choose: { choose(item) })
                         .id(item.id)
                 }
@@ -136,8 +153,71 @@ struct JellyfinSidebar: View {
     }
 }
 
+/// A name in the list of libraries. A short line in the light of the room marks the open one.
+struct JellyfinSidebarLabel: View {
+    let library: JellyfinLibrary
+    let title, symbol: String
+    let current: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).frame(width: 17)
+                .foregroundStyle(current ? library.cinema.light.lit(dark: scheme == .dark) : PaletteRole.textMuted.swiftUI)
+            Text(title).lineLimit(1).fontWeight(current ? .semibold : .regular)
+                .foregroundStyle((current ? PaletteRole.text : .textMuted).swiftUI)
+        }
+        .padding(.leading, 9)
+    }
+}
+
+/// A narrow window has the libraries in a row on top, still one click away.
+struct JellyfinStrip: View {
+    static let height: CGFloat = 40
+    let library: JellyfinLibrary
+    let close: () -> Void
+
+    var body: some View {
+        let active = library.folders.first?.node
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 2) {
+                    ForEach(JellyfinLibrary.Shelf.allCases, id: \.self) { shelf in
+                        name(shelf.label, id: shelf == .home ? "library.overview" : "shelf:" + shelf.rawValue,
+                             current: active == nil && library.shelf == shelf && library.searchTerm.isEmpty) {
+                            library.show(shelf)
+                        }
+                    }
+                    ForEach(library.navigator.pinned + library.navigator.others) { root in
+                        name(root.title, id: "root:" + root.id, owner: root, current: active === root) {
+                            library.openLibrary(root)
+                        }.id(root.id)
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .scrollIndicators(.never)
+            .onChange(of: active?.id, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
+        }
+        .frame(height: Self.height)
+        .accessibilityElement(children: .contain).accessibilityLabel("Jellyfin libraries")
+    }
+
+    private func name(_ title: String, id: String, owner: AnyObject? = nil, current: Bool,
+                      action: @escaping () -> Void) -> some View {
+        HistoryButton(id, owner: owner, action: { action(); close() }) {
+            Text(title).font(.system(size: 14, weight: current ? .semibold : .regular)).lineLimit(1).fixedSize()
+                .foregroundStyle((current ? PaletteRole.text : .textMuted).swiftUI)
+                .padding(.horizontal, 8).frame(height: 32)
+                .background(PaletteRole.text.swiftUI.opacity(current ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
+    }
+}
+
 private struct JellyfinSidebarRow: View {
-    let navigator: JellyfinNavigator
+    let library: JellyfinLibrary
     let item: JellyfinNode
     let current: Bool
     let height: CGFloat
@@ -147,22 +227,17 @@ private struct JellyfinSidebarRow: View {
     var body: some View {
         HStack(spacing: 0) {
             HistoryButton("root:" + item.id, owner: item, action: choose) {
-                HStack(spacing: 8) {
-                    Image(systemName: item.symbol).frame(width: 17)
-                        .foregroundStyle(current ? PaletteRole.link.swiftUI : PaletteRole.textMuted.swiftUI)
-                    Text(item.title).lineLimit(1).fontWeight(current ? .semibold : .regular)
-                }
+                JellyfinSidebarLabel(library: library, title: item.title, symbol: item.symbol, current: current)
                 .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
-                .padding(.leading, 9).contentShape(Rectangle())
+                .contentShape(Rectangle())
             }
             .accessibilityLabel(item.title)
             .accessibilityIdentifier("jellyfin.library." + item.id)
             .accessibilityAddTraits(current ? .isSelected : [])
             .help(item.title)
-            JellyfinFavoriteButton(navigator: navigator, item: item, reveal: hovering || current)
+            JellyfinFavoriteButton(navigator: library.navigator, item: item, reveal: hovering)
         }
-        .background(current ? PaletteRole.selected.swiftUI : (hovering ? PaletteRole.surfaceRaised.swiftUI : .clear),
-                    in: RoundedRectangle(cornerRadius: 6))
+        .background(PaletteRole.text.swiftUI.opacity(current ? 0.1 : hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 4))
         .onHover { hovering = $0 }
     }
 }

@@ -1,0 +1,327 @@
+import SwiftUI
+
+/// Lines about a file, two or three beside each other.
+struct CinemaFacts: View {
+    let facts: [MediaFact]
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 18, alignment: .topLeading)],
+                  alignment: .leading, spacing: 10) {
+            ForEach(facts, id: \.self) { fact in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(fact.name).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    Text(fact.value).font(.system(size: 14)).monospacedDigit().textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .historyBounds("cinema.facts")
+    }
+}
+
+extension JellyfinView {
+    /// Year, length, certificate and scores.
+    func cinemaLine(_ item: JellyfinTitle) -> String {
+        let page = library.selection?.id == item.id ? library.details : nil
+        let score = page?.community ?? item.rating
+        let first = item.kind == "Episode"
+            ? [item.series, item.season.flatMap { season in item.episode.map { "S\(season) E\($0)" } }]
+            : [item.year.map { String($0) }]
+        return (first + [CinemaText.span(item.duration), page?.certificate,
+                         score.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) },
+                         page?.critic.map { "Critics \(Int($0.rounded()))%" }])
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    func cinemaEnd(_ item: JellyfinTitle) -> some View {
+        TimelineView(.everyMinute) { clock in
+            if item.duration > 0, !library.multipleSources || library.chosen != nil || library.selection?.id != item.id {
+                let end = CinemaText.end(after: item.remaining, from: clock.date)
+                Text(item.localStart > 0 ? "\(CinemaText.span(item.remaining) ?? "") left, ends at \(end)" : "Ends at \(end)")
+                    .font(.system(size: 14)).monospacedDigit().foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    /// Play, and from the beginning when it was begun. An unanswered question for the version comes first.
+    @ViewBuilder func cinemaPlay(_ item: JellyfinTitle) -> some View {
+        let here = library.selection?.id == item.id
+        let retry = library.failedPlay == item.id
+        let asks = here && library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty
+        if asks {
+            Text("Choose a version below").font(.callout)
+        } else if !here || library.versions.isEmpty {
+            HistoryButton("cinema.play", action: { start(item) }) {
+                Label(retry ? "Retry Connection"
+                      : item.localStart > 0 && !(here && library.multipleSources)
+                        ? "Resume " + (LocalEditionText.clock(item.localStart) ?? "")
+                        : here && library.multipleSources ? "Play" : item.playLabel,
+                      systemImage: retry ? "arrow.clockwise" : "play.fill").cinemaPlate(primary: true)
+            }
+            .disabled(library.busy).help(library.reportingSummary)
+            if item.localStart > 0 && !(here && library.multipleSources) {
+                Button { start(item, fromBeginning: true) } label: { Text("Play from beginning").cinemaPlate() }
+                    .disabled(library.busy)
+            }
+        }
+        if library.busy && here { ProgressView().controlSize(.small) }
+    }
+
+    /// Version, sound and subtitles. They are the same choices as in the player, and Play takes them along.
+    @ViewBuilder func cinemaTracks(_ item: JellyfinTitle) -> some View {
+        if library.selection?.id == item.id, !library.movieVersions.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 18, alignment: .topLeading)],
+                          alignment: .leading, spacing: 10) {
+                    if library.movieVersions.count > 1 {
+                        cinemaChoice("Version") {
+                            Picker("Version", selection: $library.selectedVersion) {
+                                if library.chosen == nil { Text("Choose a version").tag(nil as String?) }
+                                ForEach(library.movieVersions) { version in
+                                    Text(version.name ?? version.label).tag(Optional(version.id))
+                                }
+                            }.help("Each version keeps its own place.")
+                        }
+                    }
+                    if let version = library.chosen {
+                        if let audio = version.audio, !audio.isEmpty {
+                            cinemaChoice("Audio track") {
+                                Picker("Audio track", selection: $library.audioIndex) {
+                                    Text(audio.count == 1 ? audio[0].label : "Automatic").tag(nil as Int?)
+                                    if audio.count > 1 {
+                                        ForEach(audio, id: \.index) { Text($0.label).tag(Optional($0.index)) }
+                                    }
+                                }
+                            }
+                        }
+                        cinemaChoice("Subtitles") {
+                            Picker("Subtitles", selection: $library.subtitleIndex) {
+                                Text("Automatic").tag(nil as Int?)
+                                Text("Off").tag(Optional(-1))
+                                ForEach(version.subtitles ?? [], id: \.index) { Text($0.label).tag(Optional($0.index)) }
+                            }
+                        }
+                    }
+                }
+                .pickerStyle(.menu).disabled(library.busy)
+                if let facts = library.chosen?.facts, !facts.isEmpty { CinemaFacts(facts: facts) }
+            }
+        }
+    }
+
+    private func cinemaChoice(_ name: String, @ViewBuilder _ picker: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(name).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+            picker().labelsHidden().fixedSize(horizontal: false, vertical: true).frame(maxWidth: 300, alignment: .leading)
+        }
+    }
+
+    /// The caption of the overview and of an opened title: the name, what it is about, and the way in.
+    @ViewBuilder func cinemaCaption(_ layout: CinemaLayout, row: CinemaRow?) -> some View {
+        if let item = library.selection ?? row?.video {
+            let heading = VStack(alignment: .leading, spacing: 3) {
+                if let why = row?.why, !library.isOpen {
+                    Text(library.continuing.contains(item) ? "Pick up where you left off" : why)
+                        .font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                }
+                cinemaName(row?.name ?? (library.isOpen ? item.title : item.shelfTitle),
+                           size: layout.style == .beside ? 22 : layout.narrow ? 24 : 36)
+                Text(cinemaLine(item)).font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+            }
+            if layout.style == .under && !layout.narrow {
+                HStack(alignment: .top, spacing: 28) {
+                    heading.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+                    Text(item.overview ?? "").font(.system(size: 14)).lineSpacing(3)
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(5)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 3)
+                    VStack(alignment: .trailing, spacing: 8) {
+                        HStack(spacing: 4) { cinemaPlay(item) }
+                        cinemaEnd(item)
+                    }.fixedSize()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    heading
+                    HStack(spacing: 6) { cinemaPlay(item) }
+                    if !layout.narrow { cinemaEnd(item) }
+                }
+            }
+        } else if let album = library.cinema.node {
+            VStack(alignment: .leading, spacing: 5) {
+                cinemaName(album.title, size: layout.style == .beside ? 22 : 36)
+                Text([album.musicArtist, album.year.map { String($0) }, album.duration.flatMap(CinemaText.span)]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                if let row = cinemaArrival(album) {
+                    HistoryButton("cinema.play", action: { cinemaStart(row) }) {
+                        Label("Play album", systemImage: "play.fill").cinemaPlate(primary: true)
+                    }.padding(.top, 4)
+                }
+            }
+        }
+    }
+
+    func cinemaName(_ name: String, size: CGFloat) -> some View {
+        Text(name).font(.system(size: size, weight: .medium)).tracking(-size * 0.025).lineLimit(2)
+            .minimumScaleFactor(0.7).textSelection(.enabled).accessibilityAddTraits(.isHeader)
+    }
+
+    /// Beside a list: all there is to know about the title on the screen. It rolls in its own place.
+    @ViewBuilder func cinemaBeside(_ layout: CinemaLayout) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let album = cinemaAlbum {
+                    cinemaAlbumDetails(album)
+                } else if let item = library.selection {
+                    VStack(alignment: .leading, spacing: 4) {
+                        cinemaName(item.title, size: 30)
+                        Text(cinemaLine(item)).font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { cinemaPlay(item); cinemaEnd(item) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) { cinemaPlay(item) }
+                            cinemaEnd(item)
+                        }
+                    }
+                    cinemaStory(item.overview)
+                    cinemaMore(item, width: layout.details?.width ?? 400)
+                } else if let node = cinema.node {
+                    VStack(alignment: .leading, spacing: 4) {
+                        cinemaName(DirectoryCaption(node).title, size: 30)
+                        if let year = node.year {
+                            Text(String(year)).font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        }
+                    }
+                    if node.folder {
+                        HistoryButton("cinema.open", action: { cinemaOpen(CinemaRow(node)) }) {
+                            Label("Open", systemImage: "chevron.right").cinemaPlate(primary: true)
+                        }
+                    }
+                    cinemaStory(node.overview)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 4).padding(.trailing, CinemaLayout.inset).padding(.top, 14)
+            .padding(.bottom, playingInCorner ? 236 : 32)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(WindowDragBackground())
+        }
+        .id(cinemaSubject?.id)
+    }
+
+    @ViewBuilder private func cinemaStory(_ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            Text(text).font(.system(size: 15)).lineSpacing(4).foregroundStyle(PaletteRole.text.swiftUI.opacity(0.78))
+                .frame(maxWidth: 640, alignment: .leading).textSelection(.enabled)
+        }
+    }
+
+    /// Tracks and facts first, then everything that the page of a title has.
+    @ViewBuilder func cinemaMore(_ item: JellyfinTitle, width: CGFloat) -> some View {
+        cinemaTracks(item)
+        if !library.versions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Choose a version").font(.headline)
+                Text("Each version keeps its own position in OK Player.").foregroundStyle(PaletteRole.textMuted.swiftUI)
+                ForEach(library.versions) { version in
+                    Button { library.play(item, version: version, ready: play) } label: {
+                        Label(version.label, systemImage: "play.fill").cinemaPlate()
+                    }.disabled(library.busy)
+                }
+            }
+        }
+        HStack(spacing: 4) {
+            if let trailer = library.details?.trailers?.first, openSeparate != nil {
+                Button { openTrailer(trailer) } label: { Label("Trailer", systemImage: "film").cinemaPlate() }
+                    .help("Play the trailer from YouTube")
+            }
+            Button { library.queueNext(item) } label: {
+                Label(library.isUpNext(item) ? "Up next" : "Play Next", systemImage: "text.insert").cinemaPlate()
+            }.disabled(library.busy || (library.multipleSources && library.chosen == nil))
+            if let links = library.details?.links { movieLinks(links) }
+        }
+        titleFiles(item)
+        if let catalog, let inspectLocal, !library.privateSession, item.kind == "Movie", item.filmHint != nil {
+            JellyfinLocalAlternatives(item: item, catalog: catalog, inspect: inspectLocal)
+        }
+        if library.details != nil, item.kind == "Movie" {
+            JellyfinMatchButton(library: library, item: item, play: play, openSeparate: openSeparate)
+        } else if library.detailsFailed {
+            Button { library.loadDetails(item) } label: { Text("Retry details").cinemaPlate() }
+        }
+        if let page = library.details {
+            MovieCredits(page: page, width: width,
+                         trailer: openSeparate == nil ? nil : { openTrailer($0) }) { chapter in
+                library.play(item, chapter: chapter, ready: play)
+            }.id(page.key)
+            if item.kind == "Movie", library.isOpen { similarMovies(item, width: width) }
+        }
+        Label(library.reportingSummary, systemImage: library.syncEnabled ? "arrow.triangle.2.circlepath" : "lock")
+            .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
+    }
+
+    /// The album on the screen: opened, or only looked at.
+    var cinemaAlbum: JellyfinDirectory? {
+        guard let grid = library.musicGrid else { return nil }
+        if library.folders.count > 1 { return library.directory }
+        guard let node = cinema.node, node.kind == "MusicAlbum", grid.holds(node) else { return nil }
+        return library.albumPage(node)
+    }
+
+    @ViewBuilder private func cinemaAlbumDetails(_ album: JellyfinDirectory) -> some View {
+        let node = album.node
+        let complete = album.nextOffset == nil && album.error == nil && !album.entries.isEmpty
+        let common = MediaFact.common(album.entries)
+        VStack(alignment: .leading, spacing: 4) {
+            cinemaName(node.title, size: 28)
+            Text([node.musicArtist, node.year.map { String($0) },
+                  complete ? (album.entries.count == 1 ? "1 song" : "\(album.entries.count) songs") : nil,
+                  node.duration.flatMap(CinemaText.span)].compactMap { $0 }.joined(separator: " · "))
+                .font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+        }
+        HistoryButton("music.album:" + node.id, action: { library.playMusic(node, from: nil) }) {
+            Label("Play album", systemImage: "play.fill").cinemaPlate(primary: true)
+        }
+        .disabled(album.entries.isEmpty && !album.loading && album.nextOffset == nil)
+        if !common.isEmpty { CinemaFacts(facts: common) }
+        cinemaStory(node.overview)
+        MusicSongs(library: library, album: album, common: common)
+    }
+}
+
+extension MediaFact {
+    /// What all songs of an album share is said once.
+    static func common(_ songs: [JellyfinNode]) -> [MediaFact] {
+        guard let first = songs.first?.facts else { return [] }
+        return first.filter { fact in songs.allSatisfy { $0.facts?.contains(fact) == true } }
+    }
+}
+
+/// The songs of an album with their discs. A song says what sets its file apart from the others.
+struct MusicSongs: View {
+    let library: JellyfinLibrary
+    let album: JellyfinDirectory
+    let common: [MediaFact]
+
+    var body: some View {
+        let discs = Set(album.entries.compactMap(\.disc))
+        LazyVStack(spacing: 0) {
+            ForEach(Array(album.entries.enumerated()), id: \.element.id) { index, track in
+                if discs.count > 1, let disc = track.disc, index == 0 || album.entries[index - 1].disc != disc {
+                    Text("Disc \(disc)").font(.headline).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }
+                MusicTrackRow(library: library, album: album.node, track: track,
+                              facts: (track.facts ?? []).filter { !common.contains($0) })
+                    .id(track.id)
+                    .onAppear { if album.entries.last === track, album.error == nil { library.loadMore(album) } }
+            }
+            MusicPageStatus(library: library, page: album, empty: "No playable songs in this album")
+                .frame(maxWidth: .infinity)
+        }
+        .scrollTargetLayout()
+    }
+}

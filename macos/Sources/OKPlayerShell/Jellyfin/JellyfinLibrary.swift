@@ -35,6 +35,10 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
     var copies: [JellyfinTitle]?
     var dismissalKey: String?
     var dismissalDate: Int64?
+    /// Out of ten, by the viewers.
+    var rating: Double? = nil
+    /// The series of an episode.
+    var show: String? = nil
 
     struct SeriesPoster: Decodable, Equatable { let id, artworkTag: String }
 
@@ -58,6 +62,8 @@ struct JellyfinVersion: Decodable, Identifiable {
     /// The last place in the title is one in this file. Its name in `edition` can be a former one.
     var kept: Bool? = nil
     var audio, subtitles: [MovieStream]?
+    /// What the file is made of.
+    var facts: [MediaFact]? = nil
 }
 
 struct JellyfinPage: Decodable {
@@ -84,6 +90,8 @@ struct JellyfinHome: Decodable {
     let continuing, recent: [JellyfinTitle]
     /// The films that were added last, the newest first. Asked for with `films`.
     var films: [JellyfinTitle]? = nil
+    /// The episode after one that was finished.
+    var next: [JellyfinTitle]? = nil
     /// What is shown as added last: films, where the core has told them apart.
     var added: [JellyfinTitle] { films ?? recent }
     /// The rest of what was added last. None while `added` still has it.
@@ -118,6 +126,8 @@ struct JellyfinReply: Decodable {
     var closed: [JellyfinClosedFolder]?
     var items: [JellyfinTitle]?
     var home: JellyfinHome?
+    /// What came to each library lately.
+    var fresh: [JellyfinArrival]?
     /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
     var folders: String?
     var missing: String?
@@ -317,6 +327,21 @@ final class JellyfinLibrary {
         case home = "Home"
         case movies = "Movies"
         case tonight = "Tonight"
+
+        var label: String {
+            switch self {
+            case .home: "Overview"
+            case .movies: "All films"
+            case .tonight: "Tonight"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .home: "rectangle.grid.2x2"
+            case .movies: "film.stack"
+            case .tonight: "moon.stars"
+            }
+        }
     }
     enum Scope: String, CaseIterable {
         case all = "All", unseen = "Unwatched", started = "In progress", favorites = "Favorites"
@@ -373,18 +398,49 @@ final class JellyfinLibrary {
         set {
             // A context menu can outlive the shelf that presented it.
             if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
-                && !containsLookup(newValue) && !offered.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+                && !containsLookup(newValue) && !offered.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue
+                && !continuing.contains(newValue) && !next.contains(newValue) && !fresh.contains(where: { $0.title == newValue }) { return }
             if newValue != nil { clearRefusal() }
+            let opens = glancing && !takesGlance && newValue?.id == selectedTitle?.id
+            glancing = takesGlance && newValue != nil
             selectedTitle = newValue
+            if opens, !glancing { tellOpened() }
         }
+    }
+    /// The title is on the big screen because the pointer or an arrow key came to it. Nothing was opened:
+    /// the list beside it goes on as it was. Its tracks can be chosen and it plays from there.
+    private(set) var glancing = false
+    @ObservationIgnored private var takesGlance = false
+    /// The viewer has opened the title.
+    var isOpen: Bool { selectedTitle != nil && !glancing }
+    let cinema: CinemaModel
+
+    func glance(_ item: JellyfinTitle) {
+        // What is opened stays, and so does a title that is about to play.
+        guard user != nil, !applyingVisibility, !policyOwed, !busy, !isOpen, selectedTitle?.id != item.id else { return }
+        takesGlance = true
+        selection = item
+        takesGlance = false
+        if selectedTitle?.id == item.id { cinema.node = nil }
+    }
+
+    /// An entry that is no title. Its picture comes on the screen.
+    func glance(_ node: JellyfinNode) {
+        guard user != nil, !applyingVisibility, !busy, !isOpen, cinema.node !== node else { return }
+        if glancing { selection = nil }
+        cinema.node = node
+    }
+
+    private func tellOpened() {
+        guard let opened = selectedTitle, asksForFolders, !previewing, !applyingVisibility, !policyOwed else { return }
+        // Its page goes on to open it, also when a folder hides it later.
+        send(["action": "opened", "id": opened.id]) { _ in }
     }
     private var selectedTitle: JellyfinTitle? {
         didSet {
             guard selectedTitle?.id != oldValue?.id else { return }
-            if let opened = selectedTitle, asksForFolders, !previewing, !applyingVisibility, !policyOwed {
-                // Its page goes on to open it, also when a folder hides it later.
-                send(["action": "opened", "id": opened.id]) { _ in }
-            }
+            if selectedTitle == nil { glancing = false }
+            if !glancing { tellOpened() }
             versions = []
             followingEpisode = nil
             failedPlay = nil
@@ -430,7 +486,12 @@ final class JellyfinLibrary {
 
     /// Return to the film that led here, then to the shelf.
     func closeSelection() {
-        if let previous = trail.popLast() { selectedTitle = previous } else { selection = nil }
+        if let previous = trail.popLast() {
+            selectedTitle = previous
+        } else if directory != nil || !searchTerm.isEmpty {
+            // It stays on the screen beside its list.
+            glancing = selectedTitle != nil
+        } else { selection = nil }
     }
 
     @ObservationIgnored private var keepsPage = false
@@ -502,8 +563,7 @@ final class JellyfinLibrary {
     var chosen: JellyfinVersion? { movieVersions.first { $0.id == selectedVersion } }
 
     func loadDetails(_ item: JellyfinTitle) {
-        guard !previewing, item.kind == "Movie", selection == item, user != nil, !applyingVisibility,
-              details == nil, !busy else { return }
+        guard !previewing, selection == item, user != nil, !applyingVisibility, details == nil, !busy else { return }
         detailsFailed = false
         send(["action": "details", "id": item.id]) { [weak self, current = revision, epoch = account] reply in
             guard let self, epoch == account, current == revision, selection == item else { return }
@@ -619,6 +679,12 @@ final class JellyfinLibrary {
     private(set) var continuing: [JellyfinTitle] = []
     private(set) var recent: [JellyfinTitle] = []
     private(set) var newEpisodes: [JellyfinTitle] = []
+    private(set) var next: [JellyfinTitle] = []
+    /// The film or episode that was watched last and not to its end.
+    var begun: JellyfinTitle? {
+        privateSession ? nil : continuing.first { ($0.kind == "Movie" || $0.kind == "Episode") && $0.localStart > 0 }
+    }
+    private(set) var fresh: [JellyfinArrival] = []
     /// Videos that are neither a film nor part of a series are in the same rail.
     var newEpisodesTitle: String {
         newEpisodes.contains { $0.kind == "Video" } ? "New episodes and videos" : "New episodes"
@@ -931,7 +997,7 @@ final class JellyfinLibrary {
 
     /// The whole wiring to the core and to what this Mac remembers.
     convenience init(connection: some JellyfinClient, defaults: UserDefaults) {
-        self.init(send: connection.send)
+        self.init(send: connection.send, cinema: CinemaModel(defaults: defaults))
         cancelPendingObservations = connection.cancelPendingObservations
         authorizeQueue = connection.authorizeQueue
         shareClient = connection.share
@@ -941,7 +1007,12 @@ final class JellyfinLibrary {
         allowScenes = connection.allowScenes
         useSceneStore(JellyfinSceneStore(defaults: defaults))
     }
-    init(send: @escaping Send) { transport = send }
+    convenience init(send: @escaping Send) { self.init(send: send, cinema: CinemaModel()) }
+    private init(send: @escaping Send, cinema: CinemaModel) {
+        transport = send
+        self.cinema = cinema
+        cinema.load = { [weak self] id, done in self?.loadWide(id, done: done) }
+    }
 
     /// What the core answers without a policy: the sign-in itself, and the place of a film that plays.
     private static let needsNoPolicy: Set<String> = ["connect", "login", "poll", "restore", "disconnect", "logout",
@@ -1144,6 +1215,7 @@ final class JellyfinLibrary {
             if let home = reply.home {
                 if shelf == .home, searchTerm.isEmpty { problem = nil }
                 applyHome(home)
+                loadFresh()
             }
         }
     }
@@ -1703,7 +1775,7 @@ final class JellyfinLibrary {
     /// Start the songs of the open playlist or folder outside a Music library.
     /// The rest of the list loads first, so Next and Up Next see every song.
     func playTracks(in page: JellyfinDirectory, from song: JellyfinNode?) {
-        guard user != nil, !applyingVisibility, selection == nil, directory === page,
+        guard user != nil, !applyingVisibility, !isOpen, directory === page,
               let root = folders.first, musicGrid == nil,
               song?.playableTrack ?? page.entries.contains(where: \.playableTrack) else { return }
         clearRefusal()
@@ -1868,6 +1940,7 @@ final class JellyfinLibrary {
     }
 
     func openFolder(_ node: JellyfinNode) {
+        if glancing { selection = nil }
         guard user != nil, !applyingVisibility, selection == nil, shelf == .home, searchTerm.isEmpty,
               node.folder, (directory?.entries ?? libraries).contains(where: { $0 === node }),
               !folders.contains(where: { $0.node.id == node.id }) else { return }
@@ -2065,7 +2138,7 @@ final class JellyfinLibrary {
         }
         let (open, left) = split(folders)
         // The viewer looks at a page that has lost a row.
-        let missed = left.isEmpty && selection == nil && directory?.photo == nil
+        let missed = left.isEmpty && !isOpen && directory?.photo == nil
             && shown.map { $0?.entries.count } != rows
         if !left.isEmpty {
             // Films that were opened from this one go with it.
@@ -2195,6 +2268,7 @@ final class JellyfinLibrary {
                 revision += 1
                 busy = false
             }
+            glancing = false
             selectedTitle = item
             let phone = PhoneChoice { [weak self] message in
                 if let self, epoch == account, selectedTitle?.id == item.id, page?.id != item.id { selectedTitle = page }
@@ -2329,6 +2403,7 @@ final class JellyfinLibrary {
         continuing = home.continuing
         recent = home.added
         newEpisodes = home.episodes
+        next = home.next ?? []
         if !failedHomePosters.isEmpty { failedHomePosters.formIntersection(recent.map(\.id)) }
         if let edit = continueRemoval, continuing.contains(where: {
             $0.dismissalKey == edit.key && ($0.dismissalDate ?? 0) > edit.date
@@ -2441,7 +2516,7 @@ final class JellyfinLibrary {
         send(["action": "recent", "browse": true, "films": true]) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            if let home = reply.home { applyHome(home) } else if filledSet == set { filledSet = 0 }
+            if let home = reply.home { applyHome(home); loadFresh() } else if filledSet == set { filledSet = 0 }
         }
     }
 
@@ -2676,7 +2751,28 @@ final class JellyfinLibrary {
                     let recent = (reply.items ?? []).filter { !seen.contains($0.id) }
                     model.applyHome(JellyfinHome(continuing: model.continuing, recent: recent))
                 }
+                model.loadFresh()
             }
+        }
+    }
+
+    /// What came to each library. It has a list of its own, so nothing else waits for it.
+    func loadFresh() {
+        guard asksForFolders, !previewing, !applyingVisibility, !policyOwed, user != nil else { return }
+        send(["action": "fresh"]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if let rows = reply.fresh { fresh = rows }
+        }
+    }
+
+    /// The widest picture that the server has of a listed title, show, album or folder.
+    private func loadWide(_ id: String, done: @escaping (Data?) -> Void) {
+        guard !previewing, !applyingVisibility, !policyOwed, user != nil else { done(nil); return }
+        send(["action": "wide", "id": id]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            done(reply.images?[id])
         }
     }
 
@@ -2897,6 +2993,13 @@ final class JellyfinLibrary {
         }
     }
 
+    /// The cover of an album on the overview, where its library is not open.
+    func arrivalAppeared(_ album: JellyfinNode) {
+        guard !previewing, !applyingVisibility, user != nil, fresh.contains(where: { $0.id == album.id }) else { return }
+        queueImage(album.id, artwork: album.artwork == true, tag: album.artworkTag)
+        drainImages()
+    }
+
     func posterAppeared(_ item: JellyfinTitle, own: Bool = false) {
         guard canLoadArtwork(item) else { return }
         guard own else { prefetch([item][...]); return }
@@ -3019,6 +3122,7 @@ final class JellyfinLibrary {
                 }
                 touchPoster(id)
                 posters[id] = image
+                cinema.measureCover(id, image)
                 // Now Playing shows the album's cover too.
                 if musicAlbum?.id == id { musicSession.onTransportChange() }
                 trimPosters()
@@ -3143,6 +3247,9 @@ final class JellyfinLibrary {
         continuing = []
         recent = []
         newEpisodes = []
+        next = []
+        fresh = []
+        cinema.reset()
         page = nil
         keep = nil
         previous = []
@@ -3679,7 +3786,7 @@ extension JellyfinLibrary {
             if stopped && quitCallbacks.isEmpty {
                 refreshViewingHistory()
             } else if !stopped, reply.saved == true, lastSample?.stream == sample.stream,
-                      selection == nil, libraryVisible() {
+                      !isOpen, libraryVisible() {
                 // The movie can still be playing in the corner. Refresh only
                 // on a saved checkpoint, never on every playback clock tick.
                 revisitHome()

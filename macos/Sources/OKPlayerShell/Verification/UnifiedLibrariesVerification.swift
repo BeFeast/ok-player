@@ -153,7 +153,7 @@ extension VerifyRun {
         }
         try await capture("libraries-movie")
         try await activate("jellyfin.back")
-        guard library.selection == nil && library.directory === movies else {
+        guard !library.isOpen && library.directory === movies else {
             throw VerifyError("Back from a movie did not restore its library")
         }
         try await back(nil)

@@ -143,8 +143,6 @@ struct JellyfinView: View {
     @FocusState private var searching: Bool
 
     @State private var gridPlace: String?
-    @State private var sidebarHidden = false
-    @State private var showingLibraries = false
     private var hasLibraries: Bool {
         library.user != nil && !library.applyingVisibility && !library.libraries.isEmpty
     }
@@ -153,38 +151,24 @@ struct JellyfinView: View {
         GeometryReader { space in
             let layout = JellyfinSidebarLayout(width: space.size.width, height: space.size.height,
                                                count: library.libraries.count)
-            let visible = hasLibraries && !layout.compact && !sidebarHidden
-            let overlay = hasLibraries && layout.compact && showingLibraries
+            let beside = hasLibraries && !layout.compact
+            let strip: CGFloat = hasLibraries && layout.compact ? JellyfinStrip.height : 0
             HStack(spacing: 0) {
-                if visible {
-                    JellyfinSidebar(library: library, layout: layout, close: { searching = false })
+                if beside {
+                    JellyfinSidebar(library: library, layout: layout, close: { searching = false }, resume: { start($0) })
                 }
-                let width = max(0, layout.width - (visible ? layout.sidebarWidth : 0))
-                content(width: width, height: layout.height, layout: layout)
-                    .frame(width: width, height: layout.height, alignment: .top)
-                    .disabled(overlay).accessibilityHidden(overlay)
-            }
-            .overlay {
-                if overlay {
-                    JellyfinSidebar(library: library, layout: layout, close: { showingLibraries = false })
-                        .overlay(alignment: .topTrailing) {
-                            Button { showingLibraries = false } label: {
-                                Image(systemName: "xmark").frame(width: 32, height: 28)
-                            }
-                            .buttonStyle(.plain).padding(.top, 46).padding(.trailing, 9)
-                            .keyboardShortcut(.cancelAction).accessibilityLabel("Close libraries")
-                        }
+                let width = max(0, layout.width - (beside ? layout.sidebarWidth : 0))
+                VStack(spacing: 0) {
+                    if strip > 0 { JellyfinStrip(library: library, close: { searching = false }) }
+                    content(width: width, height: max(0, layout.height - strip))
+                        .frame(width: width, height: max(0, layout.height - strip), alignment: .top)
                 }
-            }
-            .onChange(of: layout.compact) { _, _ in showingLibraries = false }
-            .onChange(of: hasLibraries) { _, available in
-                if !available { showingLibraries = false }
             }
         }
         .coordinateSpace(name: "history-surface")
         .onPreferenceChange(HistoryBoundsKey.self) { library.directoryControls?($0) }
         .background(WindowDragBackground())
-        .background(PaletteRole.canvas.swiftUI)
+        .background { CinemaWalls(cinema: cinema) }
         .foregroundStyle(PaletteRole.text.swiftUI)
         .alert(JellyfinSharing.title, isPresented: $showSyncConsent) {
             Button("Cancel", role: .cancel) {}
@@ -207,14 +191,12 @@ struct JellyfinView: View {
         .onChange(of: library.shelf) { _, _ in playlists?.jellyfinSelection.stop() }
         .onChange(of: library.searchTerm) { _, _ in playlists?.jellyfinSelection.stop() }
         .onChange(of: library.directory?.node.id) { _, _ in playlists?.jellyfinSelection.stop() }
-        .onChange(of: library.selection?.id) { _, id in
-            if id != nil { searching = false }
-        }
+        .onChange(of: library.isOpen) { _, opened in if opened { searching = false } }
     }
 
-    private func content(width: CGFloat, height: CGFloat, layout: JellyfinSidebarLayout) -> some View {
+    private func content(width: CGFloat, height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            navigation(width, layout: layout)
+            navigation(width)
             if let notice = library.sessionNotice, !library.privateSession {
                 HStack {
                     Text(notice).font(.callout).textSelection(.enabled)
@@ -274,28 +256,20 @@ struct JellyfinView: View {
                 }
                 .padding(22).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ZStack(alignment: .top) {
-                    let showCollection = library.selection == nil && library.directory == nil
-                    collection(width)
-                        .opacity(showCollection ? 1 : 0)
-                        .allowsHitTesting(showCollection)
-                        .accessibilityHidden(!showCollection)
-                        .disabled(!showCollection)
-                    if let grid = library.musicGrid {
+                GeometryReader { space in
+                    let width = space.size.width
+                    if let room = cinemaPage(width) {
+                        cinemaRoom(room, size: space.size)
+                    } else if let grid = library.musicGrid {
                         JellyfinMusicView(library: library, page: grid, width: width, playingInCorner: playingInCorner)
                             .id(ObjectIdentifier(grid))
+                            .onChange(of: grid.entries.count, initial: true) { _, _ in cinemaTakeWanted() }
                     } else if let page = library.directory {
                         JellyfinDirectoryView(library: library, page: page, width: width, playingInCorner: playingInCorner,
-                                              playlists: playlists)
+                                              playlists: playlists, actions: cinemaActions)
                             .id(ObjectIdentifier(page))
-                            .opacity(library.selection == nil ? 1 : 0)
-                            .allowsHitTesting(library.selection == nil)
-                            .accessibilityHidden(library.selection != nil)
-                            .disabled(library.selection != nil)
-                    }
-                    if let item = library.selection {
-                        ScrollView { details(item, width: width) }
-                            .id(item.id)
+                    } else {
+                        collection(width)
                     }
                 }
             }
@@ -303,7 +277,7 @@ struct JellyfinView: View {
     }
 
     private func goBack() {
-        if library.selection != nil { library.closeSelection() }
+        if library.isOpen { library.closeSelection() }
         else if library.directory?.playlistSelection.stop() == true { return }
         else if library.directory != nil { library.backToParent() }
         else if playlists?.jellyfinSelection.stop() == true { return }
@@ -313,94 +287,72 @@ struct JellyfinView: View {
         } else { close() }
     }
 
-    private func navigation(_ width: CGFloat, layout: JellyfinSidebarLayout) -> some View {
-        let narrow = width < 665
-        let selected = library.selection != nil
-        let albumHasBack = !selected && library.musicGrid != nil && library.folders.count > 1
-            && JellyfinMusicLayout(width: width, hasAlbum: true).hideGrid
-        return VStack(spacing: 10) {
-            HStack(spacing: narrow ? 10 : 14) {
-                if hasLibraries {
-                    HistoryButton("jellyfin.libraries", action: {
-                        searching = false
-                        if layout.compact { showingLibraries = true }
-                        else { sidebarHidden.toggle() }
-                    }) {
-                        Image(systemName: "sidebar.left").font(.system(size: 16)).frame(width: 26, height: 28)
-                    }
-                    .accessibilityIdentifier("jellyfin.libraries")
-                    .accessibilityLabel(layout.compact || sidebarHidden ? "Show libraries" : "Hide libraries")
-                    .help(layout.compact || sidebarHidden ? "Show libraries" : "Hide libraries")
-                }
-                if !albumHasBack {
-                    HistoryButton("jellyfin.back", action: goBack) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                            if !narrow || selected { Text(selected || library.directory != nil || !library.searchTerm.isEmpty ? "Back" : "Player") }
-                        }
-                    }.keyboardShortcut(.cancelAction).help("Back  Esc").accessibilityLabel("Back")
-                }
-                if library.user != nil {
-                    if !selected && !library.applyingVisibility && library.directory == nil {
-                        let sidebarVisible = hasLibraries && !layout.compact && !sidebarHidden
-                        let shelves = JellyfinLibrary.Shelf.allCases.filter { !sidebarVisible || $0 != .home }
-                        ForEach(shelves, id: \.self) { shelf in
-                            let active = library.shelf == shelf && library.searchTerm.isEmpty && library.directory == nil
-                            HistoryButton("shelf:" + shelf.rawValue, action: {
-                                searching = false
-                                library.show(shelf)
-                            }) {
-                                Text(shelf == .home ? "Overview" : shelf.rawValue)
-                                    .font(.system(size: 14, weight: active ? .bold : .medium))
-                                    .foregroundStyle(active ? PaletteRole.text.swiftUI : PaletteRole.textMuted.swiftUI)
-                                    .padding(.vertical, 8)
-                                    .overlay(alignment: .bottom) {
-                                        if active { Capsule().fill(PaletteRole.accent.swiftUI).frame(height: 2) }
-                                    }
-                            }.fixedSize().accessibilityAddTraits(active ? .isSelected : [])
-                        }
-                    }
-                    Spacer(minLength: 2)
-                    if !narrow && !selected && !library.applyingVisibility && library.directory == nil {
-                        searchBox.frame(minWidth: 160, maxWidth: 248)
-                    }
-                    Menu {
-                        Text(library.user ?? "")
-                        if library.verifiedLAN { Label("Local network · HTTPS", systemImage: "network") }
-                        Text(library.reportingSummary)
-                        Toggle(JellyfinSharing.label, isOn: Binding(
-                            get: { library.syncEnabled },
-                            set: { enabled in
-                                if enabled {
-                                    consentEpoch = library.consentEpoch
-                                    showSyncConsent = true
-                                } else {
-                                    library.setSyncEnabled(false, for: library.consentEpoch)
-                                }
-                            }
-                        ))
-                        .disabled(!library.canChangeSync || library.revokePending)
-                        Divider()
-                        Toggle("Show adult content", isOn: Binding(
-                            get: { library.showAdult }, set: { library.setShowAdult($0) }
-                        ))
-                        .disabled(!library.canChangeVisibility)
-                        Button("Refresh Library", action: library.refresh).disabled(library.applyingVisibility)
-                        Button("Sign Out", action: library.signOut)
-                    } label: {
-                        Image(systemName: "person.crop.circle").font(.system(size: 20))
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("Jellyfin account").help(library.user ?? "Jellyfin")
-                } else {
-                    Spacer()
-                    Label("Jellyfin", systemImage: "rectangle.stack").font(.headline)
-                }
-            }
-            .frame(minHeight: 32).buttonStyle(.plain)
-            if narrow && library.user != nil && !selected && !library.applyingVisibility && library.directory == nil { searchBox }
+    /// Where Back leads, in words.
+    private var backLabel: String {
+        if library.isOpen {
+            return library.directory?.node.title ?? (library.searchTerm.isEmpty ? library.shelf.label : "Results")
         }
-        .padding(.horizontal, narrow ? 14 : 24).padding(.vertical, 10)
+        if library.folders.count > 1 { return library.folders[library.folders.count - 2].node.title }
+        return library.directory != nil || !library.searchTerm.isEmpty ? "Overview" : "Player"
+    }
+
+    private func navigation(_ width: CGFloat) -> some View {
+        let narrow = width < 665
+        let albumHasBack = library.musicGrid != nil && library.folders.count > 1 && narrow
+        return HStack(spacing: 10) {
+            if !albumHasBack {
+                HistoryButton("jellyfin.back", action: goBack) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                        Text(backLabel).lineLimit(1).frame(maxWidth: 220, alignment: .leading).fixedSize(horizontal: true, vertical: false)
+                    }
+                    .frame(height: 30).contentShape(Rectangle())
+                }.keyboardShortcut(.cancelAction).help("Back  Esc").accessibilityLabel("Back")
+            }
+            Spacer(minLength: 2)
+            if library.user != nil {
+                if !library.applyingVisibility && library.directory == nil && !library.isOpen {
+                    searchBox.frame(minWidth: 120, maxWidth: 248)
+                }
+                account
+            } else {
+                Label("Jellyfin", systemImage: "rectangle.stack").font(.headline)
+            }
+        }
+        .font(.system(size: 14))
+        .frame(minHeight: 32).buttonStyle(.plain)
+        .padding(.horizontal, narrow ? 14 : 24).padding(.vertical, 5)
+    }
+
+    private var account: some View {
+        Menu {
+            Text(library.user ?? "")
+            if library.verifiedLAN { Label("Local network · HTTPS", systemImage: "network") }
+            Text(library.reportingSummary)
+            Toggle(JellyfinSharing.label, isOn: Binding(
+                get: { library.syncEnabled },
+                set: { enabled in
+                    if enabled {
+                        consentEpoch = library.consentEpoch
+                        showSyncConsent = true
+                    } else {
+                        library.setSyncEnabled(false, for: library.consentEpoch)
+                    }
+                }
+            ))
+            .disabled(!library.canChangeSync || library.revokePending)
+            Divider()
+            Toggle("Show adult content", isOn: Binding(
+                get: { library.showAdult }, set: { library.setShowAdult($0) }
+            ))
+            .disabled(!library.canChangeVisibility)
+            Button("Refresh Library", action: library.refresh).disabled(library.applyingVisibility)
+            Button("Sign Out", action: library.signOut)
+        } label: {
+            Image(systemName: "person.crop.circle").font(.system(size: 20))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("Jellyfin account").help(library.user ?? "Jellyfin")
     }
 
     private var searchBox: some View {
@@ -413,10 +365,10 @@ struct JellyfinView: View {
                 .browserFindTarget(.jellyfin, focus: $searching)
                 .onSubmit { if library.searchTerm != library.query { library.search() } }
                 .task(id: library.query) {
-                    guard library.user != nil, library.selection == nil,
+                    guard library.user != nil, !library.isOpen,
                           library.query.trimmingCharacters(in: .whitespacesAndNewlines) != library.searchTerm else { return }
                     do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
-                    guard !Task.isCancelled, library.user != nil, library.selection == nil else { return }
+                    guard !Task.isCancelled, library.user != nil, !library.isOpen else { return }
                     library.search()
                 }
             if !library.query.isEmpty {
@@ -427,62 +379,69 @@ struct JellyfinView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 10).frame(height: 30)
-        .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(searching ? PaletteRole.accent.swiftUI : PaletteRole.borderSubtle.swiftUI))
+        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(searching ? PaletteRole.focus.swiftUI : .clear))
     }
 
+    /// Add the chosen videos of a shelf or of search results to a playlist.
+    @ViewBuilder func shelfControls(_ width: CGFloat) -> some View {
+        if let playlists, let picker = shelfPicker, picker.picking || !shelfPicks.isEmpty {
+            PlaylistVideoControls(selection: picker, playlists: playlists, width: width,
+                                  prefix: "jellyfin.shelf", jellyfin: true) { playlist in
+                let title = library.searchTerm.isEmpty ? library.shelf.rawValue : library.searchTerm
+                playlists.addVideos(picker, picker.ordered(in: shelfPicks), title, playlist)
+            }
+            .padding(.horizontal, 8).padding(.bottom, 6)
+        }
+    }
+
+    /// What the overview has to say before its shelves.
+    @ViewBuilder var shelfNotices: some View {
+        if !library.privateSession {
+            if let error = library.viewingProblem {
+                HStack {
+                    Image(systemName: "exclamationmark.circle")
+                    Text("Continue Watching may be out of date. \(error)").textSelection(.enabled)
+                    Spacer()
+                    Button("Retry", action: library.refreshViewingHistory)
+                        .accessibilityLabel("Retry loading viewing history")
+                }.font(.callout)
+            }
+            if let edit = library.continueRemoval {
+                HStack {
+                    Text("Removed “\(edit.title)” from Continue Watching.").lineLimit(2)
+                    Spacer()
+                    Button("Undo") { library.undoContinueRemoval(edit) }
+                        .accessibilityIdentifier("jellyfin.continue.undo")
+                }.font(.callout)
+            }
+        }
+        if library.folderStatus == "later" {
+            HStack {
+                Text("Jellyfin could not list the folders. Search and Home show individually checked titles.")
+                Button("Try Again", action: library.retryFolders)
+            }
+        }
+    }
+
+    /// The films of all libraries, and what fits tonight.
     private func collection(_ width: CGFloat) -> some View {
-        let home = library.searchTerm.isEmpty && library.shelf == .home
-        let tonight = library.searchTerm.isEmpty && library.shelf == .tonight
+        let tonight = library.shelf == .tonight
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                if !library.searchTerm.isEmpty {
-                    Text("Results for “\(library.searchTerm)”").font(.title2.bold()).lineLimit(2)
-                } else if !home {
-                    VStack(alignment: .leading, spacing: 14) {
-                        controls(tonight, width: width)
-                    }
+                VStack(alignment: .leading, spacing: 14) {
+                    controls(tonight, width: width)
                 }
-                if let playlists, let picker = shelfPicker, picker.picking || !shelfPicks.isEmpty {
-                    PlaylistVideoControls(selection: picker, playlists: playlists, width: width,
-                                          prefix: "jellyfin.shelf", jellyfin: true) { playlist in
-                        let title = home ? "Jellyfin" : library.searchTerm.isEmpty ? library.shelf.rawValue : library.searchTerm
-                        playlists.addVideos(picker, picker.ordered(in: shelfPicks), title, playlist)
-                    }
-                }
-                if home && !library.privateSession {
-                    if let error = library.viewingProblem {
-                        HStack {
-                            Image(systemName: "exclamationmark.circle")
-                            Text("Continue Watching may be out of date. \(error)").textSelection(.enabled)
-                            Spacer()
-                            Button("Retry", action: library.refreshViewingHistory)
-                                .accessibilityLabel("Retry loading viewing history")
-                        }.font(.callout)
-                    }
-                    if let edit = library.continueRemoval {
-                        HStack {
-                            Text("Removed “\(edit.title)” from Continue Watching.").lineLimit(2)
-                            Spacer()
-                            Button("Undo") { library.undoContinueRemoval(edit) }
-                                .accessibilityIdentifier("jellyfin.continue.undo")
-                        }.font(.callout)
-                    }
-                }
-                if library.folderStatus == "later" {
-                    Text("Jellyfin could not list the folders. Search and Home show individually checked titles.")
-                    Button("Try Again", action: library.retryFolders)
-                }
+                shelfControls(width)
+                shelfNotices
                 if library.items.isEmpty {
                     if library.folderStatus == "loading" {
                         ProgressView("Loading Jellyfin folders…").frame(maxWidth: .infinity, minHeight: 148)
                     } else if library.loading {
                         ProgressView("Loading library…").frame(maxWidth: .infinity, minHeight: 148)
                     } else if library.problem == nil && library.folderStatus == nil {
-                        emptyState(home: home, tonight: tonight)
+                        emptyState(home: false, tonight: tonight)
                     }
-                } else if home {
-                    homeRows(width)
                 } else if library.showingTonightPicks {
                     shortlist(width)
                 } else {
@@ -497,12 +456,12 @@ struct JellyfinView: View {
         // A film that comes or goes above the first visible row does not move the grid.
         .scrollPosition(id: $gridPlace, anchor: .top)
         .onChange(of: library.gridOrder) { _, _ in gridPlace = nil }
-        .id(library.searchTerm.isEmpty ? library.shelf.rawValue : "search-\(library.searchTerm)")
+        .id(library.shelf.rawValue)
         .onChange(of: library.shelf) { _, _ in gridPlace = nil }
         .onChange(of: library.searchTerm) { _, _ in gridPlace = nil }
     }
 
-    private func emptyState(home: Bool, tonight: Bool) -> some View {
+    func emptyState(home: Bool, tonight: Bool) -> some View {
         VStack(spacing: 12) {
             Image(systemName: tonight ? "moon.stars" : "film").font(.largeTitle).foregroundStyle(.secondary)
             if home {

@@ -51,71 +51,19 @@ extension JellyfinView {
 
     var shelfPicks: [PlaylistVideoPick] {
         let titles: [JellyfinTitle]
-        if library.searchTerm.isEmpty, library.shelf == .home, let hero = library.items.first {
-            titles = [hero] + Array(library.continuing.dropFirst()) + (library.recent + library.newEpisodes).filter { $0.id != hero.id }
-        } else {
-            titles = library.items
-        }
+        titles = library.items
         return titles.map { PlaylistVideoPick($0) }
     }
 
-    private func picking(_ item: JellyfinTitle) -> PlaylistPickCard {
-        PlaylistPickCard(selection: shelfPicker, row: PlaylistVideoPick(item), rows: { shelfPicks })
+    func picking(_ item: JellyfinTitle?) -> PlaylistPickCard {
+        PlaylistPickCard(selection: shelfPicker, row: item.map { PlaylistVideoPick($0) }, rows: { shelfPicks })
     }
 
     func start(_ item: JellyfinTitle, fromBeginning: Bool = false) {
-        library.selection = item
+        // It plays from where it stands. Its page does not open for a moment first.
+        if library.selection != item { library.glance(item) }
+        if library.selection != item { library.selection = item }
         library.play(item, fromStart: fromBeginning, ready: play)
-    }
-
-    @ViewBuilder func homeRows(_ width: CGFloat) -> some View {
-        if let hero = library.items.first {
-            spotlight(hero, width: width, detail: false)
-            let more = Array(library.continuing.dropFirst())
-            if !more.isEmpty {
-                rail("Continue watching", items: more, width: width, horizontal: true)
-            }
-            let arrivals = library.recent.filter { $0.id != hero.id }
-            if !arrivals.isEmpty {
-                rail("Recently added", items: arrivals, width: width, horizontal: false)
-            }
-            let episodes = library.newEpisodes.filter { $0.id != hero.id }
-            if !episodes.isEmpty {
-                rail(library.newEpisodesTitle, items: episodes, width: width, horizontal: false)
-            }
-        }
-    }
-
-    private func rail(_ label: String, items: [JellyfinTitle], width: CGFloat, horizontal: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(label).font(.system(size: 18, weight: .semibold))
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 16) {
-                    ForEach(items) { item in
-                        if horizontal {
-                            let pick = picking(item)
-                            pick.decorate(Button { pick.activate { library.selection = item } } label: {
-                                HStack(spacing: 13) {
-                                    poster(item).frame(width: 60, height: 90)
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(item.shelfTitle).font(.headline).lineLimit(2)
-                                        Text(item.shelfTitle != item.title ? item.shelfLine
-                                             : item.lengthLabel.isEmpty ? item.caption : item.lengthLabel)
-                                            .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                                        if item.localStart > 0 { WatchedBar(fraction: item.progress) }
-                                    }
-                                    Spacer(minLength: 0)
-                                }.frame(width: min(318, max(220, width * 0.31)), alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain).help(item.shelfHelp))
-                            .contextMenu { options(item) }
-                        } else { tile(item).frame(width: min(168, max(124, width * 0.148))) }
-                    }
-                }.scrollTargetLayout().padding(.vertical, 3)
-            }
-            .railKeepsPlace(of: items.map(\.id))
-        }
     }
 
     func posterGrid(_ width: CGFloat) -> some View {
@@ -154,7 +102,7 @@ extension JellyfinView {
             .contextMenu { options(item) }
     }
 
-    @ViewBuilder private func options(_ item: JellyfinTitle) -> some View {
+    @ViewBuilder func options(_ item: JellyfinTitle) -> some View {
         let pick = picking(item)
         pick.menu
         if !pick.picking {
@@ -205,176 +153,33 @@ extension JellyfinView {
         }
     }
 
-    func details(_ item: JellyfinTitle, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            let movie = item.kind == "Movie"
-            if movie { movieHeader(item, width: width) } else { spotlight(item, width: width, detail: true) }
-            let copies = library.copies(for: item)
-            if !copies.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Files").font(.headline)
-                    ForEach(Array(copies.enumerated()), id: \.element.id) { index, copy in
-                        HistoryButton("copy:" + copy.id, action: { library.selection = copy }) {
-                            HStack(spacing: 10) {
-                                Image(systemName: item.id == copy.id ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(PaletteRole.accent.swiftUI)
-                                Text("File \(index + 1)").fontWeight(.medium)
-                                if let format = copy.container { Text(format.uppercased()).font(.caption.bold()) }
-                                Text(copy.lengthLabel).foregroundStyle(.secondary)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 8))
-                            .contentShape(Rectangle())
+    /// The files of a film that the library has several times.
+    @ViewBuilder func titleFiles(_ item: JellyfinTitle) -> some View {
+        let copies = library.copies(for: item)
+        if !copies.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Files").font(.headline)
+                ForEach(Array(copies.enumerated()), id: \.element.id) { index, copy in
+                    HistoryButton("copy:" + copy.id, action: { library.selection = copy }) {
+                        HStack(spacing: 10) {
+                            Image(systemName: item.id == copy.id ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(PaletteRole.accent.swiftUI)
+                            Text("File \(index + 1)").fontWeight(.medium)
+                            if let format = copy.container { Text(format.uppercased()).font(.caption.bold()) }
+                            Text(copy.lengthLabel).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(item.id == copy.id ? .isSelected : [])
-                        .disabled(library.busy)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(PaletteRole.text.swiftUI.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
                     }
-                    Text("Each file keeps its own playback position.").font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            if !movie {
-                HStack {
-                    Button { library.queueNext(item) } label: {
-                        Label("Play Next", systemImage: "text.insert")
-                    }
-                    .disabled(library.busy || (library.multipleSources && library.chosen == nil))
-                    if library.isUpNext(item) { Text("Up next").foregroundStyle(.secondary) }
-                }
-            }
-            if let catalog, let inspectLocal, !library.privateSession, item.kind == "Movie", item.filmHint != nil {
-                JellyfinLocalAlternatives(item: item, catalog: catalog, inspect: inspectLocal)
-            }
-            if library.details != nil {
-                JellyfinMatchButton(library: library, item: item, play: play, openSeparate: openSeparate)
-            } else if library.detailsFailed {
-                Button("Retry movie details") { library.loadDetails(item) }
-            }
-            if !library.versions.isEmpty {
-                Text("Choose a version").font(.title2.bold())
-                Text("Each version keeps its own position in OK Player.")
-                ForEach(library.versions) { version in
-                    Button {
-                        library.play(item, version: version, ready: play)
-                    } label: { Label(version.label, systemImage: "play.fill") }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(item.id == copy.id ? .isSelected : [])
                     .disabled(library.busy)
                 }
+                Text("Each file keeps its own playback position.").font(.callout).foregroundStyle(.secondary)
             }
-            if !movie, let overview = item.overview, !overview.isEmpty {
-                Text(overview).font(.system(size: 15)).lineSpacing(4)
-                    .frame(maxWidth: 690, alignment: .leading).textSelection(.enabled)
-            }
-            if let page = library.details {
-                MovieCredits(page: page, width: width,
-                             trailer: openSeparate == nil ? nil : { openTrailer($0) }) { chapter in
-                    library.play(item, chapter: chapter, ready: play)
-                }.id(page.key)
-                similarMovies(item, width: width)
-            }
-            Label(library.reportingSummary, systemImage: library.syncEnabled ? "arrow.triangle.2.circlepath" : "lock")
-                .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
-        }.onAppear { library.loadDetails(item) }
-            .padding(.horizontal, width < 665 ? 14 : 24).padding(.bottom, 32)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func spotlight(_ item: JellyfinTitle, width: CGFloat, detail: Bool) -> some View {
-        let compact = width < 665
-        let inset: CGFloat = compact ? 16 : 30
-        let height: CGFloat = compact ? 220 : min(355, max(244, width * 0.28))
-        let dark = Color(nsColor: PaletteRole.canvas.overVideo)
-        let wide = library.backdrops[item.id]
-        let pick = picking(item)
-        let cover = detail ? (id: item.id, tag: item.artworkTag, artwork: item.artwork) : item.shelfCover
-        return ZStack(alignment: .leading) {
-            GeometryReader { area in
-                ZStack(alignment: .trailing) {
-                    dark
-                    if let wide {
-                        Image(nsImage: wide).resizable().scaledToFill()
-                            .frame(width: area.size.width * 0.75, height: area.size.height).clipped()
-                        LinearGradient(stops: [.init(color: dark, location: 0.25),
-                                               .init(color: dark.opacity(0.84), location: 0.42),
-                                               .init(color: dark.opacity(0.06), location: 0.77)],
-                                       startPoint: .leading, endPoint: .trailing)
-                    } else {
-                        if cover.artwork, let image = library.posters[cover.id] {
-                            Image(nsImage: image).resizable().scaledToFill()
-                                .frame(width: area.size.width, height: area.size.height).clipped()
-                                .blur(radius: 42).opacity(0.38)
-                        }
-                        poster(item, own: detail).frame(width: min((height - 34) * 2 / 3, width * 0.27))
-                            .shadow(radius: 14, y: 6).padding(.trailing, inset)
-                    }
-                }
-            }
-            VStack(alignment: .leading, spacing: compact ? 9 : 12) {
-                HStack(spacing: 6) {
-                    if item.favorite == true { Image(systemName: "heart.fill") }
-                    Text(detail ? item.kind.uppercased() : (library.continuing.contains(item) ? "PICK UP WHERE YOU LEFT OFF" : "RECENTLY ADDED"))
-                        .tracking(1.6)
-                }.font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
-                Text(detail ? item.title : item.shelfTitle).font(.system(size: compact ? 25 : min(44, width * 0.04), weight: .bold))
-                    .lineLimit(2).minimumScaleFactor(0.72)
-                Text(detail ? item.creditLine : item.shelfCredit).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.85))
-                if item.localStart > 0 && item.duration > 0 && (!detail || !library.multipleSources) {
-                    WatchedBar(fraction: item.progress).frame(maxWidth: 245)
-                    if detail && !library.multipleSources {
-                        Text("\(Int(ceil((item.duration - item.localStart) / 60))) min left").font(.caption)
-                    }
-                }
-                HStack(spacing: 12) {
-                    if !detail && pick.picking {
-                        Button { pick.activate {} } label: {
-                            Label(pick.label, systemImage: pick.picked ? "checkmark.circle.fill" : "circle")
-                        }
-                        .accessibilityAddTraits(pick.picked ? .isSelected : [])
-                    } else if library.busy {
-                        ProgressView().controlSize(.small)
-                    } else if detail && library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty {
-                        Text("Choose a version below").font(.callout)
-                    } else if !detail || library.versions.isEmpty {
-                        Button { if detail { start(item) } else { pick.activate { start(item) } } } label: {
-                            let retry = detail && library.failedPlay == item.id
-                            let label = detail && library.details != nil && library.multipleSources ? "Play" : item.playLabel
-                            Label(retry ? "Retry Connection" : label, systemImage: retry ? "arrow.clockwise" : "play.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                                .padding(.horizontal, 18).frame(height: 36)
-                                .foregroundStyle(dark).background(.white, in: Capsule())
-                        }
-                        .buttonStyle(.plain).help(library.reportingSummary)
-                    }
-                    if detail && !library.multipleSources && item.localStart > 0 && library.versions.isEmpty {
-                        Button { start(item, fromBeginning: true) } label: {
-                            Image(systemName: "arrow.counterclockwise.circle").font(.title2)
-                        }.buttonStyle(.plain).help("Play from Beginning").accessibilityLabel("Play from Beginning")
-                            .disabled(library.busy)
-                    } else if !detail && !pick.picking {
-                        Button { pick.activate { library.selection = item } } label: {
-                            Image(systemName: "info.circle").font(.title2)
-                        }.buttonStyle(.plain).accessibilityLabel("Show details")
-                        if let target = library.removalTarget(item) {
-                            Button { library.removeFromContinue(item, target: target) } label: {
-                                Image(systemName: "minus.circle").font(.title2)
-                                    .frame(width: 24, height: 28).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Remove from Continue Watching on this Mac. Keep the saved position.")
-                            .accessibilityLabel("Remove from Continue Watching")
-                            .accessibilityIdentifier("jellyfin.continue.remove")
-                        }
-                    }
-                }.padding(.top, 3)
-            }
-            .foregroundStyle(.white)
-            .frame(maxWidth: max(184, width * (compact ? 0.51 : 0.49)), alignment: .leading)
-            .padding(.horizontal, inset)
         }
-        .frame(height: height).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .onAppear { library.loadBackdrop(item) }
-        .contextMenu { if !detail { options(item) } }
     }
 }
 

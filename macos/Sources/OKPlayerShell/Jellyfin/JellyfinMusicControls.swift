@@ -7,6 +7,8 @@ struct MusicTrackRow: View {
     var queued = false
     /// A playlist position differs from the album track number.
     var numbered = true
+    /// What sets the file of this song apart from the rest of its album.
+    var facts: [MediaFact] = []
     @State private var hovering = false
 
     var body: some View {
@@ -42,6 +44,10 @@ struct MusicTrackRow: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if !facts.isEmpty {
+                    Text(facts.map(\.value).joined(separator: " · ")).font(.system(size: 12)).monospacedDigit()
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                }
                 if let duration = track.duration.flatMap(LocalEditionText.clock) {
                     Text(duration).font(.system(size: 13)).monospacedDigit()
                         .foregroundStyle(PaletteRole.textMuted.swiftUI).fixedSize()

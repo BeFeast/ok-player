@@ -107,6 +107,8 @@ struct BrowserToolbar: View {
                 PaletteRole.surface.swiftUI
                     .overlay(alignment: .bottom) { PaletteRole.borderSubtle.swiftUI.frame(height: 1) }
             }
+        } else if model.destination == .jellyfin, !model.nowPlaying, let library = model.library, library.user != nil {
+            CinemaWalls(cinema: library.cinema)
         } else {
             PaletteRole.canvas.swiftUI
         }

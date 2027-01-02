@@ -106,25 +106,6 @@ enum DirectoryLayout {
             self = .landscape
         }
     }
-
-    var ratio: CGFloat {
-        switch self {
-        case .posters: return 2.0 / 3.0
-        case .albums: return 1
-        default: return 16.0 / 9.0
-        }
-    }
-
-    func columns(width: CGFloat) -> [GridItem] {
-        let compact = width < 665
-        let minimum: CGFloat
-        switch self {
-        case .landscape: minimum = compact ? 176 : (width < 980 ? 205 : 248)
-        case .posters: minimum = compact ? 130 : 162
-        default: minimum = compact ? 146 : 180
-        }
-        return [GridItem(.adaptive(minimum: minimum), spacing: compact ? 14 : 20, alignment: .topLeading)]
-    }
 }
 
 struct JellyfinDirectoryView: View {
@@ -133,6 +114,9 @@ struct JellyfinDirectoryView: View {
     let width: CGFloat
     let playingInCorner: Bool
     var playlists: SavedPlaylistsModel? = nil
+    var actions = CinemaActions(show: { _ in }, open: { _ in }, play: { _ in })
+    /// Puts a row on the screen when none of these is there.
+    var settle: ([CinemaRow]) -> Void = { _ in }
 
     /// Private Session has no playlists, and a folder of folders has nothing to add until a search
     /// finds something.
@@ -152,7 +136,9 @@ struct JellyfinDirectoryView: View {
         let layout = DirectoryLayout(page.entries)
         let term = page.term
         let items = page.shown
-        VStack(alignment: .leading, spacing: 14) {
+        let shelves = layout == .tracks ? [] : CinemaShelves.list(library, page: page, entries: items)
+        let rows = shelves.flatMap(\.rows)
+        VStack(alignment: .leading, spacing: 10) {
             heading
             ScrollViewReader { proxy in
                 ScrollView {
@@ -169,19 +155,21 @@ struct JellyfinDirectoryView: View {
                         .scrollTargetLayout()
                         .background(WindowDragBackground())
                     } else {
-                        let columns = page.listMode ? [GridItem(.flexible())] : layout.columns(width: width)
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: page.listMode ? 0 : (width < 665 ? 16 : 24)) {
-                            ForEach(items) { node in
-                                DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
-                                              copies: node.video.map { page.files(of: $0).count } ?? 1,
-                                              pick: PlaylistPickCard(selection: canPick ? page.playlistSelection : nil,
-                                                                     row: page.playlistPick(node),
-                                                                     rows: { items.compactMap(page.playlistPick) }))
-                                    .id(node.id)
-                                    .onAppear { loadAfter(node, in: items) }
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(shelves) { shelf in
+                                if !shelf.title.isEmpty { CinemaShelfHeading(shelf: shelf) }
+                                ForEach(shelf.rows) { row in
+                                    CinemaRowView(library: library, row: row, actions: actions,
+                                                  copies: row.node.flatMap(\.video).map { page.files(of: $0).count } ?? 1,
+                                                  pick: pick(row, among: rows))
+                                        .contextMenu { pick(row, among: rows).menu }
+                                        .id(row.id)
+                                        .onAppear { if let node = row.node { loadAfter(node, in: items) } }
+                                }
                             }
                         }
                         .scrollTargetLayout()
+                        .padding(.horizontal, -8)
                         .background(WindowDragBackground())
                     }
                     status(empty: items.isEmpty)
@@ -195,9 +183,11 @@ struct JellyfinDirectoryView: View {
                         proxy.scrollTo(anchor, anchor: .top)
                     }
                 }
-                .task(id: term.isEmpty ? nil : page.nextOffset) {
-                    // Matching cards on later pages may have no visible predecessor.
-                    if !term.isEmpty, page.error == nil { library.loadMore(page) }
+                .cinemaKeys(rows, library: library, actions: actions)
+                .onChange(of: rows.first?.id, initial: true) { _, _ in settle(rows) }
+                .task(id: term.isEmpty && !shelved ? nil : page.nextOffset) {
+                    // Matching rows on later pages may have no visible predecessor, and a shelf needs them all.
+                    if !term.isEmpty || shelved, page.error == nil, page.nextOffset != nil { library.loadMore(page) }
                 }
                 .task(id: wanted) {
                     // The viewer is still typing until this long after the text changed last.
@@ -207,43 +197,24 @@ struct JellyfinDirectoryView: View {
             }
         }
         .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
-        .disabled(page.photo != nil)
-        .accessibilityHidden(page.photo != nil)
         .onChange(of: library.playlistProfile) { _, _ in page.stopPicking() }
-        .overlay {
-            if let photo = page.photo {
-                VStack(spacing: 12) {
-                    if let image = library.posters[photo.id] {
-                        Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(photo.title)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Spacer()
-                        Text("Preview unavailable")
-                        Button("Try Again") { library.directoryArtworkAppeared(photo) }
-                        Spacer()
-                    }
-                    Text(photo.title).lineLimit(1).truncationMode(.middle)
-                }
-                .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(PaletteRole.canvas.swiftUI)
-                .overlay(alignment: .topTrailing) {
-                    HistoryButton("photo.close", action: { page.photo = nil }) {
-                        Image(systemName: "xmark.circle.fill").font(.title2)
-                            .padding(8).background(.regularMaterial, in: Circle())
-                    }.buttonStyle(.plain).accessibilityLabel("Close preview").padding(10)
-                }
-            }
-        }
+    }
+
+    private var shelved: Bool { library.cinema.byLength && CinemaOrder.hasShelves(library, page) }
+
+    private func pick(_ row: CinemaRow, among rows: [CinemaRow]) -> PlaylistPickCard {
+        PlaylistPickCard(selection: canPick ? page.playlistSelection : nil, row: row.node.flatMap(page.playlistPick),
+                         rows: { rows.compactMap(\.node).compactMap(page.playlistPick) })
     }
 
     private var heading: some View {
         VStack(alignment: .leading, spacing: 8) {
             titleRow
-            if picksBelow {
-                HStack(spacing: width < 500 ? 6 : 14) {
-                    pickControls
-                    Spacer(minLength: 0)
+            if picksBelow || filters {
+                HStack(spacing: width < 500 ? 8 : 14) {
+                    if picksBelow { pickControls }
                     if filters { filterField }
+                    Spacer(minLength: 0)
                 }
             }
             if let message = library.musicError, page.entries.contains(where: \.playableTrack) {
@@ -267,7 +238,7 @@ struct JellyfinDirectoryView: View {
     }
 
     private var filterField: some View {
-        let size = min(width * 0.4, 216)
+        let size = picksBelow ? min(width * 0.4, 216) : min(width, 260)
         return HStack(spacing: 6) {
             Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
             TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
@@ -296,8 +267,8 @@ struct JellyfinDirectoryView: View {
                         // The name below goes before the filter, and this does not.
                         .frame(maxWidth: max(120, width - 600), alignment: .leading)
                 }
-                Text(page.node.title).font(.system(size: width < 665 ? 24 : 30, weight: .bold))
-                    .tracking(-0.6).lineLimit(1).help(page.node.title)
+                Text(page.node.title).font(.system(size: width < 665 ? 22 : 28, weight: .semibold))
+                    .tracking(-0.5).lineLimit(1).help(page.node.title)
                     .historyBounds("directory.title")
             }
             .layoutPriority(1)
@@ -320,16 +291,9 @@ struct JellyfinDirectoryView: View {
             }
             let picking = page.picking && canPick
             if canPick, !picksBelow { pickControls }
-            if !picking { JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665) }
-            if filters, !picksBelow {
-                filterField
-            }
-            if !page.entries.isEmpty && DirectoryLayout(page.entries) != .tracks {
-                let mode = page.listMode ? "Grid view" : "List view"
-                HistoryButton("directory.layout", action: { page.listMode.toggle() }) {
-                    Image(systemName: page.listMode ? "square.grid.2x2" : "list.bullet")
-                        .font(.system(size: 15)).frame(width: 30, height: 30)
-                }.buttonStyle(.plain).accessibilityLabel(mode).help(mode)
+            if !picking {
+                CinemaOrder(library: library, page: page)
+                JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665)
             }
         }
     }
@@ -380,172 +344,5 @@ struct JellyfinDirectoryView: View {
                 }
             }
         }
-    }
-}
-
-private struct DirectoryCard: View {
-    let library: JellyfinLibrary
-    let page: JellyfinDirectory
-    let node: JellyfinNode
-    let ratio: CGFloat
-    let copies: Int
-    let pick: PlaylistPickCard
-    @State private var hovering = false
-
-    private var picking: Bool { pick.picking }
-    private var picked: Bool { pick.picked }
-
-    /// The song is the one in the music player, including while paused.
-    private var playing: Bool {
-        node.playableTrack && library.musicTrack === node && library.musicAlbum === page.node
-    }
-
-    var body: some View {
-        Group {
-            if node.canOpenInDirectory {
-                HistoryButton("entry:" + node.id, owner: node, action: {
-                    pick.activate {
-                        if node.folder { library.openFolder(node) }
-                        else if node.video != nil { library.selectVideo(node) }
-                        else if node.playableTrack {
-                            if playing { library.toggleMusic() } else { library.playTracks(in: page, from: node) }
-                        } else if library.directory === page {
-                            page.photo = node
-                            library.directoryArtworkAppeared(node)
-                        }
-                    }
-                }) { content }
-                .buttonStyle(.plain)
-                .onHover { hovering = $0 }
-                .opacity(picking && node.video == nil ? 0.4 : 1)
-                .contextMenu { pick.menu }
-                .accessibilityAddTraits(picked ? .isSelected : [])
-                .accessibilityHint(picking ? pick.hint
-                                   : node.folder ? "Open folder" : node.playableTrack ? (playing && !library.musicPaused ? "Pause" : "Play")
-                                   : (node.kind == "Photo" ? "Show preview" : "Show details"))
-            } else {
-                content
-            }
-        }
-        .help(node.title)
-        .jellyfinPoster(library, id: node.video?.id ?? node.id, tag: node.video?.artworkTag ?? node.artworkTag,
-                        artwork: node.video?.artwork ?? (node.artwork == true)) {
-            library.directoryArtworkAppeared(node)
-        }
-    }
-
-    private var content: some View {
-        let caption = DirectoryCaption(node)
-        let layout = page.listMode
-            ? AnyLayout(HStackLayout(spacing: 12))
-            : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-        return layout {
-            if page.listMode {
-                if picking { pickMark.opacity(node.video == nil ? 0 : 1) }
-                if node.video?.artwork ?? (node.artwork == true) {
-                    art.frame(width: ratio * 48, height: 48)
-                } else {
-                    Image(systemName: node.symbol).frame(width: 28)
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                }
-            } else {
-                art
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if node.folder { Image(systemName: "folder.fill").font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI) }
-                    if playing {
-                        Image(systemName: library.musicPaused ? "pause.fill" : "waveform").font(.system(size: 12))
-                            .foregroundStyle(PaletteRole.link.swiftUI).accessibilityLabel("Now playing")
-                    }
-                    Text(caption.title).font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(hovering || playing ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
-                        .multilineTextAlignment(.leading).lineLimit(2)
-                }
-                if caption.title != caption.original {
-                    Text(verbatim: caption.original)
-                        .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .historyBounds("directory.original:" + node.id)
-                }
-                if let detail = caption.detail, !detail.isEmpty {
-                    Text(detail).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                }
-                if !node.canOpenInDirectory {
-                    Label(node.kind == "Photo" ? "Preview unavailable" : "Playback unavailable",
-                          systemImage: "exclamationmark.circle")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .historyBounds("directory.unavailable:" + node.id)
-                }
-            }
-        }
-        .padding(.vertical, page.listMode ? 6 : 0)
-        .frame(maxWidth: .infinity, minHeight: page.listMode ? 48 : 0, alignment: .leading)
-        .background(page.listMode && picked ? PaletteRole.selected.swiftUI : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-
-    private var pickMark: some View {
-        pick.mark
-            .historyBounds((picked ? "directory.picked:" : "directory.unpicked:") + node.id)
-    }
-
-    private var art: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        return Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
-            .aspectRatio(ratio, contentMode: .fit)
-            .overlay {
-                if node.video?.artwork ?? (node.artwork == true),
-                   let image = library.posters[node.video?.id ?? node.id] {
-                    Image(nsImage: image).resizable().scaledToFill().accessibilityHidden(true)
-                        .historyBounds("directory.image:" + node.id)
-                } else {
-                    LinearGradient(colors: [PaletteRole.selected.swiftUI, PaletteRole.surfaceRaised.swiftUI],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: node.symbol).font(.system(size: 32, weight: .medium))
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI).accessibilityHidden(true)
-                        .historyBounds("directory.placeholder:" + node.id)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !page.listMode, let duration = (node.video?.duration ?? node.duration).flatMap(LocalEditionText.clock) {
-                    badge(duration).padding(9)
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if !page.listMode, copies > 1 { badge("\(copies) files").padding(9) }
-            }
-            .overlay(alignment: .bottom) {
-                if let video = node.video, video.progress > 0, video.progress < 1 {
-                    WatchedBar(fraction: video.progress)
-                }
-            }
-            .overlay {
-                if !page.listMode && hovering && !picking {
-                    Image(systemName: node.folder ? "arrow.right" : node.playableTrack ? (playing && !library.musicPaused ? "pause.fill" : "play.fill")
-                          : (node.kind == "Photo" ? "arrow.up.left.and.arrow.down.right" : "info.circle"))
-                        .font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
-                        .frame(width: 38, height: 38).background(.black.opacity(0.72), in: Circle())
-                        .accessibilityHidden(true)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if !page.listMode, picking, node.video != nil {
-                    pickMark.background(.regularMaterial, in: Circle()).padding(9)
-                }
-            }
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(picked ? PaletteRole.accent.swiftUI : hovering ? PaletteRole.link.swiftUI
-                                            : PaletteRole.borderSubtle.swiftUI.opacity(0.5),
-                                        lineWidth: picked ? 3 : hovering ? 2 : 1))
-            .historyBounds("directory.art:" + node.id)
-    }
-
-    private func badge(_ text: String) -> some View {
-        Text(text).font(.system(size: 12, weight: .semibold)).monospacedDigit()
-            .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 3)
-            .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 5))
     }
 }

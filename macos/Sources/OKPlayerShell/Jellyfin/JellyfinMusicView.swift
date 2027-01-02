@@ -51,12 +51,82 @@ struct JellyfinMusicView: View {
             }
         }
         .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 0)
-        .background(PaletteRole.canvas.swiftUI)
         .foregroundStyle(PaletteRole.text.swiftUI)
         .buttonStyle(.plain)
         .onChange(of: album?.node.id) { _, _ in
             if let selected = album?.node, !selected.matchesMusicSearch(page.filter) { page.filter = "" }
         }
+    }
+}
+
+/// The name of a music library, its two looks, its order and its search.
+struct MusicHeading: View {
+    let library: JellyfinLibrary
+    @Bindable var page: JellyfinDirectory
+    let width: CGFloat
+
+    var body: some View {
+        let inset: CGFloat = width < 665 ? 16 : min(34, width * 0.026)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text(page.node.title).font(.system(size: width < 665 ? 22 : 28, weight: .semibold))
+                    .tracking(-0.5).lineLimit(1).help(page.node.title)
+                JellyfinFavoriteButton(navigator: library.navigator, item: page.node)
+                Spacer(minLength: 0)
+                if library.musicLoading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Opening music")
+                }
+                MusicLooks(cinema: library.cinema)
+            }
+            HStack(spacing: 12) {
+                CinemaOrder(library: library, page: page)
+                JellyfinLibrarySortPicker(library: library, page: page, compact: width < 420)
+                Spacer(minLength: 0)
+                searchField.frame(minWidth: 90, maxWidth: 235)
+            }
+        }
+        .padding(.top, 6).padding(.bottom, 10).padding(.horizontal, inset)
+        .background(WindowDragBackground())
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
+            TextField("Search albums and artists", text: $page.filter).textFieldStyle(.plain)
+                .browserFindTarget(.jellyfin)
+                .accessibilityLabel("Search albums and artists")
+            if !page.filter.isEmpty {
+                Button { page.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .accessibilityLabel("Clear music search")
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+        .historyBounds("music.search")
+    }
+}
+
+/// Cinema or Collection, one click apart. The choice stays.
+struct MusicLooks: View {
+    let cinema: CinemaModel
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(MusicLook.allCases, id: \.self) { look in
+                let active = cinema.music == look
+                HistoryButton("music.look:" + look.rawValue, action: { cinema.music = look }) {
+                    Text(look.label).font(.system(size: 13, weight: active ? .semibold : .regular))
+                        .foregroundStyle((active ? PaletteRole.text : .textMuted).swiftUI)
+                        .padding(.horizontal, 9).frame(height: 26)
+                        .background(PaletteRole.text.swiftUI.opacity(active ? 0.13 : 0), in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .buttonStyle(.plain).fixedSize()
+        .accessibilityElement(children: .contain).accessibilityLabel("Look of the music library")
     }
 }
 
@@ -67,56 +137,20 @@ private struct MusicGrid: View {
     let layout: JellyfinMusicLayout
     @Binding var search: String
 
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
-            TextField("Search albums and artists", text: $search).textFieldStyle(.plain)
-                .browserFindTarget(.jellyfin)
-                .accessibilityLabel("Search albums and artists")
-            if !search.isEmpty {
-                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .accessibilityLabel("Clear music search")
-            }
-        }
-        .padding(.horizontal, 10).frame(height: 31)
-        .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(PaletteRole.borderSubtle.swiftUI))
-        .historyBounds("music.search")
-    }
-
     var body: some View {
         let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: layout.gap,
                                                  alignment: .top), count: layout.columns)
         let filtering = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let items = filtering ? page.entries.filter { $0.matchesMusicSearch(search) } : page.entries
+        let found = filtering ? page.entries.filter { $0.matchesMusicSearch(search) } : page.entries
+        let items = CinemaShelves.list(library, page: page, entries: found).flatMap(\.rows).compactMap(\.node)
         // The title, search and order stay in place while the albums scroll.
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text(page.node.title).font(.system(size: layout.split ? 26 : 32, weight: .bold))
-                    .tracking(-0.8).lineLimit(1).help(page.node.title)
-                if layout.gridWidth >= 380 {
-                    JellyfinFavoriteButton(navigator: library.navigator, item: page.node)
-                }
-                Spacer(minLength: 0)
-                if library.musicLoading {
-                    ProgressView().controlSize(.small).accessibilityLabel("Opening music")
-                }
-                Label("Albums", systemImage: "square.grid.2x2.fill")
-                    .font(.system(size: 14, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                    .fixedSize()
-                JellyfinLibrarySortPicker(library: library, page: page, compact: layout.gridWidth < 600)
-                if layout.gridWidth >= 520 { searchField.frame(width: 235) }
-            }
-            .padding(.top, 8).padding(.bottom, 12).padding(.horizontal, layout.inset)
-            if layout.gridWidth < 520 {
-                searchField.padding(.bottom, 12).padding(.horizontal, layout.inset)
-            }
+            MusicHeading(library: library, page: page, width: layout.gridWidth)
             albums(items: items, columns: columns, filtering: filtering)
         }
         .background(WindowDragBackground())
-        .background(layout.split ? PaletteRole.surface.swiftUI : PaletteRole.canvas.swiftUI)
         .overlay(alignment: .trailing) {
-            if layout.split { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(width: 1) }
+            if layout.split { Rectangle().fill(PaletteRole.text.swiftUI.opacity(0.12)).frame(width: 1) }
         }
     }
 
@@ -144,9 +178,12 @@ private struct MusicGrid: View {
             }
             .scrollPosition(id: $page.anchor, anchor: .top)
             .restoresTop(of: page.anchor, with: proxy)
-            .task(id: filtering ? page.nextOffset : nil) {
-                // A filtered page may contain no visible cells to request the next page.
-                if filtering, page.error == nil, page.nextOffset != nil { library.loadMore(page) }
+            .task(id: filtering || library.cinema.byLength ? page.nextOffset : nil) {
+                // A filtered page may contain no visible cells to request the next page, and an order by
+                // length needs them all.
+                if filtering || library.cinema.byLength, page.error == nil, page.nextOffset != nil {
+                    library.loadMore(page)
+                }
             }
             .onChange(of: selection) { previous, current in
                 // A column change can move the selected tile by several screens.
@@ -166,6 +203,7 @@ private struct MusicTile: View {
     let selected: Bool
     let compact: Bool
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         let current = library.musicAlbum?.id == album.id && library.musicTrack != nil
@@ -173,14 +211,14 @@ private struct MusicTile: View {
         let caption = [album.musicArtist, album.year.map { String($0) }].compactMap { $0 }.joined(separator: " · ")
         HistoryButton("entry:" + album.id, owner: album, action: { library.openAlbum(album) }) {
             VStack(alignment: .leading, spacing: 8) {
-                MusicArt(library: library, album: album)
+                MusicEdition(library: library, album: album)
                     .overlay {
-                        if selected || hovering {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(PaletteRole.link.swiftUI.opacity(selected ? 1 : 0.55), lineWidth: 2)
-                                .padding(-3)
+                        if selected {
+                            RoundedRectangle(cornerRadius: 8).stroke(PaletteRole.link.swiftUI, lineWidth: 2).padding(-3)
                         }
                     }
+                    .offset(y: (selected || hovering) && !still ? -4 : 0)
+                    .animation(still ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.3), value: selected || hovering)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(album.title).font(.system(size: compact ? 15 : 16, weight: .semibold))
                         .foregroundStyle(selected ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
@@ -208,7 +246,7 @@ private struct MusicTile: View {
             }
             .accessibilityLabel((active ? "Pause " : "Play ") + album.title)
             .help((active ? "Pause " : "Play ") + album.title)
-            .padding(.trailing, 8).padding(.bottom, 56)
+            .padding(.trailing, 8 + MusicEdition.spine(album.duration)).padding(.bottom, 56)
         }
         .onHover { hovering = $0 }
     }
@@ -227,14 +265,46 @@ extension JellyfinNode {
     }
 }
 
+/// An album as a thing on a shelf: its cover, and a spine as thick as the album is long.
+struct MusicEdition: View {
+    let library: JellyfinLibrary
+    let album: JellyfinNode
+    var labelled = false
+
+    static func spine(_ seconds: Double?) -> CGFloat {
+        guard let seconds, seconds > 0 else { return 8 }
+        return (6 + min(16, max(2, CGFloat(seconds / 60) * 0.19))).rounded()
+    }
+
+    var body: some View {
+        let width = Self.spine(album.duration) + (labelled ? 6 : 0)
+        let light = library.cinema.covers[album.id] ?? .none
+        HStack(spacing: 0) {
+            MusicArt(library: library, album: album, corner: 0)
+            Rectangle().fill(light.spine).frame(width: width)
+                .overlay(alignment: .leading) { Rectangle().fill(.white.opacity(0.22)).frame(width: 1) }
+                .overlay {
+                    if labelled, let text = album.duration.flatMap(CinemaText.span) {
+                        Text(text).font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.white)
+                            .fixedSize().rotationEffect(.degrees(-90))
+                    }
+                }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PaletteRole.text.swiftUI.opacity(0.14), lineWidth: 0.75))
+        .help(album.duration.flatMap(CinemaText.span) ?? "")
+    }
+}
+
 struct MusicArt: View {
     let library: JellyfinLibrary
     let album: JellyfinNode
     var small = false
     var active = true
+    var corner: CGFloat? = nil
 
     var body: some View {
-        let mask = RoundedRectangle(cornerRadius: small ? 6 : 10, style: .continuous)
+        let mask = RoundedRectangle(cornerRadius: corner ?? (small ? 6 : 10), style: .continuous)
         mask.fill(PaletteRole.surfaceRaised.swiftUI.gradient)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
@@ -247,7 +317,7 @@ struct MusicArt: View {
             }
             .clipShape(mask)
             .overlay(mask.strokeBorder(PaletteRole.border.swiftUI.opacity(0.22), lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.16), radius: small ? 2 : 6, y: small ? 1 : 4)
+            .shadow(color: .black.opacity(corner == 0 ? 0 : 0.16), radius: small ? 2 : 6, y: small ? 1 : 4)
             .jellyfinPoster(library, id: album.id, tag: album.artworkTag, artwork: album.artwork == true, active: active) {
                 library.albumAppeared(album)
             }
@@ -255,7 +325,7 @@ struct MusicArt: View {
     }
 }
 
-private struct MusicPageStatus: View {
+struct MusicPageStatus: View {
     let library: JellyfinLibrary
     let page: JellyfinDirectory
     let empty: String
@@ -301,33 +371,24 @@ private struct MusicAlbumView: View {
     }
 
     var body: some View {
-        let discs = Set(album.entries.compactMap(\.disc))
+        let common = MediaFact.common(album.entries)
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(album.entries.enumerated()), id: \.element.id) { index, track in
-                        if discs.count > 1, let disc = track.disc, index == 0 || album.entries[index - 1].disc != disc {
-                            Text("Disc \(disc)").font(.headline)
-                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                        }
-                        MusicTrackRow(library: library, album: album.node, track: track)
-                            .id(track.id)
-                            .onAppear {
-                                if album.entries.last === track, album.error == nil { library.loadMore(album) }
-                            }
+                VStack(alignment: .leading, spacing: 16) {
+                    if !common.isEmpty { CinemaFacts(facts: common) }
+                    if let text = album.node.overview, !text.isEmpty {
+                        Text(text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+                            .foregroundStyle(PaletteRole.text.swiftUI.opacity(0.78))
                     }
                 }
-                .scrollTargetLayout()
-                .padding(.horizontal, width < 440 ? 10 : 18)
-                MusicPageStatus(library: library, page: album, empty: "No playable songs in this album")
-                    .frame(maxWidth: .infinity)
+                .padding(.horizontal, width < 440 ? 14 : 22).padding(.bottom, 14)
+                MusicSongs(library: library, album: album, common: common)
+                    .padding(.horizontal, width < 440 ? 10 : 18)
             }
             .background(WindowDragBackground())
         }
         .scrollPosition(id: $album.anchor, anchor: .top)
-        .background(PaletteRole.canvas.swiftUI)
     }
 
     private var header: some View {
@@ -339,7 +400,8 @@ private struct MusicAlbumView: View {
                 }.keyboardShortcut(.cancelAction).help("Back to albums  Esc")
             }
             HStack(spacing: width < 460 ? 14 : 20) {
-                MusicArt(library: library, album: album.node).frame(width: side, height: side)
+                MusicEdition(library: library, album: album.node, labelled: true)
+                    .frame(width: side + MusicEdition.spine(album.node.duration) + 6)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(album.node.title).font(.system(size: min(38, max(22, width * 0.058)), weight: .bold))
                         .tracking(-0.65).lineLimit(2).minimumScaleFactor(0.76).help(album.node.title)
@@ -353,7 +415,7 @@ private struct MusicAlbumView: View {
                         Label("Play album", systemImage: "play.fill").font(.system(size: 14, weight: .semibold))
                             .lineLimit(1).padding(.horizontal, 14).frame(height: 34)
                             .foregroundStyle(PaletteRole.onAccent.swiftUI)
-                            .background(PaletteRole.accent.swiftUI, in: RoundedRectangle(cornerRadius: 10))
+                            .background(PaletteRole.accent.swiftUI, in: RoundedRectangle(cornerRadius: 4))
                     }
                     .padding(.top, 6)
                     .disabled(album.entries.isEmpty && !album.loading && album.nextOffset == nil)
@@ -363,17 +425,5 @@ private struct MusicAlbumView: View {
         }
         .padding(.horizontal, width < 440 ? 14 : 22).padding(.top, split ? 22 : 12).padding(.bottom, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if let image = library.posters[album.node.id] {
-                GeometryReader { proxy in
-                    Image(nsImage: image).resizable().scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .blur(radius: 32).saturation(1.3).opacity(0.24)
-                        .mask(LinearGradient(colors: [.white, .white.opacity(0.7), .clear],
-                                             startPoint: .top, endPoint: .bottom))
-                        .clipped()
-                }
-            }
-        }
     }
 }

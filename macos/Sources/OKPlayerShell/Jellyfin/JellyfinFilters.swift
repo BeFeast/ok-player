@@ -188,11 +188,15 @@ struct JellyfinLibrarySortPicker: View {
 
     var body: some View {
         let options = library.sortOptions(for: page)
+        let shelved = library.cinema.byLength && CinemaOrder.hasShelves(library, page)
         if let current = page.sort, !options.isEmpty {
             Menu {
                 ForEach(options, id: \.self) { sort in
-                    Button { library.selectSort(sort, for: page) } label: {
-                        if sort == current { Label(sort.label, systemImage: "checkmark") }
+                    Button {
+                        if shelved { library.cinema.byLength = false }
+                        library.selectSort(sort, for: page)
+                    } label: {
+                        if sort == current && !shelved { Label(sort.label, systemImage: "checkmark") }
                         else { Text(sort.label) }
                     }
                     .help(sort.explanation)
