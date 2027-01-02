@@ -86,7 +86,11 @@ extension JellyfinView {
     func cinemaSettle(_ rows: [CinemaRow]) {
         guard !rows.isEmpty, !library.isOpen, !library.busy else { return }
         let current = library.selection?.id ?? cinema.node?.id
-        if let current, rows.contains(where: { $0.id == current }) { return }
+        if let current, let row = rows.first(where: { $0.id == current }) {
+            // Another page may have put its own copy of the entry on the screen. Only the one of this list opens.
+            if library.selection == nil, let node = row.node, node !== cinema.node { library.glance(node) }
+            return
+        }
         guard let row = rows.first(where: { $0.id == cinema.places[place] }) ?? rows.first else { return }
         if let title = row.video { library.glance(title) } else if let node = row.node { library.glance(node) }
     }
