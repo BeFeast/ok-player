@@ -831,7 +831,7 @@ fn cover(row: &Value) -> Option<Value> {
     Some(item)
 }
 
-fn youtube_video(video: &FeedVideo) -> Value {
+pub(super) fn youtube_video(video: &FeedVideo) -> Value {
     let mut item = Map::new();
     item.insert("id".into(), youtube_video_id(&video.video_id).into());
     item.insert("type".into(), "video".into());
@@ -886,7 +886,7 @@ pub(super) fn no_picture() -> ApiError {
     ApiError::new(404, "not_found", "There is no picture.")
 }
 
-fn youtube_error(error: BrowseError) -> ApiError {
+pub(super) fn youtube_error(error: BrowseError) -> ApiError {
     match error {
         BrowseError::PrivateSession => {
             unavailable("Subscriptions are off during a Private Session on the player.")

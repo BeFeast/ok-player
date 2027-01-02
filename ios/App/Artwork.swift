@@ -21,7 +21,9 @@ final class ArtworkStore {
 
     /// `side`: the longest side that is worth keeping, in pixels.
     func load(_ value: String, link: PlayerLink, side: Int = 1000) async -> UIImage? {
-        guard let source = ArtworkSource(value), let player = link.player?.id else { return nil }
+        guard let source = ArtworkSource(value) else { return nil }
+        // A public picture needs no player.
+        let player = link.player?.id ?? ""
         if let known = cached(value, player: player) { return known }
         let file = file(value, player)
         var image = await Task.detached { (try? Data(contentsOf: file)).flatMap { Self.shrink($0, side) } }.value
@@ -120,7 +122,8 @@ struct ArtworkView: View {
     }
 
     private func load() async {
-        guard let value, let player = model.link.player?.id else { image = nil; return }
+        guard let value else { image = nil; return }
+        let player = model.link.player?.id ?? ""
         if let known = model.artwork.cached(value, player: player) { image = known; return }
         image = nil
         image = await model.artwork.load(value, link: model.link)

@@ -13,9 +13,7 @@ struct RootView: View {
                 .tag(AppModel.Tab.home)
             library(.movies).tabItem { Label("Movies", systemImage: "film") }.tag(AppModel.Tab.movies)
             library(.shows).tabItem { Label("TV Shows", systemImage: "tv") }.tag(AppModel.Tab.shows)
-            if hasYouTube {
-                library(.youtube).tabItem { Label("YouTube", systemImage: "play.rectangle") }.tag(AppModel.Tab.youtube)
-            }
+            youTube.tabItem { Label("YouTube", systemImage: "play.rectangle") }.tag(AppModel.Tab.youtube)
             search.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
         }
         .background(Color(.canvas).ignoresSafeArea())
@@ -57,13 +55,32 @@ struct RootView: View {
         .onChange(of: model.own.session.policies) { model.ownLibraryChanged() }
         .onChange(of: model.own.session.isOpen) { model.ownLibraryChanged() }
         .modifier(OwnVideoFailure(video: model.own.video))
-        .onChange(of: hasYouTube) { _, has in if !has, model.tab == .youtube { model.tab = .movies } }
+        .fullScreenCover(item: Bindable(model.webVideos).playing) { WebVideoScreen(item: $0) }
     }
 
     /// Somebody else watches on the player from now on, or it goes back to the household after a film.
     private struct Accounts: Equatable {
         var connections: Int
         var user: String?
+    }
+
+    @State private var watchesElsewhere = false
+
+    /// On this phone always, and on a computer that plays it when that is chosen.
+    private var youTube: some View {
+        VStack(spacing: 0) {
+            if hasYouTube {
+                Picker("Play on", selection: $watchesElsewhere) {
+                    Text("This iPhone").tag(false)
+                    Text(model.link.player?.name ?? "Player").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            if hasYouTube, watchesElsewhere { library(.youtube) } else { WebVideosTab().modifier(TabChrome(namesPlayer: false)) }
+        }
+        .background(Color(.canvas).ignoresSafeArea())
     }
 
     private var hasYouTube: Bool { model.tabs.contains { $0.kind == .youtube } }

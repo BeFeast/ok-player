@@ -22,8 +22,10 @@ mod signed;
 mod tests;
 mod tls;
 mod users;
+mod web_video;
 
 pub use local::LocalLibrary;
+pub use web_video::answer_web_video;
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
 pub use server::{RemoteOptions, RemoteServer};

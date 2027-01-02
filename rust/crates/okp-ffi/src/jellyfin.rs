@@ -197,6 +197,22 @@ pub unsafe extern "C" fn okp_jellyfin_library(
     CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// YouTube for a phone that plays it itself, without an account: `{"search":{"text":"…"}}` or
+/// `{"jumps":{"video":"…"}}`. See `okp_core::remote::answer_web_video`. Waits for YouTube: call it
+/// on a worker. Release a non-null JSON reply with `okp_string_free`.
+///
+/// # Safety
+/// `question_json` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_web_video(question_json: *const c_char) -> *mut c_char {
+    if question_json.is_null() {
+        return ptr::null_mut();
+    }
+    let question = unsafe { CStr::from_ptr(question_json) }.to_bytes();
+    let reply = okp_core::remote::answer_web_video(question);
+    CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// Pass every request here first, one after another in the order they are made, then send it to
 /// `okp_jellyfin_request` in the same order. The place in a film is written here, so that it does
 /// not wait for a server that another request asks. This waits for the disk: call it on a worker.

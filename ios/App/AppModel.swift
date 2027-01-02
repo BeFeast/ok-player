@@ -38,6 +38,8 @@ final class AppModel {
         return tv
     }
     let artwork = ArtworkStore()
+    /// YouTube on this phone itself.
+    let webVideos = WebVideos()
     let root: PagedList
     /// The rows of Home.
     let home: HomeShelves
@@ -503,6 +505,12 @@ final class AppModel {
     /// The button of a title. While that plays, it stops it and goes on, and begins nothing anew.
     func press(_ item: BrowseItem) {
         if let now = playing(item) { link.send(now.status == .playing ? .pause : .play) } else { play(item) }
+    }
+
+    /// A YouTube video on this phone. What plays here makes room; what another player does goes on.
+    func watch(_ item: BrowseItem) {
+        if own.session.presentation != nil { _ = own.session.pause(true) }
+        webVideos.playing = item
     }
 
     /// A tap on a title in a list.
