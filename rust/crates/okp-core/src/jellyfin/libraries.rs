@@ -429,14 +429,27 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
         if !genres.is_empty() {
             node["genres"] = json!(genres);
         }
-        if let Some(overview) = row["Overview"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let capped: String = overview.chars().take(2000).collect();
-            node["overview"] = json!(capped);
+        let facts = super::facts::song(row);
+        if row["Type"] == "Audio" && !facts.is_empty() {
+            node["facts"] = facts.into();
         }
+    }
+    if matches!(
+        row["Type"].as_str(),
+        Some("Series" | "Season" | "BoxSet" | "MusicArtist")
+    ) && let Some(year) = row["ProductionYear"]
+        .as_u64()
+        .filter(|year| (1..=9999).contains(year))
+    {
+        node["year"] = year.into();
+    }
+    if let Some(overview) = row["Overview"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && (is_folder || row["Type"] != "Photo"))
+    {
+        let capped: String = overview.chars().take(2000).collect();
+        node["overview"] = json!(capped);
     }
     Some(node)
 }
@@ -1131,7 +1144,9 @@ impl Libraries {
             ),
             (
                 "fields",
-                if music {
+                if songs {
+                    "Overview,Genres,Tags,CustomRating,ParentId,MediaSources"
+                } else if music {
                     "Overview,Genres,Tags,CustomRating,ParentId"
                 } else {
                     FIELDS

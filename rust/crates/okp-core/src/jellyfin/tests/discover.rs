@@ -484,6 +484,32 @@ fn backdrop_is_local_to_the_catalogue_and_cannot_expire_the_session() {
 }
 
 #[test]
+fn a_title_without_a_wide_frame_fills_the_window_with_its_cover() {
+    let mut cover = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut cover)
+        .encode_image(&image::RgbImage::new(720, 1080))
+        .unwrap();
+    let row = json!({"Items":[{"Name":"Z","Id":ID,"Type":"Movie","ImageTags":{"Primary":"tag"}}]});
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        body(&row.to_string()),
+        (404, vec![]),
+        (200, cover.clone()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, json!({"action":"resume","browse":true}));
+    assert_eq!(
+        request(&mut client, json!({"action":"wide","id":ID})),
+        json!({"images":{ID:STANDARD.encode(&cover)},"whole":true})
+    );
+    let calls = calls.join().unwrap();
+    assert!(calls[2].line.contains("/Images/Backdrop/0?"));
+    assert!(calls[3].line.contains("/Images/Primary?"));
+    assert!(calls[3].line.contains("maxHeight=1080"));
+}
+
+#[test]
 fn browsing_stops_at_the_limit_without_losing_its_final_partial_page() {
     let first = 8172;
     let page = json!({"Items": (first..8193).map(movie).collect::<Vec<_>>(),

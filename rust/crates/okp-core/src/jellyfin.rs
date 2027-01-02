@@ -9,6 +9,7 @@ mod discover;
 mod excerpt;
 #[cfg(feature = "faces")]
 mod faces;
+mod facts;
 mod films;
 mod focus;
 mod fresh;
@@ -355,6 +356,11 @@ enum Action {
     },
     Discover(discover::Options),
     Backdrop {
+        id: String,
+    },
+    /// The picture of a listed title, show, album or folder for a large part of the window. `whole`
+    /// says that it is the cover and not a wide frame.
+    Wide {
         id: String,
     },
     VideoThumbnail {
@@ -1777,6 +1783,24 @@ impl Jellyfin {
                             Err(Failure::Expired) => Err(Failure::Expired),
                             Err(_) => Ok(json!({"images":{}})),
                         };
+                    }
+                    Action::Wide { id } => {
+                        if !matches!(self.scope, Scope::Legacy)
+                            && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Ok(json!({"images":{}}));
+                        }
+                        for (kind, whole) in [("Backdrop/0", false), ("Primary", true)] {
+                            match download_artwork(server, &id, kind, true) {
+                                Ok(image) => {
+                                    let image = STANDARD.encode(image);
+                                    return Ok(json!({"images":{(id):image},"whole":whole}));
+                                }
+                                Err(Failure::Expired) => return Err(Failure::Expired),
+                                Err(_) => {}
+                            }
+                        }
+                        return Ok(json!({"images":{}}));
                     }
                     Action::Artwork { id } => {
                         if !matches!(self.scope, Scope::Legacy)
