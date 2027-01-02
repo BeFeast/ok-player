@@ -6269,7 +6269,9 @@ mod tests {
         };
         let ids = |private| {
             let cards = shelves.overview(private);
-            let ids = cards.iter().map(|card| card["id"].as_str().unwrap().to_owned());
+            let ids = cards
+                .iter()
+                .map(|card| card["id"].as_str().unwrap().to_owned());
             ids.collect::<Vec<_>>()
         };
         // The episode seen last stands for a show that was begun. A new show starts with the
