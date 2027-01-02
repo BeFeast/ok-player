@@ -1292,15 +1292,9 @@ fn a_right_click_on_a_library_opens_its_menu() {
         let player = Player::plain_start(folder.path());
         player.sign_in(&server);
         let toolbar = &player.library.toolbar;
-        for fold in [false, true] {
-            let roots = player.library.model.borrow().roots.clone();
-            toolbar.set_collections(&roots, "", fold);
-            player.library.wire_collection_rows();
-            let list = if fold {
-                &toolbar.picker_rows
-            } else {
-                &toolbar.tabs
-            };
+        for narrow in [false, true] {
+            toolbar.layout(narrow, false, false);
+            let list = &toolbar.libraries;
             let holder = gtk::Window::new();
             list.unparent();
             holder.set_child(Some(list));
@@ -1321,7 +1315,7 @@ fn a_right_click_on_a_library_opens_its_menu() {
                 .expect("a library listens for a right click");
             right_click.emit_by_name::<()>("pressed", &[&1_i32, &1.0_f64, &1.0_f64]);
             settle_main_loop(5);
-            assert!(menu.is_mapped() && menu.width() > 50, "{fold}");
+            assert!(menu.is_mapped() && menu.width() > 50, "{narrow}");
             for other in ["", COMPUTER_ID] {
                 let (_, button) = buttons.iter().find(|(id, _)| id == other).unwrap();
                 assert!(menu_of(button).is_none(), "{other:?} is no library");

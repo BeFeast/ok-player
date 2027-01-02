@@ -11,6 +11,7 @@ mod excerpt;
 mod faces;
 mod films;
 mod focus;
+mod fresh;
 mod hidden_folders;
 mod identity;
 mod intro;
@@ -174,6 +175,8 @@ enum Action {
         #[serde(default)]
         films: bool,
     },
+    /// What came to each library in the last weeks: see [`fresh`]. The reply has `fresh`.
+    Fresh,
     Movies {
         #[serde(default)]
         offset: u32,
@@ -1001,6 +1004,21 @@ impl Jellyfin {
                                 self.news.follow(server, false, &self.libraries.lists);
                         }
                         direct::saved::rows_changed();
+                        return Ok(reply);
+                    }
+                    Action::Fresh => {
+                        let (page, identities) = fresh::read(server, visibility, &self.viewing)?;
+                        let partial = page["partial"] == true;
+                        self.catalogue.update_with_identities(
+                            Shelf::Fresh,
+                            page,
+                            identities,
+                            &self.viewing,
+                        )?;
+                        let mut reply = json!({"fresh":self.catalogue.fresh()});
+                        if partial {
+                            reply["partial"] = true.into();
+                        }
                         return Ok(reply);
                     }
                     Action::Children(page) => {

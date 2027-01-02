@@ -752,7 +752,8 @@ impl Player {
             .iter()
             .map(|(id, at)| ((*id).to_owned(), *at))
             .collect();
-        assert_eq!(self.on_overview(), expected, "the overview page");
+        // The overview leads with the latest one.
+        assert_eq!(self.on_overview(), expected[..expected.len().min(1)], "the overview page");
         assert_eq!(self.on_home(), expected, "Home");
     }
 

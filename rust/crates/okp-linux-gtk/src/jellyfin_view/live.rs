@@ -195,6 +195,7 @@ impl LibrarySurface {
         self.live.patching.set(true);
         if reply["home"].is_object() {
             self.take_shelf(self.shelf_turn.get(), reply);
+            self.load_shelf(self.shelf_turn.get(), ShelfReply::Fresh);
         }
         if reply["closed"].is_array() {
             self.withdraw(reply);
@@ -248,6 +249,7 @@ impl LibrarySurface {
             self.read_behind(&folder);
         }
         if searches {
+            self.model.borrow_mut().kept.clear();
             self.search_again();
         }
     }

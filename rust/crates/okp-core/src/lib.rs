@@ -44,6 +44,7 @@ pub mod key_press;
 pub mod last_choice;
 pub mod launch_args;
 pub mod library_navigation;
+pub mod library_shelves;
 pub mod linux_renderer;
 pub mod local_artwork;
 pub mod local_catalog;

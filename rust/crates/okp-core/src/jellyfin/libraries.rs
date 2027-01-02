@@ -441,6 +441,13 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
     Some(node)
 }
 
+/// An album on a shelf of its own. It opens from its library.
+pub(super) fn album(row: &Value) -> Option<Value> {
+    let mut node = entry(row, true).filter(|node| node["kind"] == "MusicAlbum")?;
+    super::posters::project_artwork(row, &mut node);
+    Some(node)
+}
+
 fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), Failure> {
     let rows = page["Items"]
         .as_array()

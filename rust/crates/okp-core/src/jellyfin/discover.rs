@@ -22,6 +22,8 @@ pub(super) enum Shelf {
     Recent,
     /// The films among what was added last.
     NewFilms,
+    /// What came to each library: see [`super::fresh`].
+    Fresh,
     Search,
     Lookup,
     Related,
@@ -300,6 +302,15 @@ pub(super) fn project_with_identity(
             }
         }
         super::viewing::add_date(&mut result, row);
+        if let Some(rating) = row["CommunityRating"].as_f64().filter(|r| *r > 0.0) {
+            result["rating"] = rating.into();
+        }
+        if row["Type"] == "Episode"
+            && let Some(show) = row["SeriesId"].as_str()
+            && let Ok(show) = uuid::Uuid::parse_str(show)
+        {
+            result["show"] = show.simple().to_string().into();
+        }
         let genres: BTreeSet<_> = row["Genres"]
             .as_array()
             .into_iter()
@@ -532,6 +543,7 @@ impl Catalogue {
             Shelf::Recent,
             Shelf::NewFilms,
             Shelf::History,
+            Shelf::Fresh,
             Shelf::Search,
             Shelf::Lookup,
         ];
@@ -883,6 +895,12 @@ impl Catalogue {
         )
     }
 
+    /// What came to each library, without what a folder hides by now.
+    pub(super) fn fresh(&self) -> Value {
+        let rows = self.rows(Shelf::Fresh).iter();
+        rows.filter(|row| !self.is_hidden(row)).cloned().collect()
+    }
+
     fn rows(&self, shelf: Shelf) -> &[Value] {
         if self.doubted.contains(&shelf) {
             return &[];
@@ -1004,6 +1022,20 @@ impl Catalogue {
         if let Some(films) = films {
             home["films"] = films.into();
         }
+        // The episode after one that was finished. A show that has a place to go on from has no other.
+        let next: Vec<_> = self
+            .rows(Shelf::History)
+            .iter()
+            .filter(|row| row["nextEpisode"] == true && !hidden(row) && !self.is_hidden(row))
+            .map(|row| {
+                let mut row = row.clone();
+                strip_routes(&mut row);
+                row
+            })
+            .collect();
+        if !next.is_empty() {
+            home["next"] = next.into();
+        }
         home
     }
 
@@ -1115,6 +1147,7 @@ impl Catalogue {
             || self.series_poster(id).is_some()
             || self.pages.iter().any(|(shelf, page)| {
                 (matches!(shelf, Shelf::Children(..))
+                    || matches!(shelf, Shelf::Fresh) && !self.folders.hides(id)
                     || matches!(shelf, Shelf::Offered) && !self.folders.hides(id)
                     || matches!(shelf, Shelf::Music(r, p, ..) if r == p))
                     && page
