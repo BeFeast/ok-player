@@ -24,8 +24,6 @@ const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
 const ALBUM_COVER_SIZE: i32 = 154;
-const EPISODE_COVER_WIDTH: i32 = 208;
-const EPISODE_COVER_HEIGHT: i32 = 117;
 const HOME_MOVIE_LIMIT: usize = 10;
 const MUSIC_ALBUM_PAGE_LIMIT: usize = 200;
 /// The longest queue made of a folder of videos.
@@ -33,6 +31,8 @@ const FOLDER_QUEUE: usize = 500;
 /// A folder reads its next pages by itself up to this row, so that its queue is whole.
 const FOLDER_READ_AHEAD: u64 = FOLDER_QUEUE as u64;
 
+/// The size of a cover and the glyph that stands for it. Every library has covers of one shape,
+/// that of a film poster, so that a page of several libraries has even rows. Only music is square.
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
     let kind = entry["kind"]
         .as_str()
@@ -46,12 +46,6 @@ fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
             ALBUM_COVER_SIZE,
             ALBUM_COVER_SIZE,
             "okp-audio-x-generic-symbolic",
-        )
-    } else if matches!(kind, "Episode" | "Video" | "MusicVideo") {
-        (
-            EPISODE_COVER_WIDTH,
-            EPISODE_COVER_HEIGHT,
-            "okp-video-x-generic-symbolic",
         )
     } else if matches!(kind, "Photo") {
         (COVER_WIDTH, COVER_HEIGHT, "okp-camera-photo-symbolic")
@@ -3852,10 +3846,10 @@ impl LibrarySurface {
     fn entry_row(&self, entry: &Value) -> gtk::Widget {
         let action = entry_action(entry, false);
         let (cover_w, cover_h, glyph) = card_cover_size(entry);
-        let (thumb_w, thumb_h) = match cover_w.cmp(&cover_h) {
-            std::cmp::Ordering::Greater => (56, 32),
-            std::cmp::Ordering::Equal => (42, 42),
-            std::cmp::Ordering::Less => (32, 48),
+        let (thumb_w, thumb_h) = if cover_w == cover_h {
+            (42, 42)
+        } else {
+            (32, 48)
         };
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.add_css_class("okp-library-row-content");
@@ -6196,10 +6190,10 @@ mod tests {
         assert_eq!(library_row_meta(&overview[0]), "S2 E1 · 1 h 26 min");
         let (width, height, _) = card_cover_size(&overview[0]);
         assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
-        // Without a cover of the series its own still is better than nothing, in its own shape.
+        // Without a cover of the series its own still is better than nothing, in the same shape.
         assert_eq!(entry_cover(&overview[1]), Some("b"));
         let (width, height, _) = card_cover_size(&overview[1]);
-        assert_eq!((width, height), (EPISODE_COVER_WIDTH, EPISODE_COVER_HEIGHT));
+        assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
         // It plays the episode, and the filter finds it by either name.
         assert_eq!(
             entry_action(&overview[0], false),
@@ -6214,6 +6208,36 @@ mod tests {
         let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
         assert_eq!(covers, [Some("s"), Some("b")]);
         assert_eq!(home[0].id, "e");
+    }
+
+    #[test]
+    fn the_covers_of_all_libraries_have_one_shape_and_only_music_is_square() {
+        let size = |entry: Value| {
+            let (width, height, _) = card_cover_size(&entry);
+            (width, height)
+        };
+        let poster = size(json!({"id":"m","kind":"Movie"}));
+        assert!(poster.0 < poster.1, "a film has a tall cover: {poster:?}");
+        for kind in [
+            "Series",
+            "Season",
+            "Episode",
+            "Video",
+            "MusicVideo",
+            "Photo",
+        ] {
+            assert_eq!(size(json!({"id":"x","kind":kind})), poster, "{kind}");
+            // The shelves of Overview keep the kind one level deeper.
+            assert_eq!(size(json!({"video":{"kind":kind}})), poster, "{kind}");
+        }
+        assert_eq!(
+            size(json!({"id":"f","kind":"Folder","folder":true})),
+            poster
+        );
+        for kind in ["MusicAlbum", "MusicArtist", "Audio"] {
+            let (width, height) = size(json!({"id":"a","kind":kind}));
+            assert_eq!(width, height, "{kind}");
+        }
     }
 
     fn film(id: &str, artwork: bool) -> Value {
