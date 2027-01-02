@@ -152,14 +152,15 @@ struct JellyfinView: View {
             let layout = JellyfinSidebarLayout(width: space.size.width, height: space.size.height,
                                                count: library.libraries.count)
             let beside = hasLibraries && !layout.compact
-            let strip: CGFloat = hasLibraries && layout.compact ? JellyfinStrip.height : 0
+            let strip: CGFloat = hasLibraries && layout.compact ? JellyfinSidebarLayout.strip : 0
             HStack(spacing: 0) {
                 if beside {
-                    JellyfinSidebar(library: library, layout: layout, close: { searching = false }, resume: { start($0) })
+                    JellyfinSidebar(library: library, layout: layout, close: { searching = false },
+                                    resume: { start($0) }, account: { account })
                 }
                 let width = max(0, layout.width - (beside ? layout.sidebarWidth : 0))
                 VStack(spacing: 0) {
-                    if strip > 0 { JellyfinStrip(library: library, close: { searching = false }) }
+                    if strip > 0 { JellyfinStrip(library: library, close: { searching = false }, account: { account }) }
                     content(width: width, height: max(0, layout.height - strip))
                         .frame(width: width, height: max(0, layout.height - strip), alignment: .top)
                 }
@@ -196,7 +197,12 @@ struct JellyfinView: View {
 
     private func content(width: CGFloat, height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            navigation(width)
+            if showsRow {
+                navigation(width)
+            } else if !(library.musicGrid != nil && library.folders.count > 1 && width < 665) {
+                // The libraries and the page itself lead back. Escape does too.
+                Color.clear.frame(height: 4).historyBounds("jellyfin.back", action: goBack)
+            }
             if let notice = library.sessionNotice, !library.privateSession {
                 HStack {
                     Text(notice).font(.callout).textSelection(.enabled)
@@ -276,7 +282,7 @@ struct JellyfinView: View {
         }
     }
 
-    private func goBack() {
+    func goBack() {
         if library.isOpen { library.closeSelection() }
         else if library.directory?.playlistSelection.stop() == true { return }
         else if library.directory != nil { library.backToParent() }
@@ -288,12 +294,19 @@ struct JellyfinView: View {
     }
 
     /// Where Back leads, in words.
-    private var backLabel: String {
+    var backLabel: String {
         if library.isOpen {
             return library.directory?.node.title ?? (library.searchTerm.isEmpty ? library.shelf.label : "Results")
         }
         if library.folders.count > 1 { return library.folders[library.folders.count - 2].node.title }
         return library.directory != nil || !library.searchTerm.isEmpty ? "Overview" : "Player"
+    }
+
+    /// A row of its own only for what the list of libraries does not lead to.
+    private var showsRow: Bool {
+        guard library.user != nil, !library.applyingVisibility, hasLibraries else { return true }
+        if let page = library.directory { return library.musicGrid == nil && (library.folders.count > 1 || page.photo != nil) }
+        return !library.searchTerm.isEmpty || (library.shelf != .home && !library.isOpen)
     }
 
     private func navigation(_ width: CGFloat) -> some View {
@@ -314,7 +327,7 @@ struct JellyfinView: View {
                 if !library.applyingVisibility && library.directory == nil && !library.isOpen {
                     searchBox.frame(minWidth: 120, maxWidth: 248)
                 }
-                account
+                if !hasLibraries { account }
             } else {
                 Label("Jellyfin", systemImage: "rectangle.stack").font(.headline)
             }
@@ -342,6 +355,9 @@ struct JellyfinView: View {
             ))
             .disabled(!library.canChangeSync || library.revokePending)
             Divider()
+            Button("All Films") { library.show(.movies) }
+            Button("Tonight") { library.show(.tonight) }
+            Divider()
             Toggle("Show adult content", isOn: Binding(
                 get: { library.showAdult }, set: { library.setShowAdult($0) }
             ))
@@ -349,7 +365,7 @@ struct JellyfinView: View {
             Button("Refresh Library", action: library.refresh).disabled(library.applyingVisibility)
             Button("Sign Out", action: library.signOut)
         } label: {
-            Image(systemName: "person.crop.circle").font(.system(size: 20))
+            Image(systemName: "person.crop.circle").font(.system(size: 17)).foregroundStyle(PaletteRole.textMuted.swiftUI)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel("Jellyfin account").help(library.user ?? "Jellyfin")
@@ -379,8 +395,7 @@ struct JellyfinView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 10).frame(height: 30)
-        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(searching ? PaletteRole.focus.swiftUI : .clear))
+        .background(PaletteRole.text.swiftUI.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
     }
 
     /// Add the chosen videos of a shelf or of search results to a playlist.

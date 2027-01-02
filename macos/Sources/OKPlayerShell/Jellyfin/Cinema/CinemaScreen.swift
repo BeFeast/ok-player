@@ -74,7 +74,7 @@ struct CinemaRoom<Caption: View, List: View, Details: View>: View {
         let screen = layout.screen
         ZStack(alignment: .topLeading) {
             Color.clear
-            if let spill = face?.picture?.spill, layout.style == .under || layout.details != nil && !layout.tall {
+            if scheme == .dark, let spill = face?.picture?.spill, layout.style == .under || layout.details != nil && !layout.tall {
                 Image(decorative: spill, scale: 1).resizable().interpolation(.high)
                     .frame(width: min(size.width, screen.width + 2 * CinemaLayout.inset), height: min(260, screen.height * 0.6))
                     .mask {
@@ -83,7 +83,7 @@ struct CinemaRoom<Caption: View, List: View, Details: View>: View {
                                                          .init(color: .black, location: 0.95), .init(color: .clear, location: 1)],
                                                  startPoint: .leading, endPoint: .trailing))
                     }
-                    .opacity(scheme == .dark ? 0.34 : 0.2)
+                    .opacity(0.3)
                     .offset(x: max(0, screen.minX - CinemaLayout.inset), y: screen.maxY)
                     .allowsHitTesting(false).accessibilityHidden(true)
                     .id(face?.id).transition(.opacity)
@@ -242,7 +242,7 @@ struct CinemaPlate: ViewModifier {
         content.font(.system(size: primary ? 15 : 14, weight: primary ? .semibold : .regular)).lineLimit(1).fixedSize()
             .padding(.horizontal, primary ? 15 : 10).frame(height: primary ? 38 : 32)
             .foregroundStyle(primary ? (dark ? Color(white: 0.1) : .white) : PaletteRole.text.swiftUI)
-            .background(primary ? (dark ? Color(red: 0.96, green: 0.95, blue: 0.94) : Color(white: 0.1))
+            .background(primary ? PaletteRole.text.swiftUI
                         : PaletteRole.text.swiftUI.opacity(hovering ? 0.1 : 0),
                         in: RoundedRectangle(cornerRadius: 4))
             .contentShape(Rectangle())

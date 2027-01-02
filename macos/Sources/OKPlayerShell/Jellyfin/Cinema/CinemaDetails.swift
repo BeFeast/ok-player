@@ -60,27 +60,32 @@ extension JellyfinView {
     }
 
     /// Play, and from the beginning when it was begun. An unanswered question for the version comes first.
-    @ViewBuilder func cinemaPlay(_ item: JellyfinTitle, narrow: Bool = false) -> some View {
+    @ViewBuilder func cinemaPlay(_ item: JellyfinTitle, narrow: Bool = false, mirrored: Bool = false) -> some View {
         let here = library.selection?.id == item.id
         let retry = library.failedPlay == item.id
         let asks = here && library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty
         if asks {
             Text("Choose a version below").font(.callout)
         } else if !here || library.versions.isEmpty {
+            if mirrored { cinemaRestart(item, narrow: narrow) }
             HistoryButton("cinema.play", action: { start(item) }) {
                 Label(cinemaPlayLabel(item), systemImage: retry ? "arrow.clockwise" : "play.fill").cinemaPlate(primary: true)
             }
             .disabled(library.busy).help(library.reportingSummary)
-            if item.localStart > 0 && !(here && library.multipleSources) {
-                Button { start(item, fromBeginning: true) } label: {
-                    Group {
-                        if narrow { Image(systemName: "arrow.counterclockwise") } else { Text("Play from beginning") }
-                    }.cinemaPlate()
-                }
-                .disabled(library.busy).help("Play from Beginning").accessibilityLabel("Play from Beginning")
-            }
+            if !mirrored { cinemaRestart(item, narrow: narrow) }
         }
         if library.busy && here { ProgressView().controlSize(.small) }
+    }
+
+    @ViewBuilder private func cinemaRestart(_ item: JellyfinTitle, narrow: Bool) -> some View {
+        if item.localStart > 0 && !(library.selection?.id == item.id && library.multipleSources) {
+            Button { start(item, fromBeginning: true) } label: {
+                Group {
+                    if narrow { Image(systemName: "arrow.counterclockwise") } else { Text("Play from beginning") }
+                }.cinemaPlate()
+            }
+            .disabled(library.busy).help("Play from Beginning").accessibilityLabel("Play from Beginning")
+        }
     }
 
     /// Version, sound and subtitles. They are the same choices as in the player, and Play takes them along.
@@ -131,7 +136,11 @@ extension JellyfinView {
     @ViewBuilder func cinemaCaption(_ layout: CinemaLayout, row: CinemaRow?) -> some View {
         if let item = library.selection ?? row?.video {
             let heading = VStack(alignment: .leading, spacing: 3) {
-                if let why = row?.why, !library.isOpen {
+                if library.isOpen {
+                    HistoryButton("jellyfin.back", action: goBack) {
+                        Label(backLabel, systemImage: "chevron.left").font(.system(size: 14)).contentShape(Rectangle())
+                    }
+                } else if let why = row?.why {
                     Text(library.continuing.contains(item) ? "Pick up where you left off" : why)
                         .font(.system(size: 14)).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
                 }
@@ -147,7 +156,7 @@ extension JellyfinView {
                         .foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(5)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 3)
                     VStack(alignment: .trailing, spacing: 8) {
-                        HStack(spacing: 4) { cinemaPlay(item) }
+                        HStack(spacing: 4) { cinemaPlay(item, mirrored: true) }
                         cinemaEnd(item)
                     }.fixedSize()
                 }
@@ -316,18 +325,15 @@ private struct CinemaMenu<Choices: View>: View {
     @ViewBuilder let choices: () -> Choices
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 1) {
             Text(name).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)
             Menu { choices() } label: {
                 HStack(spacing: 8) {
                     Text(value).font(.system(size: 14)).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
                     Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(PaletteRole.textMuted.swiftUI)
                 }
-                .padding(.horizontal, 10).frame(height: 30)
-                .background(PaletteRole.text.swiftUI.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
-                .contentShape(Rectangle())
+                .frame(height: 22, alignment: .leading).contentShape(Rectangle())
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
             .accessibilityLabel(name).accessibilityValue(value).help(value)

@@ -316,18 +316,42 @@ struct CinemaOrder: View {
         library.folders.first === page && ["movies", "tvshows", "music"].contains(page.node.collection?.lowercased() ?? "")
     }
 
-    var body: some View {
-        if Self.hasShelves(library, page) {
-            let active = library.cinema.byLength
-            HistoryButton("cinema.byLength", action: { library.cinema.byLength.toggle() }) {
-                Text(page.node.collection?.lowercased() == "tvshows" ? "Where you stopped" : "By length")
-                    .font(.system(size: 14, weight: active ? .semibold : .regular))
-                    .foregroundStyle((active ? PaletteRole.text : .textMuted).swiftUI)
-                    .fixedSize().frame(height: 28).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
-            .help("Begun titles first, then the others by the time they take")
+    private static func name(_ sort: JellyfinSort) -> String? {
+        switch sort {
+        case .dateAdded: "Newest"
+        case .title: "A to Z"
+        case .albumArtistYear: "By artist"
+        default: nil
         }
+    }
+
+    var body: some View {
+        let shelved = Self.hasShelves(library, page), byLength = shelved && library.cinema.byLength
+        let sorts = library.sortOptions(for: page)
+        HStack(spacing: 18) {
+            if shelved {
+                tab(page.node.collection?.lowercased() == "tvshows" ? "Where you stopped" : "By length",
+                    id: "cinema.byLength", active: byLength) { library.cinema.byLength = true }
+            }
+            ForEach([JellyfinSort.albumArtistYear, .dateAdded, .title].filter { sorts.contains($0) }, id: \.self) { sort in
+                tab(Self.name(sort) ?? sort.label, id: "cinema.sort:" + sort.rawValue, active: !byLength && page.sort == sort) {
+                    library.cinema.byLength = false
+                    library.selectSort(sort, for: page)
+                }
+            }
+            if sorts.count > 3 || sorts.contains(where: { $0 == .year }) {
+                JellyfinLibrarySortPicker(library: library, page: page, compact: true)
+            }
+        }
+    }
+
+    private func tab(_ name: String, id: String, active: Bool, action: @escaping () -> Void) -> some View {
+        HistoryButton(id, action: action) {
+            Text(name).font(.system(size: 14, weight: active ? .semibold : .regular)).lineLimit(1).fixedSize()
+                .foregroundStyle((active ? PaletteRole.text : .textMuted).swiftUI)
+                .frame(height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

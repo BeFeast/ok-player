@@ -209,13 +209,12 @@ struct JellyfinDirectoryView: View {
 
     private var heading: some View {
         VStack(alignment: .leading, spacing: 8) {
-            titleRow
-            if picksBelow || filters {
-                HStack(spacing: width < 500 ? 8 : 14) {
-                    if picksBelow { pickControls }
-                    if filters { filterField }
-                    Spacer(minLength: 0)
-                }
+            if library.folders.count > 1 || DirectoryLayout(page.entries) == .tracks { titleRow }
+            HStack(spacing: 14) {
+                if !(page.picking && canPick) { CinemaOrder(library: library, page: page) }
+                Spacer(minLength: 0)
+                if filters { filterField }
+                if canPick { pickControls }
             }
             if let message = library.musicError, page.entries.contains(where: \.playableTrack) {
                 Label(message, systemImage: "exclamationmark.circle")
@@ -238,24 +237,18 @@ struct JellyfinDirectoryView: View {
     }
 
     private var filterField: some View {
-        let size = picksBelow ? min(width * 0.4, 216) : min(width, 260)
-        return HStack(spacing: 6) {
-            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
-            TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
+            TextField("Filter", text: $page.filter).textFieldStyle(.plain)
                 .browserFindTarget(.jellyfin)
             if !page.filter.isEmpty {
                 Button { page.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
             }
         }
-        .padding(.horizontal, 10).frame(minWidth: picksBelow ? 80 : 110, maxWidth: size).frame(height: 31)
-        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+        .font(.system(size: 14)).frame(minWidth: 70, maxWidth: 130).frame(height: 28)
         .historyBounds("directory.filter")
     }
-
-    /// In a narrow window the controls of the choice would push the name of the folder out
-    /// of its row, so they have a row of their own.
-    private var picksBelow: Bool { page.picking && canPick && width < 980 }
 
     private var titleRow: some View {
         HStack(alignment: .center, spacing: width < 500 ? 6 : 14) {
@@ -267,14 +260,11 @@ struct JellyfinDirectoryView: View {
                         // The name below goes before the filter, and this does not.
                         .frame(maxWidth: max(120, width - 600), alignment: .leading)
                 }
-                Text(page.node.title).font(.system(size: width < 665 ? 22 : 28, weight: .semibold))
+                Text(page.node.title).font(.system(size: 22, weight: .medium))
                     .tracking(-0.5).lineLimit(1).help(page.node.title)
                     .historyBounds("directory.title")
             }
             .layoutPriority(1)
-            if library.folders.count == 1 {
-                JellyfinFavoriteButton(navigator: library.navigator, item: page.node, prefix: "directory.favorite:")
-            }
             Spacer(minLength: 0).layoutPriority(-1)
             if page.entries.contains(where: \.playableTrack) {
                 if library.musicLoading {
@@ -288,12 +278,6 @@ struct JellyfinDirectoryView: View {
                 }
                 .buttonStyle(.plain).disabled(library.musicLoading)
                 .accessibilityLabel("Play " + page.node.title).help("Play from the first song")
-            }
-            let picking = page.picking && canPick
-            if canPick, !picksBelow { pickControls }
-            if !picking {
-                CinemaOrder(library: library, page: page)
-                JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665)
             }
         }
     }

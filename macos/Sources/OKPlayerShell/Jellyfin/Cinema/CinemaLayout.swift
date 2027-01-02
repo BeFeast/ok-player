@@ -57,8 +57,8 @@ struct CinemaLayout: Equatable {
             style = .beside
             return
         }
-        let share: CGFloat = page == .title ? 0.6 : 0.53
-        let high = narrow ? min(width * 0.5625, height * 0.42) : min(inner / 2.05, height * share)
+        let share: CGFloat = page == .title ? 0.6 : 0.56
+        let high = narrow ? min(width * 0.5625, height * 0.42) : min(inner / 2.2, height * share)
         let across = wide ? (page == .title || narrow ? width : inner) : high * aspect
         let below: CGFloat = narrow ? 128 : 124
         screen = CGRect(x: (width - across) / 2, y: page == .title || narrow ? 0 : 4, width: across, height: high)

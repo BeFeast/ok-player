@@ -67,23 +67,16 @@ struct MusicHeading: View {
 
     var body: some View {
         let inset: CGFloat = width < 665 ? 24 : min(34, width * 0.026)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text(page.node.title).font(.system(size: width < 665 ? 22 : 28, weight: .semibold))
-                    .tracking(-0.5).lineLimit(1).help(page.node.title)
-                JellyfinFavoriteButton(navigator: library.navigator, item: page.node)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 14) {
+                MusicLooks(cinema: library.cinema)
                 Spacer(minLength: 0)
                 if library.musicLoading {
                     ProgressView().controlSize(.small).accessibilityLabel("Opening music")
                 }
-                MusicLooks(cinema: library.cinema)
+                searchField.frame(minWidth: 70, maxWidth: 150)
             }
-            HStack(spacing: 12) {
-                CinemaOrder(library: library, page: page)
-                JellyfinLibrarySortPicker(library: library, page: page, compact: width < 420)
-                Spacer(minLength: 0)
-                searchField.frame(minWidth: 90, maxWidth: 235)
-            }
+            CinemaOrder(library: library, page: page)
         }
         .padding(.top, 6).padding(.bottom, 10).padding(.horizontal, inset)
         .background(WindowDragBackground())
@@ -92,7 +85,7 @@ struct MusicHeading: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
-            TextField("Search albums and artists", text: $page.filter).textFieldStyle(.plain)
+            TextField("Filter", text: $page.filter).textFieldStyle(.plain)
                 .browserFindTarget(.jellyfin)
                 .accessibilityLabel("Search albums and artists")
             if !page.filter.isEmpty {
@@ -101,8 +94,7 @@ struct MusicHeading: View {
             }
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 10).frame(height: 30)
-        .background(PaletteRole.text.swiftUI.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+        .font(.system(size: 14)).frame(height: 28)
         .historyBounds("music.search")
     }
 }
@@ -112,14 +104,13 @@ struct MusicLooks: View {
     let cinema: CinemaModel
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 18) {
             ForEach(MusicLook.allCases, id: \.self) { look in
                 let active = cinema.music == look
                 HistoryButton("music.look:" + look.rawValue, action: { cinema.music = look }) {
-                    Text(look.label).font(.system(size: 13, weight: active ? .semibold : .regular))
+                    Text(look.label).font(.system(size: 18, weight: active ? .semibold : .regular))
                         .foregroundStyle((active ? PaletteRole.text : .textMuted).swiftUI)
-                        .padding(.horizontal, 9).frame(height: 26)
-                        .background(PaletteRole.text.swiftUI.opacity(active ? 0.13 : 0), in: RoundedRectangle(cornerRadius: 4))
+                        .frame(height: 30)
                         .contentShape(Rectangle())
                 }
                 .accessibilityAddTraits(active ? .isSelected : [])

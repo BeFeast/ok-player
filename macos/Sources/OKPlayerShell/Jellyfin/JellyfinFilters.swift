@@ -203,7 +203,7 @@ struct JellyfinLibrarySortPicker: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.up.arrow.down")
+                    if !compact { Image(systemName: "arrow.up.arrow.down") }
                     if !compact { Text(current.label).lineLimit(1) }
                     Image(systemName: "chevron.down").font(.caption2.bold())
                 }
