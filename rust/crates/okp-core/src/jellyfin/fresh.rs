@@ -110,7 +110,11 @@ fn rows(
             .filter(|row| added(row).is_some_and(|date| date >= since))
             .cloned()
             .collect();
-        visibility.prepare(server, &recent)?;
+        if library.kind == Kind::Shows {
+            visibility.prepare_episodes(server, &recent)?;
+        } else {
+            visibility.prepare(server, &recent)?;
+        }
         let all = recent.len() == PAGE_SIZE;
         found.extend(recent);
         if !all {

@@ -3,7 +3,7 @@
 use super::hidden_folders::HiddenFolders;
 use super::{Failure, Server, end_turn, field, in_turn, turn_is_over, turn_left};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -535,6 +535,76 @@ impl Visibility {
         rows: impl IntoIterator<Item = &'a Value>,
     ) -> Result<(), Failure> {
         self.prepare_while(server, rows, || true)
+    }
+
+    /// The same for new episodes, of which a library may have hundreds. What is above a season is above
+    /// all of it, so one episode is asked about, and the others follow it. They do that only when it is
+    /// shown and the server itself put it right inside that season: a row may name a folder it is not in.
+    pub(super) fn prepare_episodes(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
+        if !self.restricted() || self.physical.is_empty() {
+            return Ok(());
+        }
+        let mut heads = Vec::new();
+        let mut seasons = HashMap::<Uuid, (Uuid, Vec<Uuid>)>::new();
+        {
+            let known = self.membership.read().map_err(|_| Failure::Unavailable)?;
+            for row in rows
+                .iter()
+                .filter(|row| row["Type"] == "Episode" && self.eligible(row))
+            {
+                let (Ok(item), Some(Place::Folder(season))) = (id(row), Place::of(row)) else {
+                    continue;
+                };
+                if known.contains_key(&item) {
+                    continue;
+                }
+                match seasons.entry(season) {
+                    Entry::Occupied(mut others) => others.get_mut().1.push(item),
+                    Entry::Vacant(first) => {
+                        first.insert((item, Vec::new()));
+                        heads.push(item);
+                    }
+                }
+            }
+        }
+        let seasons: HashMap<_, _> = seasons
+            .into_iter()
+            .map(|(season, (head, others))| (head, (season, others)))
+            .collect();
+        heads.retain(|head| !seasons[head].1.is_empty());
+        Self::probe(
+            &heads,
+            || true,
+            |head| {
+                if server.closed() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                    return Err(Failure::InvalidRequest);
+                }
+                let reply = match server.ancestors(head) {
+                    Ok(reply) => reply,
+                    // `prepare` asks about each of them.
+                    Err(
+                        Failure::NotListed
+                        | Failure::Denied
+                        | Failure::AncestryRefused
+                        | Failure::InvalidReply,
+                    ) => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                let root = self.public_ancestry(head, &reply);
+                self.remember(head, root);
+                let (season, others) = &seasons[&head];
+                if root.is_some()
+                    && reply[0]["Type"] == "Season"
+                    && id(&reply[0]).is_ok_and(|above| above == *season)
+                {
+                    for &item in others {
+                        self.remember(item, root);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        self.prepare(server, rows)
     }
 
     /// Stop scheduling ancestry requests when the caller no longer needs the page.

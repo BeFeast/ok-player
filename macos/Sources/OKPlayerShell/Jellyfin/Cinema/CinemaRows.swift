@@ -11,7 +11,8 @@ private struct CinemaDwell: ViewModifier {
     let hovering: Binding<Bool>
     let show: () -> Void
     @State private var wait: Task<Void, Never>?
-    @MainActor private static var last = NSPoint.zero
+    /// Where the pointer was when the first row met it. Only a move from there picks.
+    @MainActor private static var last = NSEvent.mouseLocation
 
     func body(content: Content) -> some View {
         content
@@ -107,7 +108,7 @@ struct CinemaRowView: View {
                                 .foregroundStyle(PaletteRole.textMuted.swiftUI)
                         }
                         if row.video?.favorite == true { Image(systemName: "heart.fill").font(.system(size: 10)) }
-                        if row.video?.played == true { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)) }
+                        if row.video?.played == true, left == nil { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)) }
                     }
                     if !line.isEmpty {
                         Text(line).font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI)

@@ -368,6 +368,50 @@ fn virtual_ambiguous_cyclic_and_denied_ancestry_cannot_authorize_a_title() {
 }
 
 #[test]
+fn a_season_is_asked_about_once_and_only_a_shown_one_vouches_for_its_episodes() {
+    let season = |n: u128| json!({"Id":Uuid::from_u128(n),"Name":"Season 1","Type":"Season"});
+    let episode = |n: u32, parent: u128| {
+        let mut row = film(n);
+        row["Type"] = "Episode".into();
+        row["ParentId"] = json!(Uuid::from_u128(parent));
+        row
+    };
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800), root(801)]),
+        // One answer for the first season.
+        ancestry(vec![season(900), root(800)]),
+        // The second is in the private library, and the server does not put 6 into the third.
+        ancestry(vec![season(901), root(801)]),
+        ancestry(vec![season(999), root(800)]),
+        // So the others of those two are asked about by themselves.
+        ancestry(vec![season(901), root(801)]),
+        ancestry(vec![season(998), root(801)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, scope(false));
+    let Session::Ready(server) = &client.session else {
+        panic!("login lost")
+    };
+    let policy = server.visibility().unwrap();
+    let rows = [
+        episode(1, 900),
+        episode(2, 900),
+        episode(3, 900),
+        episode(4, 901),
+        episode(5, 901),
+        episode(6, 902),
+        episode(7, 902),
+    ];
+    policy.prepare_episodes(server, &rows).unwrap();
+    let shown: Vec<_> = rows.iter().map(|row| policy.permits(row)).collect();
+    assert_eq!(shown, [true, true, true, false, false, true, false]);
+    policy.prepare_episodes(server, &rows).unwrap();
+    assert_eq!(calls.join().unwrap().len(), 7);
+}
+
+#[test]
 fn parallel_checks_are_bounded_and_cached_per_id() {
     let mut replies = vec![body(LOGIN), page(vec![root(800)])];
     replies.extend(vec![ancestry(vec![root(800)]); 72]);

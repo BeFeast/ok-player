@@ -42,6 +42,8 @@ struct CinemaRow: Identifiable {
     var name: String?
     /// Its library, for an album that opens from there.
     var library: String?
+    /// The same title with the place that is kept on this computer. The library does not know that place.
+    var kept: JellyfinTitle?
 
     init(_ title: JellyfinTitle) { (id, item) = (title.id, .title(title)) }
     init(_ node: JellyfinNode) { (id, item) = (node.id, .node(node)) }
@@ -49,7 +51,7 @@ struct CinemaRow: Identifiable {
     var video: JellyfinTitle? {
         switch item {
         case .title(let title): title
-        case .node(let node): node.video
+        case .node(let node): kept ?? node.video
         }
     }
     var node: JellyfinNode? { if case .node(let node) = item { node } else { nil } }
@@ -156,7 +158,9 @@ enum CinemaShelves {
         var request: [String: Any] = ["private": isPrivate, "entries": entries.map { fields($0) },
                                       "continuing": continuing.map { fields($0) }]
         switch root.collection?.lowercased() {
-        case "movies": request["page"] = "films"
+        case "movies":
+            request["page"] = "films"
+            for title in continuing where !isPrivate { rows[title.id]?.kept = title }
         case "tvshows":
             request["page"] = "shows"
             request["next"] = next.map { fields($0) }
