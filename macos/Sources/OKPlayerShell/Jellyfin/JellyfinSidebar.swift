@@ -223,6 +223,7 @@ private struct JellyfinSidebarRow: View {
     let height: CGFloat
     let choose: () -> Void
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 0) {
@@ -235,6 +236,11 @@ private struct JellyfinSidebarRow: View {
             .accessibilityIdentifier("jellyfin.library." + item.id)
             .accessibilityAddTraits(current ? .isSelected : [])
             .help(item.title)
+            if !hovering, let count = library.newTitles[item.id], count > 0 {
+                Text(String(count)).font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(library.cinema.light.lit(dark: scheme == .dark)).padding(.trailing, 2)
+                    .help("New in the last 30 days").accessibilityLabel("\(count) new")
+            }
             JellyfinFavoriteButton(navigator: library.navigator, item: item, reveal: hovering)
         }
         .background(PaletteRole.text.swiftUI.opacity(current ? 0.1 : hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 4))

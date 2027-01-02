@@ -134,13 +134,13 @@ struct CinemaRoom<Caption: View, List: View, Details: View>: View {
     }
 
     private func turnFace() {
-        guard let subject else { face = nil; cinema.light = .none; return }
+        guard let subject else { face = nil; cinema.light = .dim; return }
         let picture = cinema.pictures[subject.id]
         guard picture != nil || cinema.bare.contains(subject.id) else { return }
         let next = Face(id: subject.id, title: subject.title, picture: picture)
         if face == nil || still { face = next }
         else { withAnimation(.linear(duration: 0.28)) { face = next } }
-        cinema.light = picture?.light ?? .none
+        cinema.light = picture?.light ?? CinemaLight.dim
     }
 }
 

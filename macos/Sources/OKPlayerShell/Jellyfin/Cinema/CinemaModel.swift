@@ -123,18 +123,30 @@ enum CinemaShelves {
             rows[arrival.id]?.library = arrival.library
         }
         for title in continuing where !isPrivate { rows[title.id] = CinemaRow(title) }
-        let arrivals = fresh.map { arrival in
-            var row = switch arrival.item {
-            case .title(let title): fields(title)
-            case .album(let album): fields(album)
-            }
-            row["library"] = arrival.library
-            row["shelf"] = arrival.shelf
-            row["added"] = arrival.added
-            return row
-        }
         return ask(["page": "overview", "private": isPrivate, "now": UInt64(max(0, now.timeIntervalSince1970)),
-                    "continuing": continuing.map { fields($0) }, "fresh": arrivals], rows: rows) ?? []
+                    "continuing": continuing.map { fields($0) }, "fresh": fresh.map { fields($0) }], rows: rows) ?? []
+    }
+
+    private static func fields(_ arrival: JellyfinArrival) -> [String: Any] {
+        var row: [String: Any]
+        switch arrival.item {
+        case .title(let title): row = fields(title)
+        case .album(let album): row = fields(album)
+        }
+        row["library"] = arrival.library
+        row["shelf"] = arrival.shelf
+        row["added"] = arrival.added
+        return row
+    }
+
+    /// How many titles are new in each library, by its ID.
+    static func news(_ fresh: [JellyfinArrival], isPrivate: Bool, now: Date = Date()) -> [String: Int] {
+        let request: [String: Any] = ["private": isPrivate, "now": UInt64(max(0, now.timeIntervalSince1970)),
+                                      "fresh": fresh.map { fields($0) }]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: request),
+              let raw = String(decoding: bytes, as: UTF8.self).withCString({ okp_library_new_titles($0) }) else { return [:] }
+        defer { okp_string_free(raw) }
+        return (try? JSONDecoder().decode([String: Int].self, from: Data(bytes: raw, count: strlen(raw)))) ?? [:]
     }
 
     /// Nil for a library that has no shelves of its own.
@@ -181,7 +193,7 @@ final class CinemaModel {
     /// The light of each cover that was seen, for its spine.
     private(set) var covers: [String: CinemaLight] = [:]
     /// The room as it is now. The row on top of the window has the same walls.
-    var light = CinemaLight.none
+    var light = CinemaLight.dim
     var depth = CinemaLight.Depth.overview
     /// An album that was chosen on the overview, until its library has listed it.
     @ObservationIgnored var wanted: (album: String, plays: Bool)?
@@ -211,7 +223,7 @@ final class CinemaModel {
 
     func reset() {
         epoch += 1
-        (node, folded, wanted, light, depth) = (nil, false, nil, .none, .overview)
+        (node, folded, wanted, light, depth) = (nil, false, nil, CinemaLight.dim, CinemaLight.Depth.overview)
         (pictures, tiles, bare, covers, places) = ([:], [:], [], [:], [:])
         (order, asked, tileQueue, tileRuns) = ([], [], [], false)
         shelves = [:]
@@ -221,7 +233,7 @@ final class CinemaModel {
     func show(_ id: String) {
         guard pictures[id] == nil else { touch(id); return }
         guard !bare.contains(id), asked.insert(id).inserted else { return }
-        load(id) { [weak self, epoch] data in
+        load(id) { [weak self, epoch = epoch] data in
             guard let self, epoch == self.epoch else { return }
             guard let data else { asked.remove(id); bare.insert(id); return }
             Task.detached(priority: .userInitiated) {
@@ -253,7 +265,7 @@ final class CinemaModel {
     private func nextTile() {
         guard !tileRuns, let id = tileQueue.first else { return }
         tileRuns = true
-        load(id) { [weak self, epoch] data in
+        load(id) { [weak self, epoch = epoch] data in
             guard let self, epoch == self.epoch else { return }
             Task.detached(priority: .utility) {
                 let picture = data.flatMap { CinemaPicture.make($0, side: 640) }

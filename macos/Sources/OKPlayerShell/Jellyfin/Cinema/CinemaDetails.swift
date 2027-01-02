@@ -25,13 +25,22 @@ extension JellyfinView {
     func cinemaLine(_ item: JellyfinTitle) -> String {
         let page = library.selection?.id == item.id ? library.details : nil
         let score = page?.community ?? item.rating
-        let first = item.kind == "Episode"
-            ? [item.series, item.season.flatMap { season in item.episode.map { "S\(season) E\($0)" } }]
-            : [item.year.map { String($0) }]
-        return (first + [CinemaText.span(item.duration), page?.certificate,
-                         score.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) },
-                         page?.critic.map { "Critics \(Int($0.rounded()))%" }])
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        var parts: [String?]
+        if item.kind == "Episode" {
+            parts = [item.series]
+            if let season = item.season, let episode = item.episode { parts.append("S\(season) E\(episode)") }
+        } else { parts = [item.year.map { String($0) }] }
+        parts += [CinemaText.span(item.duration), page?.certificate]
+        if let score { parts.append("★ " + score.formatted(.number.precision(.fractionLength(1)))) }
+        if let critic = page?.critic { parts.append("Critics \(Int(critic.rounded()))%") }
+        return parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func cinemaPlayLabel(_ item: JellyfinTitle) -> String {
+        if library.failedPlay == item.id { return "Retry Connection" }
+        if library.selection?.id == item.id && library.multipleSources { return "Play" }
+        if item.localStart > 0 { return "Resume " + (LocalEditionText.clock(item.localStart) ?? "") }
+        return item.playLabel
     }
 
     func cinemaEnd(_ item: JellyfinTitle) -> some View {
@@ -54,11 +63,7 @@ extension JellyfinView {
             Text("Choose a version below").font(.callout)
         } else if !here || library.versions.isEmpty {
             HistoryButton("cinema.play", action: { start(item) }) {
-                Label(retry ? "Retry Connection"
-                      : item.localStart > 0 && !(here && library.multipleSources)
-                        ? "Resume " + (LocalEditionText.clock(item.localStart) ?? "")
-                        : here && library.multipleSources ? "Play" : item.playLabel,
-                      systemImage: retry ? "arrow.clockwise" : "play.fill").cinemaPlate(primary: true)
+                Label(cinemaPlayLabel(item), systemImage: retry ? "arrow.clockwise" : "play.fill").cinemaPlate(primary: true)
             }
             .disabled(library.busy).help(library.reportingSummary)
             if item.localStart > 0 && !(here && library.multipleSources) {

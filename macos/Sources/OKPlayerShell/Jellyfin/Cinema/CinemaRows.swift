@@ -89,7 +89,10 @@ struct CinemaRowView: View {
         let lit = library.cinema.light.lit(dark: scheme == .dark)
         HistoryButton("entry:" + row.id, owner: row.node, action: { pick.activate { actions.open(row) } }) {
             HStack(spacing: 12) {
-                if pick.picking { pick.mark.opacity(row.video == nil ? 0 : 1) }
+                if pick.picking {
+                    pick.mark.opacity(row.video == nil ? 0 : 1)
+                        .historyBounds((pick.picked ? "directory.picked:" : "directory.unpicked:") + row.id)
+                }
                 cover
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
@@ -255,7 +258,7 @@ struct CinemaCard: View {
 
     @ViewBuilder private var picture: some View {
         if let album = row.node {
-            let light = library.cinema.covers[album.id] ?? .none
+            let light = library.cinema.covers[album.id] ?? CinemaLight.dim
             HStack(spacing: 0) {
                 if let image = library.posters[album.id] {
                     Image(nsImage: image).resizable().aspectRatio(1, contentMode: .fit)

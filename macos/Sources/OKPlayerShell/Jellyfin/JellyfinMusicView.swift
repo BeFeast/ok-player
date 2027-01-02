@@ -278,7 +278,7 @@ struct MusicEdition: View {
 
     var body: some View {
         let width = Self.spine(album.duration) + (labelled ? 6 : 0)
-        let light = library.cinema.covers[album.id] ?? .none
+        let light = library.cinema.covers[album.id] ?? CinemaLight.dim
         HStack(spacing: 0) {
             MusicArt(library: library, album: album, corner: 0)
             Rectangle().fill(light.spine).frame(width: width)

@@ -684,7 +684,11 @@ final class JellyfinLibrary {
     var begun: JellyfinTitle? {
         privateSession ? nil : continuing.first { ($0.kind == "Movie" || $0.kind == "Episode") && $0.localStart > 0 }
     }
-    private(set) var fresh: [JellyfinArrival] = []
+    private(set) var fresh: [JellyfinArrival] = [] {
+        didSet { newTitles = fresh.isEmpty ? [:] : CinemaShelves.news(fresh, isPrivate: privateSession) }
+    }
+    /// How many titles are new in each library, by its ID.
+    private(set) var newTitles: [String: Int] = [:]
     /// Videos that are neither a film nor part of a series are in the same rail.
     var newEpisodesTitle: String {
         newEpisodes.contains { $0.kind == "Video" } ? "New episodes and videos" : "New episodes"

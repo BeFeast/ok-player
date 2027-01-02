@@ -13,7 +13,7 @@ struct CinemaLight: Equatable {
     /// In degrees.
     var hue: Double
 
-    static let none = CinemaLight(lightness: 0.3, chroma: 0, hue: 70)
+    static let dim = CinemaLight(lightness: 0.3, chroma: 0, hue: 70)
 
     /// The walls. They take a trace of the picture's colour and get darker on the way in.
     func wall(_ depth: Depth, dark: Bool) -> Color {
@@ -31,8 +31,8 @@ struct CinemaLight: Equatable {
     var spine: Color { Self.color(min(0.5, max(0.3, lightness)), min(chroma, 0.11), hue) }
 
     private static func color(_ lightness: Double, _ chroma: Double, _ hue: Double) -> Color {
-        let rgb = rgb(lightness, chroma, hue)
-        return Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2)
+        let (red, green, blue) = Self.rgb(lightness, chroma, hue)
+        return Color(.sRGB, red: red, green: green, blue: blue)
     }
 
     static func rgb(_ lightness: Double, _ chroma: Double, _ hue: Double) -> (Double, Double, Double) {
@@ -66,7 +66,7 @@ struct CinemaLight: Equatable {
             b += 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
             count += 1
         }
-        guard count > 0 else { return .none }
+        guard count > 0 else { return .dim }
         (lightness, a, b) = (lightness / count, a / count, b / count)
         let hue = atan2(b, a) * 180 / .pi
         return CinemaLight(lightness: lightness, chroma: (a * a + b * b).squareRoot(), hue: hue < 0 ? hue + 360 : hue)
