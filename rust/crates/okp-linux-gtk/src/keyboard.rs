@@ -345,6 +345,12 @@ pub(crate) fn connect_keyboard(
                 return glib::Propagation::Stop;
             }
         }
+        if surface.widget().can_target()
+            && surface.page.get() == IdlePage::Library
+            && surface.library.owns_key(&shortcut_window, key, modifiers)
+        {
+            return glib::Propagation::Proceed;
+        }
         if let Some(propagation) =
             handle_player_space(&shortcut_window, &space_latch, key, modifiers, || {
                 chrome.show_for_activity();

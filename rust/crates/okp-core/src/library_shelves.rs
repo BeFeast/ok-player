@@ -456,7 +456,8 @@ mod tests {
 
     #[test]
     fn albums_are_ordered_by_their_length_and_keep_the_order_of_the_library() {
-        let album = |id: &str, minutes: u64| json!({"id":id,"kind":"MusicAlbum","duration":minutes * 60});
+        let album =
+            |id: &str, minutes: u64| json!({"id":id,"kind":"MusicAlbum","duration":minutes * 60});
         let entries = [
             album("b", 61),
             album("a", 60),

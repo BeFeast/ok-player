@@ -6,7 +6,7 @@ use super::*;
 use okp_core::library_shelves::{self, LibraryShelf};
 
 /// A library with more rows than this is a plain grid that is read page by page.
-pub(super) const SHELVED_ROWS: u64 = 500;
+pub(super) const SHELVED_ROWS: u64 = if cfg!(test) { 36 } else { 500 };
 /// So many covers of a library are fetched before it is opened.
 const COVERS_AHEAD: usize = 24;
 
@@ -18,6 +18,7 @@ pub(super) struct Pages {
     /// How far each page was scrolled when the viewer left it.
     places: RefCell<HashMap<String, f64>>,
     place_turn: Cell<u64>,
+    width_turn: Cell<u64>,
     /// The title in the panel, and its card.
     pub(super) chosen: RefCell<Option<String>>,
     chosen_card: RefCell<glib::WeakRef<gtk::Button>>,
@@ -118,9 +119,7 @@ impl Model {
         let (continuing, next) = (&self.shelves.continuing, &self.shelves.next);
         let shelves = match self.kind_of(&library.root) {
             Some("movies") => library_shelves::films(&library.entries, continuing, private),
-            Some("tvshows") => {
-                library_shelves::shows(&library.entries, continuing, next, private)
-            }
+            Some("tvshows") => library_shelves::shows(&library.entries, continuing, next, private),
             Some("music") => library_shelves::albums(&library.entries),
             _ => return None,
         };
@@ -136,6 +135,19 @@ impl Model {
     /// Whether this library is laid out in shelves, which takes all of its rows.
     pub(super) fn is_shelved(&self, root: &str) -> bool {
         matches!(self.kind_of(root), Some("movies" | "tvshows" | "music"))
+    }
+
+    /// The open library will be laid out in shelves, and is still read.
+    pub(super) fn waits_for_shelves(&self) -> bool {
+        let [library] = &self.path[..] else {
+            return false;
+        };
+        self.is_shelved(&library.root)
+            && self.sort == LibrarySort::Default
+            && self.filter.trim().is_empty()
+            && library.loading
+            && library.partial.is_empty()
+            && library.next.is_some_and(|next| next < SHELVED_ROWS)
     }
 
     /// Keep the open library as it is, to show it at once when the viewer comes back.
@@ -155,19 +167,8 @@ impl Model {
 }
 
 impl LibrarySurface {
-    /// The page follows its width, and the keys work from every part of it.
-    pub(super) fn wire_pages(self: &Rc<Self>, ruler: &gtk::DrawingArea) {
-        let me = Rc::downgrade(self);
-        ruler.connect_resize(move |_, width, _| {
-            let me = me.clone();
-            glib::idle_add_local_once(move || {
-                if let Some(me) = me.upgrade()
-                    && me.pages.width.replace(width) != width
-                {
-                    me.width_changed();
-                }
-            });
-        });
+    /// The keys work from every part of the page.
+    pub(super) fn wire_pages(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let me = Rc::downgrade(self);
@@ -191,11 +192,17 @@ impl LibrarySurface {
                 gdk::Key::Page_Down if held == gdk::ModifierType::CONTROL_MASK => {
                     me.step_library(1)
                 }
-                gdk::Key::Page_Up if held == gdk::ModifierType::CONTROL_MASK => {
-                    me.step_library(-1)
-                }
+                gdk::Key::Page_Up if held == gdk::ModifierType::CONTROL_MASK => me.step_library(-1),
                 gdk::Key::Left if held == gdk::ModifierType::ALT_MASK => me.step_back(),
                 gdk::Key::Escape if held.is_empty() && !typing => me.step_back(),
+                gdk::Key::Return | gdk::Key::KP_Enter if held.is_empty() && !typing => {
+                    me.play_focused()
+                }
+                gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
+                    if held.is_empty() && !typing =>
+                {
+                    me.step_focus(key)
+                }
                 _ => false,
             };
             if done {
@@ -205,6 +212,177 @@ impl LibrarySurface {
             }
         });
         self.page.add_controller(keys);
+    }
+
+    /// The keys of the page are those of its rows and lists, and not of the player behind it. Space
+    /// stays with what plays, except in an open list.
+    pub(crate) fn owns_key(
+        &self,
+        window: &impl IsA<gtk::Window>,
+        key: gdk::Key,
+        modifiers: gdk::ModifierType,
+    ) -> bool {
+        let held = modifiers
+            & (gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK);
+        let focus = gtk::prelude::GtkWindowExt::focus(window);
+        let Some(focus) = focus.filter(|focus| focus.is_mapped() && focus.is_ancestor(&self.page))
+        else {
+            return false;
+        };
+        let in_list = focus.ancestor(gtk::Popover::static_type()).is_some();
+        match key {
+            gdk::Key::Page_Up | gdk::Key::Page_Down => {
+                held.is_empty() || held == gdk::ModifierType::CONTROL_MASK
+            }
+            gdk::Key::Left => held.is_empty() || held == gdk::ModifierType::ALT_MASK,
+            gdk::Key::Up
+            | gdk::Key::Down
+            | gdk::Key::Right
+            | gdk::Key::Home
+            | gdk::Key::End
+            | gdk::Key::Return
+            | gdk::Key::KP_Enter
+            | gdk::Key::Escape => held.is_empty(),
+            gdk::Key::space => held.is_empty() && in_list,
+            _ => false,
+        }
+    }
+
+    fn focused(&self) -> Option<gtk::Widget> {
+        let window = self.page.root().and_downcast::<gtk::Window>()?;
+        let focus = gtk::prelude::GtkWindowExt::focus(&window)?;
+        focus.is_ancestor(&self.page).then_some(focus)
+    }
+
+    /// Enter on a row plays it: the focus has put it on the screen already.
+    fn play_focused(&self) -> bool {
+        let Some(holder) = self.focused().and_then(|focus| {
+            let holds = |widget: &gtk::Widget| widget.has_css_class("okp-library-holder");
+            std::iter::successors(focus.parent(), gtk::Widget::parent).find(holds)
+        }) else {
+            return false;
+        };
+        let mut child = holder.first_child();
+        while let Some(widget) = child {
+            if widget.has_css_class("okp-library-resume")
+                && let Some(button) = widget.downcast_ref::<gtk::Button>()
+            {
+                button.emit_clicked();
+                return true;
+            }
+            child = widget.next_sibling();
+        }
+        false
+    }
+
+    /// The cards and rows on the page, from the top.
+    fn cards(&self) -> Vec<gtk::Widget> {
+        fn collect(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+            let is_card = [
+                "okp-library-row",
+                "okp-library-wide-card",
+                "okp-library-edition",
+            ]
+            .iter()
+            .any(|class| widget.has_css_class(class));
+            if is_card {
+                found.push(widget.clone());
+                return;
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                collect(&widget, found);
+                child = widget.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        for list in [
+            self.shelves_box.upcast_ref(),
+            self.grid.upcast_ref::<gtk::Widget>(),
+        ] {
+            if list.is_visible() {
+                collect(list, &mut found);
+            }
+        }
+        found
+    }
+
+    /// The arrows go to the nearest card in their direction, and from the first column to the
+    /// libraries and back. In the words of a title GTK moves the focus.
+    fn step_focus(&self, key: gdk::Key) -> bool {
+        let Some(focus) = self.focused() else {
+            return false;
+        };
+        if focus.ancestor(gtk::Popover::static_type()).is_some() {
+            return false;
+        }
+        let cards = self.cards();
+        let chosen = || {
+            let card = self.pages.chosen_card.borrow().upgrade();
+            card.map(|card| card.upcast::<gtk::Widget>())
+                .filter(|card| card.is_mapped())
+                .or_else(|| cards.first().cloned())
+        };
+        if focus.has_css_class("okp-library-side-row") {
+            return match key {
+                gdk::Key::Right => chosen().is_some_and(|card| card.grab_focus()),
+                gdk::Key::Left => true,
+                _ => false,
+            };
+        }
+        let Some(from) = cards
+            .iter()
+            .find(|card| focus == **card || focus.is_ancestor(*card))
+        else {
+            return false;
+        };
+        let Some(here) = from.compute_bounds(&self.page) else {
+            return false;
+        };
+        let (across, forth) = match key {
+            gdk::Key::Left => (true, -1.0),
+            gdk::Key::Right => (true, 1.0),
+            gdk::Key::Up => (false, -1.0),
+            _ => (false, 1.0),
+        };
+        let centre = |area: &gtk::graphene::Rect| {
+            (
+                area.x() + area.width() / 2.0,
+                area.y() + area.height() / 2.0,
+            )
+        };
+        let (x, y) = centre(&here);
+        let nearest = cards
+            .iter()
+            .filter(|card| *card != from)
+            .filter_map(|card| {
+                let (cx, cy) = centre(&card.compute_bounds(&self.page)?);
+                let (along, aside) = if across {
+                    ((cx - x) * forth, (cy - y).abs())
+                } else {
+                    ((cy - y) * forth, (cx - x).abs())
+                };
+                // Side by side means on the same line.
+                let fits = along > 4.0 && (!across || aside < here.height() / 2.0);
+                fits.then_some((along + aside * 3.0, card))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match nearest {
+            Some((_, card)) => {
+                card.grab_focus();
+                self.reveal(card);
+                true
+            }
+            None if key == gdk::Key::Left => {
+                let active = self.active_library();
+                let buttons = self.toolbar.collection_buttons();
+                let button = buttons.iter().find(|(id, _)| *id == active);
+                button.is_some_and(|(_, button)| button.grab_focus())
+            }
+            None => across || key == gdk::Key::Down,
+        }
     }
 
     /// Open the library after or before the one on screen.
@@ -247,8 +425,33 @@ impl LibrarySurface {
 
     // The title on the screen.
 
-    fn width_changed(&self) {
+    /// The width of the window. The page cannot tell it: what it shows may need more than there is.
+    pub(crate) fn set_width(&self, width: i32) {
+        if self.pages.width.get() == width {
+            return;
+        }
+        let stood = self.stand();
+        self.pages.width.set(width);
+        let turn = self.pages.width_turn.get() + 1;
+        self.pages.width_turn.set(turn);
+        let me = self.me.borrow().clone();
+        // A window that is being dragged has many widths.
+        glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            if let Some(me) = me.upgrade()
+                && me.pages.width_turn.get() == turn
+            {
+                me.width_changed(stood);
+            }
+        });
+    }
+
+    fn width_changed(&self, stood: cinema::Stand) {
         self.lay_out_stage();
+        if self.stand() == stood {
+            self.refresh_screen();
+        } else {
+            self.stand_changed();
+        }
         // The cards of the overview have the width of their columns.
         self.clear_shelves();
         if self.model.borrow().user.is_some() {
@@ -453,7 +656,8 @@ impl LibrarySurface {
                 })
             }
         };
-        let request = json!({"action":"children","root":root,"parent":root,"offset":offset});
+        let request = json!({"action":"children","root":root,"parent":root,"offset":offset,
+            "ahead":true});
         self.send_while(request, wanted.clone(), move |me, reply| {
             if !wanted() || me.hidings.get() != hidings || me.policy_owed.get() {
                 return;
@@ -516,7 +720,8 @@ impl LibrarySurface {
             gtk::Orientation::Vertical
         });
         self.shelves_box.set_homogeneous(side_by_side);
-        self.shelves_box.set_spacing(if side_by_side { 24 } else { 0 });
+        self.shelves_box
+            .set_spacing(if side_by_side { 24 } else { 0 });
         let card = overview.then(|| self.wide_card_width(columns));
         let before = self.pages.drawn.take();
         if before.is_empty() {
@@ -527,7 +732,12 @@ impl LibrarySurface {
         self.shelves_box.set_visible(true);
         let (mut stays, mut gone): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
         for drawn in before {
-            if drawn.1 == list && shelves.contains(&drawn.0) {
+            // A shelf of the overview is drawn anew when it changes. In a library only what came or
+            // went is, so the place and the focus stay.
+            let same = |shelf: &LibraryShelf| {
+                drawn.0 == *shelf || !overview && drawn.0.title == shelf.title
+            };
+            if drawn.1 == list && shelves.iter().any(same) {
                 stays.push(drawn);
             } else {
                 gone.push(drawn);
@@ -539,10 +749,15 @@ impl LibrarySurface {
         let mut drawn = Vec::new();
         let mut above: Option<gtk::Box> = None;
         for shelf in shelves {
-            let known = stays.iter().position(|(known, _, _)| *known == shelf);
+            let same =
+                |known: &LibraryShelf| *known == shelf || !overview && known.title == shelf.title;
+            let known = stays.iter().position(|(known, _, _)| same(known));
             let widget = match known {
                 Some(at) => {
-                    let (_, _, widget) = stays.swap_remove(at);
+                    let (before, _, widget) = stays.swap_remove(at);
+                    if before != shelf {
+                        self.patch_shelf(&widget, &before, &shelf, list);
+                    }
                     self.shelves_box
                         .reorder_child_after(&widget, above.as_ref());
                     widget
@@ -558,6 +773,92 @@ impl LibrarySurface {
         }
         self.pages.drawn.replace(drawn);
         true
+    }
+
+    /// Change only the cards whose rows came, went or are others now.
+    fn patch_shelf(
+        &self,
+        widget: &gtk::Box,
+        before: &LibraryShelf,
+        shelf: &LibraryShelf,
+        list: bool,
+    ) {
+        let Some(grid) = widget.last_child().and_downcast::<gtk::FlowBox>() else {
+            return;
+        };
+        if let Some(head) = widget.first_child() {
+            widget.remove(&head);
+        }
+        widget.prepend(&self.shelf_head(shelf));
+        let mut index = 0;
+        let mut stays = Vec::new();
+        for row in &before.rows {
+            if shelf.rows.contains(row) {
+                stays.push(row);
+                index += 1;
+            } else if let Some(card) = grid.child_at_index(index) {
+                grid.remove(&card);
+            }
+        }
+        // What stays in another order is put anew from there on.
+        let mut wanted = shelf.rows.iter().filter(|row| stays.contains(row));
+        let kept = stays.iter().zip(wanted.by_ref());
+        let kept = kept.take_while(|(old, new)| *old == new).count();
+        while let Some(card) = grid.child_at_index(kept as i32) {
+            grid.remove(&card);
+        }
+        stays.truncate(kept);
+        let mut drawn = stays.into_iter().peekable();
+        let mut fresh = Vec::new();
+        for (index, row) in shelf.rows.iter().enumerate() {
+            if drawn.next_if(|known| *known == row).is_some() {
+                continue;
+            }
+            grid.insert(&self.shelf_card(row, list), index as i32);
+            fresh.push(row);
+        }
+        self.fetch_covers(&fresh);
+    }
+
+    fn shelf_card(&self, row: &Value, list: bool) -> gtk::Widget {
+        if list {
+            self.cinema_row(row)
+        } else {
+            self.sleeve(row)
+        }
+    }
+
+    fn fetch_covers(&self, rows: &[&Value]) {
+        let covers = rows.iter().filter_map(|row| entry_cover(row));
+        self.fetch_artwork(covers.map(str::to_owned).collect());
+        let bare = rows.iter().filter_map(|row| entry_without_picture(row));
+        self.make_stills(bare.map(str::to_owned).collect());
+    }
+
+    /// The name of a shelf, and when its longest title ends.
+    fn shelf_head(&self, shelf: &LibraryShelf) -> gtk::Box {
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.add_css_class("okp-library-shelf-head");
+        let title = section_title(shelf.title);
+        title.set_hexpand(true);
+        head.append(&title);
+        if let Some(ends) = self.ends_by(shelf.title, &shelf.rows) {
+            let ends = gtk::Label::new(Some(&ends));
+            ends.add_css_class("okp-library-row-meta");
+            head.append(&ends);
+        }
+        head
+    }
+
+    /// The rows of all shelves on the page, the title to go on with first.
+    pub(super) fn shelf_rows(&self) -> Vec<Value> {
+        let model = self.model.borrow();
+        let lead = model.overview_shelves.iter();
+        let lead = lead.filter(|shelf| shelf.leads && model.path.is_empty());
+        let mut rows: Vec<Value> = lead.flat_map(|shelf| shelf.rows.clone()).collect();
+        let drawn = self.pages.drawn.borrow();
+        rows.extend(drawn.iter().flat_map(|(shelf, _, _)| shelf.rows.clone()));
+        rows
     }
 
     pub(super) fn clear_shelves(&self) {
@@ -587,16 +888,7 @@ impl LibrarySurface {
             });
             column.append(&button);
         } else {
-            let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            head.add_css_class("okp-library-shelf-head");
-            title.set_hexpand(true);
-            head.append(&title);
-            if let Some(ends) = self.ends_by(shelf.title, &shelf.rows) {
-                let ends = gtk::Label::new(Some(&ends));
-                ends.add_css_class("okp-library-row-meta");
-                head.append(&ends);
-            }
-            column.append(&head);
+            column.append(&self.shelf_head(shelf));
         }
         if let Some(width) = card {
             for row in &shelf.rows {
@@ -618,24 +910,10 @@ impl LibrarySurface {
             grid.add_css_class("is-list");
         }
         for row in &shelf.rows {
-            let card = if list {
-                self.cinema_row(row)
-            } else {
-                self.sleeve(row)
-            };
-            grid.insert(&card, -1);
+            grid.insert(&self.shelf_card(row, list), -1);
         }
         column.append(&grid);
-        let rows = shelf.rows.iter();
-        self.fetch_artwork(
-            rows.clone()
-                .filter_map(|row| entry_cover(row).map(str::to_owned))
-                .collect(),
-        );
-        self.make_stills(
-            rows.filter_map(|row| entry_without_picture(row).map(str::to_owned))
-                .collect(),
-        );
+        self.fetch_covers(&shelf.rows.iter().collect::<Vec<_>>());
         column
     }
 

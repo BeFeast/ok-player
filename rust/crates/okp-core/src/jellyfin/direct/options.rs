@@ -113,6 +113,12 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
         if let Some(n) = row["Channels"].as_u64() {
             parts.push(format!("{n} ch"));
         }
+        // A film can have ten sounds of one language, and only their names tell them apart.
+        if kind == "Audio"
+            && let Some(title) = text(row, "Title")
+        {
+            parts.insert(1, title.to_owned());
+        }
         for (key, label) in [
             ("IsForced", "Forced"),
             ("IsDefault", "Default"),

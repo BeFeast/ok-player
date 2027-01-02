@@ -792,6 +792,7 @@ impl EmptySurface {
         state: &Rc<RefCell<PlayerState>>,
         status_toast: Rc<StatusToast>,
     ) {
+        self.library.set_width(width);
         let class = (
             crate::home_view::home_is_narrow(width),
             history_is_narrow(width),

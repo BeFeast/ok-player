@@ -24,6 +24,16 @@ fn a_library(films: usize) -> Server {
 }
 
 impl Server {
+    /// Neither among the newest nor in its library, which the player reads ahead.
+    fn has_no_poster_of(&self, id: &str) {
+        self.change(id, |film| film["ImageTags"] = json!({}));
+        let mut folders = self.host.folders.lock().unwrap();
+        let films = folders.get_mut(MOVIES).unwrap().iter_mut();
+        for film in films.filter(|film| film["Id"] == id) {
+            film["ImageTags"] = json!({});
+        }
+    }
+
     fn listens(&self, player: &Player) {
         player.until("the player listens", || {
             !self.host.peers.lock().unwrap().is_empty()
@@ -50,10 +60,21 @@ impl Server {
 }
 
 fn cards(player: &Player) -> Vec<gtk::FlowBoxChild> {
-    let grid = &player.library.grid;
-    (0..)
-        .map_while(|index| grid.child_at_index(index))
-        .collect()
+    fn collect(widget: &gtk::Widget, found: &mut Vec<gtk::FlowBoxChild>) {
+        if let Some(card) = widget.downcast_ref::<gtk::FlowBoxChild>() {
+            found.push(card.clone());
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            collect(&widget, found);
+            child = widget.next_sibling();
+        }
+    }
+    let mut found = Vec::new();
+    collect(player.library.shelves_box.upcast_ref(), &mut found);
+    collect(player.library.grid.upcast_ref(), &mut found);
+    found
 }
 
 fn names(player: &Player) -> Vec<String> {
@@ -206,7 +227,7 @@ fn asked(server: &Server, what: &str) -> usize {
 fn a_poster_that_comes_later_takes_the_place_of_a_frame() {
     on_gtk_thread(|| {
         let server = a_library(3);
-        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        server.has_no_poster_of(&number(1));
         let directory = tempfile::tempdir().unwrap();
         let player = Player::start(&server, directory.path());
         server.listens(&player);
@@ -416,7 +437,7 @@ fn a_folder_that_is_opened_anew_while_it_was_read_again_can_be_read_on() {
 fn a_frame_that_is_ready_too_late_does_not_cover_the_poster() {
     on_gtk_thread(|| {
         let server = a_library(3);
-        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        server.has_no_poster_of(&number(1));
         let directory = tempfile::tempdir().unwrap();
         let player = Player::start(&server, directory.path());
         server.listens(&player);

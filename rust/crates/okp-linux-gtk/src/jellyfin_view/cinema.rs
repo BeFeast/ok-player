@@ -103,7 +103,10 @@ fn card_face(entry: &Value) -> Option<String> {
         return id.map(wide_key);
     }
     if entry["folder"] != true
-        && matches!(video["kind"].as_str(), Some("Episode" | "Video" | "MusicVideo"))
+        && matches!(
+            video["kind"].as_str(),
+            Some("Episode" | "Video" | "MusicVideo")
+        )
         && video["artwork"] == true
     {
         return id.map(str::to_owned);
@@ -300,6 +303,19 @@ impl LibrarySurface {
             &self.cinema.wall,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 20,
         );
+        for shown in [true, false] {
+            let me = Rc::downgrade(self);
+            let light = move |_: &gtk::Box| {
+                if let Some(me) = me.upgrade() {
+                    me.light_window(shown);
+                }
+            };
+            if shown {
+                self.page.connect_map(light);
+            } else {
+                self.page.connect_unmap(light);
+            }
+        }
         let lead = &self.cinema.lead;
         lead.add_css_class("okp-library-lead-button");
         lead.set_has_frame(false);
@@ -323,7 +339,7 @@ impl LibrarySurface {
         let filtered = !self.model.borrow().filter.trim().is_empty();
         let wide = match self.pages.width.get() {
             0 => !self.narrow.get(),
-            width => width - self.side_width() >= BESIDE_FROM,
+            width => !self.narrow.get() && width - self.side_width() >= BESIDE_FROM,
         };
         match (overview && !filtered, wide) {
             (true, _) => Stand::Page,
@@ -366,7 +382,10 @@ impl LibrarySurface {
     pub(super) fn lay_out_stage(&self) {
         let chosen = self.cinema.entry.borrow().is_some() && !self.showing_computer.get();
         let stand = self.stand();
-        let on_page = self.details_box.parent().is_some_and(|parent| parent == self.page_box);
+        let on_page = self
+            .details_box
+            .parent()
+            .is_some_and(|parent| parent == self.page_box);
         if (stand == Stand::Page) != on_page {
             if on_page {
                 self.page_box.remove(&self.details_box);
@@ -386,7 +405,8 @@ impl LibrarySurface {
         });
         // Over the rows in a narrow window, and at their right otherwise.
         if stand == Stand::Above {
-            self.body.reorder_child_after(&self.panel, gtk::Widget::NONE);
+            self.body
+                .reorder_child_after(&self.panel, gtk::Widget::NONE);
         } else {
             self.body
                 .reorder_child_after(&self.panel, Some(&self.browse_stack));
@@ -448,7 +468,7 @@ impl LibrarySurface {
     // The screen.
 
     /// Show the best picture there is of the chosen title, and ask for a better one.
-    fn refresh_screen(&self) {
+    pub(super) fn refresh_screen(&self) {
         let Some(entry) = self.cinema.entry.borrow().clone() else {
             return;
         };
@@ -501,16 +521,13 @@ impl LibrarySurface {
         });
         if let Some(before) = before {
             let screen = screen.downgrade();
-            glib::timeout_add_local_once(
-                Duration::from_millis(u64::from(FADE) + 60),
-                move || {
-                    if let Some(screen) = screen.upgrade()
-                        && before.parent().as_ref() == Some(screen.upcast_ref())
-                    {
-                        screen.remove(&before);
-                    }
-                },
-            );
+            glib::timeout_add_local_once(Duration::from_millis(u64::from(FADE) + 60), move || {
+                if let Some(screen) = screen.upgrade()
+                    && before.parent().as_ref() == Some(screen.upcast_ref())
+                {
+                    screen.remove(&before);
+                }
+            });
         }
         self.paint(texture.as_ref().map(tone));
     }
@@ -520,18 +537,35 @@ impl LibrarySurface {
         let tone = tone.unwrap_or([92, 94, 98]);
         let css = |[red, green, blue]: [u8; 3]| format!("rgb({red},{green},{blue})");
         let (wall, dark, light) = (css(tone), css(lit(tone, true)), css(lit(tone, false)));
-        self.cinema.wall.load_from_string(&format!(
-            ".is-light .okp-library-page.is-lit {{ background-color: mix(#f3f3f1, {wall}, 0.16); }}\n\
-             .is-dark .okp-library-page.is-lit {{ background-color: mix(#161514, {wall}, 0.17); }}\n\
+        self.cinema.wall.load_from_data(&format!(
+            ".is-light .okp-library-page.is-lit, .okp-library-lit .is-light .okp-topbar, .okp-library-lit .is-light.okp-topbar {{ background-color: mix(#f3f3f1, {wall}, 0.16); }}\n\
+             .is-dark .okp-library-page.is-lit, .okp-library-lit .is-dark .okp-topbar, .okp-library-lit .is-dark.okp-topbar {{ background-color: mix(#161514, {wall}, 0.17); }}\n\
              .is-lit .okp-library-stage {{ background-image: linear-gradient(to bottom, alpha({wall}, 0.34), alpha({wall}, 0) 420px); }}\n\
              .is-dark .okp-library-page.is-lit .okp-library-reel progress, .is-dark .is-lit .okp-library-mark {{ background-color: {dark}; background-image: none; }}\n\
              .is-light .okp-library-page.is-lit .okp-library-reel progress, .is-light .is-lit .okp-library-mark {{ background-color: {light}; background-image: none; }}\n\
              .is-dark .is-lit .okp-library-new {{ color: {dark}; }}\n\
+             .okp-idle-canvas.is-light .is-lit button.okp-library-primary-btn {{ background: #1b1a19; color: #ffffff; }}\n\
+             .okp-idle-canvas.is-dark .is-lit button.okp-library-primary-btn {{ background: #f5f3f0; color: #181716; }}\n\
+             .is-light .is-lit .okp-library-row-thumb {{ background: alpha(#1b1a19, 0.08); border-color: transparent; }}\n\
+             .is-dark .is-lit .okp-library-row-thumb {{ background: alpha(#f5f3f0, 0.09); border-color: transparent; }}\n\
              .is-light .is-lit .okp-library-new {{ color: {light}; }}\n\
              .is-dark .is-lit button.okp-library-side-row.is-selected, .is-dark .is-lit .is-chosen {{ box-shadow: inset 2px 0 0 0 {dark}; }}\n\
              .is-light .is-lit button.okp-library-side-row.is-selected, .is-light .is-lit .is-chosen {{ box-shadow: inset 2px 0 0 0 {light}; }}\n"
         ));
         self.page.add_css_class("is-lit");
+        self.light_window(self.page.is_mapped());
+    }
+
+    /// The bar of the window stands on the same wall while the Library is shown.
+    fn light_window(&self, on: bool) {
+        let Some(window) = self.page.root().and_downcast::<gtk::Window>() else {
+            return;
+        };
+        if on && self.page.has_css_class("is-lit") {
+            window.add_css_class("okp-library-lit");
+        } else {
+            window.remove_css_class("okp-library-lit");
+        }
     }
 
     /// A picture came. It may be the better one for the screen, or belong to a card that lies.
@@ -707,7 +741,12 @@ impl LibrarySurface {
         }
         let of = |id: &str| rows.iter().find(|row| row["id"] == *id);
         let chosen = self.pages.chosen.borrow().clone();
-        let kept = self.cinema.chosen_on.borrow().get(&self.view_key()).cloned();
+        let kept = self
+            .cinema
+            .chosen_on
+            .borrow()
+            .get(&self.view_key())
+            .cloned();
         let stays = chosen.as_deref().and_then(of);
         if let Some(row) = stays {
             // A place that changed is told anew.
@@ -734,6 +773,14 @@ impl LibrarySurface {
         }
     }
 
+    /// The words of the title stand elsewhere now.
+    pub(super) fn stand_changed(&self) {
+        let entry = self.cinema.entry.borrow().clone();
+        if let Some(entry) = entry {
+            self.choose(&entry, None, SETTLED);
+        }
+    }
+
     /// Nothing is on the screen. True when something was.
     pub(super) fn clear_stage(&self) -> bool {
         self.cinema.turn.set(self.cinema.turn.get() + 1);
@@ -747,6 +794,7 @@ impl LibrarySurface {
         let was = self.cinema.entry.take().is_some();
         self.pages.chosen.take();
         self.page.remove_css_class("is-lit");
+        self.light_window(false);
         self.lay_out_stage();
         was
     }
@@ -848,6 +896,7 @@ impl LibrarySurface {
             }
             _ => {}
         }
+        words.fold();
         words
     }
 
@@ -941,6 +990,7 @@ impl LibrarySurface {
             if let Some(details) = reply.get("details").filter(|v| v.is_object()) {
                 me.draw_details(&words, details, meta, &id);
             }
+            words.fold();
         });
     }
 
@@ -986,10 +1036,12 @@ impl LibrarySurface {
         if several {
             let names: Vec<String> = versions
                 .iter()
-                .map(|row| match row["name"].as_str().filter(|name| !name.is_empty()) {
-                    Some(name) => name.to_owned(),
-                    None => text(row, "label"),
-                })
+                .map(
+                    |row| match row["name"].as_str().filter(|name| !name.is_empty()) {
+                        Some(name) => name.to_owned(),
+                        None => text(row, "label"),
+                    },
+                )
                 .collect();
             let (me, id) = (self.me.borrow().clone(), id.to_owned());
             let (parts, rows) = (words.clone(), Rc::clone(&versions));
@@ -1154,6 +1206,7 @@ impl LibrarySurface {
                 list.append(&button);
             }
             words.extra.append(&list);
+            words.fold();
         });
     }
 
@@ -1218,6 +1271,7 @@ impl LibrarySurface {
         }
         row.append(&text);
         let end = muted(&end);
+        end.set_xalign(1.0);
         end.add_css_class("okp-library-row-end");
         row.append(&end);
         let button = gtk::Button::new();
@@ -1418,7 +1472,12 @@ impl LibrarySurface {
     }
 
     fn play_album_entry(&self, entry: &Value) {
-        let open = self.model.borrow().path.first().map(|open| open.root.clone());
+        let open = self
+            .model
+            .borrow()
+            .path
+            .first()
+            .map(|open| open.root.clone());
         let library = entry["library"].as_str().map(str::to_owned).or(open);
         let (Some(library), Some(album)) = (library, entry["id"].as_str().map(str::to_owned))
         else {
@@ -1535,6 +1594,20 @@ pub(super) struct Words {
 }
 
 impl Words {
+    /// A part without anything in it takes no room.
+    fn fold(&self) {
+        let parts = [
+            &self.actions,
+            &self.tracks,
+            &self.files,
+            &self.facts,
+            &self.extra,
+        ];
+        for part in parts {
+            part.set_visible(part.first_child().is_some());
+        }
+    }
+
     fn new(stand: Stand) -> Self {
         let column = |space: i32| gtk::Box::new(gtk::Orientation::Vertical, space);
         let meta = muted("");
@@ -1616,16 +1689,21 @@ mod tests {
         let album = json!({"id":"a","title":"Album","kind":"MusicAlbum","folder":true,
             "artists":["One","Two"],"duration":2280.0});
         let action = entry_action(&album, false);
-        assert_eq!(row_words(&album, &action), ("One, Two".into(), "38 min".into()));
+        assert_eq!(
+            row_words(&album, &action),
+            ("One, Two".into(), "38 min".into())
+        );
     }
 
     #[test]
     fn the_screen_takes_the_widest_picture_of_a_title() {
-        let film = json!({"id":"f","artwork":true,"video":{"id":"f","kind":"Movie","backdrop":true}});
+        let film =
+            json!({"id":"f","artwork":true,"video":{"id":"f","kind":"Movie","backdrop":true}});
         assert_eq!(faces(&film)[..2], ["backdrop:f", "wide:f"]);
         assert_eq!(card_face(&film).as_deref(), Some("wide:f"));
         // An episode goes by the cover of its show in a list, and by its own still on the screen.
-        let episode = json!({"id":"e","cover":"s","video":{"id":"e","kind":"Episode","artwork":true}});
+        let episode =
+            json!({"id":"e","cover":"s","video":{"id":"e","kind":"Episode","artwork":true}});
         assert_eq!(faces(&episode), ["e", "s"]);
         assert_eq!(card_face(&episode).as_deref(), Some("e"));
     }

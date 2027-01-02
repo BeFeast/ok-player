@@ -436,11 +436,6 @@ pub(crate) enum LibraryView {
     List,
 }
 
-/// Whether an entry has a poster the server can send.
-fn entry_has_artwork(entry: &Value) -> bool {
-    entry_cover(entry).is_some()
-}
-
 /// The item whose picture an entry shows, when the server has one: an episode on the overview
 /// page names the series here.
 fn entry_cover(entry: &Value) -> Option<&str> {
@@ -487,23 +482,6 @@ pub(crate) fn library_runtime(seconds: f64) -> Option<String> {
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     })
-}
-
-/// "1968 · 2 h 29 min", either part left out when the server does not know it.
-pub(crate) fn library_row_meta(entry: &Value) -> String {
-    let runtime = entry["video"]["duration"]
-        .as_f64()
-        .or_else(|| entry["duration"].as_f64())
-        .and_then(library_runtime);
-    let made = entry["episodeLabel"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| entry_year(entry).map(|year| year.to_string()));
-    [made, runtime]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// "Folder · 17 videos": what a place to open is, and how much is inside when the server
@@ -1273,11 +1251,6 @@ impl LibrarySurface {
         body.append(&browse_stack);
         body.append(&details_scroller);
         column.append(&body);
-        // It has the width of the page whatever is shown, and tells when that changes.
-        let ruler = gtk::DrawingArea::new();
-        ruler.set_hexpand(true);
-        ruler.set_can_target(false);
-        page.append(&ruler);
         content.add_named(&browser, Some("browse"));
 
         // Reconnecting a saved sign-in: a spinner instead of an empty sign-in form.
@@ -1383,7 +1356,7 @@ impl LibrarySurface {
         surface.follow_news();
         surface.follow_network();
         surface.wire_cinema();
-        surface.wire_pages(&ruler);
+        surface.wire_pages();
         let me = Rc::downgrade(&surface);
         surface.viewing.set_notice(Rc::new(move |message: &str| {
             if let Some(me) = me.upgrade() {
@@ -2966,6 +2939,7 @@ impl LibrarySurface {
             self.read_behind(&json!({"root":id, "parent":id}));
             self.show_loading();
         } else {
+            self.clear_stage(); // nothing of the last page while this one is on its way
             self.go_to_place(false);
             self.load_more();
         }
@@ -3769,9 +3743,9 @@ impl LibrarySurface {
 
     /// Cards whose rows stay are not drawn anew, so they do not flicker and keep the focus.
     fn render_changes(&self) {
-        self.live.patching.set(true);
+        let before = self.live.patching.replace(true); // the news may be half way through
         self.render_grid();
-        self.live.patching.set(false);
+        self.live.patching.set(before);
     }
 
     fn render_grid(&self) {
@@ -3805,6 +3779,11 @@ impl LibrarySurface {
                 more,
             )
         };
+        // The shelves put a library in another order, so nothing of it is shown before it is whole: a
+        // row must not move away from under the pointer.
+        if self.model.borrow().waits_for_shelves() {
+            entries.clear();
+        }
         // Where a row stands is no part of its card: another one before it changes that.
         for entry in &mut entries {
             if let Some(fields) = entry.as_object_mut() {
@@ -3814,11 +3793,12 @@ impl LibrarySurface {
         let collection = self.is_collection();
         let list = !in_album && !collection;
         let shelved = self.render_shelves(list);
-        self.toolbar.show_view(self.is_music_page().then_some(if collection {
-            LibraryView::Grid
-        } else {
-            LibraryView::List
-        }));
+        self.toolbar
+            .show_view(self.is_music_page().then_some(if collection {
+                LibraryView::Grid
+            } else {
+                LibraryView::List
+            }));
         if list {
             self.grid.add_css_class("is-list");
         } else {
@@ -3917,12 +3897,11 @@ impl LibrarySurface {
                 if self.model.borrow().shelves.fresh_read {
                     "Nothing new in the last 30 days. Pick a library on the left."
                 } else {
-                    "Loading…"
+                    "Pick a library on the left."
                 }
             });
             self.status.set_visible(true);
-        } else if !entries.is_empty()
-            && !self.model.borrow().path.last().is_some_and(|f| f.loading)
+        } else if !entries.is_empty() && !self.model.borrow().path.last().is_some_and(|f| f.loading)
         {
             // The rows of the page match, and what is deeper inside is not known.
             if let Some(error) = &search_error {
@@ -3933,7 +3912,10 @@ impl LibrarySurface {
         let loading = self.model.borrow().path.last().is_some_and(|f| f.loading);
         if shelved {
             self.filtered_page.take();
-            self.choose_on_page(&entries);
+            let rows = self.shelf_rows();
+            if !(rows.is_empty() && loading) {
+                self.choose_on_page(&rows);
+            }
             return;
         }
         let local = {
@@ -4152,6 +4134,7 @@ impl LibrarySurface {
     /// The viewer pressed a title: it is on the screen with everything there is about it.
     fn open_title(&self, entry: &Value, card: Option<&gtk::Button>) {
         self.pending_collection.take(); // this choice is the later one
+        self.epoch.set(self.epoch.get() + 1); // a policy on its way leaves the page as it is
         self.set_notice(None);
         self.show_whole(entry, card);
     }
@@ -4246,9 +4229,9 @@ impl LibrarySurface {
                             Ok(Some(encoded)) => {
                                 if let Some(p) = pic_weak.upgrade() {
                                     let bytes = glib::base64_decode(&encoded);
-                                    if let Ok(tex) = gdk::Texture::from_bytes(
-                                        &glib::Bytes::from_owned(bytes),
-                                    ) {
+                                    if let Ok(tex) =
+                                        gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+                                    {
                                         p.set_paintable(Some(&tex));
                                     }
                                 }
@@ -5842,8 +5825,14 @@ impl LibraryToolbar {
         let parts = toolbar_parts(narrow, filter_open);
         self.crumb.set_visible(parts.crumb);
         self.back.set_visible(in_folder);
-        self.side
-            .set_size_request(if narrow { SIDE_WIDTH_NARROW } else { SIDE_WIDTH }, -1);
+        self.side.set_size_request(
+            if narrow {
+                SIDE_WIDTH_NARROW
+            } else {
+                SIDE_WIDTH
+            },
+            -1,
+        );
         for (_, button) in self.buttons.borrow().iter() {
             let icon = button.child().and_then(|face| face.first_child());
             if let Some(icon) = icon {
@@ -6006,7 +5995,15 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-dark button.okp-library-side-row.is-selected { background: @okp_dark_selected; font-weight: 650; }
         .okp-library-side-list separator { margin: 8px 4px; }
         .okp-library-shelves { padding: 6px 0 24px 0; }
-        .okp-library-page { transition: background-color 700ms linear; }
+        .okp-library-page, .okp-library-lit .okp-topbar { transition: background-color 700ms linear; }
+        button.okp-library-song { min-height: 34px; }
+        .is-light .is-lit button.okp-library-primary-btn { background: #1b1a19; color: #ffffff; }
+        .is-dark .is-lit button.okp-library-primary-btn { background: #f5f3f0; color: #181716; }
+        .is-light .is-lit button.okp-library-primary-btn:hover { background: #34322f; }
+        .is-dark .is-lit button.okp-library-primary-btn:hover { background: #ffffff; }
+        .is-lit button.okp-library-primary-btn, .is-lit button.okp-library-secondary-btn { border-radius: 6px; }
+        .is-light .is-lit button.okp-library-side-row.is-selected, .is-light .is-lit button.okp-library-row.is-chosen { background: alpha(@okp_light_text, 0.08); }
+        .is-dark .is-lit button.okp-library-side-row.is-selected, .is-dark .is-lit button.okp-library-row.is-chosen { background: alpha(@okp_dark_text, 0.10); }
         .okp-library-stage { padding: 12px 24px 24px 24px; }
         .okp-library-stage.is-above { padding: 8px 12px 8px 12px; }
         .okp-library-screen { background: #0a0a0a; border-radius: 4px; }
@@ -6246,7 +6243,6 @@ mod tests {
         let overview: Vec<_> = rows.map(|row| pages::shelf_entry(row, false)).collect();
         assert_eq!(entry_title(&overview[0]), "Space");
         assert_eq!(entry_cover(&overview[0]), Some("s"));
-        assert_eq!(library_row_meta(&overview[0]), "S2 E1 · 1 h 26 min");
         let (width, height, _) = card_cover_size(&overview[0]);
         assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
         // Without a cover of the series its own still is better than nothing, in the same shape.
@@ -6299,22 +6295,13 @@ mod tests {
         }
     }
 
-    fn film(id: &str, artwork: bool) -> Value {
-        json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
-    }
-
     #[test]
-    fn a_list_row_says_year_and_runtime_and_leaves_out_what_is_unknown() {
+    fn a_length_is_told_in_hours_and_minutes() {
         assert_eq!(library_runtime(8940.0).as_deref(), Some("2 h 29 min"));
         assert_eq!(library_runtime(2880.0).as_deref(), Some("48 min"));
         assert_eq!(library_runtime(7200.0).as_deref(), Some("2 h"));
         assert_eq!(library_runtime(30.0), None);
         assert_eq!(library_runtime(f64::NAN), None);
-        let both = json!({"id": "a", "year": 1968, "video": {"duration": 8940.0}});
-        assert_eq!(library_row_meta(&both), "1968 · 2 h 29 min");
-        let no_year = json!({"id": "b", "duration": 2880.0});
-        assert_eq!(library_row_meta(&no_year), "48 min");
-        assert_eq!(library_row_meta(&json!({"id": "c"})), "");
     }
 
     #[test]

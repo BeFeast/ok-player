@@ -37,6 +37,8 @@ pub(crate) struct ViewerChoices {
     returns: bool,
     /// The film of a server that opens next is loaded with its subtitles, or with none.
     named: bool,
+    /// The sound that was chosen for it on its page.
+    named_audio: Option<i64>,
 }
 
 /// The choices for the one file.
@@ -49,6 +51,8 @@ struct OfFile {
     seen: bool,
     /// Some of them were made in a private session.
     private: bool,
+    /// The sound that was chosen on its page for this opening.
+    named_audio: Option<i64>,
     chosen: Preferences,
     /// The second subtitle that came along the queue, for the rules of a server.
     carried_second: Option<Option<i64>>,
@@ -254,6 +258,7 @@ impl ViewerChoices {
     /// The engine is about to load `url`. Whether that names its subtitles is known only before.
     pub(crate) fn loads(&mut self, url: &str) {
         self.named = okp_core::jellyfin::names_subtitles(url);
+        self.named_audio = okp_core::jellyfin::named_audio(url);
     }
 
     pub(crate) fn youtube_captions(&self) -> &YoutubeCaptions {
@@ -281,6 +286,7 @@ impl ViewerChoices {
             file: OfFile::default(),
             returns: same_file,
             named: false,
+            named_audio: None,
         };
         (queue, move |state: &mut PlayerState| {
             state.choices.file = OfFile {
@@ -364,6 +370,7 @@ pub(crate) fn opens(
     if std::mem::take(&mut choices.named) {
         choices.hand_picked.subtitles_are_named();
     }
+    let named_audio = choices.named_audio.take();
     if again && (private || !choices.file.private) {
         choices.file.loaded = false;
     } else {
@@ -372,6 +379,7 @@ pub(crate) fn opens(
             ..OfFile::default()
         };
     }
+    choices.file.named_audio = named_audio;
 }
 
 /// The subtitles for a file that neither its queue nor History says anything about. The settings
@@ -415,6 +423,13 @@ pub(crate) fn loaded(
     let waiting = waiting.filter(|(of, _)| *of == source).map(|(_, it)| it);
     let mut choices = remembered.or(waiting).unwrap_or_default();
     let mut named_by_link = false;
+    // A sound that was chosen on the page of the film is its own from now on. The player can tell of
+    // one load twice, and the sound of the last time must not come back with the second.
+    if let Some(id) = state.choices.file.named_audio {
+        let picked = Preferences::from(PickedTracks::only(TrackSlot::Audio, Some(id)));
+        state.history.choose(picked.clone());
+        choices.merge(picked);
+    }
     if !again {
         // What a link names for this open wins over the picks.
         let named = state
@@ -424,6 +439,7 @@ pub(crate) fn loaded(
         let (audio, subtitle) = named.map_or((false, false), |it| {
             (it.audio.is_some(), it.subtitle.is_some())
         });
+        let audio = audio || state.choices.file.named_audio.is_some();
         let without_named = |picks: PickedTracks| PickedTracks {
             audio: picks.audio.filter(|_| !audio),
             subtitle: picks.subtitle.filter(|_| !subtitle),

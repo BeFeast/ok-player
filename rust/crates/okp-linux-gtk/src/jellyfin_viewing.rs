@@ -91,13 +91,15 @@ struct Job {
     prepared: mpsc::Receiver<Prepared>,
     /// Changes what is kept on this computer, so it is sent even when its account is left.
     saves: bool,
+    /// Nobody looks at its answer yet: a page that the viewer asked for goes before it.
+    patient: bool,
     wanted: Box<dyn Fn() -> bool>,
     /// None for a sign-out: nobody waits for the server to answer it.
     done: Option<Box<dyn FnOnce(Value)>>,
 }
 
 /// The client's requests, one after another in the order they were made, each on a worker
-/// thread. A reply is handled on the main thread before the next request starts.
+/// thread. Only pictures and lists for later let a page go first that the viewer pressed. A reply is handled on the main thread before the next request starts.
 #[derive(Default)]
 pub(crate) struct RequestQueue {
     jobs: RefCell<VecDeque<Job>>,
@@ -130,7 +132,17 @@ impl RequestQueue {
         wanted: impl Fn() -> bool + 'static,
         done: impl FnOnce(Value) + 'static,
     ) {
-        self.start(Job {
+        let mut request = request.clone();
+        let ahead = request.as_object_mut().and_then(|it| it.remove("ahead"));
+        let action = request["action"].as_str().unwrap_or_default();
+        let patient = ahead.is_some()
+            || matches!(
+                action,
+                "artworks" | "backdrop" | "videothumbnail" | "wide" | "still" | "fresh" | "history"
+            );
+        let pressed = !patient && matches!(action, "children" | "details");
+        let job = Job {
+            patient,
             prepared: self.prepare(&client, request.clone()),
             client,
             saves: matches!(
@@ -139,7 +151,8 @@ impl RequestQueue {
             ),
             wanted: Box::new(wanted),
             done: Some(Box::new(done)),
-        });
+        };
+        self.start(job, pressed);
     }
 
     /// The account of `client` is left. What it still has to save is saved, what it only
@@ -149,17 +162,29 @@ impl RequestQueue {
         self.jobs
             .borrow_mut()
             .retain(|job| job.saves || !Arc::ptr_eq(&job.client, &client));
-        self.start(Job {
+        let job = Job {
             prepared: self.prepare(&client, json!({"action":"logout"})),
             client,
             saves: false,
+            patient: false,
             wanted: Box::new(|| true),
             done: None,
-        });
+        };
+        self.start(job, false);
     }
 
-    fn start(self: &Rc<Self>, job: Job) {
-        self.jobs.borrow_mut().push_back(job);
+    /// `pressed`: it goes before the patient requests at the end, and never before another one. So a
+    /// content policy that was sent earlier still comes first.
+    fn start(self: &Rc<Self>, job: Job, pressed: bool) {
+        {
+            let mut jobs = self.jobs.borrow_mut();
+            let last = jobs.iter().rposition(|waiting| !waiting.patient);
+            let at = match pressed {
+                true => last.map_or(0, |last| last + 1),
+                false => jobs.len(),
+            };
+            jobs.insert(at, job);
+        }
         if self.running.replace(true) {
             return;
         }

@@ -165,6 +165,15 @@ pub fn names_subtitles(location: &str) -> bool {
     of_page.unwrap_or_else(|| again::names_subtitles(location))
 }
 
+/// The sound that was chosen for `location` on the page of the film, by the number the engine gives
+/// it. To be asked before it opens, like [`names_subtitles`].
+#[must_use]
+pub fn named_audio(location: &str) -> Option<i64> {
+    let options = initial_tracks(location);
+    let named = options.iter().find(|(name, _)| *name == "aid");
+    named.and_then(|(_, id)| id.parse().ok())
+}
+
 struct Pending {
     /// Set when it may open again later.
     leave: Option<again::Leave>,
