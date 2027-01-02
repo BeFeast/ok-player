@@ -517,7 +517,7 @@ fn a_library_that_waits_for_the_policy_has_its_own_page_at_once() {
                 assert_eq!(player.library.status.text(), "Loading…");
                 assert!(player.library.status.is_visible());
                 assert!(!player.library.showing_computer.get());
-                assert_eq!(player.library.toolbar.picker_label.text(), "Music");
+                assert_eq!(player.library.toolbar.crumb_title.text(), "Music");
             };
             click();
             player.settle();

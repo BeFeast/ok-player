@@ -801,11 +801,14 @@ pub struct JellyfinSettings {
     /// The libraries marked as adult, by id. They are shown only with "Show adult content".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adult_libraries: Vec<String>,
+    /// The library of music is shown as a shelf of covers instead of a list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub music_as_collection: bool,
 }
 
 impl JellyfinSettings {
     fn is_empty(&self) -> bool {
-        self.adult_libraries.is_empty()
+        self.adult_libraries.is_empty() && !self.music_as_collection
     }
 }
 
@@ -1171,6 +1174,7 @@ mod tests {
             },
             jellyfin: JellyfinSettings {
                 adult_libraries: vec!["00000000000000000000000000000906".to_owned()],
+                music_as_collection: true,
             },
         };
 

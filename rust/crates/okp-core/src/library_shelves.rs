@@ -156,6 +156,36 @@ fn grouped<'a>(
     groups
 }
 
+/// What a library has on the Overview, and how its row is called.
+const KINDS: [(&str, &str); 4] = [
+    ("films", "New films"),
+    ("shows", "New episodes"),
+    ("videos", "Your own videos"),
+    ("albums", "New albums"),
+];
+
+/// How many titles are new in each library, by its id, for the list of libraries. They are counted
+/// like the cards of the Overview: a show and a recording once.
+pub fn new_titles(fresh: &[Value], private: bool, now: u64) -> HashMap<String, usize> {
+    let since = now.saturating_sub(NEW_FOR_DAYS * DAY);
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut counts = HashMap::new();
+    for row in fresh.iter().filter(|row| added(row) >= since) {
+        let begun = !private && (left(row).is_some() || video(row)["played"] == true);
+        let (Some(library), false) = (row["library"].as_str(), begun) else {
+            continue;
+        };
+        let title = match row["shelf"].as_str() {
+            Some("videos") => video(row)["title"].as_str().map(|title| take(title).0),
+            _ => title_key(row),
+        };
+        if title.is_some_and(|title| seen.insert((library, title))) {
+            *counts.entry(library.to_owned()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 /// The Overview: the last film or episode that was begun, then what came to each library.
 ///
 /// `continuing` has the latest first. `fresh` are the rows of the request `fresh`, each with its
@@ -167,6 +197,7 @@ pub fn overview(
     private: bool,
     now: u64,
 ) -> Vec<LibraryShelf> {
+    let since = now.saturating_sub(NEW_FOR_DAYS * DAY);
     let mut shelves = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let begun = continuing.iter().filter(|_| !private);
@@ -188,13 +219,7 @@ pub fn overview(
         .filter(|_| !private)
         .filter_map(title_key)
         .collect();
-    let since = now.saturating_sub(NEW_FOR_DAYS * DAY);
-    for (name, title) in [
-        ("films", "New films"),
-        ("shows", "New episodes"),
-        ("videos", "Your own videos"),
-        ("albums", "New albums"),
-    ] {
+    for (name, title) in KINDS {
         let mut rows: Vec<&Value> = fresh
             .iter()
             .filter(|row| row["shelf"] == name && added(row) >= since)
@@ -395,9 +420,87 @@ pub fn shows(
         .collect()
 }
 
+/// A library of albums by their length, then the artists that are listed without one.
+pub fn albums(entries: &[Value]) -> Vec<LibraryShelf> {
+    let (mut short, mut hour, mut long, mut unknown, mut artists, mut others) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    for entry in entries {
+        let length = entry["duration"].as_f64().map_or(0, minutes);
+        let shelf = match (entry["kind"].as_str(), length) {
+            (Some("MusicArtist"), _) => &mut artists,
+            (Some("MusicAlbum"), 0) => &mut unknown,
+            (Some("MusicAlbum"), 1..=19) => &mut short,
+            (Some("MusicAlbum"), 20..=60) => &mut hour,
+            (Some("MusicAlbum"), _) => &mut long,
+            _ => &mut others,
+        };
+        shelf.push(entry.clone());
+    }
+    [
+        ("Under 20 min", short),
+        ("Under an hour", hour),
+        ("Over an hour", long),
+        ("Length unknown", unknown),
+        ("Artists", artists),
+        ("More in this library", others),
+    ]
+    .into_iter()
+    .filter(|(_, rows)| !rows.is_empty())
+    .map(|(title, rows)| LibraryShelf::new(title, rows))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn albums_are_ordered_by_their_length_and_keep_the_order_of_the_library() {
+        let album = |id: &str, minutes: u64| json!({"id":id,"kind":"MusicAlbum","duration":minutes * 60});
+        let entries = [
+            album("b", 61),
+            album("a", 60),
+            album("c", 19),
+            album("d", 20),
+            album("e", 0),
+            json!({"id":"f","kind":"MusicArtist"}),
+        ];
+        let shelves = albums(&entries);
+        let told: Vec<(&str, String)> = shelves
+            .iter()
+            .map(|shelf| {
+                let ids = shelf.rows.iter().map(|row| row["id"].as_str().unwrap());
+                (shelf.title, ids.collect::<String>())
+            })
+            .collect();
+        let want = [
+            ("Under 20 min", "c"),
+            ("Under an hour", "ad"),
+            ("Over an hour", "b"),
+            ("Length unknown", "e"),
+            ("Artists", "f"),
+        ];
+        assert_eq!(told, want.map(|(title, ids)| (title, ids.to_owned())));
+    }
+
+    #[test]
+    fn a_library_counts_a_new_show_and_a_recording_once() {
+        let own = |title: &str| json!({"kind":"Video","title":title});
+        let rows = [
+            fresh("shows", "s1", 2, json!({"kind":"Episode","show":"s"})),
+            fresh("shows", "s2", 2, json!({"kind":"Episode","show":"s"})),
+            fresh("videos", "v1", 2, own("31 Dec - Take 01")),
+            fresh("videos", "v2", 2, own("31 Dec - Take 02 (Vertical)")),
+            fresh("films", "f1", 2, json!({"played":true})),
+            fresh("films", "f2", 40, json!({})),
+        ];
+        let count = |private| {
+            let counts = new_titles(&rows, private, NOW);
+            ["shows", "videos", "films"].map(|name| counts.get(&format!("lib-{name}")).copied())
+        };
+        assert_eq!(count(false), [Some(1), Some(1), None]);
+        assert_eq!(count(true), [Some(1), Some(1), Some(1)]);
+    }
 
     const NOW: u64 = 1_800_000_000;
 
