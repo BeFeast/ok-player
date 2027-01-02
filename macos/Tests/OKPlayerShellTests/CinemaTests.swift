@@ -101,6 +101,28 @@ final class CinemaTests: XCTestCase {
         XCTAssertNil(CinemaShelves.library(folder, entries: entries, continuing: [], next: [], isPrivate: false))
     }
 
+    /// The list of shows was drawn once more on its way out, as a plain list, and put its first row on the
+    /// screen of the films.
+    func testALibraryKeepsItsShelvesWhileTheNextOneOpens() throws {
+        let shows = try node(#"{"id":"t","title":"TV","kind":"CollectionFolder","collection":"tvshows","folder":true}"#)
+        let films = try node(#"{"id":"m","title":"Movies","kind":"CollectionFolder","collection":"movies","folder":true}"#)
+        let series = try node(#"{"id":"s","title":"A Show","kind":"Series","folder":true}"#)
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [shows, films]))
+            case "children": reply(JellyfinReply(entries: request["root"] as? String == "t" ? [series] : []))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.connect(password: "fixture")
+        library.openLibrary(shows)
+        let page = try XCTUnwrap(library.directory)
+        XCTAssertEqual(CinemaShelves.list(library, page: page, entries: page.entries).map(\.title), ["All shows"])
+        library.openLibrary(films)
+        XCTAssertEqual(CinemaShelves.list(library, page: page, entries: page.entries).map(\.title), ["All shows"])
+    }
+
     func testWhatAllSongsShareIsSaidOnce() throws {
         let songs = try ["44.1 kHz", "96 kHz"].map { rate in
             try node("""

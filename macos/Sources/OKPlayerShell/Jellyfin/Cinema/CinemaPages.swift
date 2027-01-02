@@ -152,11 +152,13 @@ extension JellyfinView {
     @ViewBuilder private func cinemaList(_ layout: CinemaLayout) -> some View {
         if let grid = library.musicGrid {
             CinemaMusicList(library: library, page: grid, width: layout.list.width, actions: cinemaActions,
-                            playingInCorner: playingInCorner, settle: cinemaSettle, arrived: cinemaTakeWanted)
+                            playingInCorner: playingInCorner,
+                            settle: { if library.musicGrid === grid { cinemaSettle($0) } }, arrived: cinemaTakeWanted)
                 .id(ObjectIdentifier(grid))
         } else if let page = library.directory {
             JellyfinDirectoryView(library: library, page: page, width: layout.list.width, playingInCorner: playingInCorner,
-                                  playlists: playlists, actions: cinemaActions, settle: cinemaSettle)
+                                  playlists: playlists, actions: cinemaActions,
+                                  settle: { if library.directory === page { cinemaSettle($0) } })
                 .id(ObjectIdentifier(page))
         } else {
             let rows = library.items.map { CinemaRow($0) }
@@ -313,7 +315,8 @@ struct CinemaOrder: View {
     let page: JellyfinDirectory
 
     static func hasShelves(_ library: JellyfinLibrary, _ page: JellyfinDirectory) -> Bool {
-        library.folders.first === page && ["movies", "tvshows", "music"].contains(page.node.collection?.lowercased() ?? "")
+        // Not whether it is the open one: a page on its way out would fall apart into a plain list.
+        library.libraries.contains { $0 === page.node } && ["movies", "tvshows", "music"].contains(page.node.collection?.lowercased() ?? "")
     }
 
     private static func name(_ sort: JellyfinSort) -> String? {
