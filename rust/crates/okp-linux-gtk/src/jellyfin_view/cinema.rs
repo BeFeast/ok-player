@@ -300,6 +300,19 @@ impl LibrarySurface {
             &self.cinema.wall,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 20,
         );
+        for shown in [true, false] {
+            let me = Rc::downgrade(self);
+            let light = move |_: &gtk::Box| {
+                if let Some(me) = me.upgrade() {
+                    me.light_window(shown);
+                }
+            };
+            if shown {
+                self.page.connect_map(light);
+            } else {
+                self.page.connect_unmap(light);
+            }
+        }
         let lead = &self.cinema.lead;
         lead.add_css_class("okp-library-lead-button");
         lead.set_has_frame(false);
@@ -521,8 +534,8 @@ impl LibrarySurface {
         let css = |[red, green, blue]: [u8; 3]| format!("rgb({red},{green},{blue})");
         let (wall, dark, light) = (css(tone), css(lit(tone, true)), css(lit(tone, false)));
         self.cinema.wall.load_from_data(&format!(
-            ".is-light .okp-library-page.is-lit {{ background-color: mix(#f3f3f1, {wall}, 0.16); }}\n\
-             .is-dark .okp-library-page.is-lit {{ background-color: mix(#161514, {wall}, 0.17); }}\n\
+            ".is-light .okp-library-page.is-lit, .okp-library-lit .is-light .okp-topbar, .okp-library-lit .is-light.okp-topbar {{ background-color: mix(#f3f3f1, {wall}, 0.16); }}\n\
+             .is-dark .okp-library-page.is-lit, .okp-library-lit .is-dark .okp-topbar, .okp-library-lit .is-dark.okp-topbar {{ background-color: mix(#161514, {wall}, 0.17); }}\n\
              .is-lit .okp-library-stage {{ background-image: linear-gradient(to bottom, alpha({wall}, 0.34), alpha({wall}, 0) 420px); }}\n\
              .is-dark .okp-library-page.is-lit .okp-library-reel progress, .is-dark .is-lit .okp-library-mark {{ background-color: {dark}; background-image: none; }}\n\
              .is-light .okp-library-page.is-lit .okp-library-reel progress, .is-light .is-lit .okp-library-mark {{ background-color: {light}; background-image: none; }}\n\
@@ -532,6 +545,19 @@ impl LibrarySurface {
              .is-light .is-lit button.okp-library-side-row.is-selected, .is-light .is-lit .is-chosen {{ box-shadow: inset 2px 0 0 0 {light}; }}\n"
         ));
         self.page.add_css_class("is-lit");
+        self.light_window(self.page.is_mapped());
+    }
+
+    /// The bar of the window stands on the same wall while the Library is shown.
+    fn light_window(&self, on: bool) {
+        let Some(window) = self.page.root().and_downcast::<gtk::Window>() else {
+            return;
+        };
+        if on && self.page.has_css_class("is-lit") {
+            window.add_css_class("okp-library-lit");
+        } else {
+            window.remove_css_class("okp-library-lit");
+        }
     }
 
     /// A picture came. It may be the better one for the screen, or belong to a card that lies.
@@ -747,6 +773,7 @@ impl LibrarySurface {
         let was = self.cinema.entry.take().is_some();
         self.pages.chosen.take();
         self.page.remove_css_class("is-lit");
+        self.light_window(false);
         self.lay_out_stage();
         was
     }
@@ -848,6 +875,7 @@ impl LibrarySurface {
             }
             _ => {}
         }
+        words.fold();
         words
     }
 
@@ -941,6 +969,7 @@ impl LibrarySurface {
             if let Some(details) = reply.get("details").filter(|v| v.is_object()) {
                 me.draw_details(&words, details, meta, &id);
             }
+            words.fold();
         });
     }
 
@@ -1154,6 +1183,7 @@ impl LibrarySurface {
                 list.append(&button);
             }
             words.extra.append(&list);
+            words.fold();
         });
     }
 
@@ -1218,6 +1248,7 @@ impl LibrarySurface {
         }
         row.append(&text);
         let end = muted(&end);
+        end.set_xalign(1.0);
         end.add_css_class("okp-library-row-end");
         row.append(&end);
         let button = gtk::Button::new();
@@ -1535,6 +1566,20 @@ pub(super) struct Words {
 }
 
 impl Words {
+    /// A part without anything in it takes no room.
+    fn fold(&self) {
+        let parts = [
+            &self.actions,
+            &self.tracks,
+            &self.files,
+            &self.facts,
+            &self.extra,
+        ];
+        for part in parts {
+            part.set_visible(part.first_child().is_some());
+        }
+    }
+
     fn new(stand: Stand) -> Self {
         let column = |space: i32| gtk::Box::new(gtk::Orientation::Vertical, space);
         let meta = muted("");

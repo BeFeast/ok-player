@@ -37,6 +37,8 @@ pub(crate) struct ViewerChoices {
     returns: bool,
     /// The film of a server that opens next is loaded with its subtitles, or with none.
     named: bool,
+    /// The same of its sound.
+    named_audio: bool,
 }
 
 /// The choices for the one file.
@@ -49,6 +51,8 @@ struct OfFile {
     seen: bool,
     /// Some of them were made in a private session.
     private: bool,
+    /// Its sound was chosen on its page, for this opening.
+    audio_named: bool,
     chosen: Preferences,
     /// The second subtitle that came along the queue, for the rules of a server.
     carried_second: Option<Option<i64>>,
@@ -254,6 +258,7 @@ impl ViewerChoices {
     /// The engine is about to load `url`. Whether that names its subtitles is known only before.
     pub(crate) fn loads(&mut self, url: &str) {
         self.named = okp_core::jellyfin::names_subtitles(url);
+        self.named_audio = okp_core::jellyfin::names_audio(url);
     }
 
     pub(crate) fn youtube_captions(&self) -> &YoutubeCaptions {
@@ -281,6 +286,7 @@ impl ViewerChoices {
             file: OfFile::default(),
             returns: same_file,
             named: false,
+            named_audio: false,
         };
         (queue, move |state: &mut PlayerState| {
             state.choices.file = OfFile {
@@ -364,6 +370,7 @@ pub(crate) fn opens(
     if std::mem::take(&mut choices.named) {
         choices.hand_picked.subtitles_are_named();
     }
+    let audio_named = std::mem::take(&mut choices.named_audio);
     if again && (private || !choices.file.private) {
         choices.file.loaded = false;
     } else {
@@ -372,6 +379,7 @@ pub(crate) fn opens(
             ..OfFile::default()
         };
     }
+    choices.file.audio_named = audio_named;
 }
 
 /// The subtitles for a file that neither its queue nor History says anything about. The settings
@@ -424,6 +432,19 @@ pub(crate) fn loaded(
         let (audio, subtitle) = named.map_or((false, false), |it| {
             (it.audio.is_some(), it.subtitle.is_some())
         });
+        // So does a sound that was chosen on the page of the film. It is the one for this film from
+        // now on.
+        let of_page = std::mem::take(&mut state.choices.file.audio_named);
+        let audio = audio || of_page;
+        if of_page {
+            (choices.audio_enabled, choices.audio_track_id) = (None, None);
+            let mut sounds = tracks.iter();
+            let on = sounds.find(|track| track.kind == TrackKind::Audio && track.selected);
+            if let Some(on) = on {
+                let picked = PickedTracks::only(TrackSlot::Audio, Some(on.id));
+                state.history.choose(Preferences::from(picked));
+            }
+        }
         let without_named = |picks: PickedTracks| PickedTracks {
             audio: picks.audio.filter(|_| !audio),
             subtitle: picks.subtitle.filter(|_| !subtitle),

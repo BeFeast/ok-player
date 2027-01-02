@@ -85,7 +85,7 @@ pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
     chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
     initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
-    is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
+    is_withdrawn_song, load_options, names_audio, names_subtitles, opens_again, outlives_policy, played,
     private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};

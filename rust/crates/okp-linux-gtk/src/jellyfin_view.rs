@@ -3911,7 +3911,10 @@ impl LibrarySurface {
         let loading = self.model.borrow().path.last().is_some_and(|f| f.loading);
         if shelved {
             self.filtered_page.take();
-            self.choose_on_page(&entries);
+            let rows = self.shelf_rows();
+            if !(rows.is_empty() && loading) {
+                self.choose_on_page(&rows);
+            }
             return;
         }
         let local = {
@@ -5984,7 +5987,15 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-dark button.okp-library-side-row.is-selected { background: @okp_dark_selected; font-weight: 650; }
         .okp-library-side-list separator { margin: 8px 4px; }
         .okp-library-shelves { padding: 6px 0 24px 0; }
-        .okp-library-page { transition: background-color 700ms linear; }
+        .okp-library-page, .okp-library-lit .okp-topbar { transition: background-color 700ms linear; }
+        button.okp-library-song { min-height: 34px; }
+        .is-light .is-lit button.okp-library-primary-btn { background: #1b1a19; color: #ffffff; }
+        .is-dark .is-lit button.okp-library-primary-btn { background: #f5f3f0; color: #181716; }
+        .is-light .is-lit button.okp-library-primary-btn:hover { background: #34322f; }
+        .is-dark .is-lit button.okp-library-primary-btn:hover { background: #ffffff; }
+        .is-lit button.okp-library-primary-btn, .is-lit button.okp-library-secondary-btn { border-radius: 6px; }
+        .is-light .is-lit button.okp-library-side-row.is-selected, .is-light .is-lit button.okp-library-row.is-chosen { background: alpha(@okp_light_text, 0.08); }
+        .is-dark .is-lit button.okp-library-side-row.is-selected, .is-dark .is-lit button.okp-library-row.is-chosen { background: alpha(@okp_dark_text, 0.10); }
         .okp-library-stage { padding: 12px 24px 24px 24px; }
         .okp-library-stage.is-above { padding: 8px 12px 8px 12px; }
         .okp-library-screen { background: #0a0a0a; border-radius: 4px; }
@@ -6276,8 +6287,13 @@ mod tests {
         }
     }
 
-    fn film(id: &str, artwork: bool) -> Value {
-        json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
+    #[test]
+    fn a_length_is_told_in_hours_and_minutes() {
+        assert_eq!(library_runtime(8940.0).as_deref(), Some("2 h 29 min"));
+        assert_eq!(library_runtime(2880.0).as_deref(), Some("48 min"));
+        assert_eq!(library_runtime(7200.0).as_deref(), Some("2 h"));
+        assert_eq!(library_runtime(30.0), None);
+        assert_eq!(library_runtime(f64::NAN), None);
     }
 
     #[test]
