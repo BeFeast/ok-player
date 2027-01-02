@@ -1251,11 +1251,6 @@ impl LibrarySurface {
         body.append(&browse_stack);
         body.append(&details_scroller);
         column.append(&body);
-        // It has the width of the page whatever is shown, and tells when that changes.
-        let ruler = gtk::DrawingArea::new();
-        ruler.set_hexpand(true);
-        ruler.set_can_target(false);
-        page.append(&ruler);
         content.add_named(&browser, Some("browse"));
 
         // Reconnecting a saved sign-in: a spinner instead of an empty sign-in form.
@@ -1361,7 +1356,7 @@ impl LibrarySurface {
         surface.follow_news();
         surface.follow_network();
         surface.wire_cinema();
-        surface.wire_pages(&ruler);
+        surface.wire_pages();
         let me = Rc::downgrade(&surface);
         surface.viewing.set_notice(Rc::new(move |message: &str| {
             if let Some(me) = me.upgrade() {
@@ -2944,6 +2939,7 @@ impl LibrarySurface {
             self.read_behind(&json!({"root":id, "parent":id}));
             self.show_loading();
         } else {
+            self.clear_stage(); // nothing of the last page while this one is on its way
             self.go_to_place(false);
             self.load_more();
         }

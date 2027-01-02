@@ -339,7 +339,7 @@ impl LibrarySurface {
         let filtered = !self.model.borrow().filter.trim().is_empty();
         let wide = match self.pages.width.get() {
             0 => !self.narrow.get(),
-            width => width - self.side_width() >= BESIDE_FROM,
+            width => !self.narrow.get() && width - self.side_width() >= BESIDE_FROM,
         };
         match (overview && !filtered, wide) {
             (true, _) => Stand::Page,
@@ -468,7 +468,7 @@ impl LibrarySurface {
     // The screen.
 
     /// Show the best picture there is of the chosen title, and ask for a better one.
-    fn refresh_screen(&self) {
+    pub(super) fn refresh_screen(&self) {
         let Some(entry) = self.cinema.entry.borrow().clone() else {
             return;
         };
@@ -770,6 +770,14 @@ impl LibrarySurface {
             None => {
                 self.clear_stage();
             }
+        }
+    }
+
+    /// The words of the title stand elsewhere now.
+    pub(super) fn stand_changed(&self) {
+        let entry = self.cinema.entry.borrow().clone();
+        if let Some(entry) = entry {
+            self.choose(&entry, None, SETTLED);
         }
     }
 

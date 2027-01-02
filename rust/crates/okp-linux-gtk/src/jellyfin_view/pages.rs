@@ -18,6 +18,7 @@ pub(super) struct Pages {
     /// How far each page was scrolled when the viewer left it.
     places: RefCell<HashMap<String, f64>>,
     place_turn: Cell<u64>,
+    width_turn: Cell<u64>,
     /// The title in the panel, and its card.
     pub(super) chosen: RefCell<Option<String>>,
     chosen_card: RefCell<glib::WeakRef<gtk::Button>>,
@@ -166,19 +167,8 @@ impl Model {
 }
 
 impl LibrarySurface {
-    /// The page follows its width, and the keys work from every part of it.
-    pub(super) fn wire_pages(self: &Rc<Self>, ruler: &gtk::DrawingArea) {
-        let me = Rc::downgrade(self);
-        ruler.connect_resize(move |_, width, _| {
-            let me = me.clone();
-            glib::idle_add_local_once(move || {
-                if let Some(me) = me.upgrade()
-                    && me.pages.width.replace(width) != width
-                {
-                    me.width_changed();
-                }
-            });
-        });
+    /// The keys work from every part of the page.
+    pub(super) fn wire_pages(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let me = Rc::downgrade(self);
@@ -435,8 +425,33 @@ impl LibrarySurface {
 
     // The title on the screen.
 
-    fn width_changed(&self) {
+    /// The width of the window. The page cannot tell it: what it shows may need more than there is.
+    pub(crate) fn set_width(&self, width: i32) {
+        if self.pages.width.get() == width {
+            return;
+        }
+        let stood = self.stand();
+        self.pages.width.set(width);
+        let turn = self.pages.width_turn.get() + 1;
+        self.pages.width_turn.set(turn);
+        let me = self.me.borrow().clone();
+        // A window that is being dragged has many widths.
+        glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            if let Some(me) = me.upgrade()
+                && me.pages.width_turn.get() == turn
+            {
+                me.width_changed(stood);
+            }
+        });
+    }
+
+    fn width_changed(&self, stood: cinema::Stand) {
         self.lay_out_stage();
+        if self.stand() == stood {
+            self.refresh_screen();
+        } else {
+            self.stand_changed();
+        }
         // The cards of the overview have the width of their columns.
         self.clear_shelves();
         if self.model.borrow().user.is_some() {

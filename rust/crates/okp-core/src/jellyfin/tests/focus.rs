@@ -463,6 +463,10 @@ fn a_film_page_shows_the_picture_the_server_keeps_of_each_chapter() {
     let calls = calls.join().unwrap();
     for (call, place) in [(4, 2), (5, 0)] {
         let wanted = format!("GET /jf/Items/{ID}/Images/Chapter/{place}?");
-        assert!(calls[call].line.starts_with(&wanted), "{}", calls[call].line);
+        assert!(
+            calls[call].line.starts_with(&wanted),
+            "{}",
+            calls[call].line
+        );
     }
 }
