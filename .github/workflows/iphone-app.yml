@@ -16,8 +16,8 @@ jobs:
       - name: Tools
         run: |
           ls -d /Applications/Xcode*.app; xcodebuild -version
-          rustup toolchain install stable --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
-          rustup default stable
+          rustup toolchain install 1.98.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+          rustup default 1.98.1
           brew install --quiet xcodegen
       - name: Library and Simulator app
         run: cd ios && ./build.sh simulator
@@ -25,7 +25,7 @@ jobs:
         run: |
           cd ios
           xcodebuild -quiet -project OKPlayerRemote.xcodeproj -scheme OKPlayerRemote -derivedDataPath .build-device -configuration Release \
-            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO "OKP_SOURCE_SHA=$(git rev-parse HEAD^)" build
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO "OKP_SOURCE_SHA=$(git rev-parse HEAD~2)" build
           cd .build-device/Build/Products/Release-iphoneos && ditto -c -k --keepParent OKPlayerRemote.app "$GITHUB_WORKSPACE/OKPlayerRemote-unsigned.zip"
       - uses: actions/upload-artifact@v4
         with: { name: iphone-unsigned, path: OKPlayerRemote-unsigned.zip, retention-days: 3 }
