@@ -25,12 +25,12 @@ mod users;
 mod web_video;
 
 pub use local::LocalLibrary;
-pub use web_video::answer_web_video;
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
 pub use server::{RemoteOptions, RemoteServer};
 #[doc(hidden)]
 pub use signed::phone_authorization;
+pub use web_video::answer_web_video;
 
 use crate::jellyfin::Jellyfin;
 use crate::playing_tracks::{PlayingTracks, TrackId};
