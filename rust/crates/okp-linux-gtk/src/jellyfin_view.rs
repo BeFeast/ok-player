@@ -3783,6 +3783,11 @@ impl LibrarySurface {
                 more,
             )
         };
+        // The shelves put a library in another order, so nothing of it is shown before it is whole: a
+        // row must not move away from under the pointer.
+        if self.model.borrow().waits_for_shelves() {
+            entries.clear();
+        }
         // Where a row stands is no part of its card: another one before it changes that.
         for entry in &mut entries {
             if let Some(fields) = entry.as_object_mut() {
@@ -3792,11 +3797,12 @@ impl LibrarySurface {
         let collection = self.is_collection();
         let list = !in_album && !collection;
         let shelved = self.render_shelves(list);
-        self.toolbar.show_view(self.is_music_page().then_some(if collection {
-            LibraryView::Grid
-        } else {
-            LibraryView::List
-        }));
+        self.toolbar
+            .show_view(self.is_music_page().then_some(if collection {
+                LibraryView::Grid
+            } else {
+                LibraryView::List
+            }));
         if list {
             self.grid.add_css_class("is-list");
         } else {
@@ -3899,8 +3905,7 @@ impl LibrarySurface {
                 }
             });
             self.status.set_visible(true);
-        } else if !entries.is_empty()
-            && !self.model.borrow().path.last().is_some_and(|f| f.loading)
+        } else if !entries.is_empty() && !self.model.borrow().path.last().is_some_and(|f| f.loading)
         {
             // The rows of the page match, and what is deeper inside is not known.
             if let Some(error) = &search_error {
@@ -4228,9 +4233,9 @@ impl LibrarySurface {
                             Ok(Some(encoded)) => {
                                 if let Some(p) = pic_weak.upgrade() {
                                     let bytes = glib::base64_decode(&encoded);
-                                    if let Ok(tex) = gdk::Texture::from_bytes(
-                                        &glib::Bytes::from_owned(bytes),
-                                    ) {
+                                    if let Ok(tex) =
+                                        gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+                                    {
                                         p.set_paintable(Some(&tex));
                                     }
                                 }
@@ -5824,8 +5829,14 @@ impl LibraryToolbar {
         let parts = toolbar_parts(narrow, filter_open);
         self.crumb.set_visible(parts.crumb);
         self.back.set_visible(in_folder);
-        self.side
-            .set_size_request(if narrow { SIDE_WIDTH_NARROW } else { SIDE_WIDTH }, -1);
+        self.side.set_size_request(
+            if narrow {
+                SIDE_WIDTH_NARROW
+            } else {
+                SIDE_WIDTH
+            },
+            -1,
+        );
         for (_, button) in self.buttons.borrow().iter() {
             let icon = button.child().and_then(|face| face.first_child());
             if let Some(icon) = icon {

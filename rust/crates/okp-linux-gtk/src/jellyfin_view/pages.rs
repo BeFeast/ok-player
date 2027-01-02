@@ -118,9 +118,7 @@ impl Model {
         let (continuing, next) = (&self.shelves.continuing, &self.shelves.next);
         let shelves = match self.kind_of(&library.root) {
             Some("movies") => library_shelves::films(&library.entries, continuing, private),
-            Some("tvshows") => {
-                library_shelves::shows(&library.entries, continuing, next, private)
-            }
+            Some("tvshows") => library_shelves::shows(&library.entries, continuing, next, private),
             Some("music") => library_shelves::albums(&library.entries),
             _ => return None,
         };
@@ -136,6 +134,19 @@ impl Model {
     /// Whether this library is laid out in shelves, which takes all of its rows.
     pub(super) fn is_shelved(&self, root: &str) -> bool {
         matches!(self.kind_of(root), Some("movies" | "tvshows" | "music"))
+    }
+
+    /// The open library will be laid out in shelves, and is still read.
+    pub(super) fn waits_for_shelves(&self) -> bool {
+        let [library] = &self.path[..] else {
+            return false;
+        };
+        self.is_shelved(&library.root)
+            && self.sort == LibrarySort::Default
+            && self.filter.trim().is_empty()
+            && library.loading
+            && library.partial.is_empty()
+            && library.next.is_some_and(|next| next < SHELVED_ROWS)
     }
 
     /// Keep the open library as it is, to show it at once when the viewer comes back.
@@ -191,9 +202,7 @@ impl LibrarySurface {
                 gdk::Key::Page_Down if held == gdk::ModifierType::CONTROL_MASK => {
                     me.step_library(1)
                 }
-                gdk::Key::Page_Up if held == gdk::ModifierType::CONTROL_MASK => {
-                    me.step_library(-1)
-                }
+                gdk::Key::Page_Up if held == gdk::ModifierType::CONTROL_MASK => me.step_library(-1),
                 gdk::Key::Left if held == gdk::ModifierType::ALT_MASK => me.step_back(),
                 gdk::Key::Escape if held.is_empty() && !typing => me.step_back(),
                 gdk::Key::Return | gdk::Key::KP_Enter if held.is_empty() && !typing => {
@@ -281,9 +290,13 @@ impl LibrarySurface {
     /// The cards and rows on the page, from the top.
     fn cards(&self) -> Vec<gtk::Widget> {
         fn collect(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
-            let is_card = ["okp-library-row", "okp-library-wide-card", "okp-library-edition"]
-                .iter()
-                .any(|class| widget.has_css_class(class));
+            let is_card = [
+                "okp-library-row",
+                "okp-library-wide-card",
+                "okp-library-edition",
+            ]
+            .iter()
+            .any(|class| widget.has_css_class(class));
             if is_card {
                 found.push(widget.clone());
                 return;
@@ -295,7 +308,10 @@ impl LibrarySurface {
             }
         }
         let mut found = Vec::new();
-        for list in [self.shelves_box.upcast_ref(), self.grid.upcast_ref::<gtk::Widget>()] {
+        for list in [
+            self.shelves_box.upcast_ref(),
+            self.grid.upcast_ref::<gtk::Widget>(),
+        ] {
             if list.is_visible() {
                 collect(list, &mut found);
             }
@@ -342,7 +358,10 @@ impl LibrarySurface {
             _ => (false, 1.0),
         };
         let centre = |area: &gtk::graphene::Rect| {
-            (area.x() + area.width() / 2.0, area.y() + area.height() / 2.0)
+            (
+                area.x() + area.width() / 2.0,
+                area.y() + area.height() / 2.0,
+            )
         };
         let (x, y) = centre(&here);
         let nearest = cards
@@ -622,7 +641,8 @@ impl LibrarySurface {
                 })
             }
         };
-        let request = json!({"action":"children","root":root,"parent":root,"offset":offset});
+        let request = json!({"action":"children","root":root,"parent":root,"offset":offset,
+            "ahead":true});
         self.send_while(request, wanted.clone(), move |me, reply| {
             if !wanted() || me.hidings.get() != hidings || me.policy_owed.get() {
                 return;
@@ -685,7 +705,8 @@ impl LibrarySurface {
             gtk::Orientation::Vertical
         });
         self.shelves_box.set_homogeneous(side_by_side);
-        self.shelves_box.set_spacing(if side_by_side { 24 } else { 0 });
+        self.shelves_box
+            .set_spacing(if side_by_side { 24 } else { 0 });
         let card = overview.then(|| self.wide_card_width(columns));
         let before = self.pages.drawn.take();
         if before.is_empty() {
@@ -713,9 +734,8 @@ impl LibrarySurface {
         let mut drawn = Vec::new();
         let mut above: Option<gtk::Box> = None;
         for shelf in shelves {
-            let same = |known: &LibraryShelf| {
-                *known == shelf || !overview && known.title == shelf.title
-            };
+            let same =
+                |known: &LibraryShelf| *known == shelf || !overview && known.title == shelf.title;
             let known = stays.iter().position(|(known, _, _)| same(known));
             let widget = match known {
                 Some(at) => {
