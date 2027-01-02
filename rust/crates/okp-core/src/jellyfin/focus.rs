@@ -367,7 +367,7 @@ impl Source {
                 ("ids", &self.item.simple().to_string()),
                 (
                     "fields",
-                    "Overview,People,Chapters,Tags,Genres,CustomRating,ProviderIds,RemoteTrailers,Studios",
+                    "People,Chapters,Tags,Genres,CustomRating,ProviderIds,RemoteTrailers,Studios,Overview",
                 ),
                 ("enableImages", "false"),
                 ("enableUserData", "false"),
