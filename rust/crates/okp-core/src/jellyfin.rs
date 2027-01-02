@@ -67,6 +67,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+pub use visibility::MAX_ROOTS as MAX_PRIVATE_LIBRARIES;
 use visibility::Visibility;
 
 pub use direct::saved::{

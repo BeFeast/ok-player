@@ -61,6 +61,8 @@ pub struct Settings {
     pub lyrics: LyricsSettings,
     #[serde(default, skip_serializing_if = "RemoteControlSettings::is_empty")]
     pub remote_control: RemoteControlSettings,
+    #[serde(default, skip_serializing_if = "JellyfinSettings::is_empty")]
+    pub jellyfin: JellyfinSettings,
 }
 
 impl Default for Settings {
@@ -80,6 +82,7 @@ impl Default for Settings {
             integration: IntegrationSettings::default(),
             lyrics: LyricsSettings::default(),
             remote_control: RemoteControlSettings::default(),
+            jellyfin: JellyfinSettings::default(),
         }
     }
 }
@@ -742,6 +745,7 @@ impl WindowsSettings {
             integration: IntegrationSettings::default(),
             lyrics: LyricsSettings::default(),
             remote_control: RemoteControlSettings::default(),
+            jellyfin: JellyfinSettings::default(),
         }
     }
 }
@@ -788,6 +792,20 @@ pub struct RemoteControlSettings {
 impl RemoteControlSettings {
     fn is_empty(&self) -> bool {
         !self.enabled && self.name.is_none()
+    }
+}
+
+/// What the viewer chose about the libraries of their Jellyfin server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JellyfinSettings {
+    /// The libraries marked as adult, by id. They are shown only with "Show adult content".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adult_libraries: Vec<String>,
+}
+
+impl JellyfinSettings {
+    fn is_empty(&self) -> bool {
+        self.adult_libraries.is_empty()
     }
 }
 
@@ -1150,6 +1168,9 @@ mod tests {
             remote_control: RemoteControlSettings {
                 enabled: true,
                 name: text("Living room"),
+            },
+            jellyfin: JellyfinSettings {
+                adult_libraries: vec!["00000000000000000000000000000906".to_owned()],
             },
         };
 

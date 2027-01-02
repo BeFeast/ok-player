@@ -388,6 +388,11 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             .filter(|_| !host.slow_folders.load(Ordering::SeqCst));
         let item = item.find(|item| route.contains(item["Id"].as_str().unwrap()));
         let above = |row: &&Value| item.is_some_and(|item| row["Id"] == item["ParentId"]);
+        // A library of its own, and not the one of the films.
+        let views = host.more_views.lock().unwrap();
+        if let Some(view) = views.iter().find(above) {
+            return json!([view]);
+        }
         let mut chain: Vec<_> = folders.iter().filter(above).cloned().collect();
         chain.push(json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
         return Value::Array(chain);

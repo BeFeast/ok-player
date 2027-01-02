@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
 use crate::hand_picked_tracks::SubtitleWish;
@@ -1094,6 +1095,41 @@ impl SettingsStore {
             self.data.remote_control.name = (!name.is_empty()).then(|| name.to_owned());
             self.dirty = true;
         }
+    }
+
+    /// The Jellyfin libraries that the viewer marked as adult. What is no library id is left
+    /// out: the client refuses the whole policy for one.
+    pub fn adult_libraries(&self) -> Vec<String> {
+        let marked = self.data.jellyfin.adult_libraries.iter();
+        marked
+            .filter(|id| Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+            .take(crate::jellyfin::MAX_PRIVATE_LIBRARIES)
+            .cloned()
+            .collect()
+    }
+
+    /// Mark a library as adult, or take the mark away. False when it is no library id, or when
+    /// there are too many marks.
+    pub fn set_library_adult(&mut self, library: &str, adult: bool) -> bool {
+        let Some(id) = Uuid::parse_str(library).ok().filter(|id| !id.is_nil()) else {
+            return false;
+        };
+        let mut marked = self.adult_libraries();
+        let is_it = |known: &String| Uuid::parse_str(known) == Ok(id);
+        if marked.iter().any(is_it) == adult {
+            return true;
+        }
+        if adult {
+            if marked.len() >= crate::jellyfin::MAX_PRIVATE_LIBRARIES {
+                return false;
+            }
+            marked.push(id.simple().to_string());
+        } else {
+            marked.retain(|known| !is_it(known));
+        }
+        self.data.jellyfin.adult_libraries = marked;
+        self.dirty = true;
+        true
     }
 
     pub fn save(&mut self) -> io::Result<()> {
@@ -2240,6 +2276,42 @@ mod tests {
         store.set_remote_control_name(" ");
         store.save().unwrap();
         assert_eq!(SettingsStore::open_at(path).remote_control_name(), None);
+    }
+
+    #[test]
+    fn libraries_marked_as_adult_are_kept_and_a_default_document_has_none() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let (films, clips) = (
+            "00000000000000000000000000000901",
+            "00000000000000000000000000000906",
+        );
+        let mut store = SettingsStore::open_at(path.clone());
+        store.set_volume(50.0);
+        store.save().unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("jellyfin"));
+
+        assert!(store.set_library_adult(films, true));
+        assert!(store.set_library_adult("00000000-0000-0000-0000-000000000906", true));
+        assert!(store.set_library_adult(clips, true), "it is marked already");
+        assert!(!store.set_library_adult("no library", true));
+        store.save().unwrap();
+        let mut store = SettingsStore::open_at(path.clone());
+        assert_eq!(store.adult_libraries(), [films, clips]);
+
+        assert!(store.set_library_adult(films, false));
+        store.save().unwrap();
+        assert_eq!(SettingsStore::open_at(path).adult_libraries(), [clips]);
+    }
+
+    #[test]
+    fn a_damaged_adult_mark_does_not_close_the_whole_library() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let marked = "00000000000000000000000000000906";
+        let text = format!(r#"{{"version":1,"jellyfin":{{"adult_libraries":["?","{marked}"]}}}}"#);
+        fs::write(&path, text).unwrap();
+        assert_eq!(SettingsStore::open_at(path).adult_libraries(), [marked]);
     }
 
     #[test]

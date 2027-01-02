@@ -2248,7 +2248,7 @@ pub(crate) fn settings_jellyfin_section(
     adult_text.append(&adult_label);
     let can_toggle = signed_in || saved_server.is_some();
     let adult_detail = gtk::Label::new(Some(if can_toggle {
-        "Off by default each session. Applies immediately to Jellyfin Library and Search."
+        "Off by default each session. Applies immediately to Jellyfin Library and Search. To hide a whole library with it, right-click the library and choose “Mark as adult”."
     } else {
         "Sign in to Jellyfin in Library to enable this for one session."
     }));
